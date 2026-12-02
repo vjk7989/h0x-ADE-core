@@ -2,6 +2,20 @@
 
 ## [Unreleased]
 
+## [0.1.22] - 2026-12-02
+
+HyperOx Worktrees, automatic resume of your agent sessions after a restart, and Codex support.
+
+### Added
+- HyperOx Worktrees: a new `h0x-wt` tool, installed and updated together with the core, and worktree create, list, switch, merge and remove from the app.
+- After a crash or reboot, HyperOx resumes the agent a terminal was running, including Claude sessions. It can find saved sessions of many more agents.
+- Codex usage is shown, and a Codex shim makes Codex work like the other agents.
+- Agents typed in a HyperOx terminal get the HyperOx features too, and the hook commands only work in HyperOx terminals.
+
+### Changed
+- Approving from the phone is tied to the exact prompt the phone showed, so a different prompt can't be approved by mistake.
+- The licence notices were regenerated to include the new dependencies.
+
 ## [0.1.21] - 2026-11-24
 
 Less memory per terminal, app updates that go through on Windows, and many stability fixes. (0.1.20 was built but never released; its changes are included here.)
