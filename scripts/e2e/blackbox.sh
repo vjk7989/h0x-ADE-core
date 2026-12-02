@@ -193,9 +193,13 @@ out=$("$HX" commands 2>&1); case $out in "["*) pass "app commands lists JSON" ;;
 if [ -n "${E2E_SANDBOX:-}" ]; then
   skip "app headless launch" "no display inside the sandbox"
 else
-  # A fresh app home shows the first-start sign-in screen and the control socket stays closed behind it;
-  # the app's own "done" marker (<app home>/signin-done) is what Skip writes, so seed it for this scratch home.
+  # A fresh app home shows the first-start sign-in screen and, since app v0.1.39, a terms-consent screen;
+  # the control socket stays closed behind either. Seed both for this scratch home: the sign-in marker
+  # (<app home>/signin-done, what Skip writes) and the consent record in settings.json. The consent
+  # version must equal the app's TERMS_VERSION (src/settings.rs); a terms bump in the app breaks this
+  # check until the version below is updated.
   mkdir -p "$H0X_ADE_HOME" && echo 1 >"$H0X_ADE_HOME/signin-done"
+  [ -e "$H0X_ADE_HOME/settings.json" ] || echo '{"consent": {"version": "beta-1", "at": 1700000000}}' >"$H0X_ADE_HOME/settings.json"
   # Headless: Linux under xvfb; Windows and macOS runners may refuse a window, so a failure there is a WARN.
   if [ "$os" = linux ]; then
     if command -v xvfb-run >/dev/null 2>&1; then xvfb-run -a "$HX" >"$E2E_ROOT/app.log" 2>&1 & app_pid=$!; else app_pid=; fi
