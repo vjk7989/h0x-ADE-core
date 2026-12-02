@@ -456,7 +456,14 @@ fn ready_once(ready: &mut Option<Ready>, status: Option<&Value>) {
     if let Some((url, via, warning, mode)) = ready.take() {
         let tunnel = status.and_then(|s| s["url"].as_str());
         let pair = status.and_then(|s| s["pair"].as_str());
-        super::emit(&super::ready_line(&url, pair, tunnel, via.as_deref(), warning.as_deref(), if tunnel.is_some() { "tunnel" } else { mode }));
+        super::emit(&super::ready_line(
+            &url,
+            pair,
+            tunnel,
+            via.as_deref(),
+            warning.as_deref(),
+            if tunnel.is_some() { "tunnel" } else { mode },
+        ));
     }
 }
 

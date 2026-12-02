@@ -245,7 +245,7 @@ fn server_key(bridge: &Bridge) -> Result<e2e::ServerKey, RpcError> {
 /// The link a device opens to pair: the one-time code and the fingerprint of
 /// the panel's key, which the page pins before it says anything (ADR-064).
 fn pair_link(base: &str, code: &str, key: &e2e::ServerKey) -> String {
-    format!("{base}/#pair={code}&fp={}", key.fp())
+    format!("{}/#pair={code}&fp={}", base.trim_end_matches('/'), key.fp())
 }
 
 /// The file in the bridge folder that tells `bridge pair --link` where the running panel is.
@@ -330,8 +330,14 @@ pub fn pair_running(paths: &Paths, now: u64) -> Result<(Value, String), RpcError
         "expires_ms": expires_ms,
         "qr": qr_json(&link)?,
     });
-    Ok((json, format!("{link}
-{}works once, expires in 5 minutes", qr(&link))))
+    Ok((
+        json,
+        format!(
+            "{link}
+{}works once, expires in 5 minutes",
+            qr(&link)
+        ),
+    ))
 }
 
 /// A call into the core, from any thread.
@@ -982,9 +988,8 @@ pub fn run(
     } else {
         "local"
     };
-    if tunnel.is_none() {
-        record_panel(&bridge, &base, &hosts[0], mode);
-    }
+    // The base panel is recorded first, always: a tunnel overwrites it while it is up and `manage` puts it back.
+    record_panel(&bridge, &base, &hosts[0], mode);
     let _record = PanelRecord(bridge.dir.join(PANEL));
     let mut pair = None;
     if !json {
