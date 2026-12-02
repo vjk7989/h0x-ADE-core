@@ -453,15 +453,22 @@ fn say(json: bool, text: &str) {
 /// `bridge web --json`'s one line, once the first tunnel start has an answer
 /// (its address, or none when it failed). `ready`: the panel's url, `via` and warning.
 fn ready_once(ready: &mut Option<Ready>, status: Option<&Value>) {
-    if let Some((url, via, warning)) = ready.take() {
+    if let Some((url, via, warning, mode)) = ready.take() {
         let tunnel = status.and_then(|s| s["url"].as_str());
         let pair = status.and_then(|s| s["pair"].as_str());
-        super::emit(&super::ready_line(&url, pair, tunnel, via.as_deref(), warning.as_deref()));
+        super::emit(&super::ready_line(
+            &url,
+            pair,
+            tunnel,
+            via.as_deref(),
+            warning.as_deref(),
+            if tunnel.is_some() { "tunnel" } else { mode },
+        ));
     }
 }
 
 /// What `bridge web --json` prints once reachable: the panel's url, `via`, warning.
-pub type Ready = (String, Option<String>, Option<String>);
+pub type Ready = (String, Option<String>, Option<String>, &'static str);
 
 /// A started tunnel: the pairing link through it, the answer for `bridge
 /// tunnel on`, and the panel's own printout.
@@ -486,6 +493,8 @@ pub async fn manage(bridge: Bridge, origin: String, first: Option<u64>, json: bo
     // Whatever was asked before this panel started is nobody's request now.
     let _ = std::fs::remove_file(bridge.dir.join(STATUS));
     let _ = std::fs::remove_file(bridge.dir.join(REQUEST));
+    // Where the panel is reachable without a tunnel, to go back to when it ends.
+    let fallback = super::recorded(&bridge);
     let mut up: Option<(Tunnel, u64)> = None;
     let mut pending = first.map(Some);
     let mut tick = tokio::time::interval(Duration::from_secs(1));
@@ -498,6 +507,7 @@ pub async fn manage(bridge: Bridge, origin: String, first: Option<u64>, json: bo
                 if let Some((tunnel, until_ms)) = up.as_mut().filter(|_| !locked) {
                     *until_ms = until(now, minutes);
                     opened(&bridge, &tunnel.host, minutes, *until_ms, now, json);
+                    super::record_panel(&bridge, &format!("https://{}", tunnel.host), &origin, "tunnel");
                 } else if locked {
                     let why = LOCKED;
                     let _ = bridge.write_private(STATUS, json!({"error": why}).to_string().as_bytes());
@@ -520,6 +530,7 @@ pub async fn manage(bridge: Bridge, origin: String, first: Option<u64>, json: bo
                         Ok(tunnel) => {
                             let until_ms = until(now, minutes);
                             let status = opened(&bridge, &tunnel.host, minutes, until_ms, now, json);
+                            super::record_panel(&bridge, &format!("https://{}", tunnel.host), &origin, "tunnel");
                             ready_once(&mut ready, Some(&status));
                             up = Some((tunnel, until_ms));
                         }
@@ -537,6 +548,7 @@ pub async fn manage(bridge: Bridge, origin: String, first: Option<u64>, json: bo
                     say(json, "tunnel stopped: turned off");
                 }
                 let _ = std::fs::remove_file(bridge.dir.join(STATUS));
+                super::unrecord_tunnel(&bridge, fallback.as_ref(), &origin);
             }
             None => {}
         }
@@ -547,6 +559,7 @@ pub async fn manage(bridge: Bridge, origin: String, first: Option<u64>, json: bo
                 tunnel.stop().await;
             }
             let _ = std::fs::remove_file(bridge.dir.join(STATUS));
+            super::unrecord_tunnel(&bridge, fallback.as_ref(), &origin);
             say(json, &format!("tunnel stopped: {why}"));
         }
     }

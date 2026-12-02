@@ -454,10 +454,11 @@ fn bridge_web_json_while_locked_has_all_its_keys_with_a_null_pair() {
     out.read_line(&mut line).unwrap();
     let ready: Value = serde_json::from_str(&line).unwrap_or_else(|e| panic!("{e}: {line}"));
     let keys = ready.as_object().unwrap();
-    assert_eq!(keys.len(), 5, "{line}");
-    for key in ["url", "pair", "tunnel", "via", "warning"] {
+    assert_eq!(keys.len(), 6, "{line}");
+    for key in ["url", "pair", "tunnel", "via", "warning", "mode"] {
         assert!(keys.contains_key(key), "{key} present, even as null: {line}");
     }
+    assert_eq!(ready["mode"], "local", "{line}");
     assert!(ready["url"].as_str().unwrap().starts_with("http://127.0.0.1:"), "{line}");
     assert_eq!(
         (&ready["pair"], &ready["tunnel"], &ready["via"], &ready["warning"]),

@@ -1267,11 +1267,12 @@ fn qr_json_is_a_square_of_ones_and_zeros_and_refuses_empty_or_huge_text() {
 }
 
 #[test]
-fn the_ready_line_has_exactly_five_keys_with_nulls_for_what_is_absent() {
-    let plain = ready_line("http://127.0.0.1:7777/", Some("http://127.0.0.1:7777/#pair=ABCD2345"), None, None, None);
+fn the_ready_line_has_exactly_six_keys_with_nulls_for_what_is_absent() {
+    let plain =
+        ready_line("http://127.0.0.1:7777/", Some("http://127.0.0.1:7777/#pair=ABCD2345"), None, None, None, "lan");
     assert_eq!(
         plain,
-        json!({"url": "http://127.0.0.1:7777/", "pair": "http://127.0.0.1:7777/#pair=ABCD2345", "tunnel": null, "via": null, "warning": null})
+        json!({"url": "http://127.0.0.1:7777/", "pair": "http://127.0.0.1:7777/#pair=ABCD2345", "tunnel": null, "via": null, "warning": null, "mode": "lan"})
     );
     let all = ready_line(
         "http://10.0.0.5:7777/",
@@ -1279,6 +1280,7 @@ fn the_ready_line_has_exactly_five_keys_with_nulls_for_what_is_absent() {
         Some("https://a.trycloudflare.com/"),
         Some("h0x.example.com"),
         Some("careful"),
+        "tunnel",
     );
     assert_eq!(all["pair"], Value::Null);
     assert_eq!(
@@ -1286,7 +1288,8 @@ fn the_ready_line_has_exactly_five_keys_with_nulls_for_what_is_absent() {
         (Some("https://a.trycloudflare.com/"), Some("h0x.example.com"))
     );
     assert_eq!(all["warning"], "careful");
-    assert_eq!(all.as_object().unwrap().len(), 5);
+    assert_eq!(all.as_object().unwrap().len(), 6);
+    assert_eq!(all["mode"], "tunnel");
     assert!(!all.to_string().contains('\n'), "one line");
 }
 
@@ -1330,14 +1333,14 @@ fn qr_draws_terminal_blocks_two_module_rows_per_line_inside_a_quiet_zone() {
 fn the_ready_line_keeps_null_pair_and_tunnel_when_locked_or_the_tunnel_failed() {
     let url = "http://127.0.0.1:7777/";
     for (line, via) in [
-        (ready_line(url, None, None, None, None), Value::Null),
-        (ready_line(url, None, None, Some("h0x.example.com"), None), json!("h0x.example.com")),
+        (ready_line(url, None, None, None, None, "local"), Value::Null),
+        (ready_line(url, None, None, Some("h0x.example.com"), None, "vps"), json!("h0x.example.com")),
     ] {
         let text = line.to_string();
         let parsed: Value = serde_json::from_str(&text).unwrap();
         let keys = parsed.as_object().unwrap();
-        assert_eq!(keys.len(), 5, "{text}");
-        for key in ["url", "pair", "tunnel", "via", "warning"] {
+        assert_eq!(keys.len(), 6, "{text}");
+        for key in ["url", "pair", "tunnel", "via", "warning", "mode"] {
             assert!(keys.contains_key(key), "{key} is present even when null: {text}");
         }
         assert_eq!((&parsed["url"], &parsed["pair"], &parsed["tunnel"]), (&json!(url), &Value::Null, &Value::Null));
@@ -2263,5 +2266,387 @@ fn the_vps_host_is_the_public_host_with_or_without_its_default_port_only() {
         };
         let seen = tunnel::client(&req, ip("127.0.0.1"), false, Some(PANEL));
         assert_eq!(seen, if via { ip("198.51.100.7") } else { ip("127.0.0.1") }, "{host}");
+    }
+}
+
+// ---- EP-C1: the panel record (`bridge-web.json`) and `bridge pair --transport web --link` ----
+
+const NO_PANEL: &str = "No phone panel is running. Start it with: h0x-core bridge web --lan | --tailscale | --tunnel";
+
+/// A config folder under `root` (its bridge folder is `<sub>/bridge`); removed, with the
+/// panel key it made in the secret store, on drop.
+struct LinkHome {
+    root: std::path::PathBuf,
+    paths: Paths,
+}
+
+impl Drop for LinkHome {
+    fn drop(&mut self) {
+        if let Ok(b) = Bridge::open(&self.paths) {
+            let _ = b.secret_del("web.key");
+        }
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+fn link_home_at(sub: &str) -> LinkHome {
+    let root = std::env::temp_dir().join(format!("h0x-core-link-{}", crate::platform::random_hex()));
+    let config_dir = root.join(sub);
+    std::fs::create_dir_all(&config_dir).unwrap();
+    let paths = Paths {
+        socket: root.join("s.sock"),
+        holder_socket: root.join("h.sock"),
+        state: root.join("state"),
+        config: config_dir.join("config.toml"),
+    };
+    LinkHome { root, paths }
+}
+
+fn link_home() -> LinkHome {
+    link_home_at("config")
+}
+
+impl LinkHome {
+    fn bridge(&self) -> Bridge {
+        Bridge::open(&self.paths).unwrap()
+    }
+    fn record(&self) -> std::path::PathBuf {
+        self.bridge().dir.join("bridge-web.json")
+    }
+    fn write_record(&self, body: &str) {
+        let b = self.bridge();
+        std::fs::create_dir_all(&b.dir).unwrap();
+        std::fs::write(b.dir.join("bridge-web.json"), body).unwrap();
+    }
+}
+
+/// A listening loopback port standing in for the panel; its `ip:port`.
+fn listening() -> (std::net::TcpListener, String) {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = l.local_addr().unwrap().to_string();
+    (l, origin)
+}
+
+/// A loopback port nobody listens on.
+fn closed_origin() -> String {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = l.local_addr().unwrap().to_string();
+    drop(l);
+    origin
+}
+
+/// The inverse of `percent_encode`, written independently: `%XX` to a byte, everything else as is.
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let (mut out, mut i) = (Vec::new(), 0);
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap();
+            out.push(u8::from_str_radix(hex, 16).unwrap());
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).unwrap()
+}
+
+fn no_panel(err: &RpcError) {
+    assert_eq!((err.kind.as_str(), err.message.as_str()), ("bridge", NO_PANEL), "{err:?}");
+}
+
+#[test]
+fn record_panel_writes_exactly_base_origin_mode_pid_and_start_and_no_secret() {
+    let h = link_home();
+    let b = h.bridge();
+    let (code, _) = b.pair("web", T).unwrap();
+    let fp = server_key(&b).unwrap().fp();
+    let before = crate::runtime::now_ms();
+    record_panel(&b, "http://192.168.1.20:8377", "192.168.1.20:8377", "lan");
+    let after = crate::runtime::now_ms();
+    let text = std::fs::read_to_string(h.record()).unwrap();
+    let saved: Value = serde_json::from_str(&text).unwrap();
+    let keys: Vec<&str> = saved.as_object().unwrap().keys().map(String::as_str).collect();
+    assert_eq!(keys.len(), 5, "{text}");
+    for key in ["base", "origin", "mode", "pid", "started_ms"] {
+        assert!(keys.contains(&key), "{key}: {text}");
+    }
+    assert_eq!(
+        (&saved["base"], &saved["origin"], &saved["mode"], &saved["pid"]),
+        (&json!("http://192.168.1.20:8377"), &json!("192.168.1.20:8377"), &json!("lan"), &json!(std::process::id()))
+    );
+    let started = saved["started_ms"].as_u64().unwrap();
+    assert!((before..=after).contains(&started), "{started} in {before}..={after}");
+    assert!(!text.contains(&code), "no pairing code in the record: {text}");
+    assert!(!text.contains(&fp) && !text.contains("pair"), "no key or link in the record: {text}");
+    assert!(!b.dir.join("bridge-web.json.tmp").exists(), "written atomically, no leftover");
+}
+
+#[cfg(unix)]
+#[test]
+fn the_panel_record_and_its_folder_are_owner_only() {
+    use std::os::unix::fs::PermissionsExt;
+    let h = link_home();
+    let b = h.bridge();
+    record_panel(&b, "http://127.0.0.1:1", "127.0.0.1:1", "local");
+    let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!((mode(&b.dir), mode(&h.record())), (0o700, 0o600));
+}
+
+#[test]
+fn every_mode_word_round_trips_through_the_record() {
+    let h = link_home();
+    let b = h.bridge();
+    for mode in ["lan", "tailscale", "tunnel", "vps", "local"] {
+        record_panel(&b, "https://h.example", "127.0.0.1:1", mode);
+        assert_eq!(recorded(&b), Some(("https://h.example".into(), mode.into())), "{mode}");
+    }
+}
+
+#[test]
+fn the_panel_record_goes_when_its_guard_drops() {
+    let h = link_home();
+    let b = h.bridge();
+    record_panel(&b, "http://127.0.0.1:1", "127.0.0.1:1", "local");
+    assert!(h.record().is_file());
+    drop(PanelRecord(h.record()));
+    assert!(!h.record().exists(), "removed on exit");
+    drop(PanelRecord(h.record()));
+}
+
+#[test]
+fn a_tunnel_ending_restores_the_fallback_or_removes_the_record() {
+    let h = link_home();
+    let b = h.bridge();
+    record_panel(&b, "https://a.trycloudflare.com", "10.0.0.5:8377", "tunnel");
+    unrecord_tunnel(&b, Some(&("http://10.0.0.5:8377".into(), "lan".into())), "10.0.0.5:8377");
+    let saved: Value = serde_json::from_slice(&std::fs::read(h.record()).unwrap()).unwrap();
+    assert_eq!(
+        (&saved["base"], &saved["origin"], &saved["mode"]),
+        (&json!("http://10.0.0.5:8377"), &json!("10.0.0.5:8377"), &json!("lan"))
+    );
+    record_panel(&b, "https://a.trycloudflare.com", "127.0.0.1:1", "tunnel");
+    unrecord_tunnel(&b, None, "127.0.0.1:1");
+    assert!(!h.record().exists(), "nothing a phone can use: no record");
+    unrecord_tunnel(&b, None, "127.0.0.1:1");
+}
+
+#[test]
+fn pair_running_gives_link_app_link_code_expiry_and_qr_for_the_live_panel() {
+    let h = link_home();
+    let (_live, origin) = listening();
+    let base = format!("http://{origin}");
+    record_panel(&h.bridge(), &base, &origin, "local");
+    let now = crate::runtime::now_ms();
+    let (out, human) = pair_running(&h.paths, now).unwrap();
+    let keys: Vec<&str> = out.as_object().unwrap().keys().map(String::as_str).collect();
+    assert_eq!(keys.len(), 5, "{out}");
+    for key in ["link", "app_link", "code", "expires_ms", "qr"] {
+        assert!(keys.contains(&key), "{key}: {out}");
+    }
+    let code = out["code"].as_str().unwrap();
+    let fp = server_key(&h.bridge()).unwrap().fp();
+    let link = out["link"].as_str().unwrap();
+    assert_eq!(link, format!("{base}/#pair={code}&fp={fp}"));
+    assert_eq!(out["expires_ms"].as_u64().unwrap(), now + 5 * 60_000, "absolute epoch ms, five minutes on");
+    let app = out["app_link"].as_str().unwrap();
+    let encoded = app.strip_prefix("hyperox://pair?link=").expect(app);
+    assert_eq!(percent_decode(encoded), link);
+    assert!(human.contains(link) && human.contains("works once, expires in 5 minutes"), "{human}");
+    assert!(human.contains(&qr(link)), "the terminal QR code of the link");
+    let size = usize::try_from(out["qr"]["size"].as_u64().unwrap()).unwrap();
+    let rows = out["qr"]["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), size);
+    for row in rows {
+        let row = row.as_str().unwrap();
+        assert_eq!(row.len(), size, "{row}");
+        assert!(row.bytes().all(|c| c == b'0' || c == b'1'), "{row}");
+    }
+    assert_eq!(out["qr"], qr_json(link).unwrap());
+    // The code is the pending web code: it pairs, once.
+    let b = h.bridge();
+    b.pair_verify("web", "phone", "", code, now + 1).unwrap();
+    assert!(b.pair_verify("web", "phone2", "", code, now + 2).is_err(), "works once");
+}
+
+#[test]
+fn the_link_fingerprint_is_the_one_the_panel_itself_pairs_with() {
+    let h = link_home();
+    let (_live, origin) = listening();
+    let base = format!("http://{origin}");
+    record_panel(&h.bridge(), &base, &origin, "local");
+    let panel_key = server_key(&h.bridge()).unwrap();
+    let (out, _) = pair_running(&h.paths, T).unwrap();
+    let own = pair_link(&base, out["code"].as_str().unwrap(), &panel_key);
+    assert_eq!(out["link"].as_str().unwrap(), own);
+    let (again, _) = pair_running(&h.paths, T + 1).unwrap();
+    let fp_of = |v: &Value| v["link"].as_str().unwrap().rsplit("&fp=").next().unwrap().to_string();
+    assert_eq!(fp_of(&out), fp_of(&again), "the key persists between calls");
+}
+
+#[test]
+fn a_second_link_makes_a_new_code_and_the_first_no_longer_pairs() {
+    let h = link_home();
+    let (_live, origin) = listening();
+    record_panel(&h.bridge(), &format!("http://{origin}"), &origin, "lan");
+    let (one, _) = pair_running(&h.paths, T).unwrap();
+    let (two, _) = pair_running(&h.paths, T + 1).unwrap();
+    let (c1, c2) = (one["code"].as_str().unwrap(), two["code"].as_str().unwrap());
+    assert_ne!(c1, c2);
+    assert_ne!(one["link"], two["link"]);
+    let b = h.bridge();
+    assert!(b.pair_verify("web", "a", "", c1, T + 2).is_err(), "one pending code: the first is replaced");
+    b.pair_verify("web", "b", "", c2, T + 3).unwrap();
+}
+
+#[test]
+fn a_link_code_expires_after_five_minutes_to_the_millisecond() {
+    let h = link_home();
+    let (_live, origin) = listening();
+    record_panel(&h.bridge(), &format!("http://{origin}"), &origin, "lan");
+    let (out, _) = pair_running(&h.paths, T).unwrap();
+    let code = out["code"].as_str().unwrap().to_string();
+    let b = h.bridge();
+    assert!(b.pair_verify("web", "late", "", &code, T + 300_000).is_err(), "expired at exactly five minutes");
+    let (out, _) = pair_running(&h.paths, T).unwrap();
+    b.pair_verify("web", "in time", "", out["code"].as_str().unwrap(), T + 299_999).unwrap();
+}
+
+#[test]
+fn no_record_is_no_panel() {
+    let h = link_home();
+    no_panel(&pair_running(&h.paths, T).unwrap_err());
+    assert!(!h.bridge().dir.join("state.json").exists(), "no code was made");
+}
+
+#[test]
+fn a_record_whose_port_is_closed_is_no_panel() {
+    let h = link_home();
+    let origin = closed_origin();
+    record_panel(&h.bridge(), &format!("http://{origin}"), &origin, "lan");
+    no_panel(&pair_running(&h.paths, T).unwrap_err());
+}
+
+#[test]
+fn a_damaged_record_is_no_panel_and_never_a_panic() {
+    let h = link_home();
+    let (_live, origin) = listening();
+    for body in [
+        String::new(),
+        "garbage".into(),
+        "{\"base\": ".into(),
+        "null".into(),
+        "[]".into(),
+        "\"http://127.0.0.1:1\"".into(),
+        "{}".into(),
+        format!("{{\"origin\": \"{origin}\", \"mode\": \"lan\"}}"),
+        format!("{{\"base\": 7, \"origin\": \"{origin}\"}}"),
+        "{\"base\": \"http://x\", \"origin\": 8377}".into(),
+        format!("{{\"base\": null, \"origin\": \"{origin}\"}}"),
+        format!("{{\"base\": [\"http://x\"], \"origin\": \"{origin}\"}}"),
+        "{\"base\": \"http://x\", \"origin\": \"not an address\"}".into(),
+        "{\"base\": \"http://x\", \"origin\": \"127.0.0.1\"}".into(),
+        "{\"base\": \"http://x\", \"origin\": \"127.0.0.1:99999\"}".into(),
+        "{\"base\": \"http://x\", \"origin\": \"\"}".into(),
+        "\u{feff}{}".into(),
+    ] {
+        h.write_record(&body);
+        let got = std::panic::catch_unwind(|| pair_running(&h.paths, T));
+        let err = got.unwrap_or_else(|_| panic!("panicked on {body:?}")).expect_err(&body);
+        no_panel(&err);
+    }
+}
+
+#[test]
+fn recorded_ignores_damaged_or_mistyped_records() {
+    let h = link_home();
+    let b = h.bridge();
+    assert_eq!(recorded(&b), None, "no file");
+    for body in
+        ["", "garbage", "[]", "{}", "{\"base\": \"x\"}", "{\"mode\": \"lan\"}", "{\"base\": 1, \"mode\": \"lan\"}"]
+    {
+        h.write_record(body);
+        assert_eq!(recorded(&b), None, "{body:?}");
+    }
+}
+
+#[test]
+fn a_base_with_or_without_a_trailing_slash_makes_no_double_slash() {
+    let h = link_home();
+    let (_live, origin) = listening();
+    for base in [format!("http://{origin}"), format!("http://{origin}/")] {
+        record_panel(&h.bridge(), &base, &origin, "local");
+        let (out, _) = pair_running(&h.paths, T).unwrap();
+        let link = out["link"].as_str().unwrap();
+        assert!(!link.contains("//#"), "{base} -> {link}");
+        assert!(link.starts_with(&format!("http://{origin}/#pair=")), "{base} -> {link}");
+    }
+}
+
+#[test]
+fn percent_encode_leaves_only_unreserved_bytes_and_round_trips_exactly() {
+    for text in [
+        "",
+        "plain-._~AZaz09",
+        "https://a.trycloudflare.com/#pair=ABCD2345&fp=x+y/z=",
+        "100% sure & more = ok + / : ? # [ ]",
+        "http://[fd7a:115c:a1e0::1]:8377/#pair=ABCD2345&fp=a-b_c",
+        "http://[::1]:8377/#pair=X",
+        "https://panel.example.org/#pair=\u{c4}\u{d6}\u{dc}&fp=\u{65e5}\u{672c}\u{1f600}",
+        "%25 already encoded %2F",
+        "line\nbreak\ttab\u{0}nul",
+    ] {
+        let encoded = percent_encode(text);
+        assert!(encoded.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._~%".contains(&b)), "{text:?} -> {encoded}");
+        assert!(!encoded.contains(['#', '&', '=', '+', '/', ':', '[', ']', '?', ' ']), "{encoded}");
+        assert_eq!(percent_decode(&encoded), text, "{encoded}");
+    }
+    assert_eq!(percent_encode("a b+c%"), "a%20b%2Bc%25", "upper-case hex, space is %20 not +");
+    assert_eq!(percent_encode("\u{e9}"), "%C3%A9", "UTF-8 bytes");
+}
+
+#[test]
+fn an_ipv6_and_unicode_base_survives_the_app_link() {
+    let h = link_home();
+    let (_live, origin) = listening();
+    for base in ["http://[fd7a:115c:a1e0::5]:8377", "https://p\u{e4}nel.example.org"] {
+        record_panel(&h.bridge(), base, &origin, "tailscale");
+        let (out, _) = pair_running(&h.paths, T).unwrap();
+        let link = out["link"].as_str().unwrap();
+        assert!(link.starts_with(&format!("{base}/#pair=")), "{link}");
+        let app = out["app_link"].as_str().unwrap();
+        assert_eq!(percent_decode(app.strip_prefix("hyperox://pair?link=").unwrap()), link);
+    }
+}
+
+#[test]
+fn a_locked_bridge_makes_no_link_code() {
+    let h = link_home();
+    let (_live, origin) = listening();
+    record_panel(&h.bridge(), &format!("http://{origin}"), &origin, "lan");
+    h.bridge().set_locked(true).unwrap();
+    let err = pair_running(&h.paths, T).unwrap_err();
+    assert_eq!(err.message, "remote control is locked", "{err:?}");
+}
+
+#[test]
+fn a_windows_style_bridge_folder_with_spaces_holds_the_record_and_links() {
+    let h = link_home_at(r"Users\Jane Q Public\AppData\Roaming\h0x core");
+    let b = h.bridge();
+    assert!(b.dir.display().to_string().contains("Jane Q Public"), "{}", b.dir.display());
+    let (_live, origin) = listening();
+    record_panel(&b, &format!("http://{origin}"), &origin, "lan");
+    assert!(b.dir.join("bridge-web.json").is_file());
+    let (out, _) = pair_running(&h.paths, T).unwrap();
+    assert!(out["link"].as_str().unwrap().starts_with(&format!("http://{origin}/#pair=")));
+}
+
+#[test]
+fn the_ready_line_mode_is_each_of_the_five_words() {
+    for mode in ["lan", "tailscale", "tunnel", "vps", "local"] {
+        let line = ready_line("http://127.0.0.1:7777/", None, None, None, None, mode);
+        assert_eq!(line["mode"], mode);
+        assert_eq!(line.as_object().unwrap().len(), 6, "url, pair, tunnel, via, warning kept");
     }
 }

@@ -170,6 +170,7 @@ Usage: h0x-core bridge pair [OPTIONS]
 Options:
       --json                   JSON output even in a terminal
       --transport <TRANSPORT>  Where the account to pair writes from [default: telegram] [possible values: telegram, web]
+      --link                   With --transport web: a code for the running web panel, as a full link and QR code
   -h, --help                   Print help
 ```
 
