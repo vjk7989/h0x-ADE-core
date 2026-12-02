@@ -2,9 +2,9 @@
 
 ## [Unreleased]
 
-## [0.1.22] - 2026-12-02
+## [0.1.23] - 2026-12-02
 
-HyperOx Worktrees, automatic resume of your agent sessions after a restart, and Codex support.
+HyperOx Worktrees, automatic resume of your agent sessions after a restart, and Codex support. (0.1.22 was built but never released; its changes are included here.)
 
 ### Added
 - HyperOx Worktrees: a new `h0x-wt` tool, installed and updated together with the core, and worktree create, list, switch, merge and remove from the app.
