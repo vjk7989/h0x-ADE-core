@@ -145,8 +145,9 @@ pub fn ready_line(
     tunnel: Option<&str>,
     via: Option<&str>,
     warning: Option<&str>,
+    mode: &str,
 ) -> Value {
-    json!({"url": url, "pair": pair, "tunnel": tunnel, "via": via, "warning": warning})
+    json!({"url": url, "pair": pair, "tunnel": tunnel, "via": via, "warning": warning, "mode": mode})
 }
 
 /// What a device must know about the path that delivers the page (ADR-064): the
@@ -245,6 +246,92 @@ fn server_key(bridge: &Bridge) -> Result<e2e::ServerKey, RpcError> {
 /// the panel's key, which the page pins before it says anything (ADR-064).
 fn pair_link(base: &str, code: &str, key: &e2e::ServerKey) -> String {
     format!("{base}/#pair={code}&fp={}", key.fp())
+}
+
+/// The file in the bridge folder that tells `bridge pair --link` where the running panel is.
+const PANEL: &str = "bridge-web.json";
+
+/// Records where the serving panel is reachable: its `base` (what [`pair_link`] uses) and
+/// the `origin` (`ip:port`) it listens on. Never a code or a key.
+/// `mode`: how it is reached: lan, tailscale, tunnel, vps (local: this machine only).
+fn record_panel(bridge: &Bridge, base: &str, origin: &str, mode: &str) {
+    let now = crate::runtime::now_ms();
+    let body = json!({"base": base, "origin": origin, "mode": mode, "pid": std::process::id(), "started_ms": now});
+    if let Err(e) = bridge.write_private(PANEL, body.to_string().as_bytes()) {
+        eprintln!("bridge: could not record the panel address: {}", e.message);
+    }
+}
+
+/// The base and mode the panel recorded, live or not.
+fn recorded(bridge: &Bridge) -> Option<(String, String)> {
+    let saved: Value = serde_json::from_slice(&std::fs::read(bridge.dir.join(PANEL)).ok()?).ok()?;
+    Some((saved["base"].as_str()?.into(), saved["mode"].as_str()?.into()))
+}
+
+/// A tunnel ended: the panel is reachable at `fallback` again, or at nothing a phone can use.
+fn unrecord_tunnel(bridge: &Bridge, fallback: Option<&(String, String)>, origin: &str) {
+    match fallback {
+        Some((base, mode)) => record_panel(bridge, base, origin, mode),
+        None => {
+            let _ = std::fs::remove_file(bridge.dir.join(PANEL));
+        }
+    }
+}
+
+/// The recorded panel, when it is still listening.
+fn running_panel(bridge: &Bridge) -> Option<(String, String)> {
+    let saved: Value = serde_json::from_slice(&std::fs::read(bridge.dir.join(PANEL)).ok()?).ok()?;
+    let (base, origin) = (saved["base"].as_str()?, saved["origin"].as_str()?);
+    let addr: std::net::SocketAddr = origin.parse().ok()?;
+    std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(1)).ok()?;
+    Some((base.into(), origin.into()))
+}
+
+/// Removes the panel record when the panel stops.
+struct PanelRecord(std::path::PathBuf);
+
+impl Drop for PanelRecord {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Text with everything but unreserved characters percent-encoded.
+fn percent_encode(text: &str) -> String {
+    let mut out = String::new();
+    for b in text.bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// `bridge pair --transport web --link`: a new one-time code and the full link to the
+/// running panel, with its QR code. Fails when no panel is serving.
+pub fn pair_running(paths: &Paths, now: u64) -> Result<(Value, String), RpcError> {
+    let bridge = Bridge::open(paths)?;
+    let Some((base, _)) = running_panel(&bridge) else {
+        return Err(RpcError::new(
+            "bridge",
+            "No phone panel is running. Start it with: h0x-core bridge web --lan | --tailscale | --tunnel",
+            "see docs/bridge.md, Web panel",
+        ));
+    };
+    let key = server_key(&bridge)?;
+    let (code, expires_ms) = bridge.pair("web", now)?;
+    let link = pair_link(&base, &code, &key);
+    let json = json!({
+        "link": link,
+        "app_link": format!("hyperox://pair?link={}", percent_encode(&link)),
+        "code": code,
+        "expires_ms": expires_ms,
+        "qr": qr_json(&link)?,
+    });
+    Ok((json, format!("{link}
+{}works once, expires in 5 minutes", qr(&link))))
 }
 
 /// A call into the core, from any thread.
@@ -886,6 +973,19 @@ pub fn run(
     );
     let local = serve_host.as_ref().map_or_else(|| format!("http://{}", hosts[0]), |host| format!("https://{host}"));
     let base = public.map_or_else(|| local.clone(), |host| format!("https://{host}"));
+    let mode = if via.is_some() {
+        "vps"
+    } else if lan {
+        "lan"
+    } else if tailscale {
+        "tailscale"
+    } else {
+        "local"
+    };
+    if tunnel.is_none() {
+        record_panel(&bridge, &base, &hosts[0], mode);
+    }
+    let _record = PanelRecord(bridge.dir.join(PANEL));
     let mut pair = None;
     if !json {
         println!("web panel: {local}/");
@@ -908,9 +1008,9 @@ pub fn run(
     }
     let url = format!("{local}/");
     let warning = integrity_warning(lan, tunnel.is_some(), via.is_some()).or(https_off.clone());
-    let ready = (json && tunnel.is_some()).then(|| (url.clone(), public.map(String::from), warning.clone()));
+    let ready = (json && tunnel.is_some()).then(|| (url.clone(), public.map(String::from), warning.clone(), mode));
     if json && tunnel.is_none() {
-        emit(&ready_line(&url, pair.as_deref(), None, public, warning.as_deref()));
+        emit(&ready_line(&url, pair.as_deref(), None, public, warning.as_deref(), mode));
     }
     // A tunnel prints its own warning when it opens.
     if !json && let Some(why) = integrity_warning(lan, false, via.is_some()).or(https_off) {

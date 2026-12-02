@@ -13,6 +13,9 @@ pub(super) enum BridgeCmd {
         /// Where the account to pair writes from.
         #[arg(long, default_value = "telegram", value_parser = clap::builder::PossibleValuesParser::new(crate::bridge::TRANSPORTS))]
         transport: String,
+        /// With --transport web: a code for the running web panel, as a full link and QR code.
+        #[arg(long)]
+        link: bool,
     },
     /// Remove a paired account (its id in `bridge ls`), or every one.
     Unpair {
@@ -222,7 +225,14 @@ pub(super) fn bridge(paths: &Paths, action: BridgeCmd, json: bool) -> Result<Out
         Out { json: json!({"locked": locked}), human: human.into() }
     };
     Ok(match action {
-        BridgeCmd::Pair { transport } => {
+        BridgeCmd::Pair { transport, link } => {
+            if link {
+                if transport != "web" {
+                    return Err(RpcError::invalid_params("--link needs --transport web"));
+                }
+                let (json, human) = crate::bridge::web::pair_running(paths, now)?;
+                return Ok(Out { json, human });
+            }
             let (code, expires_ms) = bridge.pair(&transport, now)?;
             let minutes = (expires_ms - now) / 60_000;
             let mut human = format!(
