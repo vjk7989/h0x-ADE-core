@@ -17,6 +17,8 @@ struct Home {
     name: String,
     root: PathBuf,
     path_prefix: Option<PathBuf>,
+    /// A panel ran: its notice feed starts this session's core.
+    served: std::cell::Cell<bool>,
 }
 
 impl Home {
@@ -28,7 +30,7 @@ impl Home {
         for dir in ["run", "state", "config", "home"] {
             std::fs::create_dir_all(root.join(dir)).unwrap();
         }
-        Home { name, root, path_prefix: None }
+        Home { name, root, path_prefix: None, served: Default::default() }
     }
 
     fn cmd(&self) -> Command {
@@ -84,6 +86,7 @@ impl Home {
     /// `bridge web --json <args>` in the background, and its first stdout line (None when
     /// it exited first, with its stderr).
     fn panel(&self, args: &[&str]) -> (Panel, Result<Value, String>) {
+        self.served.set(true);
         let mut child = self
             .cmd()
             .args(["--json", "bridge", "web", "--port", "0"])
@@ -122,9 +125,28 @@ impl Home {
     }
 }
 
+impl Home {
+    /// Stops the core a panel started, waiting out one still starting.
+    fn stop_core(&self) {
+        let until = Instant::now() + Duration::from_secs(10);
+        loop {
+            let out = self.cmd().args(["--json", "server", "stop"]).output();
+            let stopped = out.is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("\"stopped\":true"));
+            if stopped || Instant::now() > until {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+}
+
 impl Drop for Home {
     fn drop(&mut self) {
-        let _ = self.cmd().args(["server", "stop"]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+        if self.served.get() {
+            self.stop_core();
+        } else {
+            let _ = self.cmd().args(["server", "stop"]).output();
+        }
         let _ = std::fs::remove_dir_all(&self.root);
     }
 }
@@ -241,7 +263,8 @@ fn link_without_a_panel_is_a_bridge_error_naming_how_to_start_one() {
     // A record left behind by a panel that is gone: the same answer.
     std::fs::create_dir_all(home.bridge_dir()).unwrap();
     let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
-    let stale = json!({"base": format!("http://{dead}"), "origin": dead.to_string(), "mode": "lan", "pid": 1, "started_ms": 1});
+    let stale =
+        json!({"base": format!("http://{dead}"), "origin": dead.to_string(), "mode": "lan", "pid": 1, "started_ms": 1});
     std::fs::write(home.bridge_dir().join("bridge-web.json"), stale.to_string()).unwrap();
     let (_, err) = home.err(&["bridge", "pair", "--transport", "web", "--link"]);
     assert_eq!(err["error"]["message"], NO_PANEL);
@@ -271,9 +294,7 @@ fn a_local_panel_records_itself_links_with_its_own_key_and_goes_away() {
     let expires = out["expires_ms"].as_u64().unwrap();
     assert!((before + 300_000..=after + 300_000).contains(&expires), "{expires}");
     assert_eq!(fp_of(out["link"].as_str().unwrap()), fp_of(ready["pair"].as_str().unwrap()), "the panel's own key");
-    let human = home.cmd().args(["bridge", "pair", "--transport", "web", "--link"]).output().unwrap();
-    let human = String::from_utf8_lossy(&human.stdout);
-    assert!(human.contains("/#pair=") && human.contains("works once, expires in 5 minutes"), "{human}");
+    // Piped stdout is JSON; the human text and its QR are checked in src/bridge/web/tests.rs.
 
     panel.stop();
     #[cfg(unix)]
@@ -322,6 +343,7 @@ fn the_record_lives_under_a_config_home_with_spaces() {
     assert!(Path::new(&home.bridge_dir()).join("bridge-web.json").is_file());
     assert_link_works(&home, ready["url"].as_str().unwrap());
     panel.stop();
-    drop(home.cmd().args(["server", "stop"]).output());
+    home.stop_core();
+    home.served.set(false);
     home.root = old;
 }

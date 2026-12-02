@@ -1268,7 +1268,8 @@ fn qr_json_is_a_square_of_ones_and_zeros_and_refuses_empty_or_huge_text() {
 
 #[test]
 fn the_ready_line_has_exactly_six_keys_with_nulls_for_what_is_absent() {
-    let plain = ready_line("http://127.0.0.1:7777/", Some("http://127.0.0.1:7777/#pair=ABCD2345"), None, None, None, "lan");
+    let plain =
+        ready_line("http://127.0.0.1:7777/", Some("http://127.0.0.1:7777/#pair=ABCD2345"), None, None, None, "lan");
     assert_eq!(
         plain,
         json!({"url": "http://127.0.0.1:7777/", "pair": "http://127.0.0.1:7777/#pair=ABCD2345", "tunnel": null, "via": null, "warning": null, "mode": "lan"})
@@ -2562,7 +2563,9 @@ fn recorded_ignores_damaged_or_mistyped_records() {
     let h = link_home();
     let b = h.bridge();
     assert_eq!(recorded(&b), None, "no file");
-    for body in ["", "garbage", "[]", "{}", "{\"base\": \"x\"}", "{\"mode\": \"lan\"}", "{\"base\": 1, \"mode\": \"lan\"}"] {
+    for body in
+        ["", "garbage", "[]", "{}", "{\"base\": \"x\"}", "{\"mode\": \"lan\"}", "{\"base\": 1, \"mode\": \"lan\"}"]
+    {
         h.write_record(body);
         assert_eq!(recorded(&b), None, "{body:?}");
     }
