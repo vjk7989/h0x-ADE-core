@@ -24,8 +24,14 @@ struct Home {
 impl Home {
     fn new() -> Home {
         static N: AtomicU32 = AtomicU32::new(0);
-        let name = format!("link-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed));
-        let root = std::env::temp_dir().join(format!("h0x-core-{name}"));
+        let unique = format!("link-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed));
+        // Unix: a short root (macOS' temp dir is too long for a socket path) and a fixed
+        // session name, like tests/common; the socket sits in this root's own run dir.
+        // Windows: pipe names are machine-wide, so the session name is the unique part.
+        #[cfg(unix)]
+        let (name, root) = ("test".to_string(), PathBuf::from(format!("/var/tmp/h0x-core-{unique}")));
+        #[cfg(not(unix))]
+        let (name, root) = (unique.clone(), std::env::temp_dir().join(format!("h0x-core-{unique}")));
         let _ = std::fs::remove_dir_all(&root);
         for dir in ["run", "state", "config", "home"] {
             std::fs::create_dir_all(root.join(dir)).unwrap();
