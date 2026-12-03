@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+## [0.1.24] - 2026-12-03
+
+Easier phone pairing.
+
+### Added
+- `h0x-core bridge pair --transport web --link` prints a fresh pairing link and QR code for the running phone panel. The link carries the panel's key fingerprint, so the phone checks it is talking to your computer. The app's Pair phone button and `h0x pair` use it.
+
 ## [0.1.23] - 2026-12-02
 
 HyperOx Worktrees, automatic resume of your agent sessions after a restart, and Codex support. (0.1.22 was built but never released; its changes are included here.)
