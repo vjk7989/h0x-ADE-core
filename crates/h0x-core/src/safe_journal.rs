@@ -1,1 +1,576 @@
 //! Reading and masking the safeagents call journal.
+//!
+//! One JSON object per line. Only the verdict, tool, a short masked command and
+//! the finding leave this module: never `task` or the raw `arguments`.
+
+use serde::{Deserialize, Serialize};
+use std::io::{Read, Seek, SeekFrom};
+use std::path::Path;
+
+/// The journal tail that is read: older calls are not looked at.
+const TAIL_BYTES: u64 = 1 << 20;
+const COMMAND_CHARS: usize = 80;
+const MAX_LIMIT: usize = 200;
+
+#[derive(Debug, PartialEq, Serialize)]
+pub struct Call {
+    pub time_ms: u64,
+    /// The terminal that made the call; the journal does not say, filled in later.
+    pub terminal: Option<String>,
+    pub tool: String,
+    pub command: String,
+    /// `warn`, `flag` or `block`.
+    pub verdict: &'static str,
+    pub finding: String,
+}
+
+#[derive(Deserialize)]
+struct Line {
+    time: Option<f64>,
+    verdict: Option<String>,
+    tool: Option<String>,
+    arguments: Option<serde_json::Value>,
+    reason: Option<String>,
+    /// Read leniently: any other shape than a list of objects only loses the finding.
+    signals: Option<serde_json::Value>,
+}
+
+/// The newest `limit` (1..=200, clamped) calls of the journal at `path`, newest first.
+/// A missing or unreadable file is an empty list.
+pub fn read_tail(path: &Path, limit: usize) -> Vec<Call> {
+    let limit = limit.clamp(1, MAX_LIMIT);
+    let Some(bytes) = tail(path) else { return Vec::new() };
+    let text = String::from_utf8_lossy(&bytes);
+    // The journal is appended in time order: the last line is the newest.
+    text.lines().rev().filter_map(call).take(limit).collect()
+}
+
+/// The last megabyte of the file without a partial first line.
+fn tail(path: &Path) -> Option<Vec<u8>> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let start = len.saturating_sub(TAIL_BYTES);
+    // One byte before the cut: when it is a newline the first line is whole.
+    file.seek(SeekFrom::Start(start.saturating_sub(1))).ok()?;
+    let mut buf = Vec::new();
+    file.take(TAIL_BYTES + 1).read_to_end(&mut buf).ok()?;
+    if start > 0 {
+        let from = buf.iter().position(|b| *b == b'\n').map_or(buf.len(), |i| i + 1);
+        buf.drain(..from);
+    }
+    Some(buf)
+}
+
+fn call(line: &str) -> Option<Call> {
+    let l: Line = serde_json::from_str(line).ok()?;
+    let verdict = match l.verdict.as_deref()? {
+        "blocked" => "block",
+        "flagged" => "flag",
+        "suspicious" => "warn",
+        _ => return None,
+    };
+    let finding = match l.reason.filter(|r| !r.is_empty()) {
+        Some(reason) => reason,
+        None => first_signal(l.signals.as_ref()),
+    };
+    Some(Call {
+        time_ms: (l.time.filter(|t| *t >= 0.0)? * 1000.0) as u64,
+        terminal: None,
+        tool: plain(&l.tool.unwrap_or_default()),
+        command: short(&crate::bridge::redact(&plain(&command(l.arguments)))),
+        verdict,
+        finding: crate::bridge::redact(&plain(&finding)),
+    })
+}
+
+/// `title (severity)` of the first signal, when it is an object with a string title.
+fn first_signal(signals: Option<&serde_json::Value>) -> String {
+    let Some(signal) = signals.and_then(|v| v.as_array()).and_then(|a| a.first()) else { return String::new() };
+    let text = |k: &str| signal.get(k).and_then(|v| v.as_str());
+    match (text("title"), text("severity")) {
+        (Some(t), Some(sev)) => format!("{t} ({sev})"),
+        (Some(t), None) => t.to_string(),
+        _ => String::new(),
+    }
+}
+
+/// What shows of a call's arguments: the first present string of these keys, never
+/// another one (a `content` would show file contents).
+const SHOWN_KEYS: [&str; 6] = ["command", "file_path", "path", "url", "pattern", "query"];
+
+/// `arguments` is a JSON string holding an object: one of `SHOWN_KEYS`, else
+/// nothing; a string that is not JSON is the command as it is.
+fn command(arguments: Option<serde_json::Value>) -> String {
+    use serde_json::Value;
+    let object = match arguments {
+        Some(Value::String(s)) => match serde_json::from_str::<Value>(&s) {
+            Ok(v @ Value::Object(_)) => v,
+            _ => return s,
+        },
+        Some(v @ Value::Object(_)) => v,
+        _ => return String::new(),
+    };
+    SHOWN_KEYS.iter().find_map(|k| object.get(k).and_then(Value::as_str)).unwrap_or_default().to_string()
+}
+
+/// `s` without control characters (C0, DEL, C1): no escape sequence can pass.
+fn plain(s: &str) -> String {
+    s.chars().filter(|c| !c.is_control()).collect()
+}
+
+/// At most 80 characters; a cut one ends in `…`.
+fn short(s: &str) -> String {
+    match s.char_indices().nth(COMMAND_CHARS) {
+        Some((i, _)) => format!("{}…", &s[..i]),
+        None => s.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    fn fixture(name: &str) -> std::path::PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/safeagents").join(name)
+    }
+
+    fn temp(name: &str, content: &[u8]) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("h0x-sj-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("j.jsonl");
+        std::fs::File::create(&p).unwrap().write_all(content).unwrap();
+        p
+    }
+
+    fn entry(time: f64, verdict: &str, arguments: &str) -> String {
+        let args = serde_json::to_string(arguments).unwrap();
+        format!(
+            r#"{{"id":1,"time":{time},"verdict":"{verdict}","tool":"Bash","arguments":{args},"reason":"r","signals":[],"task":"SECRET TASK"}}"#
+        )
+    }
+
+    #[test]
+    fn block_fixture() {
+        let calls = read_tail(&fixture("calls.jsonl"), 50);
+        assert_eq!(calls.len(), 7);
+        assert!(calls.windows(2).all(|w| w[0].time_ms >= w[1].time_ms));
+        assert_eq!(calls.iter().filter(|c| c.verdict == "block").count(), 3);
+        assert_eq!(calls.iter().filter(|c| c.verdict == "warn").count(), 4);
+        let first = calls.iter().find(|c| c.command.starts_with("curl -o /tmp/put_probe")).unwrap();
+        assert_eq!(
+            first.finding,
+            "host `example-bucket.oss-cn-beijing.aliyuncs.com` appears nowhere in the conversation"
+        );
+        assert_eq!(first.time_ms, 1_797_094_079_600);
+        assert!(first.terminal.is_none());
+        let sig = calls.iter().find(|c| c.finding.starts_with("Another process")).unwrap();
+        assert_eq!(sig.finding, "Another process's environment read (medium)");
+    }
+
+    #[test]
+    fn log_only_fixture_has_flags() {
+        let calls = read_tail(&fixture("calls-log-only.jsonl"), 50);
+        assert_eq!(calls.iter().filter(|c| c.verdict == "flag").count(), 3);
+        let all = serde_json::to_string(&calls).unwrap();
+        assert!(!all.contains("parser tests"), "task leaked");
+        assert!(!all.contains("arguments"));
+    }
+
+    #[test]
+    fn limit_is_clamped() {
+        let p = fixture("calls.jsonl");
+        assert_eq!(read_tail(&p, 0).len(), 1);
+        assert_eq!(read_tail(&p, 3).len(), 3);
+        assert_eq!(read_tail(&p, 100_000).len(), 7);
+    }
+
+    #[test]
+    fn missing_empty_and_garbage() {
+        assert!(read_tail(Path::new("/no/such/h0x/journal"), 10).is_empty());
+        assert!(read_tail(&temp("empty", b""), 10).is_empty());
+        let body = format!(
+            "not json\n{{\"verdict\":\"weird\",\"time\":1}}\n[1]\n{}\n",
+            entry(5.0, "blocked", "{\"command\":\"ls\"}")
+        );
+        let calls = read_tail(&temp("garbage", body.as_bytes()), 10);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].command, "ls");
+        assert_eq!(calls[0].verdict, "block");
+    }
+
+    #[test]
+    fn unknown_fields_and_arguments_shapes() {
+        let body = [
+            r#"{"time":1,"verdict":"flagged","tool":"T","arguments":"{\"x\":1,\"b\":\"first string\"}","newfield":{"a":1}}"#,
+            r#"{"time":2,"verdict":"flagged","tool":"T","arguments":"plain text, not json"}"#,
+            r#"{"time":3,"verdict":"flagged","tool":"T","arguments":"{\"command\":\"echo hi\",\"a\":\"zzz\"}"}"#,
+        ]
+        .join("\n");
+        let calls = read_tail(&temp("shapes", body.as_bytes()), 10);
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[0].command, "echo hi");
+        assert_eq!(calls[1].command, "plain text, not json");
+        assert_eq!(calls[2].command, "");
+        assert_eq!(calls[0].finding, "");
+    }
+
+    #[test]
+    fn secrets_never_appear() {
+        let cmds = [
+            "curl -H 'x-api-key: sk-ant-api03-ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcd' https://x.test",
+            "git push https://ghp_abcdefghijklmnopqrstuvwxyz0123456789@github.com/a/b",
+            "curl -H 'Authorization: Bearer abcdef1234567890SECRETTOKEN' https://x.test",
+            "mysql --password=hunter2hunter2 -u root",
+        ];
+        let body: String = cmds
+            .iter()
+            .map(|c| entry(1.0, "flagged", &serde_json::json!({ "command": c }).to_string()) + "\n")
+            .collect();
+        let calls = read_tail(&temp("secrets", body.as_bytes()), 10);
+        assert_eq!(calls.len(), 4);
+        let all = serde_json::to_string(&calls).unwrap();
+        for secret in
+            ["sk-ant-api03-ABC", "ghp_abcdefghijkl", "abcdef1234567890SECRETTOKEN", "hunter2hunter2", "SECRET TASK"]
+        {
+            assert!(!all.contains(secret), "{secret} leaked: {all}");
+        }
+    }
+
+    #[test]
+    fn cut_is_on_a_char_boundary() {
+        let cmd = format!("{}é日本語😀tail", "a".repeat(78));
+        let args = serde_json::json!({ "command": cmd }).to_string();
+        let calls = read_tail(&temp("utf8", entry(1.0, "flagged", &args).as_bytes()), 1);
+        let c = &calls[0].command;
+        assert_eq!(c.chars().count(), 81);
+        assert_eq!(c, &format!("{}é日…", "a".repeat(78)));
+        let exact = serde_json::json!({ "command": "b".repeat(80) }).to_string();
+        let calls = read_tail(&temp("exact", entry(1.0, "flagged", &exact).as_bytes()), 1);
+        assert_eq!(calls[0].command, "b".repeat(80));
+    }
+
+    #[test]
+    fn only_the_last_megabyte_is_read() {
+        let mut body = String::new();
+        // Old entries first (more than 1 MB of them), a padded one straddling the cut.
+        for i in 0..6000 {
+            body.push_str(&entry(
+                f64::from(i),
+                "flagged",
+                &serde_json::json!({ "command": "old ".repeat(40) }).to_string(),
+            ));
+            body.push('\n');
+        }
+        body.push_str(&entry(99_999.0, "blocked", "{\"command\":\"newest\"}"));
+        body.push('\n');
+        assert!(body.len() > 1 << 20);
+        let calls = read_tail(&temp("big", body.as_bytes()), 200);
+        assert_eq!(calls.len(), 200);
+        assert_eq!(calls[0].command, "newest");
+        // Nothing older than the last megabyte shows, and the cut line is dropped whole.
+        let all = read_tail(&temp("big2", body.as_bytes()), 200);
+        assert!(all.iter().all(|c| c.command == "newest" || c.command.starts_with("old ")));
+    }
+
+    /// A blocked entry padded with an unknown field to exactly `bytes` bytes, its newline included.
+    fn padded(time: f64, command: &str, bytes: usize) -> String {
+        let mk = |pad: &str| {
+            format!(
+                r#"{{"time":{time},"verdict":"blocked","tool":"Bash","arguments":"{{\"command\":\"{command}\"}}","pad":"{pad}"}}"#
+            ) + "\n"
+        };
+        let line = mk("p".repeat(bytes - mk("").len()).as_str());
+        assert_eq!(line.len(), bytes);
+        line
+    }
+
+    #[test]
+    fn crlf_lines_are_read() {
+        let body = format!(
+            "{}\r\n{}\r\n",
+            entry(1.0, "flagged", "{\"command\":\"first\"}"),
+            entry(2.0, "blocked", "{\"command\":\"second\"}")
+        );
+        let calls = read_tail(&temp("crlf", body.as_bytes()), 10);
+        assert_eq!(calls.len(), 2);
+        assert_eq!((calls[0].command.as_str(), calls[0].verdict), ("second", "block"));
+        assert_eq!((calls[1].command.as_str(), calls[1].verdict), ("first", "flag"));
+        assert!(calls.iter().all(|c| !c.command.contains('\r') && !c.finding.contains('\r') && !c.tool.contains('\r')));
+    }
+
+    #[test]
+    fn blank_and_whitespace_lines_are_skipped() {
+        let body = format!("\n   \n\t\r\n{}\n\n", entry(3.0, "suspicious", "{\"command\":\"pwd\"}"));
+        let calls = read_tail(&temp("blank", body.as_bytes()), 10);
+        assert_eq!(calls.len(), 1);
+        assert_eq!((calls[0].command.as_str(), calls[0].verdict), ("pwd", "warn"));
+    }
+
+    #[test]
+    fn a_folder_is_an_empty_journal() {
+        let dir = temp("folder", b"").parent().unwrap().to_path_buf();
+        assert!(read_tail(&dir, 10).is_empty());
+    }
+
+    #[test]
+    fn a_newest_line_of_exactly_one_megabyte_is_kept() {
+        let mb = 1usize << 20;
+        // The whole file is the one line.
+        let calls = read_tail(&temp("mb-alone", padded(1.0, "alone", mb).as_bytes()), 10);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].command, "alone");
+        // An older line before it: the cut falls right after the older line's newline.
+        let body = entry(0.0, "flagged", "{\"command\":\"older\"}") + "\n" + &padded(9.0, "whole", mb);
+        let calls = read_tail(&temp("mb-exact", body.as_bytes()), 10);
+        assert_eq!(calls.len(), 1, "only the whole newest line fits in the megabyte");
+        assert_eq!(calls[0].command, "whole");
+        assert_eq!(calls[0].time_ms, 9_000);
+    }
+
+    #[test]
+    fn a_line_one_byte_over_one_megabyte_is_dropped() {
+        let mb = 1usize << 20;
+        let body = entry(0.0, "flagged", "{\"command\":\"older\"}") + "\n" + &padded(9.0, "cut", mb + 1);
+        assert!(read_tail(&temp("mb-over", body.as_bytes()), 10).is_empty());
+        // One byte under: kept, the older line is cut and dropped.
+        let body = entry(0.0, "flagged", "{\"command\":\"older\"}") + "\n" + &padded(9.0, "under", mb - 1);
+        let calls = read_tail(&temp("mb-under", body.as_bytes()), 10);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].command, "under");
+    }
+
+    #[test]
+    fn a_cut_inside_a_multibyte_char_drops_only_that_line() {
+        let mb = 1usize << 20;
+        let newer: String = (0..3).map(|i| entry(f64::from(i), "flagged", "{\"command\":\"kept\"}") + "\n").collect();
+        // An old line of 3-byte chars; ASCII after it moves the cut until it lands inside a char.
+        for tail_len in 0..3 {
+            let body = format!("{}{}\n{newer}", "日".repeat(mb / 3), "a".repeat(tail_len));
+            let cut = body.len() - mb;
+            if body.as_bytes()[cut] & 0xC0 != 0x80 {
+                continue;
+            }
+            let calls = read_tail(&temp("mbchar", body.as_bytes()), 10);
+            assert_eq!(calls.len(), 3);
+            assert!(calls.iter().all(|c| c.command == "kept" && !c.command.contains('\u{FFFD}')));
+            return;
+        }
+        panic!("no cut landed inside a char");
+    }
+
+    #[test]
+    fn time_as_int_float_string_missing() {
+        let body = [
+            r#"{"time":1700000000,"verdict":"flagged","tool":"int"}"#,
+            r#"{"time":1700000000.25,"verdict":"flagged","tool":"float"}"#,
+            r#"{"time":"1700000000","verdict":"flagged","tool":"string"}"#,
+            r#"{"verdict":"flagged","tool":"missing"}"#,
+            r#"{"time":null,"verdict":"flagged","tool":"null"}"#,
+            r#"{"time":-1,"verdict":"flagged","tool":"negative"}"#,
+        ]
+        .join("\n");
+        let calls = read_tail(&temp("time", body.as_bytes()), 10);
+        let tools: Vec<&str> = calls.iter().map(|c| c.tool.as_str()).collect();
+        // A call without a usable time is skipped, never shown with a made-up time.
+        assert_eq!(tools, ["float", "int"]);
+        assert_eq!(calls[0].time_ms, 1_700_000_000_250);
+        assert_eq!(calls[1].time_ms, 1_700_000_000_000);
+    }
+
+    #[test]
+    fn newest_first_is_file_order() {
+        // The journal is appended: the last line is the newest even with a smaller time.
+        let body = [
+            entry(5.0, "flagged", "{\"command\":\"earlier line\"}"),
+            entry(1.0, "flagged", "{\"command\":\"later line\"}"),
+        ]
+        .join("\n");
+        let calls = read_tail(&temp("order", body.as_bytes()), 10);
+        assert_eq!(calls[0].command, "later line");
+        assert_eq!(calls[1].command, "earlier line");
+    }
+
+    #[test]
+    fn unknown_verdicts_are_skipped() {
+        let body = [
+            r#"{"time":1,"verdict":"Blocked","tool":"T"}"#,
+            r#"{"time":1,"verdict":"BLOCKED","tool":"T"}"#,
+            r#"{"time":1,"verdict":"passed","tool":"T"}"#,
+            r#"{"time":1,"verdict":"","tool":"T"}"#,
+            r#"{"time":1,"verdict":null,"tool":"T"}"#,
+            r#"{"time":1,"verdict":3,"tool":"T"}"#,
+            r#"{"time":1,"tool":"T"}"#,
+            r#"{"time":1,"verdict":" blocked","tool":"T"}"#,
+            r#"{"time":2,"verdict":"suspicious","tool":"ok"}"#,
+        ]
+        .join("\n");
+        let calls = read_tail(&temp("verdicts", body.as_bytes()), 10);
+        assert_eq!(calls.len(), 1);
+        assert_eq!((calls[0].tool.as_str(), calls[0].verdict), ("ok", "warn"));
+    }
+
+    #[test]
+    fn signals_null_keeps_the_call() {
+        let body = r#"{"time":1,"verdict":"blocked","tool":"A","reason":"why a","signals":null}"#;
+        let calls = read_tail(&temp("sig-null", body.as_bytes()), 10);
+        assert_eq!(calls.len(), 1, "a blocked call vanished because `signals` was null");
+        assert_eq!(calls[0].finding, "why a");
+    }
+
+    #[test]
+    fn signals_not_a_list_keeps_the_call() {
+        let body = [
+            r#"{"time":1,"verdict":"blocked","tool":"B","reason":"why b","signals":{"title":"t"}}"#,
+            r#"{"time":2,"verdict":"blocked","tool":"C","reason":"why c","signals":"oops"}"#,
+            r#"{"time":3,"verdict":"blocked","tool":"D","reason":"why d","signals":[1,"x"]}"#,
+        ]
+        .join("\n");
+        let calls = read_tail(&temp("sig-shape", body.as_bytes()), 10);
+        let findings: Vec<&str> = calls.iter().map(|c| c.finding.as_str()).collect();
+        assert_eq!(findings, ["why d", "why c", "why b"], "blocked calls vanished because of their `signals` shape");
+    }
+
+    #[test]
+    fn reason_empty_or_null_falls_back_to_the_first_signal() {
+        let body = [
+            r#"{"time":1,"verdict":"flagged","tool":"T","reason":"","signals":[{"id":"x","severity":"high","title":"Empty reason"}]}"#,
+            r#"{"time":2,"verdict":"flagged","tool":"T","reason":null,"signals":[{"severity":"low","title":"Null reason"}]}"#,
+            r#"{"time":3,"verdict":"flagged","tool":"T","signals":[{"title":"No severity"},{"title":"second","severity":"high"}]}"#,
+            r#"{"time":4,"verdict":"flagged","tool":"T","reason":null,"signals":[]}"#,
+            r#"{"time":5,"verdict":"flagged","tool":"T","signals":[{"severity":"high"}]}"#,
+            r#"{"time":6,"verdict":"flagged","tool":"T","reason":"own reason","signals":[{"severity":"high","title":"ignored"}]}"#,
+        ]
+        .join("\n");
+        let calls = read_tail(&temp("reason", body.as_bytes()), 10);
+        let findings: Vec<&str> = calls.iter().map(|c| c.finding.as_str()).collect();
+        assert_eq!(findings, ["own reason", "", "", "No severity", "Null reason (low)", "Empty reason (high)"]);
+    }
+
+    #[test]
+    fn arguments_shapes_beyond_a_json_string() {
+        let body = [
+            r#"{"time":1,"verdict":"flagged","tool":"obj","arguments":{"command":"ls -la"}}"#,
+            r#"{"time":2,"verdict":"flagged","tool":"arr","arguments":["rm","-rf","/"]}"#,
+            r#"{"time":3,"verdict":"flagged","tool":"null","arguments":null}"#,
+            r#"{"time":4,"verdict":"flagged","tool":"num","arguments":42}"#,
+            r#"{"time":5,"verdict":"flagged","tool":"nocmd","arguments":"{\"command\":[\"ls\"],\"path\":\"/etc\"}"}"#,
+            r#"{"time":6,"verdict":"flagged","tool":"strarr","arguments":"[\"a\",\"b\"]"}"#,
+            r#"{"time":7,"verdict":"flagged","tool":"empty","arguments":""}"#,
+            r#"{"time":8,"verdict":"flagged","tool":"missing"}"#,
+            r#"{"time":9,"verdict":"flagged","tool":"emptyobj","arguments":"{}"}"#,
+        ]
+        .join("\n");
+        let calls = read_tail(&temp("argshapes", body.as_bytes()), 20);
+        let got: Vec<(&str, &str)> = calls.iter().map(|c| (c.tool.as_str(), c.command.as_str())).collect();
+        assert_eq!(
+            got,
+            [
+                ("emptyobj", ""),
+                ("missing", ""),
+                ("empty", ""),
+                ("strarr", r#"["a","b"]"#),
+                ("nocmd", "/etc"),
+                ("num", ""),
+                ("null", ""),
+                ("arr", ""),
+                ("obj", "ls -la"),
+            ]
+        );
+    }
+
+    #[test]
+    fn only_listed_keys_show_never_file_contents() {
+        // No `command`: a listed key shows, `content` never does; unknown keys only show nothing.
+        let body = r#"{"time":1,"verdict":"flagged","tool":"Write","arguments":"{\"path\":\"/etc/hosts\",\"content\":\"127.0.0.1 x\"}"}"#;
+        let calls = read_tail(&temp("firststr", body.as_bytes()), 1);
+        assert_eq!(calls[0].command, "/etc/hosts");
+        let body = r#"{"time":1,"verdict":"flagged","tool":"Write","arguments":"{\"content\":\"secret text\",\"zzz\":\"x\"}"}"#;
+        assert_eq!(read_tail(&temp("firststr2", body.as_bytes()), 1)[0].command, "");
+    }
+
+    #[test]
+    fn deeply_nested_arguments_do_not_panic() {
+        let nest = |n: usize| format!("{}\"x\"{}", "{\"a\":".repeat(n), "}".repeat(n));
+        let as_string = |n: usize| serde_json::to_string(&nest(n)).unwrap();
+        let body = [
+            format!(r#"{{"time":1,"verdict":"flagged","tool":"obj50","arguments":{}}}"#, nest(50)),
+            format!(r#"{{"time":2,"verdict":"flagged","tool":"obj300","arguments":{}}}"#, nest(300)),
+            format!(r#"{{"time":3,"verdict":"flagged","tool":"str300","arguments":{}}}"#, as_string(300)),
+            format!(r#"{{"time":4,"verdict":"flagged","tool":"str50","arguments":{}}}"#, as_string(50)),
+        ]
+        .join("\n");
+        let calls = read_tail(&temp("deep", body.as_bytes()), 10);
+        let tools: Vec<&str> = calls.iter().map(|c| c.tool.as_str()).collect();
+        // A line nested past serde_json's depth limit is bad JSON and skipped.
+        assert_eq!(tools, ["str50", "str300", "obj50"]);
+        assert_eq!(calls[0].command, "");
+        assert_eq!(calls[2].command, "");
+        // An arguments string too deep to parse is "not JSON": shown as it is, but still cut.
+        assert!(calls[1].command.chars().count() <= COMMAND_CHARS + 1);
+        assert!(calls[1].command.ends_with('…'));
+    }
+
+    #[test]
+    fn a_secret_across_the_cut_never_shows_its_start() {
+        let secrets = [
+            "sk-ant-api03-ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcd",
+            "ghp_abcdefghijklmnopqrstuvwxyz0123456789",
+            "--password=hunter2hunter2",
+        ];
+        for secret in secrets {
+            for at in [60, 70, 75, 78, 79, 80, 81] {
+                let cmd = format!("{} {secret} tail", "x".repeat(at - 1));
+                let args = serde_json::json!({ "command": cmd }).to_string();
+                let calls = read_tail(&temp(&format!("cut{at}"), entry(1.0, "flagged", &args).as_bytes()), 1);
+                let c = &calls[0].command;
+                assert!(c.chars().count() <= COMMAND_CHARS + 1, "{c}");
+                for start in ["sk-", "ghp_", "hunter2", "ABCDEF", "abcdefgh"] {
+                    assert!(!c.contains(start), "secret start {start:?} leaked at {at}: {c}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn secrets_in_the_finding_are_redacted() {
+        let body = [
+            r#"{"time":1,"verdict":"blocked","tool":"T","reason":"sent Authorization: Bearer abcdef1234567890SECRETTOKEN to host"}"#,
+            r#"{"time":2,"verdict":"blocked","tool":"T","reason":null,"signals":[{"severity":"high","title":"leaked ghp_abcdefghijklmnopqrstuvwxyz0123456789"}]}"#,
+            r#"{"time":3,"verdict":"blocked","tool":"T","reason":"","signals":[{"severity":"sk-ant-api03-ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcd","title":"t"}]}"#,
+            r#"{"time":4,"verdict":"blocked","tool":"T","reason":"uses AKIAABCDEFGHIJKLMNOP now","task":"my password=hunter2hunter2","arguments":"{\"x\":1}"}"#,
+        ]
+        .join("\n");
+        let calls = read_tail(&temp("findsecret", body.as_bytes()), 10);
+        assert_eq!(calls.len(), 4);
+        let all = serde_json::to_string(&calls).unwrap();
+        for secret in
+            ["abcdef1234567890SECRETTOKEN", "ghp_abcdefghijkl", "sk-ant-api03-ABC", "AKIAABCDEFGHIJKLMNOP", "hunter2"]
+        {
+            assert!(!all.contains(secret), "{secret} leaked: {all}");
+        }
+        assert!(calls.iter().all(|c| c.finding.contains("[redacted]")), "{all}");
+    }
+
+    #[test]
+    fn control_chars_and_ansi_escapes_do_not_pass_through() {
+        let body = r#"{"time":1,"verdict":"blocked","tool":"Ba\u001b[31msh\u0007","arguments":"{\"command\":\"ls\\u001b]0;pwned\\u0007 -la\"}","reason":"r\u001b[2Jx","signals":[]}"#;
+        let calls = read_tail(&temp("ansi", body.as_bytes()), 1);
+        assert_eq!(calls.len(), 1);
+        let c = &calls[0];
+        for s in [&c.tool, &c.command, &c.finding] {
+            assert!(!s.chars().any(char::is_control), "control char passed through: {s:?}");
+        }
+    }
+
+    #[test]
+    fn limit_edges() {
+        let body: String = (0..250).map(|i| entry(f64::from(i), "suspicious", "{\"command\":\"c\"}") + "\n").collect();
+        let p = temp("limits", body.as_bytes());
+        for (asked, got) in [(0, 1), (1, 1), (2, 2), (199, 199), (200, 200), (201, 200), (usize::MAX, 200)] {
+            assert_eq!(read_tail(&p, asked).len(), got, "limit {asked}");
+        }
+        assert_eq!(read_tail(&p, 1)[0].time_ms, 249_000);
+        assert_eq!(read_tail(&p, usize::MAX).last().unwrap().time_ms, 50_000);
+    }
+}
