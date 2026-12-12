@@ -76,10 +76,10 @@ fn call(line: &str) -> Option<Call> {
     Some(Call {
         time_ms: (l.time.filter(|t| *t >= 0.0)? * 1000.0) as u64,
         terminal: None,
-        tool: plain(&l.tool.unwrap_or_default()),
-        command: short(&crate::bridge::redact(&plain(&command(l.arguments)))),
+        tool: clean(&l.tool.unwrap_or_default()),
+        command: short(&clean(&command(l.arguments))),
         verdict,
-        finding: crate::bridge::redact(&plain(&finding)),
+        finding: clean(&finding),
     })
 }
 
@@ -113,9 +113,9 @@ fn command(arguments: Option<serde_json::Value>) -> String {
     SHOWN_KEYS.iter().find_map(|k| object.get(k).and_then(Value::as_str)).unwrap_or_default().to_string()
 }
 
-/// `s` without control characters (C0, DEL, C1): no escape sequence can pass.
-fn plain(s: &str) -> String {
-    s.chars().filter(|c| !c.is_control()).collect()
+/// One cleaner for everything shown: no control or format characters, no URL secrets, keys redacted.
+fn clean(s: &str) -> String {
+    crate::safeagents::one_line(s)
 }
 
 /// At most 80 characters; a cut one ends in `…`.

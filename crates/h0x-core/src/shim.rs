@@ -179,17 +179,9 @@ const ENSURE_LIMIT: std::time::Duration = std::time::Duration::from_secs(40);
 /// A core that does not take the connection at all is given up on after this.
 const CONNECT_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// Unicode format characters (category Cf): zero-width and bidi controls that hide or reorder text.
-fn is_format(c: char) -> bool {
-    matches!(c as u32,
-        0xAD | 0x600..=0x605 | 0x61C | 0x6DD | 0x70F | 0x180E | 0x200B..=0x200F | 0x202A..=0x202E
-        | 0x2060..=0x2064 | 0x2066..=0x206F | 0xFEFF | 0xFFF9..=0xFFFB | 0xE0001 | 0xE0020..=0xE007F)
-}
-
 /// A reason fit for one terminal line: no control or format characters, no secrets, at most 200 characters.
 fn without_controls(text: &str) -> String {
-    let plain: String = text.chars().filter(|c| !c.is_control() && !is_format(*c)).collect();
-    crate::safeagents::scrub(&plain).chars().take(200).collect()
+    crate::safeagents::one_line(text).chars().take(200).collect()
 }
 
 /// `http://127.0.0.1:<port>`, one optional trailing `/`, a port of 1 to 65535 in digits, nothing else
@@ -1499,7 +1491,8 @@ mod tests {
         // bidi controls, zero-width characters and a BOM are dropped like control characters
         let note = error_note("a\u{202E}b\u{2066}c\u{2069}d\u{200B}e\u{FEFF}f\u{AD}g");
         assert_eq!(reason_of(&note), "abcdefg");
-        assert!(!is_format('a') && !is_format('é') && !is_format('漢') && !is_format('🦀'));
+        let format = crate::safeagents::is_format;
+        assert!(!format('a') && !format('é') && !format('漢') && !format('🦀'));
         // userinfo, query and fragment are cut from any URL; tokens are redacted
         let note = error_note("cannot reach https://user:pass@gw.example/v1?key=abc#frag now");
         assert_eq!(reason_of(&note), "cannot reach https://gw.example/v1 now");

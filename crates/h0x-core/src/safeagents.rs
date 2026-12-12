@@ -41,7 +41,32 @@ pub fn find_binary(env: &HashMap<String, String>, home: &Path, exists: impl Fn(&
     let dir = |k: &str| var(env, k).map(PathBuf::from);
     let first = [dir("UV_TOOL_BIN_DIR"), dir("XDG_BIN_HOME"), Some(home.join(".local").join("bin"))];
     let path = var(env, "PATH").map(|p| std::env::split_paths(p).collect::<Vec<_>>()).unwrap_or_default();
-    first.into_iter().flatten().chain(path).filter(|d| d.is_absolute()).map(|d| d.join(name)).find(|p| exists(p))
+    // HyperOx's own install folder comes last (set by `search_env`; no `PATH` entry can spell every folder).
+    let ours = dir(TOOLBIN_VAR);
+    first
+        .into_iter()
+        .flatten()
+        .chain(path)
+        .chain(ours)
+        .filter(|d| d.is_absolute())
+        .map(|d| d.join(name))
+        .find(|p| exists(p))
+}
+
+/// Set by `search_env` only: the folder `safe install` puts the binary in.
+const TOOLBIN_VAR: &str = "H0X_SAFEAGENTS_TOOLBIN";
+
+/// Unicode format characters (category Cf): zero-width and bidi controls that hide or reorder text.
+pub(crate) fn is_format(c: char) -> bool {
+    matches!(c as u32,
+        0xAD | 0x600..=0x605 | 0x61C | 0x6DD | 0x70F | 0x180E | 0x200B..=0x200F | 0x202A..=0x202E
+        | 0x2060..=0x2064 | 0x2066..=0x206F | 0xFEFF | 0xFFF9..=0xFFFB | 0xE0001 | 0xE0020..=0xE007F)
+}
+
+/// Text fit for one terminal line or a screen: no control or format characters (so no escape
+/// sequence or hidden text), URLs without user, password, query or fragment, keys and tokens redacted.
+pub(crate) fn one_line(text: &str) -> String {
+    scrub(&text.chars().filter(|c| !c.is_control() && !is_format(*c)).collect::<String>())
 }
 
 pub fn default_journal(home: &Path) -> PathBuf {
@@ -343,8 +368,12 @@ impl Drop for Starting {
     }
 }
 
+/// The state file: a list of entries. An entry that does not read (an unknown mode, a bad field) is
+/// skipped, never the whole file; a file that is no list is empty.
 fn load(state: &Path) -> Vec<Owned> {
-    std::fs::read_to_string(state.join(STATE_FILE)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+    let text = std::fs::read_to_string(state.join(STATE_FILE)).unwrap_or_default();
+    let Ok(entries) = serde_json::from_str::<Vec<serde_json::Value>>(&text) else { return Vec::new() };
+    entries.into_iter().filter_map(|e| serde_json::from_value(e).ok()).collect()
 }
 
 fn save(state: &Path, owned: &[Owned]) {
@@ -364,7 +393,7 @@ struct Tools {
 }
 
 /// Where HyperOx installs safeagents (`safe install`): beside the state, or beside the program on another drive.
-fn install_root(state: &Path) -> PathBuf {
+pub(crate) fn install_root(state: &Path) -> PathBuf {
     let exe = crate::client::own_exe().or_else(|| std::env::current_exe().ok()).unwrap_or_default();
     crate::safe_install::root(state, &exe)
 }
@@ -377,10 +406,12 @@ fn search_env(root: &Path) -> HashMap<String, String> {
     let key = env.keys().find(|k| if cfg!(windows) { k.eq_ignore_ascii_case("PATH") } else { *k == "PATH" }).cloned();
     let key = key.unwrap_or_else(|| "PATH".into());
     let mut dirs: Vec<PathBuf> = env.get(&key).map(|p| std::env::split_paths(p).collect()).unwrap_or_default();
-    dirs.push(ours);
+    dirs.push(ours.clone());
     if let Ok(joined) = std::env::join_paths(dirs) {
         env.insert(key, joined.to_string_lossy().into_owned());
     }
+    env.retain(|k, _| !k.eq_ignore_ascii_case(TOOLBIN_VAR));
+    env.insert(TOOLBIN_VAR.into(), ours.display().to_string());
     env
 }
 
@@ -408,7 +439,7 @@ fn note_error(state: &Path, error: Option<&str>) {
     let file = state.join(LAST_ERROR_FILE);
     match error {
         Some(e) => {
-            let _ = std::fs::write(file, scrub(e).chars().take(200).collect::<String>());
+            let _ = std::fs::write(file, one_line(e).chars().take(200).collect::<String>());
         }
         None => {
             let _ = std::fs::remove_file(file);
@@ -426,7 +457,11 @@ pub fn status_json(state: &Path, python312: bool) -> serde_json::Value {
         .filter(|o| o.mode != Mode::Off)
         .map(|o| serde_json::json!({"port": o.port, "upstream": o.upstream, "mode": o.mode}))
         .collect();
-    let last_error = std::fs::read_to_string(state.join(LAST_ERROR_FILE)).ok().filter(|e| !e.trim().is_empty());
+    // Cleaned again here: a file from an older build or written by hand shows nothing it should not.
+    let last_error = std::fs::read(state.join(LAST_ERROR_FILE))
+        .ok()
+        .map(|b| one_line(&String::from_utf8_lossy(&b)).chars().take(200).collect::<String>())
+        .filter(|e| !e.trim().is_empty());
     serde_json::json!({
         "installed": found.is_some(),
         "path": found,
@@ -464,8 +499,21 @@ pub struct InstallLock(PathBuf);
 
 impl Drop for InstallLock {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        remove_lock(&self.0);
     }
+}
+
+/// Remove a lock file, read-only or not.
+#[allow(clippy::permissions_set_readonly_false)] // a plain file: undoing our own read-only flag
+fn remove_lock(path: &Path) {
+    if let Ok(meta) = std::fs::metadata(path) {
+        let mut perms = meta.permissions();
+        if perms.readonly() {
+            perms.set_readonly(false);
+            let _ = std::fs::set_permissions(path, perms);
+        }
+    }
+    let _ = std::fs::remove_file(path);
 }
 
 pub fn install_lock(state: &Path) -> Result<InstallLock, crate::rpc::RpcError> {
@@ -473,6 +521,9 @@ pub fn install_lock(state: &Path) -> Result<InstallLock, crate::rpc::RpcError> {
     let running = || RpcError::new("refused", "an install is already running", "wait for it to finish");
     let path = state.join("safeagents-install.lock");
     std::fs::create_dir_all(state).map_err(|e| RpcError::internal(e.to_string()))?;
+    if path.is_dir() {
+        return Err(RpcError::internal("the install lock is not a file".to_string()));
+    }
     for _ in 0..2 {
         match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
             Ok(mut f) => {
@@ -480,16 +531,19 @@ pub fn install_lock(state: &Path) -> Result<InstallLock, crate::rpc::RpcError> {
                 return Ok(InstallLock(path));
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                let pid = std::fs::read_to_string(&path).ok().and_then(|t| t.trim().parse::<u32>().ok());
-                let fresh = std::fs::metadata(&path)
-                    .and_then(|m| m.modified())
-                    .ok()
-                    .and_then(|t| t.elapsed().ok())
-                    .is_some_and(|age| age < Duration::from_secs(3600));
-                if fresh && pid.is_some_and(crate::platform::pid_alive) {
+                let text = std::fs::read_to_string(&path).unwrap_or_default();
+                let pid = text.trim().parse::<u32>().ok();
+                // Age; a time in the future (the clock was set back) counts as fresh.
+                let age = std::fs::metadata(&path).and_then(|m| m.modified()).ok().map(|t| t.elapsed().ok());
+                let within = |limit: u64| age.is_none_or(|a| a.is_none_or(|a| a < Duration::from_secs(limit)));
+                // Its writer may sit between creating the file and writing its pid.
+                if text.trim().is_empty() && within(10) {
                     return Err(running());
                 }
-                let _ = std::fs::remove_file(&path); // left by a run that died
+                if within(3600) && pid.is_some_and(crate::platform::pid_alive) {
+                    return Err(running());
+                }
+                remove_lock(&path); // left by a run that died
             }
             Err(e) => return Err(RpcError::internal(e.to_string())),
         }
@@ -1622,7 +1676,6 @@ mod tests {
             r#"[{"id":1}]"#.into(),
             format!("[{good}"),
             good[..good.len() / 2].to_string(),
-            format!("[{good}, 7]"),
             good.replace("\"block\"", "\"Block\""),
             good.replace("[5]", "[-1]"),
             good.replace("5001", "70000"),
@@ -1639,6 +1692,24 @@ mod tests {
         std::fs::remove_file(&file).unwrap();
         std::fs::create_dir(&file).unwrap();
         assert!(load(&state).is_empty());
+        cleanup(&state);
+    }
+
+    #[test]
+    fn a_bad_entry_is_skipped_and_the_good_ones_stay() {
+        let state = state_dir("state-skip");
+        let good = r#"{"id":1,"port":5001,"upstream":"https://api.anthropic.com","mode":"block","pids":[5]}"#;
+        let log = r#"{"id":2,"port":5002,"upstream":"http://gw","mode":"log","pids":[6]}"#;
+        for text in [
+            format!("[{good}, 7]"),
+            format!("[{good}, {{\"id\":3,\"port\":5003,\"upstream\":\"u\",\"mode\":\"audit\",\"pids\":[]}}, {log}]"),
+            format!("[null, {good}, [], \"x\", {log}]"),
+        ] {
+            std::fs::write(state.join("safeagents.json"), &text).unwrap();
+            let kept = load(&state);
+            assert_eq!(kept.first().map(|o| o.port), Some(5001), "{text}");
+            assert!(kept.len() <= 2 && kept.iter().all(|o| o.port == 5001 || o.port == 5002), "{text}");
+        }
         cleanup(&state);
     }
 
@@ -2030,7 +2101,7 @@ mod tests {
         assert!(!state.join("safeagents-install.lock").exists());
         drop(install_lock(&state).unwrap());
         // a lock left by a process that is gone, or by garbage, is taken over
-        for left in [format!("{}", u32::MAX), "garbage".to_string(), String::new()] {
+        for left in [format!("{}", u32::MAX), "garbage".to_string()] {
             std::fs::write(state.join("safeagents-install.lock"), left).unwrap();
             drop(install_lock(&state).unwrap());
         }
@@ -2558,7 +2629,8 @@ mod tests {
         std::fs::remove_dir(&bin).unwrap();
         // installed
         std::fs::write(&bin, b"").unwrap();
-        assert_eq!(find_binary(&search_env(&root), &home, ours), Some(bin.clone()));
+        let found = find_binary(&search_env(&root), &home, ours);
+        assert_eq!(found, Some(bin));
         assert!(lookup(&root).is_ok());
         cleanup(&base);
     }
@@ -2594,6 +2666,7 @@ mod tests {
         // a relative UV_TOOL_BIN_DIR never counts, ours still does
         env.insert("UV_TOOL_BIN_DIR".into(), "rel".into());
         let planted = PathBuf::from("rel").join(&name);
-        assert_eq!(find_binary(&env, &home, |p| p == ours || p == planted), Some(ours.clone()));
+        let found = find_binary(&env, &home, |p| p == ours || p == planted);
+        assert_eq!(found, Some(ours));
     }
 }

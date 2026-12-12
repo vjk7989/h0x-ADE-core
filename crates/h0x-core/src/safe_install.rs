@@ -234,8 +234,8 @@ pub fn plan(root: &Path, os: &str, arch: &str) -> Result<Vec<Step>, RpcError> {
 /// Runs the plan for this machine. Every line goes to `log` and to
 /// `<state>/logs/safeagents-install.log`; a failure carries the last line.
 pub fn install(state: &Path, log: &mut dyn FnMut(&str)) -> Result<(), RpcError> {
-    let exe = std::env::current_exe().map_err(|e| RpcError::internal(e.to_string()))?;
-    let steps = plan(&root(state, &exe), std::env::consts::OS, std::env::consts::ARCH)?;
+    // The same folder `safe status` and the core's lookup use.
+    let steps = plan(&crate::safeagents::install_root(state), std::env::consts::OS, std::env::consts::ARCH)?;
     let logs = state.join("logs");
     let _ = std::fs::create_dir_all(&logs);
     let mut file = std::fs::OpenOptions::new().create(true).append(true).open(logs.join("safeagents-install.log")).ok();
