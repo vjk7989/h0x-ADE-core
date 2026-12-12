@@ -137,10 +137,14 @@ pub fn run(name: &str, mut args: Vec<OsString>) -> i32 {
         eprintln!("{name} not found on PATH");
         return 127;
     };
+    let mut guard = Guard::Off;
     if crate::client::vouched() {
-        if name == "claude" && !has_settings(&args) {
-            let token_saver = std::env::var_os("H0X_TOKEN_SAVER").is_none_or(|v| v != "0");
-            args.splice(0..0, [OsString::from("--settings"), claude_settings(token_saver).into()]);
+        if name == "claude" {
+            if !has_settings(&args) {
+                let token_saver = std::env::var_os("H0X_TOKEN_SAVER").is_none_or(|v| v != "0");
+                args.splice(0..0, [OsString::from("--settings"), claude_settings(token_saver).into()]);
+            }
+            guard = guard_for_claude();
         } else if name == "codex" {
             let home = crate::sessions::Roots::from_env().codex;
             let flags = codex_notify(&args, home.as_deref(), std::env::var_os("H0X_CORE_EXE").as_deref());
@@ -149,7 +153,80 @@ pub fn run(name: &str, mut args: Vec<OsString>) -> i32 {
     }
     let mut cmd = std::process::Command::new(&real);
     cmd.args(&args).env(DEPTH_VAR, depth.to_string());
+    match guard {
+        Guard::Url(url) => {
+            cmd.env("ANTHROPIC_BASE_URL", url);
+        }
+        Guard::Note(line) => eprintln!("{line}"),
+        Guard::Off => {}
+    }
     launch(name, &real, cmd)
+}
+
+/// What the agent security guard does for this launch of Claude Code.
+#[derive(Debug, PartialEq)]
+enum Guard {
+    /// Nothing: the setting is off, or the core says no guard applies.
+    Off,
+    /// Claude's API address goes through the guard (set in its process environment only).
+    Url(String),
+    /// Run unchanged, and say why on stderr.
+    Note(String),
+}
+
+/// Start waiting no longer than this for the guard (it starts in ~5 s, at most 30 s + 8 s of health check).
+const ENSURE_LIMIT: std::time::Duration = std::time::Duration::from_secs(40);
+/// A core that does not take the connection at all is given up on after this.
+const CONNECT_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+fn without_controls(text: &str) -> String {
+    text.chars().filter(|c| !c.is_control()).take(200).collect()
+}
+
+fn skip_note(reason: &str) -> String {
+    format!("HyperOx Safe agents: not checking this session ({}).", without_controls(reason))
+}
+
+fn error_note(reason: &str) -> String {
+    format!(
+        "HyperOx Safe agents: the guard could not start ({}). This Claude Code session is NOT checked.",
+        without_controls(reason)
+    )
+}
+
+/// The core's answer to `safe.ensure`, or why there is none.
+fn from_reply(reply: Result<serde_json::Value, String>) -> Guard {
+    match reply {
+        Ok(r) => match (r["url"].as_str(), r["error"].as_str()) {
+            (Some(url), _) if url.starts_with("http://127.0.0.1:") => Guard::Url(url.to_string()),
+            (Some(_), _) => Guard::Note(error_note("unexpected answer")),
+            (None, Some(error)) => Guard::Note(error_note(error)),
+            (None, None) => Guard::Off,
+        },
+        Err(e) => Guard::Note(error_note(&e)),
+    }
+}
+
+fn guard_for_claude() -> Guard {
+    use crate::safeagents::{Mode, Upstream, mode, owned_urls, upstream};
+    let Ok(paths) = Paths::from_env() else { return Guard::Off };
+    if crate::config::load(&paths.config).map(|c| mode(&c)).unwrap_or(Mode::Off) == Mode::Off {
+        return Guard::Off;
+    }
+    let env: std::collections::HashMap<String, String> = std::env::vars().collect();
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from);
+    let (Some(home), Ok(cwd)) = (home, std::env::current_dir()) else { return Guard::Off };
+    match upstream(&env, &home, &cwd, &owned_urls(&paths.state)) {
+        Upstream::Skip(reason) => Guard::Note(skip_note(&reason)),
+        Upstream::Reuse(url) => Guard::Url(url),
+        Upstream::Route(url) => {
+            let (Ok(terminal), Ok(scope)) = (std::env::var("H0X_TERMINAL_ID"), std::env::var("H0X_SCOPE")) else {
+                return Guard::Off;
+            };
+            let params = json!({"terminal": terminal, "scope": scope, "upstream": url});
+            from_reply(crate::client::ask_local("safe.ensure", params, CONNECT_LIMIT, ENSURE_LIMIT))
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -1176,5 +1253,40 @@ mod tests {
         assert_eq!(id(&bin.join("h0x-wt.exe")), before, "not relinked");
         assert_eq!(old_wt_ones(&bin), Vec::<String>::new());
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn the_core_answers_become_a_url_nothing_or_one_line() {
+        use serde_json::json;
+        let url = "http://127.0.0.1:5001";
+        assert_eq!(from_reply(Ok(json!({"url": url}))), Guard::Url(url.into()));
+        assert_eq!(from_reply(Ok(json!({"off": true}))), Guard::Off);
+        assert_eq!(from_reply(Ok(json!({}))), Guard::Off);
+        assert_eq!(
+            from_reply(Ok(json!({"error": "safeagents: boom"}))),
+            Guard::Note(
+                "HyperOx Safe agents: the guard could not start (safeagents: boom). This Claude Code session is NOT checked."
+                    .into()
+            )
+        );
+        assert_eq!(from_reply(Err("timed out".into())), Guard::Note(error_note("timed out")),);
+        // an address that is not our loopback proxy is never put in the environment
+        for bad in ["http://evil.example:1", "https://127.0.0.1:1", "", "http://127.0.0.1.evil:1"] {
+            assert_eq!(from_reply(Ok(json!({"url": bad}))), Guard::Note(error_note("unexpected answer")), "{bad}");
+        }
+    }
+
+    #[test]
+    fn notes_are_one_line_without_control_characters() {
+        assert_eq!(
+            skip_note("CLAUDE_CODE_USE_BEDROCK is set"),
+            "HyperOx Safe agents: not checking this session (CLAUDE_CODE_USE_BEDROCK is set)."
+        );
+        let note = error_note("a\r\nb\x1b[31mred\x07");
+        assert_eq!(
+            note,
+            "HyperOx Safe agents: the guard could not start (ab[31mred). This Claude Code session is NOT checked."
+        );
+        assert!(without_controls(&"x".repeat(500)).len() <= 200);
     }
 }

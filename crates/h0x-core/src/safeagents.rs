@@ -301,6 +301,11 @@ pub fn reusable(owned: &[Owned], ls: &[Proxy], upstream: &str, mode: Mode) -> Op
     owned.iter().position(|e| e.mode == mode && same_url(&e.upstream, upstream) && ls.iter().any(|l| e.is(l)))
 }
 
+/// The addresses of the proxies HyperOx started, from its state file.
+pub fn owned_urls(state: &Path) -> Vec<String> {
+    load(state).iter().map(Owned::listen).collect()
+}
+
 const STATE_FILE: &str = "safeagents.json";
 const RUN_LIMIT: Duration = Duration::from_secs(30);
 const TIMED_OUT: &str = "safeagents did not finish in time";

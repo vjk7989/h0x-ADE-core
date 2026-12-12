@@ -706,3 +706,246 @@ fn codex_edge_a_missing_real_codex_exits_127_naming_codex() {
     assert!(err.contains("codex not found on PATH"), "{err}");
     assert!(out.stdout.is_empty());
 }
+
+// ---- the agent security guard (SA-3): Unix, against a fake `safeagents` in the session's HOME ----
+
+/// A minimal `safeagents`: `ls`, `start URL ADDR [opts]` (serves HTTP on the port) and `stop ID`.
+/// An upstream naming `fail` makes `start` fail with `safeagents: boom`.
+#[cfg(unix)]
+const FAKE_SAFEAGENTS: &str = r#"#!/usr/bin/env python3
+import json, os, subprocess, sys, time
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+DB, LOG = os.path.join(ROOT, "fake-proxies.json"), os.path.join(ROOT, "fake-calls.log")
+def load():
+    try:
+        return json.load(open(DB))
+    except Exception:
+        return []
+def save(p):
+    open(DB + ".tmp", "w").write(json.dumps(p))
+    os.replace(DB + ".tmp", DB)
+a = sys.argv[1:]
+if a[0] != "serve":
+    open(LOG, "a").write(" ".join(a) + "\n")
+if a[0] == "serve":
+    import socket
+    s = socket.socket()
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind(("127.0.0.1", int(a[1])))
+    s.listen(16)
+    while True:
+        c, _ = s.accept()
+        try:
+            c.recv(4096)
+            c.sendall(b"HTTP/1.0 200 OK\r\n\r\n")
+        except OSError:
+            pass
+        c.close()
+elif a[0] == "ls":
+    p = load()
+    if not p:
+        print("no proxies running")
+    for x in p:
+        print(f"{x['id']}   pid {x['pid']}   {x['listen']} -> {x['upstream']}  started 2026-12-12 22:17:49  {x['opts']}")
+elif a[0] == "start":
+    up, addr, opts = a[1], a[2], " ".join(a[3:])
+    if "fail" in up:
+        print("safeagents: boom")
+        sys.exit(1)
+    p = load()
+    i = 1 + max([x["id"] for x in p] + [0])
+    child = subprocess.Popen([sys.executable, os.path.abspath(__file__), "serve", addr.rsplit(":", 1)[1]],
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             start_new_session=True)
+    time.sleep(0.2)
+    p.append({"id": i, "pid": child.pid, "listen": "http://" + addr, "upstream": up, "opts": opts})
+    save(p)
+    print(f"{i}  http://{addr} -> {up}  (log: {ROOT}/{i}.log)")
+elif a[0] == "stop":
+    i = int(a[1])
+    p = load()
+    for x in p:
+        if x["id"] == i:
+            try:
+                os.kill(x["pid"], 9)
+            except OSError:
+                pass
+    save([x for x in p if x["id"] != i])
+    print(f"stopped {i}")
+"#;
+
+/// A session whose core has the fake `safeagents` installed and `safe_agents = <mode>` set.
+#[cfg(unix)]
+fn guarded_session(mode: Option<&str>) -> common::Session {
+    let s = common::Session::new();
+    let bin = s.root.join(".local/bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    write_fake(&bin.join("safeagents"), FAKE_SAFEAGENTS);
+    if let Some(mode) = mode {
+        let dir = s.root.join("config/h0x-core");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.toml"), format!("safe_agents = \"{mode}\"\n")).unwrap();
+    }
+    s
+}
+
+/// A fake `claude` that prints its arguments and, last, `BASE=<ANTHROPIC_BASE_URL or unset>`.
+#[cfg(unix)]
+fn fake_with_base(rig: &Rig) {
+    write_fake(
+        &rig.real.join("claude"),
+        "#!/bin/sh\nfor a; do printf '[%s]\\n' \"$a\"; done\nprintf 'BASE=%s\\n' \"${ANTHROPIC_BASE_URL-unset}\"\n",
+    );
+}
+
+#[cfg(unix)]
+fn in_session(rig: &Rig, s: &common::Session, program: &Path, args: &[&str], extra: &[(&str, &str)]) -> Output {
+    let path = rig.path();
+    let mut env = vec![("PATH", path.as_str()), ("FAKE_EXIT", "0")];
+    env.extend_from_slice(extra);
+    common::in_terminal_as(s, program.to_str().unwrap(), args, b"", None, &env)
+}
+
+#[cfg(unix)]
+fn stderr_of(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr).trim_end().to_string()
+}
+
+#[cfg(unix)]
+fn base_of(out: &Output) -> String {
+    lines(out).last().and_then(|l| l.strip_prefix("BASE=")).unwrap_or_else(|| panic!("{:?}", lines(out))).to_string()
+}
+
+#[cfg(unix)]
+fn safeagents_calls(s: &common::Session) -> Vec<String> {
+    std::fs::read_to_string(s.root.join("fake-calls.log")).unwrap_or_default().lines().map(String::from).collect()
+}
+
+#[cfg(unix)]
+#[test]
+fn a_guarded_claude_gets_the_proxy_address_in_its_environment_only() {
+    let rig = Rig::new("guard-url");
+    fake_with_base(&rig);
+    for mode in ["log", "block"] {
+        let s = guarded_session(Some(mode));
+        let out = in_session(&rig, &s, &rig.shim, &["hello"], &[]);
+        assert_eq!(stderr_of(&out), "", "{mode}");
+        let got = lines(&out);
+        let base = base_of(&out);
+        assert!(base.starts_with("http://127.0.0.1:") && !base.ends_with("8787"), "{mode}: {base}");
+        // argv is the existing one: --settings, the Token Saver JSON, the person's word; no address anywhere
+        assert_eq!(got[..3], ["[--settings]".to_string(), format!("[{}]", claude_settings(true)), "[hello]".into()]);
+        assert!(!got[..3].iter().any(|a| a.contains("127.0.0.1")), "{got:?}");
+        let starts: Vec<String> = safeagents_calls(&s).into_iter().filter(|l| l.starts_with("start ")).collect();
+        assert_eq!(starts.len(), 1, "{starts:?}");
+        assert!(starts[0].starts_with("start https://api.anthropic.com 127.0.0.1:"), "{starts:?}");
+        assert_eq!(starts[0].contains("--log-only"), mode == "log", "{starts:?}");
+        // a second claude of the same session reuses the guard
+        assert_eq!(base_of(&in_session(&rig, &s, &rig.shim, &["x"], &[])), base);
+        assert_eq!(safeagents_calls(&s).iter().filter(|l| l.starts_with("start ")).count(), 1);
+        // our own proxy as the upstream (a nested launch): used as it is, nothing asked, nothing started
+        let nested = in_session(&rig, &s, &rig.shim, &["x"], &[("ANTHROPIC_BASE_URL", base.as_str())]);
+        assert_eq!((base_of(&nested), stderr_of(&nested)), (base.clone(), String::new()));
+        assert_eq!(safeagents_calls(&s).iter().filter(|l| l.starts_with("start ")).count(), 1);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn token_saver_choices_are_unchanged_by_the_guard() {
+    let rig = Rig::new("guard-saver");
+    fake_with_base(&rig);
+    let s = guarded_session(Some("block"));
+    for (value, on) in [("0", false), ("1", true)] {
+        let out = in_session(&rig, &s, &rig.shim, &["x"], &[("H0X_TOKEN_SAVER", value)]);
+        assert_eq!(lines(&out)[1], format!("[{}]", claude_settings(on)), "H0X_TOKEN_SAVER={value}");
+        assert!(base_of(&out).starts_with("http://127.0.0.1:"));
+    }
+    // the person's own --settings stays, and the guard still applies
+    let out = in_session(&rig, &s, &rig.shim, &["--settings", "mine.json"], &[]);
+    assert_eq!(lines(&out)[..2], ["[--settings]", "[mine.json]"]);
+    assert!(base_of(&out).starts_with("http://127.0.0.1:"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_guard_that_cannot_start_or_is_skipped_says_so_and_claude_runs_unchanged() {
+    let rig = Rig::new("guard-notes");
+    fake_with_base(&rig);
+    let s = guarded_session(Some("block"));
+    // cannot start
+    let out = in_session(&rig, &s, &rig.shim, &["x"], &[("ANTHROPIC_BASE_URL", "http://127.0.0.1:9/fail")]);
+    assert_eq!(
+        stderr_of(&out),
+        "HyperOx Safe agents: the guard could not start (safeagents: boom). This Claude Code session is NOT checked."
+    );
+    assert_eq!(base_of(&out), "http://127.0.0.1:9/fail", "the person's own address is untouched");
+    assert_eq!(lines(&out)[0], "[--settings]");
+    // skipped: a cloud provider
+    let out = in_session(&rig, &s, &rig.shim, &["x"], &[("CLAUDE_CODE_USE_BEDROCK", "1")]);
+    assert_eq!(stderr_of(&out), "HyperOx Safe agents: not checking this session (CLAUDE_CODE_USE_BEDROCK is set).");
+    assert_eq!(base_of(&out), "unset");
+    // skipped: Claude's own settings set the address
+    let claude_dir = s.root.join(".claude");
+    std::fs::create_dir_all(&claude_dir).unwrap();
+    std::fs::write(claude_dir.join("settings.json"), r#"{"env":{"ANTHROPIC_BASE_URL":"http://gw.example"}}"#).unwrap();
+    let out = in_session(&rig, &s, &rig.shim, &["x"], &[]);
+    let line = stderr_of(&out);
+    assert!(
+        line.starts_with("HyperOx Safe agents: not checking this session (")
+            && line.ends_with("settings.json sets ANTHROPIC_BASE_URL)."),
+        "{line}"
+    );
+    assert_eq!(base_of(&out), "unset");
+}
+
+#[cfg(unix)]
+#[test]
+fn with_the_setting_off_or_misspelled_nothing_is_asked_added_or_printed() {
+    let rig = Rig::new("guard-off");
+    fake_with_base(&rig);
+    for mode in [None, Some("off"), Some("LOG"), Some("")] {
+        let s = guarded_session(mode);
+        let out = in_session(&rig, &s, &rig.shim, &["x"], &[("CLAUDE_CODE_USE_BEDROCK", "1")]);
+        assert_eq!((stderr_of(&out), base_of(&out)), (String::new(), "unset".to_string()), "{mode:?}");
+        assert_eq!(lines(&out)[0], "[--settings]", "Token Saver settings as before");
+        assert_eq!(safeagents_calls(&s), Vec::<String>::new(), "{mode:?}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_plain_terminal_and_other_agents_are_never_guarded() {
+    let rig = Rig::new("guard-plain");
+    fake_with_base(&rig);
+    let s = guarded_session(Some("block"));
+    // claude outside any terminal: no call, no env, no output, even with the setting on
+    let out = Command::new(&rig.shim)
+        .args(["x"])
+        .env("PATH", rig.path())
+        .env("HOME", &s.root)
+        .env("XDG_CONFIG_HOME", s.root.join("config"))
+        .env("H0X_CORE_SESSION", "test")
+        .env_remove("H0X_TERMINAL_ID")
+        .env_remove("H0X_TERMINAL_SOCKET")
+        .env_remove("H0X_SCOPE")
+        .output()
+        .unwrap();
+    assert_eq!((stderr_of(&out), base_of(&out)), (String::new(), "unset".to_string()));
+    assert_eq!(lines(&out)[0], "[x]", "no settings outside a terminal");
+    // a terminal whose secret is wrong is not vouched: nothing
+    let out = in_session(&rig, &s, &rig.shim, &["x"], &[("H0X_SCOPE", "wrong")]);
+    assert_eq!((stderr_of(&out), base_of(&out)), (String::new(), "unset".to_string()));
+    // codex inside a guarded terminal (gemini has no shim)
+    for name in ["codex"] {
+        let link = rig.root.join("shim").join(name);
+        std::os::unix::fs::symlink(BIN, &link).unwrap();
+        write_fake(
+            &rig.real.join(name),
+            "#!/bin/sh\nfor a; do printf '[%s]\\n' \"$a\"; done\nprintf 'BASE=%s\\n' \"${ANTHROPIC_BASE_URL-unset}\"\n",
+        );
+        let out = in_session(&rig, &s, &link, &["x"], &[("CODEX_HOME", rig.root.to_str().unwrap())]);
+        assert_eq!((stderr_of(&out), base_of(&out)), (String::new(), "unset".to_string()), "{name}");
+    }
+    assert_eq!(safeagents_calls(&s), Vec::<String>::new(), "no guard was started for any of them");
+}
