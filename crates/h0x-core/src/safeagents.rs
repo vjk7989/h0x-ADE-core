@@ -21,29 +21,42 @@ pub fn mode(config: &Config) -> Mode {
     }
 }
 
+/// An environment value; names are case-insensitive on Windows.
+fn var<'a>(env: &'a HashMap<String, String>, key: &str) -> Option<&'a str> {
+    if cfg!(windows) {
+        env.iter().find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v.as_str())
+    } else {
+        env.get(key).map(String::as_str)
+    }
+}
+
 /// Where the proxy is installed, in order: `UV_TOOL_BIN_DIR`, `XDG_BIN_HOME`,
-/// `~/.local/bin`, then `PATH`.
+/// `~/.local/bin`, then `PATH`. Only absolute folders count: an empty or relative
+/// entry would resolve against the current folder (binary planting).
 pub fn find_binary(env: &HashMap<String, String>, home: &Path, exists: impl Fn(&Path) -> bool) -> Option<PathBuf> {
     let name = if cfg!(windows) { "safeagents.exe" } else { "safeagents" };
-    let var = |k: &str| env.get(k).filter(|v| !v.is_empty()).map(PathBuf::from);
-    let first = [var("UV_TOOL_BIN_DIR"), var("XDG_BIN_HOME"), Some(home.join(".local").join("bin"))];
-    let path = var("PATH").map(|p| std::env::split_paths(&p).collect::<Vec<_>>()).unwrap_or_default();
-    first.into_iter().flatten().chain(path).map(|dir| dir.join(name)).find(|p| exists(p))
+    let dir = |k: &str| var(env, k).map(PathBuf::from);
+    let first = [dir("UV_TOOL_BIN_DIR"), dir("XDG_BIN_HOME"), Some(home.join(".local").join("bin"))];
+    let path = var(env, "PATH").map(|p| std::env::split_paths(p).collect::<Vec<_>>()).unwrap_or_default();
+    first.into_iter().flatten().chain(path).filter(|d| d.is_absolute()).map(|d| d.join(name)).find(|p| exists(p))
 }
 
 pub fn default_journal(home: &Path) -> PathBuf {
     home.join(".safeagents").join("hyperox-calls.jsonl")
 }
 
-/// Arguments after the binary name. `--log-only` only in `Log` mode.
-pub fn start_args(upstream: &str, addr: &str, mode: Mode, journal: &Path) -> Vec<String> {
+/// Arguments after the binary name. `--log-only` only in `Log` mode; `None` when off.
+pub fn start_args(upstream: &str, addr: &str, mode: Mode, journal: &Path) -> Option<Vec<String>> {
+    if mode == Mode::Off {
+        return None;
+    }
     let mut args = vec!["start".to_string(), upstream.to_string(), addr.to_string()];
     if mode == Mode::Log {
         args.push("--log-only".into());
     }
     args.push("--journal".into());
     args.push(journal.display().to_string());
-    args
+    Some(args)
 }
 
 #[derive(Debug, PartialEq)]
@@ -98,7 +111,7 @@ fn ls_line(line: &str) -> Option<Proxy> {
     let t: Vec<&str> = line.split_whitespace().collect();
     let [id, "pid", pid, listen, "->", upstream, "started", date, time, ..] = t[..] else { return None };
     let started = format!("{date} {time}");
-    let options = line.split_once(&started)?.1.trim().to_string();
+    let options = line.split_once(date)?.1.trim_start().strip_prefix(time)?.trim().to_string();
     Some(Proxy {
         id: id.parse().ok()?,
         pid: pid.parse().ok()?,
@@ -123,7 +136,7 @@ pub fn parse_failure(out: &str) -> Option<Failure> {
     out.lines().find_map(|line| {
         let rest = line.trim().strip_prefix("safeagents: ")?;
         if let Some(addr) = rest.strip_suffix(" is already in use") {
-            return Some(Failure::InUse(addr.to_string()));
+            return (!addr.is_empty()).then(|| Failure::InUse(addr.to_string()));
         }
         let id = rest.strip_prefix("no proxy ")?.strip_suffix(" is running")?;
         Some(Failure::NoProxy(id.parse().ok()?))
@@ -147,7 +160,7 @@ pub enum Upstream {
 /// Where an agent's API calls go today. `owned` are the listen URLs of our own proxies.
 pub fn upstream(env: &HashMap<String, String>, home: &Path, cwd: &Path, owned: &[String]) -> Upstream {
     for key in ["CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY"] {
-        if env.get(key).is_some_and(|v| truthy(v)) {
+        if var(env, key).is_some_and(truthy) {
             return Upstream::Skip(format!("{key} is set"));
         }
     }
@@ -161,9 +174,25 @@ pub fn upstream(env: &HashMap<String, String>, home: &Path, cwd: &Path, owned: &
             return Upstream::Skip(format!("{} sets ANTHROPIC_BASE_URL", file.display()));
         }
     }
-    let base = env.get("ANTHROPIC_BASE_URL").map(|v| v.trim().trim_end_matches('/')).filter(|v| !v.is_empty());
+    let base = var(env, "ANTHROPIC_BASE_URL").map(|v| v.trim().trim_end_matches('/')).filter(|v| !v.is_empty());
     let base = base.unwrap_or("https://api.anthropic.com").to_string();
-    if owned.iter().any(|o| o.trim_end_matches('/') == base) { Upstream::Reuse(base) } else { Upstream::Route(base) }
+    let lower = base.to_ascii_lowercase();
+    if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+        return Upstream::Skip("ANTHROPIC_BASE_URL is not an http(s) URL".into());
+    }
+    let key = origin_lowercased(&base);
+    if owned.iter().any(|o| origin_lowercased(o.trim_end_matches('/')) == key) {
+        Upstream::Reuse(base)
+    } else {
+        Upstream::Route(base)
+    }
+}
+
+/// The URL with scheme and host in lower case; the path keeps its case.
+fn origin_lowercased(url: &str) -> String {
+    let start = url.find("://").map_or(0, |i| i + 3);
+    let end = url[start..].find('/').map_or(url.len(), |i| start + i);
+    format!("{}{}", url[..end].to_ascii_lowercase(), &url[end..])
 }
 
 fn truthy(v: &str) -> bool {
@@ -172,7 +201,8 @@ fn truthy(v: &str) -> bool {
 
 fn settings_sets_base_url(file: &Path) -> bool {
     let Ok(text) = std::fs::read_to_string(file) else { return false };
-    let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) else { return false };
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    let Ok(json) = serde_json::from_str::<serde_json::Value>(text) else { return false };
     json.get("env").and_then(|e| e.get("ANTHROPIC_BASE_URL")).is_some_and(|v| !v.is_null())
 }
 
@@ -206,11 +236,14 @@ mod tests {
 
     #[test]
     fn binary_lookup_order() {
-        let home = Path::new("home");
+        let home = abs("home");
+        let home = home.as_path();
         let name = if cfg!(windows) { "safeagents.exe" } else { "safeagents" };
-        let at = |d: &str| Path::new(d).join(name);
+        let at = |d: &str| abs(d).join(name);
         let all = |_: &Path| true;
-        let e = env(&[("UV_TOOL_BIN_DIR", "uv"), ("XDG_BIN_HOME", "xdg"), ("PATH", "p1")]);
+        let (uv, xdg, p1) =
+            (abs("uv").display().to_string(), abs("xdg").display().to_string(), abs("p1").display().to_string());
+        let e = env(&[("UV_TOOL_BIN_DIR", &uv), ("XDG_BIN_HOME", &xdg), ("PATH", &p1)]);
         assert_eq!(find_binary(&e, home, all), Some(at("uv")));
         let only = |want: PathBuf| move |p: &Path| p == want;
         assert_eq!(find_binary(&e, home, only(at("xdg"))), Some(at("xdg")));
@@ -221,8 +254,11 @@ mod tests {
         assert_eq!(find_binary(&e, home, only(at("p1"))), Some(at("p1")));
         assert_eq!(find_binary(&e, home, |_| false), None);
         // empty variables are unset
-        let e = env(&[("UV_TOOL_BIN_DIR", ""), ("XDG_BIN_HOME", "xdg")]);
+        let e = env(&[("UV_TOOL_BIN_DIR", ""), ("XDG_BIN_HOME", &xdg)]);
         assert_eq!(find_binary(&e, home, all), Some(at("xdg")));
+        // relative values are ignored
+        let e = env(&[("UV_TOOL_BIN_DIR", "uv"), ("XDG_BIN_HOME", "xdg")]);
+        assert_eq!(find_binary(&e, home, all), Some(home.join(".local/bin").join(name)));
         assert_eq!(find_binary(&HashMap::new(), home, all), Some(home.join(".local/bin").join(name)));
     }
 
@@ -232,13 +268,14 @@ mod tests {
         assert!(j.ends_with("hyperox-calls.jsonl") && j.to_string_lossy().contains(".safeagents"));
         let j = Path::new("j.jsonl");
         assert_eq!(
-            start_args("http://u", "127.0.0.1:1", Mode::Block, j),
+            start_args("http://u", "127.0.0.1:1", Mode::Block, j).unwrap(),
             ["start", "http://u", "127.0.0.1:1", "--journal", "j.jsonl"]
         );
         assert_eq!(
-            start_args("http://u", "127.0.0.1:1", Mode::Log, j),
+            start_args("http://u", "127.0.0.1:1", Mode::Log, j).unwrap(),
             ["start", "http://u", "127.0.0.1:1", "--log-only", "--journal", "j.jsonl"]
         );
+        assert_eq!(start_args("http://u", "127.0.0.1:1", Mode::Off, j), None);
     }
 
     #[test]
@@ -430,7 +467,8 @@ mod tests {
         let home = abs("Users").join("Jöhn Dœ 名前");
         let local = home.join(".local").join("bin").join(EXE);
         let e = env(&[("UV_TOOL_BIN_DIR", ""), ("XDG_BIN_HOME", ""), ("PATH", "")]);
-        assert_eq!(find_binary(&e, &home, |p: &Path| p == local), Some(local.clone()));
+        let found = find_binary(&e, &home, |p: &Path| p == local);
+        assert_eq!(found, Some(local));
         let uv = abs("uv tools ü");
         let uvs = uv.display().to_string();
         let e = env(&[("UV_TOOL_BIN_DIR", uvs.as_str())]);
@@ -493,11 +531,11 @@ mod tests {
         assert_eq!(j, home.join(".safeagents").join("hyperox-calls.jsonl"));
         let js = j.display().to_string();
         assert_eq!(
-            start_args("https://gw/v1", "[::1]:0", Mode::Block, &j),
+            start_args("https://gw/v1", "[::1]:0", Mode::Block, &j).unwrap(),
             ["start", "https://gw/v1", "[::1]:0", "--journal", js.as_str()]
         );
         assert_eq!(
-            start_args("https://gw/v1", "[::1]:0", Mode::Log, &j),
+            start_args("https://gw/v1", "[::1]:0", Mode::Log, &j).unwrap(),
             ["start", "https://gw/v1", "[::1]:0", "--log-only", "--journal", js.as_str()]
         );
     }
@@ -681,5 +719,47 @@ mod tests {
         let e = env(&[("ANTHROPIC_BASE_URL", "http://127.0.0.1:1")]);
         assert!(matches!(upstream(&e, &d.home, &d.cwd, &["http://127.0.0.1:1".to_string()]), Upstream::Skip(_)));
         let _ = std::fs::remove_dir_all(d.home.parent().unwrap());
+    }
+
+    #[test]
+    fn reuse_compares_scheme_and_host_case_insensitively() {
+        let d = dirs("reusecase");
+        let own = ["http://127.0.0.1:18788".to_string()];
+        let up = |v: &str| upstream(&env(&[("ANTHROPIC_BASE_URL", v)]), &d.home, &d.cwd, &own);
+        assert_eq!(up("HTTP://127.0.0.1:18788"), Upstream::Reuse("HTTP://127.0.0.1:18788".into()));
+        let own = ["http://Localhost:1/Ab".to_string()];
+        let e = env(&[("ANTHROPIC_BASE_URL", "HTTP://LOCALHOST:1/Ab")]);
+        assert!(matches!(upstream(&e, &d.home, &d.cwd, &own), Upstream::Reuse(_)));
+        let e = env(&[("ANTHROPIC_BASE_URL", "http://localhost:1/ab")]);
+        assert!(matches!(upstream(&e, &d.home, &d.cwd, &own), Upstream::Route(_)));
+        let _ = std::fs::remove_dir_all(d.home.parent().unwrap());
+    }
+
+    #[test]
+    fn a_non_http_base_url_is_skipped() {
+        let d = dirs("scheme");
+        for v in ["ftp://x", "gw.example", "file:///x", "127.0.0.1:8080", "httpx://a"] {
+            let r = upstream(&env(&[("ANTHROPIC_BASE_URL", v)]), &d.home, &d.cwd, &[]);
+            assert_eq!(r, Upstream::Skip("ANTHROPIC_BASE_URL is not an http(s) URL".into()), "{v}");
+        }
+        let _ = std::fs::remove_dir_all(d.home.parent().unwrap());
+    }
+
+    #[test]
+    fn a_settings_file_with_a_bom_is_still_read() {
+        let d = dirs("bom");
+        let f = d.cwd.join(".claude").join("settings.json");
+        std::fs::write(&f, "\u{feff}{\"env\":{\"ANTHROPIC_BASE_URL\":\"http://gw\"}}").unwrap();
+        assert!(matches!(upstream(&HashMap::new(), &d.home, &d.cwd, &[]), Upstream::Skip(_)));
+        let _ = std::fs::remove_dir_all(d.home.parent().unwrap());
+    }
+
+    #[test]
+    fn ls_tolerates_spaces_in_the_time_and_failure_needs_an_address() {
+        let l = "1 pid 5 http://a -> http://b started 2026-12-12   22:17:49   --log-only";
+        let p = parse_ls(l).unwrap();
+        assert_eq!((p[0].started.as_str(), p[0].options.as_str()), ("2026-12-12 22:17:49", "--log-only"));
+        assert_eq!(parse_failure("safeagents:  is already in use"), None);
+        assert_eq!(parse_failure("safeagents: is already in use"), None);
     }
 }
