@@ -1,0 +1,349 @@
+//! The agent security proxy (safeagents): setting, binary lookup, command line,
+//! output parsing and the choice of upstream. All pure; nothing is spawned here.
+
+use crate::config::Config;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Mode {
+    Off,
+    Log,
+    Block,
+}
+
+/// Exactly "log" or "block"; everything else is off.
+pub fn mode(config: &Config) -> Mode {
+    match config.safe_agents.as_deref() {
+        Some("log") => Mode::Log,
+        Some("block") => Mode::Block,
+        _ => Mode::Off,
+    }
+}
+
+/// Where the proxy is installed, in order: `UV_TOOL_BIN_DIR`, `XDG_BIN_HOME`,
+/// `~/.local/bin`, then `PATH`.
+pub fn find_binary(env: &HashMap<String, String>, home: &Path, exists: impl Fn(&Path) -> bool) -> Option<PathBuf> {
+    let name = if cfg!(windows) { "safeagents.exe" } else { "safeagents" };
+    let var = |k: &str| env.get(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+    let first = [var("UV_TOOL_BIN_DIR"), var("XDG_BIN_HOME"), Some(home.join(".local").join("bin"))];
+    let path = var("PATH").map(|p| std::env::split_paths(&p).collect::<Vec<_>>()).unwrap_or_default();
+    first.into_iter().flatten().chain(path).map(|dir| dir.join(name)).find(|p| exists(p))
+}
+
+pub fn default_journal(home: &Path) -> PathBuf {
+    home.join(".safeagents").join("hyperox-calls.jsonl")
+}
+
+/// Arguments after the binary name. `--log-only` only in `Log` mode.
+pub fn start_args(upstream: &str, addr: &str, mode: Mode, journal: &Path) -> Vec<String> {
+    let mut args = vec!["start".to_string(), upstream.to_string(), addr.to_string()];
+    if mode == Mode::Log {
+        args.push("--log-only".into());
+    }
+    args.push("--journal".into());
+    args.push(journal.display().to_string());
+    args
+}
+
+#[derive(Debug, PartialEq)]
+pub struct Started {
+    pub id: u32,
+    pub listen: String,
+    pub upstream: String,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct Proxy {
+    pub id: u32,
+    pub pid: u32,
+    pub listen: String,
+    pub upstream: String,
+    /// Local time, `YYYY-MM-DD HH:MM:SS`.
+    pub started: String,
+    /// What follows the time: `--journal PATH`, `--log-only`, ...
+    pub options: String,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Failure {
+    /// `safeagents: ADDR is already in use`
+    InUse(String),
+    /// `safeagents: no proxy N is running`
+    NoProxy(u32),
+}
+
+/// `ID  LISTEN -> UPSTREAM  (log: PATH)`
+pub fn parse_start(out: &str) -> Option<Started> {
+    out.lines().find_map(|line| {
+        let t: Vec<&str> = line.split_whitespace().collect();
+        let [id, listen, "->", upstream, "(log:", ..] = t[..] else { return None };
+        Some(Started { id: id.parse().ok()?, listen: url(listen)?, upstream: url(upstream)? })
+    })
+}
+
+/// One line per proxy; `no proxies running` is an empty list.
+pub fn parse_ls(out: &str) -> Option<Vec<Proxy>> {
+    let lines: Vec<&str> = out.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    if lines == ["no proxies running"] {
+        return Some(Vec::new());
+    }
+    if lines.is_empty() {
+        return None;
+    }
+    lines.into_iter().map(ls_line).collect()
+}
+
+fn ls_line(line: &str) -> Option<Proxy> {
+    let t: Vec<&str> = line.split_whitespace().collect();
+    let [id, "pid", pid, listen, "->", upstream, "started", date, time, ..] = t[..] else { return None };
+    let started = format!("{date} {time}");
+    let options = line.split_once(&started)?.1.trim().to_string();
+    Some(Proxy {
+        id: id.parse().ok()?,
+        pid: pid.parse().ok()?,
+        listen: url(listen)?,
+        upstream: url(upstream)?,
+        started,
+        options,
+    })
+}
+
+/// `stopped ID  LISTEN -> UPSTREAM`
+pub fn parse_stop(out: &str) -> Option<Started> {
+    out.lines().find_map(|line| {
+        let t: Vec<&str> = line.split_whitespace().collect();
+        let ["stopped", id, listen, "->", upstream] = t[..] else { return None };
+        Some(Started { id: id.parse().ok()?, listen: url(listen)?, upstream: url(upstream)? })
+    })
+}
+
+/// The `safeagents: …` error lines we act on.
+pub fn parse_failure(out: &str) -> Option<Failure> {
+    out.lines().find_map(|line| {
+        let rest = line.trim().strip_prefix("safeagents: ")?;
+        if let Some(addr) = rest.strip_suffix(" is already in use") {
+            return Some(Failure::InUse(addr.to_string()));
+        }
+        let id = rest.strip_prefix("no proxy ")?.strip_suffix(" is running")?;
+        Some(Failure::NoProxy(id.parse().ok()?))
+    })
+}
+
+fn url(s: &str) -> Option<String> {
+    (s.starts_with("http://") || s.starts_with("https://")).then(|| s.to_string())
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Upstream {
+    /// Start a proxy in front of this URL.
+    Route(String),
+    /// The URL is already one of our proxies.
+    Reuse(String),
+    /// The user's setup is not ours to redirect.
+    Skip(String),
+}
+
+/// Where an agent's API calls go today. `owned` are the listen URLs of our own proxies.
+pub fn upstream(env: &HashMap<String, String>, home: &Path, cwd: &Path, owned: &[String]) -> Upstream {
+    for key in ["CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY"] {
+        if env.get(key).is_some_and(|v| truthy(v)) {
+            return Upstream::Skip(format!("{key} is set"));
+        }
+    }
+    let files = [
+        home.join(".claude").join("settings.json"),
+        cwd.join(".claude").join("settings.json"),
+        cwd.join(".claude").join("settings.local.json"),
+    ];
+    for file in files {
+        if settings_sets_base_url(&file) {
+            return Upstream::Skip(format!("{} sets ANTHROPIC_BASE_URL", file.display()));
+        }
+    }
+    let base = env.get("ANTHROPIC_BASE_URL").map(|v| v.trim().trim_end_matches('/')).filter(|v| !v.is_empty());
+    let base = base.unwrap_or("https://api.anthropic.com").to_string();
+    if owned.iter().any(|o| o.trim_end_matches('/') == base) { Upstream::Reuse(base) } else { Upstream::Route(base) }
+}
+
+fn truthy(v: &str) -> bool {
+    !matches!(v.trim().to_ascii_lowercase().as_str(), "" | "0" | "false" | "no" | "off")
+}
+
+fn settings_sets_base_url(file: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(file) else { return false };
+    let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) else { return false };
+    json.get("env").and_then(|e| e.get("ANTHROPIC_BASE_URL")).is_some_and(|v| !v.is_null())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture(name: &str) -> String {
+        let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/safeagents").join(name);
+        std::fs::read_to_string(p).unwrap()
+    }
+
+    fn cfg(text: &str) -> Config {
+        toml::from_str(text).unwrap()
+    }
+
+    fn env(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    #[test]
+    fn mode_is_exact_and_never_fails_the_config() {
+        assert_eq!(mode(&cfg("")), Mode::Off);
+        assert_eq!(mode(&cfg("safe_agents = \"log\"")), Mode::Log);
+        assert_eq!(mode(&cfg("safe_agents = \"block\"")), Mode::Block);
+        for bad in ["\"\"", "\"LOG\"", "\"yes\"", "true", "5", "[1]", "{a = 1}"] {
+            assert_eq!(mode(&cfg(&format!("safe_agents = {bad}"))), Mode::Off, "{bad}");
+        }
+        assert_eq!(cfg("safe_agents = 5\nnotes = false").notes, Some(false));
+    }
+
+    #[test]
+    fn binary_lookup_order() {
+        let home = Path::new("home");
+        let name = if cfg!(windows) { "safeagents.exe" } else { "safeagents" };
+        let at = |d: &str| Path::new(d).join(name);
+        let all = |_: &Path| true;
+        let e = env(&[("UV_TOOL_BIN_DIR", "uv"), ("XDG_BIN_HOME", "xdg"), ("PATH", "p1")]);
+        assert_eq!(find_binary(&e, home, all), Some(at("uv")));
+        let only = |want: PathBuf| move |p: &Path| p == want;
+        assert_eq!(find_binary(&e, home, only(at("xdg"))), Some(at("xdg")));
+        assert_eq!(
+            find_binary(&e, home, only(home.join(".local/bin").join(name))),
+            Some(home.join(".local/bin").join(name))
+        );
+        assert_eq!(find_binary(&e, home, only(at("p1"))), Some(at("p1")));
+        assert_eq!(find_binary(&e, home, |_| false), None);
+        // empty variables are unset
+        let e = env(&[("UV_TOOL_BIN_DIR", ""), ("XDG_BIN_HOME", "xdg")]);
+        assert_eq!(find_binary(&e, home, all), Some(at("xdg")));
+        assert_eq!(find_binary(&HashMap::new(), home, all), Some(home.join(".local/bin").join(name)));
+    }
+
+    #[test]
+    fn start_arguments() {
+        let j = default_journal(Path::new("h"));
+        assert!(j.ends_with("hyperox-calls.jsonl") && j.to_string_lossy().contains(".safeagents"));
+        let j = Path::new("j.jsonl");
+        assert_eq!(
+            start_args("http://u", "127.0.0.1:1", Mode::Block, j),
+            ["start", "http://u", "127.0.0.1:1", "--journal", "j.jsonl"]
+        );
+        assert_eq!(
+            start_args("http://u", "127.0.0.1:1", Mode::Log, j),
+            ["start", "http://u", "127.0.0.1:1", "--log-only", "--journal", "j.jsonl"]
+        );
+    }
+
+    #[test]
+    fn parses_start() {
+        let s = parse_start(&fixture("start.txt")).unwrap();
+        assert_eq!(
+            s,
+            Started { id: 1, listen: "http://127.0.0.1:18788".into(), upstream: "http://127.0.0.1:18081".into() }
+        );
+        assert_eq!(parse_start(&fixture("start-log-only.txt")).unwrap().listen, "http://127.0.0.1:18787");
+        for junk in
+            ["", "hello", "x  http://a -> http://b  (log: z)", &fixture("start-port-busy.txt"), &fixture("ls.txt")]
+        {
+            assert_eq!(parse_start(junk), None, "{junk:?}");
+        }
+    }
+
+    #[test]
+    fn parses_ls() {
+        assert_eq!(parse_ls(&fixture("ls-empty.txt")), Some(vec![]));
+        let one = parse_ls(&fixture("ls.txt")).unwrap();
+        assert_eq!(one.len(), 1);
+        assert_eq!((one[0].id, one[0].pid), (1, 17508));
+        assert_eq!(one[0].listen, "http://127.0.0.1:18788");
+        assert_eq!(one[0].upstream, "http://127.0.0.1:18081");
+        assert_eq!(one[0].started, "2026-12-12 22:17:49");
+        assert!(one[0].options.starts_with("--journal G:"));
+        let two = parse_ls(&fixture("ls-two.txt")).unwrap();
+        assert_eq!(two.iter().map(|p| p.id).collect::<Vec<_>>(), [1, 2]);
+        assert_eq!(two[1].options, "--log-only");
+        for junk in ["", "\r\n", "nonsense", "1 pid x http://a -> http://b started d t", &fixture("start.txt")] {
+            assert_eq!(parse_ls(junk), None, "{junk:?}");
+        }
+    }
+
+    #[test]
+    fn parses_stop_and_failures() {
+        let s = parse_stop(&fixture("stop.txt")).unwrap();
+        assert_eq!((s.id, s.listen.as_str()), (1, "http://127.0.0.1:18788"));
+        assert_eq!(parse_stop(&fixture("stop-unknown.txt")), None);
+        assert_eq!(parse_stop("stopped"), None);
+        assert_eq!(parse_failure(&fixture("stop-unknown.txt")), Some(Failure::NoProxy(99)));
+        assert_eq!(parse_failure(&fixture("start-port-busy.txt")), Some(Failure::InUse("127.0.0.1:18788".into())));
+        assert_eq!(parse_failure(&fixture("stop.txt")), None);
+        assert_eq!(parse_failure("safeagents: no proxy x is running"), None);
+    }
+
+    struct Dirs {
+        home: PathBuf,
+        cwd: PathBuf,
+    }
+
+    fn dirs(tag: &str) -> Dirs {
+        let root = std::env::temp_dir().join(format!("h0x-safeagents-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let d = Dirs { home: root.join("home"), cwd: root.join("cwd") };
+        std::fs::create_dir_all(d.home.join(".claude")).unwrap();
+        std::fs::create_dir_all(d.cwd.join(".claude")).unwrap();
+        d
+    }
+
+    #[test]
+    fn upstream_default_trim_and_reuse() {
+        let d = dirs("plain");
+        let up = |e: &[(&str, &str)], owned: &[String]| upstream(&env(e), &d.home, &d.cwd, owned);
+        assert_eq!(up(&[], &[]), Upstream::Route("https://api.anthropic.com".into()));
+        assert_eq!(up(&[("ANTHROPIC_BASE_URL", "")], &[]), Upstream::Route("https://api.anthropic.com".into()));
+        assert_eq!(up(&[("ANTHROPIC_BASE_URL", "http://gw:1/x//")], &[]), Upstream::Route("http://gw:1/x".into()));
+        let own = ["http://127.0.0.1:18788".to_string()];
+        assert_eq!(
+            up(&[("ANTHROPIC_BASE_URL", "http://127.0.0.1:18788/")], &own),
+            Upstream::Reuse("http://127.0.0.1:18788".into())
+        );
+        assert_eq!(
+            up(&[("ANTHROPIC_BASE_URL", "http://127.0.0.1:18789")], &own),
+            Upstream::Route("http://127.0.0.1:18789".into())
+        );
+        let _ = std::fs::remove_dir_all(d.home.parent().unwrap());
+    }
+
+    #[test]
+    fn upstream_skips_for_the_users_own_setup() {
+        let d = dirs("skip");
+        let write = |p: PathBuf, text: &str| std::fs::write(p, text).unwrap();
+        let skip = |e: &[(&str, &str)]| matches!(upstream(&env(e), &d.home, &d.cwd, &[]), Upstream::Skip(_));
+        for key in ["CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY"] {
+            assert!(skip(&[(key, "1")]), "{key}");
+            assert!(skip(&[(key, "true")]), "{key}");
+            assert!(!skip(&[(key, "0")]), "{key}");
+            assert!(!skip(&[(key, "")]), "{key}");
+        }
+        let files = [
+            d.home.join(".claude/settings.json"),
+            d.cwd.join(".claude/settings.json"),
+            d.cwd.join(".claude/settings.local.json"),
+        ];
+        for f in &files {
+            write(f.clone(), "{ not json");
+            assert!(!skip(&[]), "malformed is ignored");
+            write(f.clone(), r#"{"env":{"OTHER":"x"}}"#);
+            assert!(!skip(&[]));
+            write(f.clone(), r#"{"env":{"ANTHROPIC_BASE_URL":"http://x"}}"#);
+            assert!(skip(&[]), "{}", f.display());
+            std::fs::remove_file(f).unwrap();
+        }
+        let _ = std::fs::remove_dir_all(d.home.parent().unwrap());
+    }
+}
