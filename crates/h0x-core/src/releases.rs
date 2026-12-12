@@ -71,7 +71,7 @@ fn unavailable(why: String) -> RpcError {
     )
 }
 
-fn curl(url: &str, to: &Path) -> Result<(), RpcError> {
+pub(crate) fn curl(url: &str, to: &Path) -> Result<(), RpcError> {
     // A test site set by H0X_CORE_RELEASES_URL (debug builds) is trusted as it
     // is, local http or file included; GitHub and its redirects are https only.
     let pinned = overridden().is_none();
@@ -256,7 +256,7 @@ fn parse(bytes: &[u8], version: Option<&str>, url: &str) -> Result<Manifest, Rpc
 }
 
 /// Windows' own tar opens zips; Git Bash's GNU tar, often first on PATH there, can't.
-fn tar_program() -> PathBuf {
+pub(crate) fn tar_program() -> PathBuf {
     match std::env::var_os("SystemRoot") {
         Some(root) if cfg!(windows) => Path::new(&root).join(r"System32\tar.exe"),
         _ => "tar".into(),
@@ -264,12 +264,12 @@ fn tar_program() -> PathBuf {
 }
 
 #[cfg(windows)]
-fn sha256(file: &Path) -> Option<String> {
+pub(crate) fn sha256(file: &Path) -> Option<String> {
     crate::platform::sha256(&std::fs::read(file).ok()?)
 }
 
 #[cfg(unix)]
-fn sha256(file: &Path) -> Option<String> {
+pub(crate) fn sha256(file: &Path) -> Option<String> {
     let run =
         |cmd: &str, args: &[&str]| Command::new(cmd).args(args).arg(file).output().ok().filter(|o| o.status.success());
     let out = run("sha256sum", &[]).or_else(|| run("shasum", &["-a", "256"]))?;
