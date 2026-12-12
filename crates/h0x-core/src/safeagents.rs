@@ -2051,4 +2051,549 @@ mod tests {
         let theirs = home.join(".local").join("bin").join(ours.file_name().unwrap());
         assert_eq!(find_binary(&env, &home, |p| p == ours || p == theirs), Some(theirs));
     }
+
+    // ---- edge cases (test writer, SA-4c) ----
+
+    const LOCK: &str = "safeagents-install.lock";
+
+    /// No control (C0, DEL, C1) and no format (bidi, zero-width, BOM) character.
+    fn printable(s: &str) -> bool {
+        !s.chars().any(|c| {
+            c.is_control()
+                || matches!(c as u32, 0xAD | 0x200B..=0x200F | 0x202A..=0x202E | 0x2060..=0x2064 | 0x2066..=0x206F | 0xFEFF)
+        })
+    }
+
+    fn last_error_of(state: &Path) -> serde_json::Value {
+        status_json(state, true)["last_error"].clone()
+    }
+
+    #[test]
+    fn status_reads_a_missing_empty_corrupt_or_huge_state_file() {
+        let state = state_dir("sa4c-state");
+        // missing
+        assert_eq!(status_json(&state, true)["proxies"], serde_json::json!([]));
+        // empty, whitespace, a JSON null, an object, truncated
+        for text in ["", "  \n", "null", "{}", r#"[{"id":1,"port":5001"#, "\u{0}\u{1}"] {
+            std::fs::write(state.join("safeagents.json"), text).unwrap();
+            let v = status_json(&state, true);
+            assert_eq!(v["proxies"], serde_json::json!([]), "{text:?}");
+            assert!(v["installed"].is_boolean(), "{text:?}");
+        }
+        // not UTF-8
+        std::fs::write(state.join("safeagents.json"), [0xff, 0xfe, b'[', 0x80, b']']).unwrap();
+        assert_eq!(status_json(&state, true)["proxies"], serde_json::json!([]));
+        // huge: every entry is listed, in order
+        let many: Vec<Owned> = (1..=3000u32)
+            .map(|i| mine(i, 10_000 + i as u16, UP, if i % 2 == 0 { Mode::Log } else { Mode::Block }, &[i]))
+            .collect();
+        save(&state, &many);
+        let proxies = status_json(&state, true)["proxies"].as_array().unwrap().clone();
+        assert_eq!(proxies.len(), 3000);
+        assert_eq!(proxies[0], serde_json::json!({"port": 10_001, "upstream": UP, "mode": "block"}));
+        assert_eq!(proxies[2999], serde_json::json!({"port": 13_000, "upstream": UP, "mode": "log"}));
+        cleanup(&state);
+    }
+
+    #[test]
+    fn status_proxies_never_show_an_unknown_mode_and_keep_port_zero_as_written() {
+        let state = state_dir("sa4c-modes");
+        // A mode no build knows: never shown as a mode the app does not understand.
+        std::fs::write(
+            state.join("safeagents.json"),
+            r#"[{"id":1,"port":5001,"upstream":"u","mode":"block","pids":[5]},{"id":2,"port":5002,"upstream":"v","mode":"paranoid","pids":[6]}]"#,
+        )
+        .unwrap();
+        let v = status_json(&state, true);
+        for p in v["proxies"].as_array().unwrap() {
+            assert!(["log", "block"].contains(&p["mode"].as_str().unwrap()), "{p}");
+        }
+        // entries that are off are skipped
+        save(&state, &[mine(1, 5001, UP, Mode::Off, &[1]), mine(2, 5002, UP, Mode::Off, &[2])]);
+        assert_eq!(status_json(&state, true)["proxies"], serde_json::json!([]));
+        // port 0 and 65535 are reported as written; a port above 65535 makes the file unreadable
+        save(&state, &[mine(1, 0, UP, Mode::Block, &[1]), mine(2, u16::MAX, UP, Mode::Log, &[2])]);
+        let ports: Vec<u64> = status_json(&state, true)["proxies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["port"].as_u64().unwrap())
+            .collect();
+        assert_eq!(ports, [0, 65_535]);
+        std::fs::write(
+            state.join("safeagents.json"),
+            r#"[{"id":1,"port":65536,"upstream":"u","mode":"block","pids":[5]}]"#,
+        )
+        .unwrap();
+        assert_eq!(status_json(&state, true)["proxies"], serde_json::json!([]));
+        cleanup(&state);
+    }
+
+    #[test]
+    fn status_is_installed_exactly_when_a_path_is_given_and_finds_our_own_install() {
+        let state = state_dir("sa4c-installed");
+        let root = install_root(&state);
+        if !root.starts_with(&state) {
+            // the program is on another drive than the temp folder: its install root is not ours to write
+            cleanup(&state);
+            return;
+        }
+        let bin = crate::safe_install::safeagents_binary(&crate::safe_install::dirs(&root));
+        std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
+        std::fs::write(bin, b"").unwrap();
+        let v = status_json(&state, true);
+        assert_eq!(v["installed"], true, "{v}");
+        assert!(v["path"].as_str().is_some_and(|p| !p.is_empty()));
+        // a path is a string with its backslashes and non-ASCII intact after a JSON round trip
+        let text = serde_json::to_string(&v).unwrap();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&text).unwrap(), v);
+        cleanup(&state);
+    }
+
+    #[test]
+    fn status_json_stays_valid_with_odd_characters_in_the_state_path() {
+        let base = state_dir("sa4c-odd");
+        let odd = if cfg!(windows) { "it's ü 漢 a;b [x]" } else { "it's \"q\" \\ ü 漢 a;b [x]" };
+        let state = base.join(odd);
+        std::fs::create_dir_all(&state).unwrap();
+        note_error(&state, Some("failed at C:\\Users\\a\"b\\x and \"quoted\""));
+        let v = status_json(&state, true);
+        let text = serde_json::to_string(&v).unwrap();
+        let back: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(back, v);
+        for t in back["targets"].as_array().unwrap() {
+            assert!(t.is_string());
+        }
+        assert!(back["last_error"].as_str().unwrap().contains("\"quoted\""));
+        cleanup(&base);
+    }
+
+    #[test]
+    fn last_error_is_null_when_missing_empty_or_blank_and_forgotten_after_success() {
+        let state = state_dir("sa4c-le-empty");
+        assert!(last_error_of(&state).is_null());
+        for text in ["", " ", "\n\r\n\t"] {
+            std::fs::write(state.join(LAST_ERROR_FILE), text).unwrap();
+            assert!(last_error_of(&state).is_null(), "{text:?}");
+        }
+        note_error(&state, Some(""));
+        assert!(last_error_of(&state).is_null(), "an empty error is no error");
+        note_error(&state, Some("boom"));
+        assert_eq!(last_error_of(&state), "boom");
+        note_error(&state, None);
+        assert!(last_error_of(&state).is_null());
+        assert!(!state.join(LAST_ERROR_FILE).exists());
+        // forgetting twice, or with no state folder at all, is fine
+        note_error(&state, None);
+        note_error(&state.join("gone"), Some("x"));
+        cleanup(&state);
+    }
+
+    #[test]
+    fn last_error_never_carries_a_secret() {
+        let state = state_dir("sa4c-le-secret");
+        let key = "sk-ant-api03-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789";
+        note_error(
+            &state,
+            Some(&format!(
+                "safeagents: start failed key {key} via https://bob:hunter2@gw.example:8443/v1?token=tok123&x=1#frag \
+                 and http://h/x?api_key=zzz999 Authorization: Bearer abcdef0123456789"
+            )),
+        );
+        let e = last_error_of(&state).as_str().unwrap().to_string();
+        for secret in [key, "hunter2", "bob:", "tok123", "zzz999", "abcdef0123456789", "#frag"] {
+            assert!(!e.contains(secret), "{secret} leaked in {e:?}");
+        }
+        assert!(e.contains("https://gw.example:8443/v1"), "{e:?}");
+        assert!(e.chars().count() <= 200);
+        cleanup(&state);
+    }
+
+    #[test]
+    fn last_error_is_one_plain_line_without_escape_bidi_or_zero_width_characters() {
+        let state = state_dir("sa4c-le-plain");
+        note_error(
+            &state,
+            Some("\u{1b}[31mred\u{1b}[0m a\u{202E}gnp.exe\u{202C} b\u{200B}c\u{FEFF}d\u{7}\u{9b}2J e\rf"),
+        );
+        let e = last_error_of(&state).as_str().unwrap().to_string();
+        assert!(printable(&e), "{e:?}");
+        assert!(e.contains("red") && e.contains("gnp.exe"), "{e:?}");
+        cleanup(&state);
+    }
+
+    #[test]
+    fn last_error_is_at_most_200_characters_however_it_was_written() {
+        let state = state_dir("sa4c-le-long");
+        // through note_error: 10 KB, and multi-byte characters across the cut
+        note_error(&state, Some(&"x".repeat(10 * 1024)));
+        assert_eq!(last_error_of(&state).as_str().unwrap().chars().count(), 200);
+        note_error(&state, Some(&"漢🦀".repeat(300)));
+        let e = last_error_of(&state).as_str().unwrap().to_string();
+        assert_eq!(e.chars().count(), 200);
+        assert!(e.ends_with('🦀'), "cut on a character boundary");
+        // a file left by anything else (an older build, a crash mid-write): still at most 200
+        std::fs::write(state.join(LAST_ERROR_FILE), "y".repeat(10 * 1024)).unwrap();
+        assert!(last_error_of(&state).as_str().is_none_or(|e| e.chars().count() <= 200));
+        cleanup(&state);
+    }
+
+    #[test]
+    fn last_error_written_raw_with_secrets_is_still_scrubbed_when_read() {
+        let state = state_dir("sa4c-le-raw");
+        std::fs::write(
+            state.join(LAST_ERROR_FILE),
+            "boom https://bob:hunter2@gw.example/v1?token=tok123 sk-ant-api03-AbCdEfGhIjKlMnOp",
+        )
+        .unwrap();
+        let e = last_error_of(&state);
+        let e = e.as_str().unwrap_or_default();
+        for secret in ["hunter2", "tok123", "sk-ant-api03-AbCdEfGhIjKlMnOp"] {
+            assert!(!e.contains(secret), "{secret} leaked in {e:?}");
+        }
+        cleanup(&state);
+    }
+
+    #[test]
+    fn last_error_with_bytes_that_are_not_utf8_keeps_status_valid() {
+        let state = state_dir("sa4c-le-bytes");
+        std::fs::write(state.join(LAST_ERROR_FILE), [b'b', b'a', b'd', 0xff, 0xfe, b' ', 0xc3]).unwrap();
+        let v = status_json(&state, true);
+        let e = &v["last_error"];
+        assert!(e.is_null() || e.as_str().is_some_and(|s| s.chars().count() <= 200 && printable(s)), "{e}");
+        assert!(serde_json::from_str::<serde_json::Value>(&v.to_string()).is_ok());
+        cleanup(&state);
+    }
+
+    // -- calls --
+
+    fn journal_line(time: f64, verdict: &str, tool: &str, command: &str, reason: &str) -> String {
+        let arguments = serde_json::json!({"command": command, "content": "FILE-CONTENTS-SECRET"}).to_string();
+        serde_json::json!({
+            "id": 1, "time": time, "verdict": verdict, "tool": tool, "arguments": arguments,
+            "reason": reason, "signals": [], "task": "TASK-TEXT-SECRET",
+        })
+        .to_string()
+    }
+
+    fn calls_dir(tag: &str) -> (PathBuf, PathBuf) {
+        let state = state_dir(tag);
+        let dir = state.join("my home ü").join(".safeagents");
+        std::fs::create_dir_all(&dir).unwrap();
+        (state, dir.join("hyperox-calls.jsonl"))
+    }
+
+    #[test]
+    fn calls_limit_is_clamped_on_both_sides_and_newest_come_first() {
+        let (state, journal) = calls_dir("sa4c-calls-limit");
+        let lines: Vec<String> =
+            (0..250).map(|i| journal_line(1_000.0 + i as f64, "flagged", "Bash", &format!("echo {i}"), "r")).collect();
+        std::fs::write(&journal, lines.join("\n") + "\n").unwrap();
+        let n = |limit: usize| calls_json(&journal, limit)["calls"].as_array().unwrap().len();
+        assert_eq!(n(0), 1);
+        assert_eq!(n(1), 1);
+        assert_eq!(n(2), 2);
+        assert_eq!(n(50), 50);
+        assert_eq!(n(199), 199);
+        assert_eq!(n(200), 200);
+        assert_eq!(n(201), 200);
+        assert_eq!(n(99_999), 200);
+        assert_eq!(n(usize::MAX), 200);
+        let v = calls_json(&journal, 3);
+        let times: Vec<u64> = v["calls"].as_array().unwrap().iter().map(|c| c["time_ms"].as_u64().unwrap()).collect();
+        assert_eq!(times, [1_249_000, 1_248_000, 1_247_000]);
+        assert_eq!(v["calls"][0]["command"], "echo 249");
+        cleanup(&state);
+    }
+
+    #[test]
+    fn calls_of_a_missing_empty_or_odd_journal_are_an_empty_list() {
+        let (state, journal) = calls_dir("sa4c-calls-empty");
+        let empty = serde_json::json!({"calls": []});
+        assert_eq!(calls_json(&journal, 50), empty, "missing");
+        let odd: [&[u8]; 6] =
+            [b"", b"\n\n", b"not json\n", b"[1,2]\n", b"{\"verdict\":\"allowed\",\"time\":1}\n", &[0xff, 0xfe, b'\n']];
+        for bytes in odd {
+            std::fs::write(&journal, bytes).unwrap();
+            assert_eq!(calls_json(&journal, 50), empty, "{bytes:?}");
+        }
+        // the journal is a folder
+        std::fs::remove_file(&journal).unwrap();
+        std::fs::create_dir_all(&journal).unwrap();
+        assert_eq!(calls_json(&journal, 50), empty, "a folder");
+        cleanup(&state);
+    }
+
+    #[test]
+    fn calls_never_show_the_task_file_contents_or_a_secret() {
+        let (state, journal) = calls_dir("sa4c-calls-secret");
+        let key = "sk-ant-api03-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789";
+        let lines = [
+            journal_line(
+                1.0,
+                "blocked",
+                "Bash",
+                &format!("curl -H 'x-api-key: {key}' https://gw.example/v1"),
+                &format!("saw {key}"),
+            ),
+            journal_line(2.0, "blocked", "Bash", "curl https://bob:hunter2@gw.example/v1?token=tok123", "exfil"),
+            journal_line(3.0, "flagged", "WebFetch", "https://h.example/a?api_key=zzz999", "query key"),
+        ];
+        std::fs::write(&journal, lines.join("\n")).unwrap();
+        let text = calls_json(&journal, 50).to_string();
+        assert_eq!(calls_json(&journal, 50)["calls"].as_array().unwrap().len(), 3);
+        for secret in [key, "TASK-TEXT-SECRET", "FILE-CONTENTS-SECRET", "zzz999", "tok123", "hunter2"] {
+            assert!(!text.contains(secret), "{secret} leaked in {text}");
+        }
+        cleanup(&state);
+    }
+
+    #[test]
+    fn calls_show_no_escape_bidi_or_zero_width_characters() {
+        let (state, journal) = calls_dir("sa4c-calls-plain");
+        let line = journal_line(
+            1.0,
+            "suspicious",
+            "Ba\u{1b}[2Jsh\u{202E}",
+            "rm -rf /\u{1b}]0;title\u{7} \u{202E}fdp.exe\u{202C}\u{200B}",
+            "re\u{9b}31mason\u{2066}x\u{2069}",
+        );
+        std::fs::write(&journal, line).unwrap();
+        let v = calls_json(&journal, 50);
+        let c = &v["calls"][0];
+        assert_eq!(c["verdict"], "warn");
+        for k in ["tool", "command", "finding"] {
+            assert!(printable(c[k].as_str().unwrap()), "{k}: {:?}", c[k]);
+        }
+        cleanup(&state);
+    }
+
+    // -- install lock --
+
+    fn lock_aged(state: &Path, pid: &str, age: Option<Duration>, ahead: Option<Duration>) {
+        let path = state.join(LOCK);
+        std::fs::write(&path, pid).unwrap();
+        let f = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+        let now = std::time::SystemTime::now();
+        let when = match (age, ahead) {
+            (Some(a), _) => now - a,
+            (_, Some(a)) => now + a,
+            _ => now,
+        };
+        f.set_modified(when).unwrap();
+    }
+
+    fn refused(r: Result<InstallLock, crate::rpc::RpcError>) -> bool {
+        match r {
+            Ok(_) => false,
+            Err(e) => {
+                assert_eq!(e.kind, "refused");
+                assert_eq!(e.exit_code(), 1, "non-zero");
+                true
+            }
+        }
+    }
+
+    #[test]
+    fn a_lock_of_a_live_process_is_refused_and_left_alone() {
+        let state = state_dir("sa4c-lock-live");
+        let me = std::process::id().to_string();
+        // our own pid: alive
+        lock_aged(&state, &me, None, None);
+        assert!(refused(install_lock(&state)));
+        assert_eq!(
+            std::fs::read_to_string(state.join(LOCK)).unwrap(),
+            me,
+            "a refused run never removes the holder's lock"
+        );
+        // with whitespace around the pid
+        lock_aged(&state, &format!(" {me}\r\n"), None, None);
+        assert!(refused(install_lock(&state)));
+        // another live process
+        let mut child = if cfg!(windows) {
+            std::process::Command::new("ping")
+                .args(["-n", "30", "127.0.0.1"])
+                .stdout(std::process::Stdio::null())
+                .spawn()
+        } else {
+            std::process::Command::new("sleep").arg("30").spawn()
+        }
+        .unwrap();
+        lock_aged(&state, &child.id().to_string(), None, None);
+        let other = refused(install_lock(&state));
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(other, "a live other process holds it");
+        // once that process is gone the lock is taken over
+        drop(install_lock(&state).unwrap());
+        assert!(!state.join(LOCK).exists());
+        cleanup(&state);
+    }
+
+    #[test]
+    fn a_lock_of_no_process_is_taken_over() {
+        let state = state_dir("sa4c-lock-dead");
+        for pid in ["0", "-1", "4294967295", "4294967296", "99999999999999999999", "12abc", "\u{0}", "漢"] {
+            lock_aged(&state, pid, None, None);
+            let lock = install_lock(&state).unwrap_or_else(|e| panic!("{pid:?}: {}", e.message));
+            assert_eq!(std::fs::read_to_string(state.join(LOCK)).unwrap(), std::process::id().to_string(), "{pid:?}");
+            drop(lock);
+        }
+        cleanup(&state);
+    }
+
+    #[test]
+    fn a_lock_is_stale_from_exactly_one_hour() {
+        let state = state_dir("sa4c-lock-age");
+        let me = std::process::id().to_string();
+        lock_aged(&state, &me, Some(Duration::from_secs(3599)), None);
+        assert!(refused(install_lock(&state)), "59 min 59 s: still running");
+        lock_aged(&state, &me, Some(Duration::from_secs(3600)), None);
+        drop(install_lock(&state).expect("exactly 1 h: stale"));
+        lock_aged(&state, &me, Some(Duration::from_secs(3601)), None);
+        drop(install_lock(&state).expect("1 h 1 s: stale"));
+        cleanup(&state);
+    }
+
+    #[test]
+    fn a_lock_dated_in_the_future_of_a_live_process_is_still_refused() {
+        let state = state_dir("sa4c-lock-future");
+        lock_aged(&state, &std::process::id().to_string(), None, Some(Duration::from_secs(600)));
+        assert!(refused(install_lock(&state)), "a clock step back must not let a second install run");
+        cleanup(&state);
+    }
+
+    #[test]
+    fn a_lock_that_is_a_folder_is_an_error_and_is_kept() {
+        let state = state_dir("sa4c-lock-dir");
+        std::fs::create_dir_all(state.join(LOCK).join("inside")).unwrap();
+        assert!(install_lock(&state).is_err());
+        assert!(state.join(LOCK).join("inside").is_dir(), "never removed recursively");
+        cleanup(&state);
+    }
+
+    #[test]
+    #[allow(clippy::permissions_set_readonly_false)] // undoing our own read-only flag before cleanup
+    fn a_stale_read_only_lock_is_taken_over() {
+        let state = state_dir("sa4c-lock-ro");
+        lock_aged(&state, "0", Some(Duration::from_secs(7200)), None);
+        let path = state.join(LOCK);
+        let mut perms = std::fs::metadata(&path).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&path, perms).unwrap();
+        let got = install_lock(&state);
+        let ok = got.is_ok();
+        drop(got);
+        if path.exists() {
+            let mut perms = std::fs::metadata(&path).unwrap().permissions();
+            perms.set_readonly(false);
+            let _ = std::fs::set_permissions(path, perms);
+        }
+        cleanup(&state);
+        assert!(ok, "a stale lock is taken over even when read-only");
+    }
+
+    #[test]
+    fn two_installs_started_at_the_same_instant_let_exactly_one_run() {
+        let state = state_dir("sa4c-lock-race");
+        for round in 0..200 {
+            let start = std::sync::Arc::new(std::sync::Barrier::new(2));
+            let held = std::sync::Arc::new(std::sync::Barrier::new(2));
+            let both: Vec<_> = (0..2)
+                .map(|_| {
+                    let (state, start, held) = (state.clone(), start.clone(), held.clone());
+                    std::thread::spawn(move || {
+                        start.wait();
+                        let lock = install_lock(&state);
+                        let ok = lock.is_ok();
+                        held.wait(); // both answers are in while the winner still holds it
+                        drop(lock);
+                        ok
+                    })
+                })
+                .collect();
+            let winners = both.into_iter().map(|t| t.join().unwrap()).filter(|ok| *ok).count();
+            assert_eq!(winners, 1, "round {round}");
+            assert!(!state.join(LOCK).exists(), "round {round}: released");
+        }
+        cleanup(&state);
+    }
+
+    // -- where the binary is found --
+
+    #[test]
+    fn our_install_folder_comes_after_every_path_entry_and_path_stays_one_variable() {
+        let root = abs("hyperox safe ü");
+        let env = search_env(&root);
+        let keys: Vec<&String> =
+            env.keys().filter(|k| if cfg!(windows) { k.eq_ignore_ascii_case("PATH") } else { *k == "PATH" }).collect();
+        assert_eq!(keys.len(), 1, "{keys:?}");
+        let key = keys[0].clone();
+        let dirs: Vec<PathBuf> = std::env::split_paths(&env[&key]).collect();
+        assert_eq!(dirs.last(), Some(&crate::safe_install::dirs(&root).tool_bin));
+        let before: Vec<PathBuf> =
+            std::env::var_os(key).map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
+        assert_eq!(dirs[..dirs.len() - 1], before[..], "the person's PATH, unchanged and first");
+    }
+
+    #[test]
+    fn our_toolbin_is_found_only_when_it_is_a_folder_holding_the_binary() {
+        let base = state_dir("sa4c-toolbin");
+        let name = if cfg!(windows) { "a b;ü" } else { "a b ü" };
+        let root = base.join(name);
+        let home = abs("nobody-home");
+        let d = crate::safe_install::dirs(&root);
+        let bin = crate::safe_install::safeagents_binary(&d);
+        let ours = |p: &Path| p.starts_with(&root) && p.is_file();
+        // missing
+        assert_eq!(find_binary(&search_env(&root), &home, ours), None);
+        // a file where the folder should be
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(&d.tool_bin, b"").unwrap();
+        assert_eq!(find_binary(&search_env(&root), &home, ours), None);
+        std::fs::remove_file(&d.tool_bin).unwrap();
+        // a folder, but the binary is a folder too
+        std::fs::create_dir_all(&bin).unwrap();
+        assert_eq!(find_binary(&search_env(&root), &home, ours), None);
+        std::fs::remove_dir(&bin).unwrap();
+        // installed
+        std::fs::write(&bin, b"").unwrap();
+        assert_eq!(find_binary(&search_env(&root), &home, ours), Some(bin.clone()));
+        assert!(lookup(&root).is_ok());
+        cleanup(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn our_toolbin_is_found_under_a_folder_whose_name_holds_the_path_separator() {
+        let base = state_dir("sa4c-toolbin-colon");
+        let root = base.join("a:b");
+        let bin = crate::safe_install::safeagents_binary(&crate::safe_install::dirs(&root));
+        std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
+        std::fs::write(&bin, b"").unwrap();
+        let found = find_binary(&search_env(&root), &abs("nobody-home"), |p| p.starts_with(&root) && p.is_file());
+        cleanup(&base);
+        assert_eq!(found, Some(bin));
+    }
+
+    #[test]
+    fn the_persons_own_install_wins_over_ours_in_every_earlier_folder() {
+        let root = abs("hyperox-safe");
+        let home = abs("home");
+        let ours = crate::safe_install::safeagents_binary(&crate::safe_install::dirs(&root));
+        let name = ours.file_name().unwrap().to_owned();
+        let mut env = search_env(&root);
+        let uv = abs("uv-tools");
+        let xdg = abs("xdg-bin");
+        env.insert("UV_TOOL_BIN_DIR".into(), uv.display().to_string());
+        env.insert("XDG_BIN_HOME".into(), xdg.display().to_string());
+        for theirs in [uv.join(&name), xdg.join(&name), home.join(".local").join("bin").join(&name)] {
+            assert_eq!(find_binary(&env, &home, |p| p == ours || p == theirs), Some(theirs.clone()));
+        }
+        assert_eq!(find_binary(&env, &home, |p| p == ours), Some(ours.clone()));
+        // a relative UV_TOOL_BIN_DIR never counts, ours still does
+        env.insert("UV_TOOL_BIN_DIR".into(), "rel".into());
+        let planted = PathBuf::from("rel").join(&name);
+        assert_eq!(find_binary(&env, &home, |p| p == ours || p == planted), Some(ours.clone()));
+    }
 }
