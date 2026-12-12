@@ -89,12 +89,18 @@ pub fn dirs(root: &Path) -> Dirs {
 /// `<parent of the program's folder>\safeagents`, never inside the program's own
 /// folder, which updates replace.
 pub fn root(state: &Path, exe: &Path) -> PathBuf {
+    use std::path::Prefix;
+    // A drive is its letter, however it is spelled (`c:`, `C:`, `\\?\C:`).
     let prefix = |p: &Path| match p.components().next() {
-        Some(Component::Prefix(x)) => Some(x.as_os_str().to_owned()),
+        Some(Component::Prefix(x)) => Some(match x.kind() {
+            Prefix::Disk(l) | Prefix::VerbatimDisk(l) => format!("{}:", char::from(l.to_ascii_uppercase())),
+            _ => x.as_os_str().to_string_lossy().into_owned(),
+        }),
         _ => None,
     };
-    let other_drive = prefix(exe).is_some_and(|drive| prefix(state).as_ref() != Some(&drive));
-    match exe.parent().and_then(Path::parent) {
+    let other_drive = prefix(exe).is_some_and(|drive| prefix(state) != Some(drive));
+    // An exe at the drive's top has no folder above its own: the drive root is the top.
+    match exe.parent().map(|dir| dir.parent().unwrap_or(dir)) {
         Some(top) if other_drive => top.join("safeagents"),
         _ => state.join("safeagents"),
     }
@@ -134,7 +140,11 @@ pub fn status(root: &Path, python312: bool) -> Status {
         installed: path.is_file(),
         uv,
         path,
-        needs: Needs { uv_mb: if uv { 0 } else { 16 }, total_download_mb: 25 + extra(30), disk_mb: 75 + extra(60) },
+        needs: Needs {
+            uv_mb: if uv { 0 } else { 16 },
+            total_download_mb: if uv { 9 } else { 25 } + extra(30),
+            disk_mb: 75 + extra(60),
+        },
         targets: vec![d.uv, d.tool, d.tool_bin, d.python, d.cache, d.downloads],
     }
 }
@@ -230,6 +240,9 @@ pub fn install(state: &Path, log: &mut dyn FnMut(&str)) -> Result<(), RpcError> 
     let _ = std::fs::create_dir_all(&logs);
     let mut file = std::fs::OpenOptions::new().create(true).append(true).open(logs.join("safeagents-install.log")).ok();
     let mut say = |line: &str| {
+        if line.trim().is_empty() {
+            return;
+        }
         if let Some(f) = file.as_mut() {
             let _ = writeln!(f, "{line}");
         }
@@ -630,8 +643,7 @@ mod tests {
         assert!(err.contains("blocker"), "{err}");
 
         let program = dir.join("no-such-uv.exe");
-        let err =
-            run_step(&Step::Run { program: program, args: Vec::new(), env: Vec::new() }, &mut |_| {}).unwrap_err();
+        let err = run_step(&Step::Run { program, args: Vec::new(), env: Vec::new() }, &mut |_| {}).unwrap_err();
         assert!(err.contains("no-such-uv"), "{err}");
 
         let step = Step::Extract { archive: dir.join("missing.zip"), into: dir.clone(), strip: false };
@@ -682,7 +694,7 @@ mod tests {
         let s = status(&root, false);
         assert!(s.uv);
         assert_eq!(s.needs.uv_mb, 0);
-        assert_eq!((s.needs.total_download_mb - 25, s.needs.disk_mb - 75), (30, 60));
+        assert_eq!((s.needs.total_download_mb, s.needs.disk_mb), (9 + 30, 75 + 60));
         let _ = std::fs::remove_dir_all(root);
     }
 }

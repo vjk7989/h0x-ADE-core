@@ -31,14 +31,8 @@ struct Line {
     tool: Option<String>,
     arguments: Option<serde_json::Value>,
     reason: Option<String>,
-    #[serde(default)]
-    signals: Vec<Signal>,
-}
-
-#[derive(Deserialize)]
-struct Signal {
-    title: Option<String>,
-    severity: Option<String>,
+    /// Read leniently: any other shape than a list of objects only loses the finding.
+    signals: Option<serde_json::Value>,
 }
 
 /// The newest `limit` (1..=200, clamped) calls of the journal at `path`, newest first.
@@ -75,27 +69,37 @@ fn call(line: &str) -> Option<Call> {
         "suspicious" => "warn",
         _ => return None,
     };
-    let finding = match (l.reason.filter(|r| !r.is_empty()), l.signals.first()) {
-        (Some(reason), _) => reason,
-        (None, Some(s)) => match (s.title.as_deref(), s.severity.as_deref()) {
-            (Some(t), Some(sev)) => format!("{t} ({sev})"),
-            (Some(t), None) => t.to_string(),
-            _ => String::new(),
-        },
-        (None, None) => String::new(),
+    let finding = match l.reason.filter(|r| !r.is_empty()) {
+        Some(reason) => reason,
+        None => first_signal(l.signals.as_ref()),
     };
     Some(Call {
         time_ms: (l.time.filter(|t| *t >= 0.0)? * 1000.0) as u64,
         terminal: None,
-        tool: l.tool.unwrap_or_default(),
-        command: short(&crate::bridge::redact(&command(l.arguments))),
+        tool: plain(&l.tool.unwrap_or_default()),
+        command: short(&crate::bridge::redact(&plain(&command(l.arguments)))),
         verdict,
-        finding: crate::bridge::redact(&finding),
+        finding: crate::bridge::redact(&plain(&finding)),
     })
 }
 
-/// `arguments` is a JSON string holding an object: its `command`, else its first
-/// string value; a string that is not JSON is the command as it is.
+/// `title (severity)` of the first signal, when it is an object with a string title.
+fn first_signal(signals: Option<&serde_json::Value>) -> String {
+    let Some(signal) = signals.and_then(|v| v.as_array()).and_then(|a| a.first()) else { return String::new() };
+    let text = |k: &str| signal.get(k).and_then(|v| v.as_str());
+    match (text("title"), text("severity")) {
+        (Some(t), Some(sev)) => format!("{t} ({sev})"),
+        (Some(t), None) => t.to_string(),
+        _ => String::new(),
+    }
+}
+
+/// What shows of a call's arguments: the first present string of these keys, never
+/// another one (a `content` would show file contents).
+const SHOWN_KEYS: [&str; 6] = ["command", "file_path", "path", "url", "pattern", "query"];
+
+/// `arguments` is a JSON string holding an object: one of `SHOWN_KEYS`, else
+/// nothing; a string that is not JSON is the command as it is.
 fn command(arguments: Option<serde_json::Value>) -> String {
     use serde_json::Value;
     let object = match arguments {
@@ -106,9 +110,12 @@ fn command(arguments: Option<serde_json::Value>) -> String {
         Some(v @ Value::Object(_)) => v,
         _ => return String::new(),
     };
-    let Value::Object(map) = object else { return String::new() };
-    let text = |v: &Value| v.as_str().map(String::from);
-    map.get("command").and_then(text).or_else(|| map.values().find_map(text)).unwrap_or_default()
+    SHOWN_KEYS.iter().find_map(|k| object.get(k).and_then(Value::as_str)).unwrap_or_default().to_string()
+}
+
+/// `s` without control characters (C0, DEL, C1): no escape sequence can pass.
+fn plain(s: &str) -> String {
+    s.chars().filter(|c| !c.is_control()).collect()
 }
 
 /// At most 80 characters; a cut one ends in `…`.
@@ -204,7 +211,7 @@ mod tests {
         assert_eq!(calls.len(), 3);
         assert_eq!(calls[0].command, "echo hi");
         assert_eq!(calls[1].command, "plain text, not json");
-        assert_eq!(calls[2].command, "first string");
+        assert_eq!(calls[2].command, "");
         assert_eq!(calls[0].finding, "");
     }
 
@@ -473,11 +480,13 @@ mod tests {
     }
 
     #[test]
-    fn first_string_value_is_the_first_in_the_journal() {
-        // No `command`: the first string value as written, not the alphabetically first key.
+    fn only_listed_keys_show_never_file_contents() {
+        // No `command`: a listed key shows, `content` never does; unknown keys only show nothing.
         let body = r#"{"time":1,"verdict":"flagged","tool":"Write","arguments":"{\"path\":\"/etc/hosts\",\"content\":\"127.0.0.1 x\"}"}"#;
         let calls = read_tail(&temp("firststr", body.as_bytes()), 1);
         assert_eq!(calls[0].command, "/etc/hosts");
+        let body = r#"{"time":1,"verdict":"flagged","tool":"Write","arguments":"{\"content\":\"secret text\",\"zzz\":\"x\"}"}"#;
+        assert_eq!(read_tail(&temp("firststr2", body.as_bytes()), 1)[0].command, "");
     }
 
     #[test]

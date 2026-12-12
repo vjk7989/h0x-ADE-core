@@ -273,7 +273,9 @@ pub(crate) fn sha256(file: &Path) -> Option<String> {
     let run =
         |cmd: &str, args: &[&str]| Command::new(cmd).args(args).arg(file).output().ok().filter(|o| o.status.success());
     let out = run("sha256sum", &[]).or_else(|| run("shasum", &["-a", "256"]))?;
-    String::from_utf8_lossy(&out.stdout).split_whitespace().next().map(String::from)
+    // GNU sha256sum starts the line with `\` when the file name holds a backslash or newline.
+    let text = String::from_utf8_lossy(&out.stdout);
+    text.split_whitespace().next().map(|h| h.trim_start_matches('\\').to_string())
 }
 
 /// Downloads `m`'s build for `target` (`linux-x86_64`) into `scratch`,
