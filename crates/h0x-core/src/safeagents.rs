@@ -346,4 +346,340 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(d.home.parent().unwrap());
     }
+
+    // ---- edge cases (test writer, SA-1) ----
+
+    const SEP: &str = if cfg!(windows) { ";" } else { ":" };
+    const EXE: &str = if cfg!(windows) { "safeagents.exe" } else { "safeagents" };
+
+    /// An absolute directory on this OS: `C:\<dir>` or `/<dir>`.
+    fn abs(dir: &str) -> PathBuf {
+        PathBuf::from(if cfg!(windows) { format!(r"C:\{dir}") } else { format!("/{dir}") })
+    }
+
+    #[test]
+    fn safe_agents_of_any_other_type_or_spelling_is_off_and_the_rest_still_loads() {
+        for text in [
+            "safe_agents = 0",
+            "safe_agents = -1",
+            "safe_agents = 1.5",
+            "safe_agents = nan",
+            "safe_agents = false",
+            "safe_agents = true",
+            "safe_agents = []",
+            "safe_agents = [\"log\"]",
+            "safe_agents = {}",
+            "safe_agents = { mode = \"log\" }",
+            "safe_agents = 1979-05-27T07:32:00Z",
+            "[safe_agents]\nmode = \"block\"",
+            "safe_agents = \" log \"",
+            "safe_agents = \"Log\"",
+            "safe_agents = \"BLOCK\"",
+            "safe_agents = \"log\\n\"",
+            "safe_agents = \"off\"",
+            "safe_agents = \"logblock\"",
+            "[bridge]\nsafe_agents = \"block\"",
+        ] {
+            let c = toml::from_str::<Config>(&format!("notes = false\n{text}"))
+                .unwrap_or_else(|e| panic!("{text:?} failed the config: {e}"));
+            assert_eq!(mode(&c), Mode::Off, "{text:?}");
+            assert_eq!(c.notes, Some(false), "{text:?}");
+        }
+        // other TOML string forms are still strings
+        assert_eq!(mode(&cfg("safe_agents = 'block'")), Mode::Block);
+        assert_eq!(mode(&cfg("safe_agents = \"\"\"log\"\"\"")), Mode::Log);
+    }
+
+    #[test]
+    fn a_duplicate_safe_agents_key_is_a_toml_error_not_a_silent_pick() {
+        assert!(toml::from_str::<Config>("safe_agents = \"log\"\nsafe_agents = \"block\"").is_err());
+        assert!(toml::from_str::<Config>("safe_agents = 5\nsafe_agents = \"block\"").is_err());
+    }
+
+    #[test]
+    fn config_load_from_a_crlf_file_survives_a_wrong_type() {
+        let d = dirs("load");
+        let f = d.home.join("config.toml");
+        std::fs::write(&f, "safe_agents = [1, 2]\r\nnotes = false\r\n").unwrap();
+        let Ok(c) = crate::config::load(&f) else { panic!("a wrong safe_agents type failed the config") };
+        assert_eq!((mode(&c), c.notes), (Mode::Off, Some(false)));
+        std::fs::write(&f, "safe_agents = \"block\"\r\n").unwrap();
+        let Ok(c) = crate::config::load(&f) else { panic!("load") };
+        assert_eq!(mode(&c), Mode::Block);
+        let _ = std::fs::remove_dir_all(d.home.parent().unwrap());
+    }
+
+    /// Binary planting (ADR, cloudflared REM-3b): an empty or relative PATH entry
+    /// resolves against the current folder and must never be used.
+    #[test]
+    fn binary_lookup_never_uses_an_empty_or_relative_path_entry() {
+        let home = abs("home");
+        let good = abs("Program Files").join("sa bin");
+        let path = format!("{SEP}rel{SEP}.{SEP}{}{SEP}", good.display());
+        let e = env(&[("PATH", path.as_str())]);
+        let relative_or_good = |p: &Path| p.is_relative() || p == good.join(EXE);
+        assert_eq!(find_binary(&e, &home, relative_or_good), Some(good.join(EXE)));
+        assert_eq!(find_binary(&e, &home, |p: &Path| p.is_relative()), None);
+        let only_bad = format!("{SEP}{SEP}.{SEP}..{SEP}bin");
+        let e = env(&[("PATH", only_bad.as_str())]);
+        assert_eq!(find_binary(&e, &home, |p: &Path| p.is_relative()), None);
+    }
+
+    #[test]
+    fn binary_lookup_with_spaces_and_non_ascii_dirs() {
+        let home = abs("Users").join("Jöhn Dœ 名前");
+        let local = home.join(".local").join("bin").join(EXE);
+        let e = env(&[("UV_TOOL_BIN_DIR", ""), ("XDG_BIN_HOME", ""), ("PATH", "")]);
+        assert_eq!(find_binary(&e, &home, |p: &Path| p == local), Some(local.clone()));
+        let uv = abs("uv tools ü");
+        let uvs = uv.display().to_string();
+        let e = env(&[("UV_TOOL_BIN_DIR", uvs.as_str())]);
+        assert_eq!(find_binary(&e, &home, |_: &Path| true), Some(uv.join(EXE)));
+        assert_eq!(find_binary(&e, &home, |_: &Path| false), None);
+    }
+
+    #[test]
+    fn every_candidate_is_named_for_this_os_and_tried_in_order() {
+        let home = abs("home");
+        let (uv, xdg, p1, p2) = (abs("uv"), abs("xdg"), abs("p 1"), abs("p2"));
+        let path = format!("{}{SEP}{}", p1.display(), p2.display());
+        let (uvs, xdgs) = (uv.display().to_string(), xdg.display().to_string());
+        let e = env(&[("UV_TOOL_BIN_DIR", uvs.as_str()), ("XDG_BIN_HOME", xdgs.as_str()), ("PATH", path.as_str())]);
+        let seen = std::cell::RefCell::new(Vec::new());
+        let found = find_binary(&e, &home, |p: &Path| {
+            seen.borrow_mut().push(p.to_path_buf());
+            false
+        });
+        assert_eq!(found, None);
+        let want: Vec<PathBuf> =
+            [uv, xdg, home.join(".local").join("bin"), p1, p2].iter().map(|d| d.join(EXE)).collect();
+        assert_eq!(seen.into_inner(), want);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_finds_an_upper_case_exe_in_a_real_folder() {
+        let d = dirs("exe");
+        let dir = d.home.join("bin dir ü");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("SAFEAGENTS.EXE"), b"").unwrap();
+        let p = dir.display().to_string();
+        let e = env(&[("PATH", p.as_str())]);
+        assert_eq!(find_binary(&e, &d.cwd, |q: &Path| q.is_file()), Some(dir.join("safeagents.exe")));
+        // no extension-less file is ever a candidate on Windows
+        assert_eq!(find_binary(&e, &d.cwd, |q: &Path| q.extension().is_none()), None);
+        let _ = std::fs::remove_dir_all(d.home.parent().unwrap());
+    }
+
+    /// Windows environment names are case-insensitive; `std::env::vars()` there
+    /// usually yields `Path`, not `PATH`.
+    #[cfg(windows)]
+    #[test]
+    fn windows_env_names_are_case_insensitive() {
+        let dir = abs("tools");
+        let p = dir.display().to_string();
+        let e = env(&[("Path", p.as_str())]);
+        assert_eq!(find_binary(&e, &abs("home"), |q: &Path| q == dir.join(EXE)), Some(dir.join(EXE)));
+        let d = dirs("wincase");
+        let e = env(&[("Claude_Code_Use_Bedrock", "1")]);
+        assert!(matches!(upstream(&e, &d.home, &d.cwd, &[]), Upstream::Skip(_)));
+        let _ = std::fs::remove_dir_all(d.home.parent().unwrap());
+    }
+
+    #[test]
+    fn start_args_keep_a_journal_path_with_spaces_as_one_argument() {
+        let home = abs("Users").join("Jöhn Dœ");
+        let j = default_journal(&home);
+        assert_eq!(j, home.join(".safeagents").join("hyperox-calls.jsonl"));
+        let js = j.display().to_string();
+        assert_eq!(
+            start_args("https://gw/v1", "[::1]:0", Mode::Block, &j),
+            ["start", "https://gw/v1", "[::1]:0", "--journal", js.as_str()]
+        );
+        assert_eq!(
+            start_args("https://gw/v1", "[::1]:0", Mode::Log, &j),
+            ["start", "https://gw/v1", "[::1]:0", "--log-only", "--journal", js.as_str()]
+        );
+    }
+
+    #[test]
+    fn parse_start_edges() {
+        let line = "12  http://[::1]:18788 -> https://gw/v1  (log: C:\\Users\\Jöhn Dœ\\.safeagents\\run\\12.log)\r\n";
+        assert_eq!(
+            parse_start(line),
+            Some(Started { id: 12, listen: "http://[::1]:18788".into(), upstream: "https://gw/v1".into() })
+        );
+        let with_trailer = format!("{}rc=0\n", fixture("start.txt"));
+        assert_eq!(parse_start(&with_trailer).map(|s| s.id), Some(1));
+        for junk in [
+            "\r\n",
+            "rc=0",
+            "1 http://a->http://b (log: x)",
+            "-1  http://a -> http://b  (log: x)",
+            "4294967296  http://a -> http://b  (log: x)",
+            "1  ftp://a -> http://b  (log: x)",
+            "1  http://a -> b  (log: x)",
+            "1  http://a -> http://b",
+        ] {
+            assert_eq!(parse_start(junk), None, "{junk:?}");
+        }
+    }
+
+    #[test]
+    fn parse_ls_edges() {
+        let out = "  12    pid   4242    http://[::1]:18788   ->   https://gw/v1    started 2026-12-12 22:17:49    \
+                   --journal C:\\Users\\Jöhn Dœ\\calls.jsonl  \r\n\r\n\
+                   3 pid 7 http://127.0.0.1:1 -> http://127.0.0.1:2 started 2026-12-12 22:18:11   \r\n";
+        let ps = parse_ls(out).unwrap();
+        assert_eq!(ps.len(), 2);
+        assert_eq!(
+            ps[0],
+            Proxy {
+                id: 12,
+                pid: 4242,
+                listen: "http://[::1]:18788".into(),
+                upstream: "https://gw/v1".into(),
+                started: "2026-12-12 22:17:49".into(),
+                options: "--journal C:\\Users\\Jöhn Dœ\\calls.jsonl".into(),
+            }
+        );
+        assert_eq!((ps[1].id, ps[1].pid, ps[1].options.as_str()), (3, 7, ""));
+        let tabbed = "1\tpid\t5\thttp://a\t->\thttp://b\tstarted\t2026-12-12 22:17:49\t--log-only";
+        assert_eq!(parse_ls(tabbed).unwrap()[0].options, "--log-only");
+        assert_eq!(parse_ls("  no proxies running  \r\n\r\n"), Some(vec![]));
+        // one line that is not a proxy rejects the whole listing
+        let junk: [String; 9] = [
+            format!("{}rc=0\n", fixture("ls.txt")),
+            format!("{}rc=0\n", fixture("ls-empty.txt")),
+            format!("{}{}", fixture("ls-empty.txt"), fixture("ls.txt")),
+            "no proxies running\r\nno proxies running".into(),
+            "\r\n\r\n".into(),
+            "4294967296 pid 1 http://a -> http://b started d t".into(),
+            "1 pid -5 http://a -> http://b started d t".into(),
+            "1 pid 5 http://a -> b started d t".into(),
+            "1 pid 5 http://a -> http://b started 2026-12-12".into(),
+        ];
+        for j in junk {
+            assert_eq!(parse_ls(&j), None, "{j:?}");
+        }
+    }
+
+    #[test]
+    fn parse_stop_and_failure_edges() {
+        assert_eq!(
+            parse_stop("stopped 12  http://[::1]:1 -> https://gw/v1\r\nrc=0\n"),
+            Some(Started { id: 12, listen: "http://[::1]:1".into(), upstream: "https://gw/v1".into() })
+        );
+        for junk in [
+            "",
+            "\r\n",
+            "rc=0",
+            "stopped x  http://a -> http://b",
+            "stopped 1  http://a -> http://b  extra",
+            "Stopped 1  http://a -> http://b",
+            "stopped 1 http://a->http://b",
+        ] {
+            assert_eq!(parse_stop(junk), None, "{junk:?}");
+        }
+        assert_eq!(
+            parse_failure("  safeagents: [::1]:18788 is already in use  \r\nrc=1\n"),
+            Some(Failure::InUse("[::1]:18788".into()))
+        );
+        assert_eq!(parse_failure("safeagents: no proxy 123 is running\r\n"), Some(Failure::NoProxy(123)));
+        for junk in [
+            "",
+            "\r\n",
+            "rc=1",
+            "safeagents:no proxy 1 is running",
+            "error: no proxy 1 is running",
+            "safeagents: no proxy -1 is running",
+            "safeagents: no proxy 4294967296 is running",
+            "safeagents: something else",
+        ] {
+            assert_eq!(parse_failure(junk), None, "{junk:?}");
+        }
+    }
+
+    #[test]
+    fn upstream_env_value_edges() {
+        let d = dirs("edges");
+        let up = |v: &str, owned: &[String]| upstream(&env(&[("ANTHROPIC_BASE_URL", v)]), &d.home, &d.cwd, owned);
+        let default = Upstream::Route("https://api.anthropic.com".into());
+        for blank in [" ", "\t", " \r\n"] {
+            assert_eq!(up(blank, &[]), default, "{blank:?}");
+        }
+        assert_eq!(up("https://gw/v1", &[]), Upstream::Route("https://gw/v1".into()));
+        assert_eq!(up(" https://gw/v1/ ", &[]), Upstream::Route("https://gw/v1".into()));
+        assert_eq!(up("HTTPS://GW.example/V1", &[]), Upstream::Route("HTTPS://GW.example/V1".into()));
+        let own = ["http://127.0.0.1:18788/".to_string()];
+        assert_eq!(up("http://127.0.0.1:18788", &own), Upstream::Reuse("http://127.0.0.1:18788".into()));
+        assert_eq!(up("http://127.0.0.1:18788/", &own), Upstream::Reuse("http://127.0.0.1:18788".into()));
+        assert_eq!(up("http://127.0.0.1:18788/v1", &own), Upstream::Route("http://127.0.0.1:18788/v1".into()));
+        assert_eq!(up("http://127.0.0.1:1878", &own), Upstream::Route("http://127.0.0.1:1878".into()));
+        // an empty owned entry never makes the default "ours"
+        assert_eq!(upstream(&HashMap::new(), &d.home, &d.cwd, &[String::new()]), default);
+        // folders that do not exist are no settings
+        let none = d.home.join("missing");
+        assert_eq!(upstream(&HashMap::new(), &none, &none, &[]), default);
+        let _ = std::fs::remove_dir_all(d.home.parent().unwrap());
+    }
+
+    #[test]
+    fn cloud_provider_flags_follow_truthy_values() {
+        let d = dirs("truthy");
+        let skip = |k: &str, v: &str| matches!(upstream(&env(&[(k, v)]), &d.home, &d.cwd, &[]), Upstream::Skip(_));
+        for key in ["CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY"] {
+            for off in ["0", "false", "FALSE", "False", " 0 ", "no", "NO", "off", "Off", " ", ""] {
+                assert!(!skip(key, off), "{key}={off:?}");
+            }
+            for on in [" 1 ", "1", "TRUE", "yes", "on"] {
+                assert!(skip(key, on), "{key}={on:?}");
+            }
+        }
+        // the flag wins even over a base URL that is already ours
+        let e = env(&[("CLAUDE_CODE_USE_VERTEX", "1"), ("ANTHROPIC_BASE_URL", "http://127.0.0.1:1")]);
+        assert!(matches!(upstream(&e, &d.home, &d.cwd, &["http://127.0.0.1:1".to_string()]), Upstream::Skip(_)));
+        let _ = std::fs::remove_dir_all(d.home.parent().unwrap());
+    }
+
+    #[test]
+    fn settings_file_edges() {
+        let d = dirs("settings Jö 名");
+        let skip = || matches!(upstream(&HashMap::new(), &d.home, &d.cwd, &[]), Upstream::Skip(_));
+        let files = [
+            d.home.join(".claude").join("settings.json"),
+            d.cwd.join(".claude").join("settings.json"),
+            d.cwd.join(".claude").join("settings.local.json"),
+        ];
+        for f in &files {
+            // a directory where the file should be is no setting, and no panic
+            std::fs::create_dir(f).unwrap();
+            assert!(!skip(), "{}", f.display());
+            std::fs::remove_dir(f).unwrap();
+            for (text, want) in [
+                ("", false),
+                ("\r\n", false),
+                ("null", false),
+                ("[]", false),
+                ("\"x\"", false),
+                (r#"{"env":null}"#, false),
+                (r#"{"env":[]}"#, false),
+                (r#"{"env":"ANTHROPIC_BASE_URL"}"#, false),
+                (r#"{"env":{"ANTHROPIC_BASE_URL":null}}"#, false),
+                (r#"{"ANTHROPIC_BASE_URL":"http://x"}"#, false),
+                // set to "" still overrides our process value inside the agent
+                (r#"{"env":{"ANTHROPIC_BASE_URL":""}}"#, true),
+                ("{\r\n  \"env\": {\r\n    \"ANTHROPIC_BASE_URL\": \"http://gw\"\r\n  }\r\n}\r\n", true),
+            ] {
+                std::fs::write(f, text).unwrap();
+                assert_eq!(skip(), want, "{} = {text:?}", f.display());
+            }
+            std::fs::remove_file(f).unwrap();
+        }
+        // a settings file wins over an env value that is ours
+        std::fs::write(&files[0], r#"{"env":{"ANTHROPIC_BASE_URL":"http://gw"}}"#).unwrap();
+        let e = env(&[("ANTHROPIC_BASE_URL", "http://127.0.0.1:1")]);
+        assert!(matches!(upstream(&e, &d.home, &d.cwd, &["http://127.0.0.1:1".to_string()]), Upstream::Skip(_)));
+        let _ = std::fs::remove_dir_all(d.home.parent().unwrap());
+    }
 }
