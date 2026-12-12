@@ -363,13 +363,138 @@ struct Tools {
     out: PathBuf,
 }
 
-fn tools(state: &Path) -> Result<Tools, String> {
-    let env: HashMap<String, String> = std::env::vars().collect();
+/// Where HyperOx installs safeagents (`safe install`): beside the state, or beside the program on another drive.
+fn install_root(state: &Path) -> PathBuf {
+    let exe = crate::client::own_exe().or_else(|| std::env::current_exe().ok()).unwrap_or_default();
+    crate::safe_install::root(state, &exe)
+}
+
+/// The search environment: the process's, with HyperOx's own install folder added after `PATH`
+/// (the person's folders and their own installs come first).
+fn search_env(root: &Path) -> HashMap<String, String> {
+    let mut env: HashMap<String, String> = std::env::vars().collect();
+    let ours = crate::safe_install::dirs(root).tool_bin;
+    let key = env.keys().find(|k| if cfg!(windows) { k.eq_ignore_ascii_case("PATH") } else { *k == "PATH" }).cloned();
+    let key = key.unwrap_or_else(|| "PATH".into());
+    let mut dirs: Vec<PathBuf> = env.get(&key).map(|p| std::env::split_paths(p).collect()).unwrap_or_default();
+    dirs.push(ours);
+    if let Ok(joined) = std::env::join_paths(dirs) {
+        env.insert(key, joined.to_string_lossy().into_owned());
+    }
+    env
+}
+
+/// The binary and the home folder, or why there is none.
+fn lookup(root: &Path) -> Result<(PathBuf, PathBuf), String> {
+    let env = search_env(root);
     let home =
         var(&env, "HOME").or_else(|| var(&env, "USERPROFILE")).filter(|h| !h.is_empty()).ok_or("no home folder")?;
     let home = PathBuf::from(home);
     let bin = find_binary(&env, &home, |p| p.is_file()).ok_or("safeagents is not installed")?;
+    Ok((bin, home))
+}
+
+fn tools(state: &Path) -> Result<Tools, String> {
+    let (bin, home) = lookup(&install_root(state))?;
     Ok(Tools { bin, home, out: state.join("safeagents-out.txt") })
+}
+
+// ---- what `h0x-core safe` shows ----
+
+const LAST_ERROR_FILE: &str = "safeagents-last-error.txt";
+
+/// Remember why the last ensure or sweep failed (`None`: it worked, forget).
+fn note_error(state: &Path, error: Option<&str>) {
+    let file = state.join(LAST_ERROR_FILE);
+    match error {
+        Some(e) => {
+            let _ = std::fs::write(file, scrub(e).chars().take(200).collect::<String>());
+        }
+        None => {
+            let _ = std::fs::remove_file(file);
+        }
+    }
+}
+
+/// `h0x-core safe status --json`: nothing here asks safeagents or the core, it reads files.
+pub fn status_json(state: &Path, python312: bool) -> serde_json::Value {
+    let root = install_root(state);
+    let st = crate::safe_install::status(&root, python312);
+    let found = lookup(&root).ok().map(|(bin, _)| bin.display().to_string());
+    let proxies: Vec<serde_json::Value> = load(state)
+        .into_iter()
+        .filter(|o| o.mode != Mode::Off)
+        .map(|o| serde_json::json!({"port": o.port, "upstream": o.upstream, "mode": o.mode}))
+        .collect();
+    let last_error = std::fs::read_to_string(state.join(LAST_ERROR_FILE)).ok().filter(|e| !e.trim().is_empty());
+    serde_json::json!({
+        "installed": found.is_some(),
+        "path": found,
+        "uv": st.uv,
+        "needs": st.needs,
+        "targets": st.targets.iter().map(|t| t.display().to_string()).collect::<Vec<_>>(),
+        "proxies": proxies,
+        "last_error": last_error,
+    })
+}
+
+/// `h0x-core safe calls --json`: the journal's newest calls (the journal names no terminal, so it is null).
+pub fn calls_json(journal: &Path, limit: usize) -> serde_json::Value {
+    let calls: Vec<serde_json::Value> = crate::safe_journal::read_tail(journal, limit)
+        .into_iter()
+        .map(|c| {
+            serde_json::json!({
+                "time_ms": c.time_ms, "terminal": c.terminal, "agent": "Claude Code", "tool": c.tool,
+                "command": c.command, "verdict": c.verdict, "finding": c.finding,
+            })
+        })
+        .collect();
+    serde_json::json!({ "calls": calls })
+}
+
+/// The journal HyperOx's proxies write.
+pub fn journal_path() -> Option<PathBuf> {
+    let env: HashMap<String, String> = std::env::vars().collect();
+    let home = var(&env, "HOME").or_else(|| var(&env, "USERPROFILE")).filter(|h| !h.is_empty())?;
+    Some(default_journal(Path::new(home)))
+}
+
+/// Held while `safe install` runs, so a second one is refused.
+pub struct InstallLock(PathBuf);
+
+impl Drop for InstallLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+pub fn install_lock(state: &Path) -> Result<InstallLock, crate::rpc::RpcError> {
+    use crate::rpc::RpcError;
+    let running = || RpcError::new("refused", "an install is already running", "wait for it to finish");
+    let path = state.join("safeagents-install.lock");
+    std::fs::create_dir_all(state).map_err(|e| RpcError::internal(e.to_string()))?;
+    for _ in 0..2 {
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(mut f) => {
+                let _ = std::io::Write::write_all(&mut f, std::process::id().to_string().as_bytes());
+                return Ok(InstallLock(path));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let pid = std::fs::read_to_string(&path).ok().and_then(|t| t.trim().parse::<u32>().ok());
+                let fresh = std::fs::metadata(&path)
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.elapsed().ok())
+                    .is_some_and(|age| age < Duration::from_secs(3600));
+                if fresh && pid.is_some_and(crate::platform::pid_alive) {
+                    return Err(running());
+                }
+                let _ = std::fs::remove_file(&path); // left by a run that died
+            }
+            Err(e) => return Err(RpcError::internal(e.to_string())),
+        }
+    }
+    Err(running())
 }
 
 impl Tools {
@@ -590,8 +715,12 @@ fn sweep_now(state: &Path) {
         tools.stop(id);
     }
     for entry in plan.restart {
-        let Ok((id, _, proxy_pid)) = tools.start(&entry.upstream, entry.mode, Some(entry.port)) else {
-            continue; // tried again at the next sweep
+        let (id, proxy_pid) = match tools.start(&entry.upstream, entry.mode, Some(entry.port)) {
+            Ok((id, _, proxy_pid)) => (id, proxy_pid),
+            Err(e) => {
+                note_error(state, Some(&e));
+                continue; // tried again at the next sweep
+            }
         };
         let _state = busy();
         let mut owned = load(state);
@@ -629,7 +758,12 @@ async fn blocking<T: Send + 'static>(job: impl FnOnce() -> T + Send + 'static) -
 /// The guard's URL for an agent of `pid`, started if needed. Starting takes about 5 s.
 pub async fn ensure(state: &Path, mode: Mode, upstream: &str, pid: u32) -> Result<String, String> {
     let (state, upstream) = (state.to_path_buf(), upstream.to_string());
-    blocking(move || ensure_now(&state, mode, &upstream, pid)).await.unwrap_or_else(|| Err("internal error".into()))
+    let noted = state.clone();
+    let result = blocking(move || ensure_now(&state, mode, &upstream, pid))
+        .await
+        .unwrap_or_else(|| Err("internal error".into()));
+    note_error(&noted, result.as_ref().err().map(String::as_str));
+    result
 }
 
 /// Every 5 s, while we own a proxy: forget dead agents, stop a proxy nobody needs, restart a dead one.
@@ -1806,5 +1940,115 @@ mod tests {
             reason("safeagents: 127.0.0.1:18788 is already in use"),
             "safeagents: 127.0.0.1:18788 is already in use"
         );
+    }
+
+    // ---- `h0x-core safe` ----
+
+    fn keys(v: &serde_json::Value) -> Vec<String> {
+        let mut k: Vec<String> = v.as_object().unwrap().keys().cloned().collect();
+        k.sort();
+        k
+    }
+
+    #[test]
+    fn status_json_has_exactly_the_contract_shape() {
+        let state = state_dir("status");
+        let v = status_json(&state, false);
+        assert_eq!(keys(&v), ["installed", "last_error", "needs", "path", "proxies", "targets", "uv"]);
+        assert!(v["installed"].is_boolean() && v["uv"].is_boolean());
+        assert_eq!(v["installed"] == true, v["path"].is_string(), "a path exactly when installed");
+        assert_eq!(keys(&v["needs"]), ["disk_mb", "total_download_mb", "uv_mb"]);
+        assert!(v["needs"].as_object().unwrap().values().all(|n| n.is_u64()));
+        assert!(v["targets"].as_array().unwrap().len() >= 2 && v["targets"][0].is_string());
+        assert_eq!(v["proxies"], serde_json::json!([]));
+        assert!(v["last_error"].is_null());
+        // a Python 3.12 on the machine makes the install cheaper
+        assert!(status_json(&state, true)["needs"]["disk_mb"].as_u64() < v["needs"]["disk_mb"].as_u64());
+        cleanup(&state);
+    }
+
+    #[test]
+    fn status_json_lists_our_proxies_and_the_last_error() {
+        let state = state_dir("status-proxies");
+        save(&state, &[mine(1, 5001, UP, Mode::Block, &[7]), mine(2, 5002, "http://gw", Mode::Log, &[8])]);
+        let v = status_json(&state, false);
+        assert_eq!(
+            v["proxies"],
+            serde_json::json!([
+                {"port": 5001, "upstream": UP, "mode": "block"},
+                {"port": 5002, "upstream": "http://gw", "mode": "log"},
+            ])
+        );
+        note_error(&state, Some("safeagents: boom https://u:p@h/x?key=1"));
+        let e = status_json(&state, false)["last_error"].as_str().unwrap().to_string();
+        assert_eq!(e, "safeagents: boom https://h/x");
+        note_error(&state, None);
+        assert!(status_json(&state, false)["last_error"].is_null());
+        // an old state file (no proxy process) and an entry in no known mode still read
+        std::fs::write(
+            state.join("safeagents.json"),
+            r#"[{"id":1,"port":5001,"upstream":"u","mode":"block","pids":[5]},{"id":2,"port":5002,"upstream":"v","mode":"off","pids":[]}]"#,
+        )
+        .unwrap();
+        assert_eq!(
+            status_json(&state, false)["proxies"],
+            serde_json::json!([{"port": 5001, "upstream": "u", "mode": "block"}])
+        );
+        std::fs::write(state.join("safeagents.json"), "garbage").unwrap();
+        assert_eq!(status_json(&state, false)["proxies"], serde_json::json!([]));
+        cleanup(&state);
+    }
+
+    #[test]
+    fn calls_json_has_exactly_the_contract_shape_and_clamps_the_limit() {
+        let journal = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/safeagents/calls.jsonl");
+        let v = calls_json(&journal, 50);
+        assert_eq!(keys(&v), ["calls"]);
+        let calls = v["calls"].as_array().unwrap();
+        assert!(!calls.is_empty());
+        for c in calls {
+            assert_eq!(keys(c), ["agent", "command", "finding", "terminal", "time_ms", "tool", "verdict"]);
+            assert_eq!(c["agent"], "Claude Code");
+            assert!(c["terminal"].is_null(), "the journal names no terminal");
+            assert!(c["time_ms"].is_u64() && c["tool"].is_string() && c["finding"].is_string());
+            assert!(["warn", "flag", "block"].contains(&c["verdict"].as_str().unwrap()));
+            assert!(c["command"].as_str().unwrap().chars().count() <= 81, "80 and a cut mark");
+        }
+        assert_eq!(calls_json(&journal, 0)["calls"].as_array().unwrap().len(), 1, "0 is clamped to 1");
+        assert_eq!(calls_json(&journal, 1)["calls"].as_array().unwrap().len(), 1);
+        assert!(calls_json(&journal, 1_000_000)["calls"].as_array().unwrap().len() <= 200);
+        assert_eq!(calls_json(Path::new("no/such/journal"), 5), serde_json::json!({"calls": []}));
+    }
+
+    #[test]
+    fn a_second_install_is_refused_while_one_runs() {
+        let state = state_dir("lock");
+        let first = install_lock(&state).unwrap();
+        let again = install_lock(&state).err().unwrap();
+        assert_eq!((again.kind.as_str(), again.message.as_str()), ("refused", "an install is already running"));
+        drop(first);
+        assert!(!state.join("safeagents-install.lock").exists());
+        drop(install_lock(&state).unwrap());
+        // a lock left by a process that is gone, or by garbage, is taken over
+        for left in [format!("{}", u32::MAX), "garbage".to_string(), String::new()] {
+            std::fs::write(state.join("safeagents-install.lock"), left).unwrap();
+            drop(install_lock(&state).unwrap());
+        }
+        // a missing state folder is created
+        let nested = state.join("a").join("b");
+        drop(install_lock(&nested).unwrap());
+        cleanup(&state);
+    }
+
+    #[test]
+    fn the_install_folder_is_searched_after_the_persons_own() {
+        let root = abs("hyperox-safe");
+        let ours =
+            crate::safe_install::dirs(&root).tool_bin.join(if cfg!(windows) { "safeagents.exe" } else { "safeagents" });
+        let env = search_env(&root);
+        let home = abs("home");
+        assert_eq!(find_binary(&env, &home, |p| p == ours), Some(ours.clone()));
+        let theirs = home.join(".local").join("bin").join(ours.file_name().unwrap());
+        assert_eq!(find_binary(&env, &home, |p| p == ours || p == theirs), Some(theirs));
     }
 }

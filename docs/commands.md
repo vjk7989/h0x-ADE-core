@@ -57,6 +57,8 @@ More
   bridge pair|ls|unpair|lock|unlock|reset|log|qr|telegram token|run|web|tunnel
                               remote control from paired chat accounts: full
                               control of this machine (docs/bridge.md)
+  safe status|install|calls   agent security guard for Claude Code: set safe_agents = "log" or
+                              "block" in config.toml; install puts it in HyperOx's own folder
   connect                     the API over stdin/stdout (ssh box h0x-core connect)
   schema                      the API as JSON Schema, for app builders
 
@@ -764,6 +766,61 @@ Options:
       --bg                 Start it and come back at once (a server, several workers)
       --timeout <TIMEOUT>  Seconds before a wait checks in, leaving it running (default: config `wait_timeout`, else 180)
   -h, --help               Print help
+```
+
+## h0x-core safe
+
+```text
+The agent security guard for Claude Code: status, install, and what it caught
+
+Usage: h0x-core safe [OPTIONS] <COMMAND>
+
+Commands:
+  status   Whether the guard is installed, what an install needs, and the guards running now
+  install  Download and install the guard (uv and safeagents, pinned and checked) into HyperOx's own folder
+  calls    The guard's newest calls that were flagged or blocked, newest first
+  help     Print this message or the help of the given subcommand(s)
+
+Options:
+      --json  JSON output even in a terminal
+  -h, --help  Print help
+```
+
+## h0x-core safe calls
+
+```text
+The guard's newest calls that were flagged or blocked, newest first
+
+Usage: h0x-core safe calls [OPTIONS]
+
+Options:
+      --json           JSON output even in a terminal
+      --limit <LIMIT>  How many (1 to 200) [default: 50]
+  -h, --help           Print help
+```
+
+## h0x-core safe install
+
+```text
+Download and install the guard (uv and safeagents, pinned and checked) into HyperOx's own folder
+
+Usage: h0x-core safe install [OPTIONS]
+
+Options:
+      --json  JSON output even in a terminal
+  -h, --help  Print help
+```
+
+## h0x-core safe status
+
+```text
+Whether the guard is installed, what an install needs, and the guards running now
+
+Usage: h0x-core safe status [OPTIONS]
+
+Options:
+      --json  JSON output even in a terminal
+  -h, --help  Print help
 ```
 
 ## h0x-core schema

@@ -104,6 +104,11 @@ enum Cmd {
     },
     /// Templates you can run by name (~/.config/h0x-core/templates).
     Templates,
+    /// The agent security guard for Claude Code: status, install, and what it caught.
+    Safe {
+        #[command(subcommand)]
+        action: SafeAction,
+    },
     /// Swap this h0x-core for another build and restart (terminals keep running).
     Update {
         /// A release archive (h0x-core-<target>.tar.gz or .zip) to use, with its
@@ -172,6 +177,20 @@ enum MapAction {
         word: String,
         #[arg(long)]
         dir: Option<std::path::PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+enum SafeAction {
+    /// Whether the guard is installed, what an install needs, and the guards running now.
+    Status,
+    /// Download and install the guard (uv and safeagents, pinned and checked) into HyperOx's own folder.
+    Install,
+    /// The guard's newest calls that were flagged or blocked, newest first.
+    Calls {
+        /// How many (1 to 200).
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
     },
 }
 
@@ -476,6 +495,46 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
             );
             Out { json, human }
         }
+        Cmd::Safe { action } => match action {
+            // Files only: no core is started or asked.
+            SafeAction::Status => {
+                let json = crate::safeagents::status_json(&paths.state, crate::safe_install::has_python312());
+                let human = if json["installed"] == true {
+                    format!("safeagents installed at {}", json["path"].as_str().unwrap_or_default())
+                } else {
+                    format!(
+                        "safeagents is not installed (needs about {} MB download, {} MB disk): h0x-core safe install",
+                        json["needs"]["total_download_mb"], json["needs"]["disk_mb"]
+                    )
+                };
+                Out { json, human }
+            }
+            SafeAction::Install => {
+                let _one = crate::safeagents::install_lock(&paths.state)?;
+                crate::safe_install::install(&paths.state, &mut |line| eprintln!("{line}"))?;
+                Out { json: json!({"installed": true}), human: "safeagents installed".into() }
+            }
+            SafeAction::Calls { limit } => {
+                let journal = crate::safeagents::journal_path()
+                    .ok_or_else(|| RpcError::internal("no home folder".to_string()))?;
+                let json = crate::safeagents::calls_json(&journal, limit);
+                let rows: Vec<String> = json["calls"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|c| {
+                        format!(
+                            "{:<6} {}  {}",
+                            c["verdict"].as_str().unwrap_or("?"),
+                            c["command"].as_str().unwrap_or(""),
+                            c["finding"].as_str().unwrap_or("")
+                        )
+                    })
+                    .collect();
+                let human = if rows.is_empty() { "no flagged or blocked calls".to_string() } else { rows.join("\n") };
+                Out { json, human }
+            }
+        },
         Cmd::Hold { socket } => {
             crate::holder::run(socket).map_err(|e| RpcError::internal(e.to_string()))?;
             return Ok(None);
@@ -1390,6 +1449,24 @@ mod tests {
         assert_eq!(to(&p), json!({"folder": "."}));
         assert!(Cli::try_parse_from(["h0x-core", "worktree", "remove"]).is_err(), "a path is required");
         assert!(!command_names().contains(&"worktree".to_string()), "worktree is hidden");
+    }
+
+    #[test]
+    fn safe_has_status_install_and_calls_with_a_limit() {
+        assert!(command_names().contains(&"safe".to_string()), "safe is listed");
+        assert!(matches!(parsed(&["safe", "status"]), Cmd::Safe { action: SafeAction::Status }));
+        assert!(matches!(parsed(&["safe", "install"]), Cmd::Safe { action: SafeAction::Install }));
+        assert!(matches!(parsed(&["safe", "calls"]), Cmd::Safe { action: SafeAction::Calls { limit: 50 } }));
+        assert!(matches!(
+            parsed(&["safe", "calls", "--limit", "7"]),
+            Cmd::Safe { action: SafeAction::Calls { limit: 7 } }
+        ));
+        for bad in
+            [&["safe"][..], &["safe", "calls", "--limit", "x"], &["safe", "calls", "--limit", "-1"], &["safe", "stop"]]
+        {
+            assert!(Cli::try_parse_from([&["h0x-core"], bad].concat()).is_err(), "{bad:?}");
+        }
+        assert!(include_str!("help.txt").contains("safe status|install|calls"));
     }
 
     #[test]
