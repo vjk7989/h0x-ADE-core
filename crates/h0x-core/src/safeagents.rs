@@ -147,7 +147,8 @@ pub fn parse_failure(out: &str) -> Option<Failure> {
 }
 
 fn url(s: &str) -> Option<String> {
-    (s.starts_with("http://") || s.starts_with("https://")).then(|| s.to_string())
+    let lower = s.to_ascii_lowercase();
+    (lower.starts_with("http://") || lower.starts_with("https://")).then(|| s.to_string())
 }
 
 #[derive(Debug, PartialEq)]
@@ -220,6 +221,9 @@ pub struct Owned {
     pub mode: Mode,
     /// The agents it serves; it ends with the last of them.
     pub pids: Vec<u32>,
+    /// The proxy process itself, as `ls` shows it. Unknown (an old file): never matched, never stopped.
+    #[serde(default)]
+    pub proxy_pid: Option<u32>,
 }
 
 impl Owned {
@@ -227,14 +231,28 @@ impl Owned {
         format!("http://127.0.0.1:{}", self.port)
     }
 
-    /// Whether an `ls` line is this proxy: its port and upstream, never just its id (ids are reused).
+    /// Whether an `ls` line is this proxy: its port, upstream, mode and process, never just its id
+    /// (ids are reused, and a user's proxy may land on our old port).
     fn is(&self, line: &Proxy) -> bool {
-        same_url(&line.listen, &self.listen()) && same_url(&line.upstream, &self.upstream)
+        let log_only = line.options.split_whitespace().any(|o| o == "--log-only");
+        self.proxy_pid == Some(line.pid)
+            && log_only == (self.mode == Mode::Log)
+            && same_url(&line.listen, &self.listen())
+            && same_url(&line.upstream, &self.upstream)
+    }
+
+    fn same_proxy(&self, other: &Owned) -> bool {
+        self.port == other.port && self.mode == other.mode && same_url(&self.upstream, &other.upstream)
     }
 }
 
 fn same_url(a: &str, b: &str) -> bool {
     origin_lowercased(a.trim_end_matches('/')) == origin_lowercased(b.trim_end_matches('/'))
+}
+
+/// Scheme and host in lower case, no trailing slash: how an upstream is started and recorded.
+fn normalized(url: &str) -> String {
+    origin_lowercased(url.trim_end_matches('/'))
 }
 
 /// What a sweep does with the state and the `ls` output.
@@ -249,15 +267,30 @@ pub struct Plan {
 }
 
 pub fn sweep_plan(owned: &[Owned], ls: &[Proxy], alive: impl Fn(u32) -> bool) -> Plan {
-    let mut plan = Plan::default();
+    // One proxy, one entry: entries for the same proxy are merged first, so it is never both kept and stopped.
+    let mut merged: Vec<Owned> = Vec::new();
     for entry in owned {
+        match merged.iter_mut().find(|m| m.same_proxy(entry)) {
+            Some(m) => {
+                m.pids.extend(&entry.pids);
+                m.proxy_pid = m.proxy_pid.or(entry.proxy_pid);
+            }
+            None => merged.push(entry.clone()),
+        }
+    }
+    let mut plan = Plan::default();
+    for entry in merged {
         let running = ls.iter().find(|line| entry.is(line));
-        let pids: Vec<u32> = entry.pids.iter().copied().filter(|p| alive(*p)).collect();
+        let mut pids: Vec<u32> = entry.pids.iter().copied().filter(|p| alive(*p)).collect();
+        pids.sort_unstable();
+        pids.dedup();
         match (running, pids.is_empty()) {
             (Some(line), true) => plan.stop.push(line.id),
             (None, true) => {}
-            (Some(line), false) => plan.keep.push(Owned { id: line.id, pids, ..entry.clone() }),
-            (None, false) => plan.restart.push(Owned { pids, ..entry.clone() }),
+            (Some(line), false) => plan.keep.push(Owned { id: line.id, pids, ..entry }),
+            // Not running: a restart on the same port. Without a known process (an old file) it is only forgotten.
+            (None, false) if entry.proxy_pid.is_some() => plan.restart.push(Owned { pids, ..entry }),
+            (None, false) => {}
         }
     }
     plan
@@ -270,11 +303,40 @@ pub fn reusable(owned: &[Owned], ls: &[Proxy], upstream: &str, mode: Mode) -> Op
 
 const STATE_FILE: &str = "safeagents.json";
 const RUN_LIMIT: Duration = Duration::from_secs(30);
+const TIMED_OUT: &str = "safeagents did not finish in time";
 const HEALTH_LIMIT: Duration = Duration::from_secs(8);
 const SWEEP_EVERY: Duration = Duration::from_secs(5);
 
-/// One start, stop or sweep at a time.
-static BUSY: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// Held only to read, decide and write the state file: never across `ls`, a start or a health check.
+static BUSY: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn busy() -> std::sync::MutexGuard<'static, ()> {
+    BUSY.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// Proxies being started, by upstream and mode: a second ensure for the same one waits, then reuses it.
+static STARTING: (std::sync::Mutex<Vec<String>>, std::sync::Condvar) =
+    (std::sync::Mutex::new(Vec::new()), std::sync::Condvar::new());
+
+struct Starting(String);
+
+impl Starting {
+    fn enter(key: String) -> Starting {
+        let mut set = STARTING.0.lock().unwrap_or_else(|p| p.into_inner());
+        while set.contains(&key) {
+            set = STARTING.1.wait(set).unwrap_or_else(|p| p.into_inner());
+        }
+        set.push(key.clone());
+        Starting(key)
+    }
+}
+
+impl Drop for Starting {
+    fn drop(&mut self) {
+        STARTING.0.lock().unwrap_or_else(|p| p.into_inner()).retain(|k| *k != self.0);
+        STARTING.1.notify_all();
+    }
+}
 
 fn load(state: &Path) -> Vec<Owned> {
     std::fs::read_to_string(state.join(STATE_FILE)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
@@ -326,7 +388,7 @@ impl Tools {
                 Ok(None) => {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return Err("safeagents did not finish in time".into());
+                    return Err(TIMED_OUT.into());
                 }
                 Err(e) => return Err(format!("cannot run safeagents: {e}")),
             }
@@ -343,9 +405,19 @@ impl Tools {
         let _ = self.run(&["stop".into(), id.to_string()], Duration::from_secs(15));
     }
 
+    /// Stop whatever listens on our loopback `port`, and nothing else.
+    fn stop_on_port(&self, port: u16) {
+        let listen = format!("http://127.0.0.1:{port}");
+        for line in self.list().unwrap_or_default() {
+            if same_url(&line.listen, &listen) {
+                self.stop(line.id);
+            }
+        }
+    }
+
     /// Start a proxy on `port` (a free one when `None`, and once more with another if that is taken)
-    /// and wait until it answers. Returns its id and port.
-    fn start(&self, upstream: &str, mode: Mode, port: Option<u16>) -> Result<(u32, u16), String> {
+    /// and wait until it answers. Returns its id, port and process. Never leaves one we do not track.
+    fn start(&self, upstream: &str, mode: Mode, port: Option<u16>) -> Result<(u32, u16, u32), String> {
         for attempt in 0..2 {
             let chosen = match port {
                 Some(p) => p,
@@ -353,36 +425,47 @@ impl Tools {
             };
             let addr = format!("127.0.0.1:{chosen}");
             let args = start_args(upstream, &addr, mode, &default_journal(&self.home)).ok_or("the guard is off")?;
-            let text = self.run(&args, RUN_LIMIT)?;
+            let text = match self.run(&args, RUN_LIMIT) {
+                Err(e) if e == TIMED_OUT => {
+                    self.stop_on_port(chosen);
+                    return Err(e);
+                }
+                other => other?,
+            };
             match parse_start(&text) {
                 Some(s) if same_url(&s.listen, &format!("http://{addr}")) => {
                     if let Err(e) = healthy(chosen, HEALTH_LIMIT) {
                         self.stop(s.id);
                         return Err(e);
                     }
-                    return Ok((s.id, chosen));
+                    let own = self.list().ok().and_then(|ls| {
+                        ls.into_iter().find(|l| l.id == s.id && same_url(&l.listen, &s.listen)).map(|l| l.pid)
+                    });
+                    return match own {
+                        Some(pid) => Ok((s.id, chosen, pid)),
+                        None => {
+                            self.stop(s.id);
+                            Err("cannot find the guard's process".into())
+                        }
+                    };
                 }
-                Some(_) => return Err("the guard started on another address".into()),
-                None if attempt == 0 && port.is_none() && matches!(parse_failure(&text), Some(Failure::InUse(_))) => {}
-                None => return Err(reason(&text)),
+                Some(_) => {
+                    self.stop_on_port(chosen);
+                    return Err("the guard started on another address".into());
+                }
+                None if matches!(parse_failure(&text), Some(Failure::InUse(_))) => {
+                    if attempt == 0 && port.is_none() {
+                        continue;
+                    }
+                    return Err(reason(&text));
+                }
+                None => {
+                    self.stop_on_port(chosen);
+                    return Err(reason(&text));
+                }
             }
         }
         Err("the guard did not start".into())
-    }
-
-    /// Do what the plan says: stop what nobody needs, start again what died. Returns what is left.
-    fn apply(&self, plan: Plan) -> Vec<Owned> {
-        for id in plan.stop {
-            self.stop(id);
-        }
-        let mut kept = plan.keep;
-        for entry in plan.restart {
-            match self.start(&entry.upstream, entry.mode, Some(entry.port)) {
-                Ok((id, _)) => kept.push(Owned { id, ..entry }),
-                Err(_) => kept.push(entry), // tried again at the next sweep
-            }
-        }
-        kept
     }
 }
 
@@ -392,12 +475,17 @@ fn reason(out: &str) -> String {
     line.chars().take(120).collect()
 }
 
-/// A free loopback port, never 8787.
+/// Ports we never hand out: 0 and 8787.
+fn usable_port(port: u16) -> bool {
+    port != 0 && port != 8787
+}
+
+/// A free loopback port.
 fn free_port() -> Result<u16, String> {
     for _ in 0..10 {
         let bound = std::net::TcpListener::bind(("127.0.0.1", 0)).and_then(|l| l.local_addr());
         let port = bound.map_err(|e| e.to_string())?.port();
-        if port != 8787 {
+        if usable_port(port) {
             return Ok(port);
         }
     }
@@ -428,53 +516,87 @@ fn healthy(port: u16, limit: Duration) -> Result<(), String> {
     }
 }
 
-/// Sweep, then reuse a healthy proxy of ours or start one; the agent `pid` is bound to it.
+/// Reuse a healthy proxy of ours or start one; the agent `pid` is bound to it.
 fn ensure_now(state: &Path, mode: Mode, upstream: &str, pid: u32) -> Result<String, String> {
     let lower = upstream.to_ascii_lowercase();
     if !(lower.starts_with("http://") || lower.starts_with("https://")) {
         return Err("the upstream is not an http(s) URL".into());
     }
+    let upstream = normalized(upstream);
     let tools = tools(state)?;
+    // One start per upstream and mode: a second caller waits here, then finds the proxy running.
+    let _starting = Starting::enter(format!("{upstream} {mode:?}"));
     let ls = tools.list()?;
-    let mut owned = tools.apply(sweep_plan(&load(state), &ls, crate::platform::pid_alive));
-    let ls = if owned.is_empty() { ls } else { tools.list()? };
-    let url = match reusable(&owned, &ls, upstream, mode) {
-        Some(i) => {
+    {
+        let _state = busy();
+        let mut owned = load(state);
+        if let Some(i) = reusable(&owned, &ls, &upstream, mode) {
+            owned[i].pids.retain(|p| crate::platform::pid_alive(*p));
             if !owned[i].pids.contains(&pid) {
                 owned[i].pids.push(pid);
             }
-            owned[i].listen()
+            save(state, &owned);
+            return Ok(owned[i].listen());
         }
-        None => {
-            let (id, port) = tools.start(upstream, mode, None)?;
-            let entry = Owned { id, port, upstream: upstream.trim_end_matches('/').into(), mode, pids: vec![pid] };
-            let url = entry.listen();
-            owned.push(entry);
-            url
-        }
-    };
+    }
+    let (id, port, proxy_pid) = tools.start(&upstream, mode, None)?;
+    let entry = Owned { id, port, upstream, mode, pids: vec![pid], proxy_pid: Some(proxy_pid) };
+    let url = entry.listen();
+    let _state = busy();
+    let mut owned = load(state);
+    owned.push(entry);
     save(state, &owned);
     Ok(url)
 }
 
+/// Forget agents that ended, stop a proxy nobody needs, start a dead one again on its port.
 fn sweep_now(state: &Path) {
-    let owned = load(state);
-    if owned.is_empty() {
+    if load(state).is_empty() {
         return;
     }
     let Ok(tools) = tools(state) else { return };
     let Ok(ls) = tools.list() else { return };
-    save(state, &tools.apply(sweep_plan(&owned, &ls, crate::platform::pid_alive)));
+    let plan = {
+        let _state = busy();
+        let plan = sweep_plan(&load(state), &ls, crate::platform::pid_alive);
+        // Stopped and forgotten entries leave the file now, so no new agent is bound to them.
+        save(state, &[plan.keep.clone(), plan.restart.clone()].concat());
+        plan
+    };
+    for id in plan.stop {
+        tools.stop(id);
+    }
+    for entry in plan.restart {
+        let Ok((id, _, proxy_pid)) = tools.start(&entry.upstream, entry.mode, Some(entry.port)) else {
+            continue; // tried again at the next sweep
+        };
+        let _state = busy();
+        let mut owned = load(state);
+        match owned.iter_mut().find(|o| o.same_proxy(&entry)) {
+            Some(o) => (o.id, o.proxy_pid) = (id, Some(proxy_pid)),
+            None => tools.stop(id), // stopped meanwhile
+        }
+        save(state, &owned);
+    }
 }
 
+/// Stop every proxy of ours that `ls` shows (and only those). When `ls` cannot be read the file stays:
+/// the next core's first sweep cleans up.
 fn stop_all_now(state: &Path) {
-    let owned = load(state);
-    if owned.is_empty() {
+    if load(state).is_empty() {
         return;
     }
     let Ok(tools) = tools(state) else { return };
     let Ok(ls) = tools.list() else { return };
-    save(state, &tools.apply(sweep_plan(&owned, &ls, |_| false)));
+    let plan = {
+        let _state = busy();
+        let plan = sweep_plan(&load(state), &ls, |_| false);
+        save(state, &[]);
+        plan
+    };
+    for id in plan.stop {
+        tools.stop(id);
+    }
 }
 
 async fn blocking<T: Send + 'static>(job: impl FnOnce() -> T + Send + 'static) -> Option<T> {
@@ -483,7 +605,6 @@ async fn blocking<T: Send + 'static>(job: impl FnOnce() -> T + Send + 'static) -
 
 /// The guard's URL for an agent of `pid`, started if needed. Starting takes about 5 s.
 pub async fn ensure(state: &Path, mode: Mode, upstream: &str, pid: u32) -> Result<String, String> {
-    let _one = BUSY.lock().await;
     let (state, upstream) = (state.to_path_buf(), upstream.to_string());
     blocking(move || ensure_now(&state, mode, &upstream, pid)).await.unwrap_or_else(|| Err("internal error".into()))
 }
@@ -492,18 +613,14 @@ pub async fn ensure(state: &Path, mode: Mode, upstream: &str, pid: u32) -> Resul
 /// The first pass adopts what a previous core left, or cleans it up.
 pub async fn sweeper(state: PathBuf) {
     loop {
-        if !load(&state).is_empty() {
-            let _one = BUSY.lock().await;
-            let state = state.clone();
-            blocking(move || sweep_now(&state)).await;
-        }
+        let again = state.clone();
+        blocking(move || sweep_now(&again)).await;
         tokio::time::sleep(SWEEP_EVERY).await;
     }
 }
 
-/// `server.stop`: end every proxy of ours (and only those).
+/// `server.stop`: end every proxy of ours.
 pub async fn stop_all(state: &Path) {
-    let _one = BUSY.lock().await;
     let state = state.to_path_buf();
     blocking(move || stop_all_now(&state)).await;
 }
@@ -1078,8 +1195,13 @@ mod tests {
         }
     }
 
+    fn log_only(mut l: Proxy) -> Proxy {
+        l.options = "--log-only".into();
+        l
+    }
+
     fn mine(id: u32, port: u16, upstream: &str, mode: Mode, pids: &[u32]) -> Owned {
-        Owned { id, port, upstream: upstream.into(), mode, pids: pids.to_vec() }
+        Owned { id, port, upstream: upstream.into(), mode, pids: pids.to_vec(), proxy_pid: Some(1) }
     }
 
     const UP: &str = "https://api.anthropic.com";
@@ -1093,7 +1215,7 @@ mod tests {
             mine(3, 5003, "http://gw", Mode::Block, &[11]), // agents left, proxy gone: restarted
             mine(4, 5004, UP, Mode::Block, &[]),        // nobody and not running: forgotten
         ];
-        let ls = [line(1, 5001, UP), line(2, 5002, UP)];
+        let ls = [line(1, 5001, UP), log_only(line(2, 5002, UP))];
         let plan = sweep_plan(&owned, &ls, alive);
         assert_eq!(plan.keep, [mine(1, 5001, UP, Mode::Block, &[10])]);
         assert_eq!(plan.stop, [2]);
@@ -1121,7 +1243,7 @@ mod tests {
     #[test]
     fn a_running_proxy_is_reused_for_the_same_upstream_and_mode_only() {
         let owned = [mine(1, 5001, UP, Mode::Block, &[1]), mine(2, 5002, UP, Mode::Log, &[1])];
-        let ls = [line(1, 5001, UP), line(2, 5002, UP)];
+        let ls = [line(1, 5001, UP), log_only(line(2, 5002, UP))];
         assert_eq!(reusable(&owned, &ls, UP, Mode::Block), Some(0));
         assert_eq!(reusable(&owned, &ls, "https://api.anthropic.com/", Mode::Log), Some(1));
         assert_eq!(reusable(&owned, &ls, "HTTPS://API.anthropic.com", Mode::Log), Some(1));
@@ -1289,7 +1411,7 @@ mod tests {
     #[test]
     fn log_and_block_for_one_upstream_are_two_proxies() {
         let owned = [mine(1, 5001, UP, Mode::Log, &[1]), mine(2, 5002, UP, Mode::Block, &[2])];
-        let ls = [line(1, 5001, UP), line(2, 5002, UP)];
+        let ls = [log_only(line(1, 5001, UP)), line(2, 5002, UP)];
         assert_eq!(reusable(&owned, &ls, UP, Mode::Log), Some(0));
         assert_eq!(reusable(&owned, &ls, UP, Mode::Block), Some(1));
         assert_eq!(reusable(&owned[..1], &ls, UP, Mode::Block), None, "only a Log one of ours");
@@ -1374,7 +1496,7 @@ mod tests {
         save(&state, &owned);
         assert_eq!(load(&state), owned, "duplicates and edge pids round-trip as written");
         assert!(!state.join("safeagents.tmp").exists(), "no temp file left behind");
-        let extra = r#"[{"id":1,"port":5001,"upstream":"u","mode":"log","pids":[],"later":true}]"#;
+        let extra = r#"[{"id":1,"port":5001,"upstream":"u","mode":"log","pids":[],"proxy_pid":1,"later":true}]"#;
         std::fs::write(state.join("safeagents.json"), extra).unwrap();
         assert_eq!(load(&state), [mine(1, 5001, "u", Mode::Log, &[])]);
         cleanup(&state);
@@ -1529,20 +1651,32 @@ mod tests {
     }
 
     #[test]
-    fn a_second_ensure_waits_while_another_start_holds_the_lock() {
-        // Documents the serialization that makes two ensures for one key start one proxy:
-        // while a start is in flight (held here), even an ensure that is refused at once waits.
+    fn a_refused_upstream_never_waits_for_the_state_lock() {
+        // The upstream is checked before anything is locked or run.
         let state = state_dir("ensure-wait");
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        rt.block_on(async {
-            let held = BUSY.lock().await;
-            let waiting = ensure(&state, Mode::Block, "ftp://x", 1);
-            assert!(tokio::time::timeout(Duration::from_millis(300), waiting).await.is_err());
-            drop(held);
-            let got = tokio::time::timeout(Duration::from_secs(5), ensure(&state, Mode::Block, "ftp://x", 1)).await;
-            assert_eq!(got, Ok(Err("the upstream is not an http(s) URL".into())));
+        let held = busy();
+        let got = rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), ensure(&state, Mode::Block, "ftp://x", 1)).await
         });
+        assert_eq!(got, Ok(Err("the upstream is not an http(s) URL".into())));
+        drop(held);
         cleanup(&state);
+    }
+
+    #[test]
+    fn a_second_start_for_the_same_key_waits_for_the_first_and_other_keys_do_not() {
+        let first = Starting::enter("a Block".into());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            let _second = Starting::enter("a Block".into());
+            tx.send(()).unwrap();
+        });
+        let _other = Starting::enter("a Log".into());
+        assert!(rx.recv_timeout(Duration::from_millis(300)).is_err(), "same key must wait");
+        drop(first);
+        assert!(rx.recv_timeout(Duration::from_secs(5)).is_ok(), "released: the waiter goes on");
+        waiter.join().unwrap();
     }
 
     #[test]
@@ -1587,5 +1721,55 @@ mod tests {
     fn an_owned_proxy_listens_on_loopback_only() {
         assert_eq!(mine(1, 5001, UP, Mode::Block, &[]).listen(), "http://127.0.0.1:5001");
         assert_eq!(mine(1, u16::MAX, UP, Mode::Block, &[]).listen(), "http://127.0.0.1:65535");
+    }
+
+    #[test]
+    fn only_the_recorded_proxy_process_is_ours() {
+        let owned = [mine(1, 5001, UP, Mode::Block, &[])];
+        // a user's proxy landed on our old port and upstream, as another process
+        let mut theirs = line(1, 5001, UP);
+        theirs.pid = 99;
+        assert_eq!(sweep_plan(&owned, std::slice::from_ref(&theirs), |_| false), Plan::default(), "never stopped");
+        let owned = [mine(1, 5001, UP, Mode::Block, &[5])];
+        let plan = sweep_plan(&owned, std::slice::from_ref(&theirs), |_| true);
+        assert!(plan.keep.is_empty() && plan.stop.is_empty(), "never adopted");
+        assert_eq!(reusable(&owned, std::slice::from_ref(&theirs), UP, Mode::Block), None);
+        // an old state file has no process: forgotten, never stopped, never restarted
+        let old = Owned { proxy_pid: None, ..mine(1, 5001, UP, Mode::Block, &[5]) };
+        assert_eq!(sweep_plan(std::slice::from_ref(&old), &[line(1, 5001, UP)], |_| true), Plan::default());
+        assert_eq!(sweep_plan(std::slice::from_ref(&old), &[line(1, 5001, UP)], |_| false), Plan::default());
+        let text = r#"[{"id":1,"port":5001,"upstream":"u","mode":"block","pids":[5]}]"#;
+        assert_eq!(serde_json::from_str::<Vec<Owned>>(text).unwrap()[0].proxy_pid, None);
+    }
+
+    #[test]
+    fn a_mode_must_match_the_ls_options_both_ways() {
+        let log = [mine(1, 5001, UP, Mode::Log, &[1])];
+        assert_eq!(reusable(&log, &[line(1, 5001, UP)], UP, Mode::Log), None, "a blocking proxy is not our log one");
+        assert_eq!(reusable(&log, &[log_only(line(1, 5001, UP))], UP, Mode::Log), Some(0));
+        let mut both = line(1, 5001, UP);
+        both.options = "--journal x --log-only".into();
+        assert_eq!(reusable(&log, &[both], UP, Mode::Log), Some(0));
+    }
+
+    #[test]
+    fn merged_duplicates_keep_every_live_agent() {
+        let owned = [mine(1, 5001, UP, Mode::Block, &[5]), mine(1, 5001, UP, Mode::Block, &[6, 5])];
+        let plan = sweep_plan(&owned, &[line(1, 5001, UP)], |_| true);
+        assert_eq!(plan.keep, [mine(1, 5001, UP, Mode::Block, &[5, 6])]);
+        assert!(plan.stop.is_empty());
+    }
+
+    #[test]
+    fn urls_are_normalised_and_an_upper_case_scheme_is_read() {
+        assert_eq!(normalized("HTTPS://API.Anthropic.com/"), "https://api.anthropic.com");
+        assert_eq!(normalized("http://GW:1/V1//"), "http://gw:1/V1");
+        assert_eq!(parse_start("1  HTTP://127.0.0.1:1 -> HTTPS://gw  (log: x)").unwrap().upstream, "HTTPS://gw");
+    }
+
+    #[test]
+    fn two_ports_are_never_handed_out() {
+        assert!(!usable_port(0) && !usable_port(8787));
+        assert!(usable_port(1) && usable_port(8786) && usable_port(8788) && usable_port(u16::MAX));
     }
 }
