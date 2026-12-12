@@ -2,10 +2,13 @@
 //! output parsing and the choice of upstream. All pure; nothing is spawned here.
 
 use crate::config::Config;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Mode {
     Off,
     Log,
@@ -204,6 +207,305 @@ fn settings_sets_base_url(file: &Path) -> bool {
     let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
     let Ok(json) = serde_json::from_str::<serde_json::Value>(text) else { return false };
     json.get("env").and_then(|e| e.get("ANTHROPIC_BASE_URL")).is_some_and(|v| !v.is_null())
+}
+
+// ---- the proxies HyperOx started ----
+
+/// A proxy of ours, as `<core state>/safeagents.json` records it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Owned {
+    pub id: u32,
+    pub port: u16,
+    pub upstream: String,
+    pub mode: Mode,
+    /// The agents it serves; it ends with the last of them.
+    pub pids: Vec<u32>,
+}
+
+impl Owned {
+    pub fn listen(&self) -> String {
+        format!("http://127.0.0.1:{}", self.port)
+    }
+
+    /// Whether an `ls` line is this proxy: its port and upstream, never just its id (ids are reused).
+    fn is(&self, line: &Proxy) -> bool {
+        same_url(&line.listen, &self.listen()) && same_url(&line.upstream, &self.upstream)
+    }
+}
+
+fn same_url(a: &str, b: &str) -> bool {
+    origin_lowercased(a.trim_end_matches('/')) == origin_lowercased(b.trim_end_matches('/'))
+}
+
+/// What a sweep does with the state and the `ls` output.
+#[derive(Debug, Default, PartialEq)]
+pub struct Plan {
+    /// Still needed and running (pids pruned, id as `ls` shows it).
+    pub keep: Vec<Owned>,
+    /// Ids of running proxies of ours that nobody needs any more.
+    pub stop: Vec<u32>,
+    /// Needed but gone: start again on the same port.
+    pub restart: Vec<Owned>,
+}
+
+pub fn sweep_plan(owned: &[Owned], ls: &[Proxy], alive: impl Fn(u32) -> bool) -> Plan {
+    let mut plan = Plan::default();
+    for entry in owned {
+        let running = ls.iter().find(|line| entry.is(line));
+        let pids: Vec<u32> = entry.pids.iter().copied().filter(|p| alive(*p)).collect();
+        match (running, pids.is_empty()) {
+            (Some(line), true) => plan.stop.push(line.id),
+            (None, true) => {}
+            (Some(line), false) => plan.keep.push(Owned { id: line.id, pids, ..entry.clone() }),
+            (None, false) => plan.restart.push(Owned { pids, ..entry.clone() }),
+        }
+    }
+    plan
+}
+
+/// The running proxy of ours for this upstream and mode, if any.
+pub fn reusable(owned: &[Owned], ls: &[Proxy], upstream: &str, mode: Mode) -> Option<usize> {
+    owned.iter().position(|e| e.mode == mode && same_url(&e.upstream, upstream) && ls.iter().any(|l| e.is(l)))
+}
+
+const STATE_FILE: &str = "safeagents.json";
+const RUN_LIMIT: Duration = Duration::from_secs(30);
+const HEALTH_LIMIT: Duration = Duration::from_secs(8);
+const SWEEP_EVERY: Duration = Duration::from_secs(5);
+
+/// One start, stop or sweep at a time.
+static BUSY: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+fn load(state: &Path) -> Vec<Owned> {
+    std::fs::read_to_string(state.join(STATE_FILE)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+}
+
+fn save(state: &Path, owned: &[Owned]) {
+    let file = state.join(STATE_FILE);
+    if owned.is_empty() {
+        let _ = std::fs::remove_file(file);
+    } else if let Ok(json) = serde_json::to_vec_pretty(owned) {
+        let _ = crate::paths::write_atomic(&file, &json);
+    }
+}
+
+/// What the I/O below works with: the binary, the home folder and a file for its output.
+struct Tools {
+    bin: PathBuf,
+    home: PathBuf,
+    out: PathBuf,
+}
+
+fn tools(state: &Path) -> Result<Tools, String> {
+    let env: HashMap<String, String> = std::env::vars().collect();
+    let home =
+        var(&env, "HOME").or_else(|| var(&env, "USERPROFILE")).filter(|h| !h.is_empty()).ok_or("no home folder")?;
+    let home = PathBuf::from(home);
+    let bin = find_binary(&env, &home, |p| p.is_file()).ok_or("safeagents is not installed")?;
+    Ok(Tools { bin, home, out: state.join("safeagents-out.txt") })
+}
+
+impl Tools {
+    /// Run the binary with no console window; what it prints goes through a file. Killed after `limit`.
+    fn run(&self, args: &[String], limit: Duration) -> Result<String, String> {
+        let file = std::fs::File::create(&self.out).map_err(|e| format!("cannot run safeagents: {e}"))?;
+        let mut cmd = std::process::Command::new(&self.bin);
+        cmd.args(args).stdin(std::process::Stdio::null());
+        cmd.stdout(file.try_clone().map_err(|e| e.to_string())?).stderr(file);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+        }
+        let mut child = cmd.spawn().map_err(|e| format!("cannot run safeagents: {e}"))?;
+        let end = Instant::now() + limit;
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) if Instant::now() < end => std::thread::sleep(Duration::from_millis(50)),
+                Ok(None) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("safeagents did not finish in time".into());
+                }
+                Err(e) => return Err(format!("cannot run safeagents: {e}")),
+            }
+        }
+        Ok(String::from_utf8_lossy(&std::fs::read(&self.out).unwrap_or_default()).into_owned())
+    }
+
+    fn list(&self) -> Result<Vec<Proxy>, String> {
+        let text = self.run(&["ls".into()], Duration::from_secs(15))?;
+        parse_ls(&text).ok_or_else(|| format!("cannot read the proxy list: {}", reason(&text)))
+    }
+
+    fn stop(&self, id: u32) {
+        let _ = self.run(&["stop".into(), id.to_string()], Duration::from_secs(15));
+    }
+
+    /// Start a proxy on `port` (a free one when `None`, and once more with another if that is taken)
+    /// and wait until it answers. Returns its id and port.
+    fn start(&self, upstream: &str, mode: Mode, port: Option<u16>) -> Result<(u32, u16), String> {
+        for attempt in 0..2 {
+            let chosen = match port {
+                Some(p) => p,
+                None => free_port()?,
+            };
+            let addr = format!("127.0.0.1:{chosen}");
+            let args = start_args(upstream, &addr, mode, &default_journal(&self.home)).ok_or("the guard is off")?;
+            let text = self.run(&args, RUN_LIMIT)?;
+            match parse_start(&text) {
+                Some(s) if same_url(&s.listen, &format!("http://{addr}")) => {
+                    if let Err(e) = healthy(chosen, HEALTH_LIMIT) {
+                        self.stop(s.id);
+                        return Err(e);
+                    }
+                    return Ok((s.id, chosen));
+                }
+                Some(_) => return Err("the guard started on another address".into()),
+                None if attempt == 0 && port.is_none() && matches!(parse_failure(&text), Some(Failure::InUse(_))) => {}
+                None => return Err(reason(&text)),
+            }
+        }
+        Err("the guard did not start".into())
+    }
+
+    /// Do what the plan says: stop what nobody needs, start again what died. Returns what is left.
+    fn apply(&self, plan: Plan) -> Vec<Owned> {
+        for id in plan.stop {
+            self.stop(id);
+        }
+        let mut kept = plan.keep;
+        for entry in plan.restart {
+            match self.start(&entry.upstream, entry.mode, Some(entry.port)) {
+                Ok((id, _)) => kept.push(Owned { id, ..entry }),
+                Err(_) => kept.push(entry), // tried again at the next sweep
+            }
+        }
+        kept
+    }
+}
+
+/// A short reason from what safeagents printed.
+fn reason(out: &str) -> String {
+    let line = out.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("no answer");
+    line.chars().take(120).collect()
+}
+
+/// A free loopback port, never 8787.
+fn free_port() -> Result<u16, String> {
+    for _ in 0..10 {
+        let bound = std::net::TcpListener::bind(("127.0.0.1", 0)).and_then(|l| l.local_addr());
+        let port = bound.map_err(|e| e.to_string())?.port();
+        if port != 8787 {
+            return Ok(port);
+        }
+    }
+    Err("no free port".into())
+}
+
+/// The proxy answers HTTP on `port`: connect, ask, get any HTTP reply, within `limit`.
+fn healthy(port: u16, limit: Duration) -> Result<(), String> {
+    use std::io::{Read, Write};
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let end = Instant::now() + limit;
+    loop {
+        let left = end.saturating_duration_since(Instant::now()).max(Duration::from_millis(100));
+        if let Ok(mut s) = std::net::TcpStream::connect_timeout(&addr, left.min(Duration::from_secs(1))) {
+            let _ = s.set_read_timeout(Some(left.min(Duration::from_secs(2))));
+            let mut head = [0u8; 5];
+            if s.write_all(b"GET / HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n").is_ok()
+                && s.read_exact(&mut head).is_ok()
+                && &head == b"HTTP/"
+            {
+                return Ok(());
+            }
+        }
+        if Instant::now() >= end {
+            return Err("the guard did not answer".into());
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// Sweep, then reuse a healthy proxy of ours or start one; the agent `pid` is bound to it.
+fn ensure_now(state: &Path, mode: Mode, upstream: &str, pid: u32) -> Result<String, String> {
+    let lower = upstream.to_ascii_lowercase();
+    if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+        return Err("the upstream is not an http(s) URL".into());
+    }
+    let tools = tools(state)?;
+    let ls = tools.list()?;
+    let mut owned = tools.apply(sweep_plan(&load(state), &ls, crate::platform::pid_alive));
+    let ls = if owned.is_empty() { ls } else { tools.list()? };
+    let url = match reusable(&owned, &ls, upstream, mode) {
+        Some(i) => {
+            if !owned[i].pids.contains(&pid) {
+                owned[i].pids.push(pid);
+            }
+            owned[i].listen()
+        }
+        None => {
+            let (id, port) = tools.start(upstream, mode, None)?;
+            let entry = Owned { id, port, upstream: upstream.trim_end_matches('/').into(), mode, pids: vec![pid] };
+            let url = entry.listen();
+            owned.push(entry);
+            url
+        }
+    };
+    save(state, &owned);
+    Ok(url)
+}
+
+fn sweep_now(state: &Path) {
+    let owned = load(state);
+    if owned.is_empty() {
+        return;
+    }
+    let Ok(tools) = tools(state) else { return };
+    let Ok(ls) = tools.list() else { return };
+    save(state, &tools.apply(sweep_plan(&owned, &ls, crate::platform::pid_alive)));
+}
+
+fn stop_all_now(state: &Path) {
+    let owned = load(state);
+    if owned.is_empty() {
+        return;
+    }
+    let Ok(tools) = tools(state) else { return };
+    let Ok(ls) = tools.list() else { return };
+    save(state, &tools.apply(sweep_plan(&owned, &ls, |_| false)));
+}
+
+async fn blocking<T: Send + 'static>(job: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    tokio::task::spawn_blocking(job).await.ok()
+}
+
+/// The guard's URL for an agent of `pid`, started if needed. Starting takes about 5 s.
+pub async fn ensure(state: &Path, mode: Mode, upstream: &str, pid: u32) -> Result<String, String> {
+    let _one = BUSY.lock().await;
+    let (state, upstream) = (state.to_path_buf(), upstream.to_string());
+    blocking(move || ensure_now(&state, mode, &upstream, pid)).await.unwrap_or_else(|| Err("internal error".into()))
+}
+
+/// Every 5 s, while we own a proxy: forget dead agents, stop a proxy nobody needs, restart a dead one.
+/// The first pass adopts what a previous core left, or cleans it up.
+pub async fn sweeper(state: PathBuf) {
+    loop {
+        if !load(&state).is_empty() {
+            let _one = BUSY.lock().await;
+            let state = state.clone();
+            blocking(move || sweep_now(&state)).await;
+        }
+        tokio::time::sleep(SWEEP_EVERY).await;
+    }
+}
+
+/// `server.stop`: end every proxy of ours (and only those).
+pub async fn stop_all(state: &Path) {
+    let _one = BUSY.lock().await;
+    let state = state.to_path_buf();
+    blocking(move || stop_all_now(&state)).await;
 }
 
 #[cfg(test)]
@@ -761,5 +1063,136 @@ mod tests {
         assert_eq!((p[0].started.as_str(), p[0].options.as_str()), ("2026-12-12 22:17:49", "--log-only"));
         assert_eq!(parse_failure("safeagents:  is already in use"), None);
         assert_eq!(parse_failure("safeagents: is already in use"), None);
+    }
+
+    // ---- the proxies HyperOx started ----
+
+    fn line(id: u32, port: u16, upstream: &str) -> Proxy {
+        Proxy {
+            id,
+            pid: 1,
+            listen: format!("http://127.0.0.1:{port}"),
+            upstream: upstream.into(),
+            started: "2026-12-12 22:17:49".into(),
+            options: String::new(),
+        }
+    }
+
+    fn mine(id: u32, port: u16, upstream: &str, mode: Mode, pids: &[u32]) -> Owned {
+        Owned { id, port, upstream: upstream.into(), mode, pids: pids.to_vec() }
+    }
+
+    const UP: &str = "https://api.anthropic.com";
+
+    #[test]
+    fn a_sweep_keeps_stops_and_restarts() {
+        let alive = |p: u32| p < 100;
+        let owned = [
+            mine(1, 5001, UP, Mode::Block, &[10, 200]), // one agent left: kept, dead pid dropped
+            mine(2, 5002, UP, Mode::Log, &[300]),       // last agent gone, running: stopped
+            mine(3, 5003, "http://gw", Mode::Block, &[11]), // agents left, proxy gone: restarted
+            mine(4, 5004, UP, Mode::Block, &[]),        // nobody and not running: forgotten
+        ];
+        let ls = [line(1, 5001, UP), line(2, 5002, UP)];
+        let plan = sweep_plan(&owned, &ls, alive);
+        assert_eq!(plan.keep, [mine(1, 5001, UP, Mode::Block, &[10])]);
+        assert_eq!(plan.stop, [2]);
+        assert_eq!(plan.restart, [mine(3, 5003, "http://gw", Mode::Block, &[11])]);
+    }
+
+    #[test]
+    fn a_sweep_never_stops_an_id_whose_line_is_not_ours() {
+        let owned = [mine(1, 5001, UP, Mode::Block, &[])];
+        // the id was reused by the user's own proxy: other port, other upstream, or both
+        for ls in [vec![line(1, 6000, UP)], vec![line(1, 5001, "http://gw")], vec![line(1, 6000, "http://gw")]] {
+            assert_eq!(sweep_plan(&owned, &ls, |_| false), Plan::default(), "{ls:?}");
+        }
+        // our proxy under another id: that id is the one to stop, and to keep
+        let ls = [line(7, 5001, "https://api.anthropic.com/")];
+        assert_eq!(sweep_plan(&owned, &ls, |_| false).stop, [7]);
+        let owned = [mine(1, 5001, UP, Mode::Block, &[5])];
+        assert_eq!(sweep_plan(&owned, &ls, |_| true).keep[0].id, 7);
+        // a user's proxy that wants a restarted one's id: ours is restarted, theirs untouched
+        let plan = sweep_plan(&owned, &[line(1, 6000, UP)], |_| true);
+        assert_eq!((plan.keep.len(), plan.stop.len(), plan.restart.len()), (0, 0, 1));
+        assert_eq!(sweep_plan(&[], &[line(1, 1, UP)], |_| true), Plan::default());
+    }
+
+    #[test]
+    fn a_running_proxy_is_reused_for_the_same_upstream_and_mode_only() {
+        let owned = [mine(1, 5001, UP, Mode::Block, &[1]), mine(2, 5002, UP, Mode::Log, &[1])];
+        let ls = [line(1, 5001, UP), line(2, 5002, UP)];
+        assert_eq!(reusable(&owned, &ls, UP, Mode::Block), Some(0));
+        assert_eq!(reusable(&owned, &ls, "https://api.anthropic.com/", Mode::Log), Some(1));
+        assert_eq!(reusable(&owned, &ls, "HTTPS://API.anthropic.com", Mode::Log), Some(1));
+        assert_eq!(reusable(&owned, &ls, "http://gw", Mode::Block), None);
+        assert_eq!(reusable(&owned, &ls[..1], UP, Mode::Log), None, "not running");
+        assert_eq!(reusable(&[], &ls, UP, Mode::Block), None);
+    }
+
+    #[test]
+    fn the_state_file_round_trips_and_a_bad_one_is_empty() {
+        let d = dirs("state");
+        let state = d.home.clone();
+        assert!(load(&state).is_empty());
+        let owned = vec![mine(3, 5001, UP, Mode::Log, &[7, 8])];
+        save(&state, &owned);
+        assert_eq!(load(&state), owned);
+        let text = std::fs::read_to_string(state.join("safeagents.json")).unwrap();
+        assert!(text.contains("\"mode\": \"log\"") && text.contains("\"port\": 5001"), "{text}");
+        std::fs::write(state.join("safeagents.json"), "{ not json").unwrap();
+        assert!(load(&state).is_empty());
+        save(&state, &[]);
+        assert!(!state.join("safeagents.json").exists());
+        let _ = std::fs::remove_dir_all(d.home.parent().unwrap());
+    }
+
+    #[test]
+    fn free_ports_are_loopback_and_never_8787() {
+        for _ in 0..20 {
+            let port = free_port().unwrap();
+            assert!(port != 8787 && port != 0);
+            std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+        }
+    }
+
+    #[test]
+    fn health_needs_an_http_reply() {
+        use std::io::{Read, Write};
+        let serve = |reply: &'static [u8]| {
+            let l = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let port = l.local_addr().unwrap().port();
+            std::thread::spawn(move || {
+                for s in l.incoming().flatten().take(20) {
+                    let mut s = s;
+                    let mut buf = [0u8; 64];
+                    let _ = s.read(&mut buf);
+                    let _ = s.write_all(reply);
+                }
+            });
+            port
+        };
+        let ok = serve(b"HTTP/1.1 404 Not Found\r\n\r\n");
+        assert_eq!(healthy(ok, Duration::from_secs(3)), Ok(()));
+        let junk = serve(b"hello there");
+        assert!(healthy(junk, Duration::from_millis(600)).is_err());
+        let silent = serve(b"");
+        assert!(healthy(silent, Duration::from_millis(600)).is_err());
+        let closed = free_port().unwrap();
+        assert!(healthy(closed, Duration::from_millis(400)).is_err());
+    }
+
+    #[test]
+    fn pid_alive_knows_us_and_not_a_missing_process() {
+        assert!(crate::platform::pid_alive(std::process::id()));
+        assert!(!crate::platform::pid_alive(u32::MAX));
+        assert!(!crate::platform::pid_alive(0));
+    }
+
+    #[test]
+    fn a_failure_reason_is_one_short_line() {
+        assert_eq!(reason("\r\n  safeagents: boom \r\nmore"), "safeagents: boom");
+        assert_eq!(reason(""), "no answer");
+        assert_eq!(reason(&"x".repeat(500)).len(), 120);
     }
 }

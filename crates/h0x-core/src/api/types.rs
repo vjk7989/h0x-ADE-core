@@ -337,6 +337,31 @@ pub struct VouchResult {
     pub ok: bool,
 }
 
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct SafeEnsureParams {
+    /// The calling terminal: `t7` or a name on this machine.
+    pub terminal: String,
+    /// The terminal's secret (`H0X_SCOPE` in its environment).
+    #[serde(default)]
+    pub scope: String,
+    /// The API address the agent would call, `http(s)://...`.
+    pub upstream: String,
+}
+
+/// One of the three: `url`, `off` or `error`.
+#[derive(Serialize, JsonSchema, Default, Debug, PartialEq)]
+pub struct SafeEnsureResult {
+    /// The guard's address for this agent to use instead of the upstream.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// True when no guard applies: the setting is off, or the caller is not vouched or is on another machine.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub off: Option<bool>,
+    /// Why the guard could not start; the agent runs unguarded.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 #[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
 pub struct LabelParams {
     /// The terminal: `t7`, a name, or `machine/t7`.
