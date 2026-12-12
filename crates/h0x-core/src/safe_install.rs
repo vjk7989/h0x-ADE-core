@@ -443,4 +443,246 @@ mod tests {
         assert!(!f.exists());
         let _ = std::fs::remove_dir_all(dir);
     }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("h0x-si-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn root_windows_path_shapes() {
+        let state = Path::new(r"C:\Users\a\AppData\Local\h0x-core\default");
+        let on = |exe: &str| root(state, Path::new(exe));
+        assert_eq!(on(r"\\server\share\HyperOx\core\h0x-core.exe"), Path::new(r"\\server\share\HyperOx\safeagents"));
+        assert_eq!(on("G:/HyperOx/core/h0x-core.exe"), Path::new(r"G:\HyperOx\safeagents"));
+        assert_eq!(on(r"G:\core\h0x-core.exe"), Path::new(r"G:\safeagents"));
+        assert_eq!(on("h0x-core.exe"), state.join("safeagents"));
+        // State and exe on the same share: beside the state.
+        let unc_state = Path::new(r"\\server\share\state\default");
+        assert_eq!(
+            root(unc_state, Path::new(r"\\server\share\HyperOx\core\h0x-core.exe")),
+            unc_state.join("safeagents")
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn root_exe_at_a_drive_root_stays_on_that_drive() {
+        let state = Path::new(r"C:\Users\a\AppData\Local\h0x-core\default");
+        let r = root(state, Path::new(r"G:\h0x-core.exe"));
+        assert!(r.starts_with(r"G:\"), "exe on G: but the install goes to {r:?}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn root_same_drive_in_another_case_is_the_same_drive() {
+        let lower = Path::new(r"c:\Users\a\AppData\Local\h0x-core\default");
+        assert_eq!(root(lower, Path::new(r"C:\Program Files\x\h0x-core.exe")), lower.join("safeagents"));
+        let upper = Path::new(r"C:\Users\a\AppData\Local\h0x-core\default");
+        assert_eq!(root(upper, Path::new(r"c:\Program Files\x\h0x-core.exe")), upper.join("safeagents"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn root_verbatim_exe_on_the_state_drive_is_the_same_drive() {
+        let state = Path::new(r"C:\Users\a\AppData\Local\h0x-core\default");
+        assert_eq!(root(state, Path::new(r"\\?\C:\Program Files\x\h0x-core.exe")), state.join("safeagents"));
+    }
+
+    #[test]
+    fn plan_refuses_unknown_targets() {
+        let odd = [
+            ("", ""),
+            ("windows", ""),
+            ("", "x86_64"),
+            ("Windows", "x86_64"),
+            ("linux", "X86_64"),
+            ("windows", "x86"),
+            ("linux", "arm"),
+            ("macos", "x86"),
+            ("ios", "aarch64"),
+            ("freebsd", "x86_64"),
+        ];
+        for (os, arch) in odd {
+            let err = plan(Path::new("/r"), os, arch).unwrap_err();
+            assert_eq!(err.kind, "refused", "{os:?} {arch:?}");
+            // An unknown target is refused even with an empty root.
+            assert_eq!(plan(Path::new(""), os, arch).unwrap_err().kind, "refused");
+        }
+    }
+
+    #[test]
+    fn plan_runs_no_shell_and_pipes_nothing() {
+        for (os, arch, ..) in UV_ARCHIVES.iter() {
+            for step in plan(Path::new("/r/safeagents"), os, arch).unwrap() {
+                match step {
+                    Step::Run { program, args, .. } => {
+                        let name = program.file_stem().unwrap().to_string_lossy().to_lowercase();
+                        assert_eq!(name, "uv");
+                        for a in &args {
+                            let low = a.to_lowercase();
+                            for bad in ["|", "sh -c", "iex", "&&", ";", "`", "$("] {
+                                assert!(!low.contains(bad), "{bad:?} in argument {a:?}");
+                            }
+                            for shell in ["sh", "bash", "cmd", "cmd.exe", "powershell", "pwsh", "-c", "/c", "-command"]
+                            {
+                                assert_ne!(low, shell);
+                            }
+                        }
+                    }
+                    Step::Download { url, .. } => {
+                        assert!(url.starts_with("https://github.com/astral-sh/uv/releases/download/0.13.15/"), "{url}");
+                        assert!(!url.contains('|') && !url.contains(' '), "{url}");
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pinned_archives_are_lowercase_sha256_and_consistent() {
+        for (os, arch, target, ext, sha) in UV_ARCHIVES.iter() {
+            assert_eq!(sha.len(), 64, "{sha}");
+            assert!(sha.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)), "{sha}");
+            assert!(target.starts_with(*arch), "{target}");
+            let want_ext = if *os == "windows" { "zip" } else { "tar.gz" };
+            assert_eq!(*ext, want_ext);
+            let steps = plan(Path::new("/r"), os, arch).unwrap();
+            let (Step::Download { url, to }, Step::Verify { file, sha256 }, Step::Extract { archive, into, .. }) =
+                (&steps[1], &steps[2], &steps[3])
+            else {
+                panic!("steps out of order for {os} {arch}")
+            };
+            assert_eq!(url, &format!("https://github.com/astral-sh/uv/releases/download/0.13.15/uv-{target}.{ext}"));
+            assert_eq!(to, file);
+            assert_eq!(file, archive);
+            assert_eq!(sha256, sha);
+            let Step::Run { program, env, .. } = &steps[4] else { panic!() };
+            // uv unpacks where UV_INSTALL_DIR points and runs from there.
+            let install_dir = env.iter().find(|(k, _)| *k == "UV_INSTALL_DIR").map(|(_, v)| v).unwrap();
+            assert_eq!(into, install_dir);
+            assert_eq!(program.parent(), Some(install_dir.as_path()));
+        }
+        let mut shas: Vec<&str> = UV_ARCHIVES.iter().map(|r| r.4).collect();
+        shas.sort_unstable();
+        shas.dedup();
+        assert_eq!(shas.len(), UV_ARCHIVES.len());
+    }
+
+    #[test]
+    fn run_env_is_never_empty_for_odd_roots() {
+        for r in ["/", "r", r"C:\", r"\\server\share\safeagents", "G:/Hyper Ox/safeagents"] {
+            let root = Path::new(r);
+            let steps = plan(root, "windows", "x86_64").unwrap();
+            let Step::Run { env, program, .. } = &steps[4] else { panic!() };
+            assert_eq!(env.len(), 5);
+            for (k, v) in env {
+                assert!(!v.as_os_str().is_empty(), "{k} empty for {r}");
+                assert!(v.starts_with(root) && v.as_path() != root, "{k}={v:?} not below {r}");
+            }
+            assert!(program.starts_with(root));
+            let mut values: Vec<&PathBuf> = env.iter().map(|(_, v)| v).collect();
+            values.sort();
+            values.dedup();
+            assert_eq!(values.len(), 5, "two uv folders are the same for {r}");
+        }
+    }
+
+    #[test]
+    fn verify_accepts_a_match_and_rejects_the_rest() {
+        let dir = scratch("verify");
+        let f = dir.join("uv.zip");
+        std::fs::write(&f, b"abc").unwrap();
+        let abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        assert_eq!(run_step(&Step::Verify { file: f.clone(), sha256: abc }, &mut |_| {}), Ok(()));
+        assert!(f.exists(), "a matching download was deleted");
+        // The comparison is exact: an uppercase pin does not match (all pins are lowercase).
+        let upper = "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD";
+        assert!(run_step(&Step::Verify { file: f.clone(), sha256: upper }, &mut |_| {}).is_err());
+        assert!(!f.exists());
+        // A missing file is a mismatch, not a panic.
+        let err = run_step(&Step::Verify { file: f, sha256: abc }, &mut |_| {}).unwrap_err();
+        assert!(err.contains("checksum mismatch"), "{err}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verify_with_a_backslash_in_the_folder_name() {
+        let dir = scratch("bs").join(r"a\b");
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("uv.tar.gz");
+        std::fs::write(&f, b"abc").unwrap();
+        let abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        assert_eq!(run_step(&Step::Verify { file: f, sha256: abc }, &mut |_| {}), Ok(()));
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    #[test]
+    fn failing_steps_say_why() {
+        let dir = scratch("fail");
+        let blocker = dir.join("blocker");
+        std::fs::write(&blocker, b"a file, not a folder").unwrap();
+        let err = run_step(&Step::Mkdir(vec![blocker.join("sub")]), &mut |_| {}).unwrap_err();
+        assert!(err.contains("blocker"), "{err}");
+
+        let program = dir.join("no-such-uv.exe");
+        let err =
+            run_step(&Step::Run { program: program, args: Vec::new(), env: Vec::new() }, &mut |_| {}).unwrap_err();
+        assert!(err.contains("no-such-uv"), "{err}");
+
+        let step = Step::Extract { archive: dir.join("missing.zip"), into: dir.clone(), strip: false };
+        let err = run_step(&step, &mut |_| {}).unwrap_err();
+        assert!(!err.trim().is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn each_step_is_logged_before_it_runs() {
+        let dir = scratch("say");
+        let mut lines = Vec::new();
+        let _ = run_step(&Step::Mkdir(vec![dir.join("x")]), &mut |l: &str| lines.push(l.to_string()));
+        assert_eq!(lines, ["creating folders"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn output(stdout: &str, stderr: &str) -> std::process::Output {
+        std::process::Output {
+            status: std::process::ExitStatus::default(),
+            stdout: stdout.into(),
+            stderr: stderr.into(),
+        }
+    }
+
+    #[test]
+    fn last_line_skips_whitespace_only_lines() {
+        assert_eq!(last_line(&output("", "")), None);
+        assert_eq!(last_line(&output("  \n\t\n", " \r\n\r\n")), None);
+        assert_eq!(last_line(&output("out last\n", "   \n")).as_deref(), Some("out last"));
+        assert_eq!(last_line(&output("out\n", "err1\nerr last  \r\n\n   \n")).as_deref(), Some("err last"));
+        assert_eq!(last_line(&output("", "only\r\n")).as_deref(), Some("only"));
+        assert_eq!(last_line(&output("a\nb", "")).as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn status_needs_with_uv_and_without_python() {
+        let root = scratch("needs");
+        let d = dirs(&root);
+        // Folders named like the binaries are not the binaries.
+        std::fs::create_dir_all(uv_binary(&d)).unwrap();
+        std::fs::create_dir_all(safeagents_binary(&d)).unwrap();
+        let s = status(&root, false);
+        assert!(!s.uv && !s.installed);
+        assert_eq!(s.needs, Needs { uv_mb: 16, total_download_mb: 55, disk_mb: 135 });
+        std::fs::remove_dir(uv_binary(&d)).unwrap();
+        std::fs::write(uv_binary(&d), b"x").unwrap();
+        let s = status(&root, false);
+        assert!(s.uv);
+        assert_eq!(s.needs.uv_mb, 0);
+        assert_eq!((s.needs.total_download_mb - 25, s.needs.disk_mb - 75), (30, 60));
+        let _ = std::fs::remove_dir_all(root);
+    }
 }
