@@ -1195,4 +1195,397 @@ mod tests {
         assert_eq!(reason(""), "no answer");
         assert_eq!(reason(&"x".repeat(500)).len(), 120);
     }
+
+    // ---- SA-2 edge cases (test writer) ----
+
+    fn stopped_and_kept_overlap(plan: &Plan) -> Vec<u32> {
+        plan.stop.iter().copied().filter(|id| plan.keep.iter().any(|k| k.id == *id)).collect()
+    }
+
+    #[test]
+    fn a_sweep_restarts_ours_when_our_port_shows_another_upstream_and_leaves_that_proxy_alone() {
+        // `ls` lists our port, but in front of another upstream: that is not ours.
+        let owned = [mine(1, 5001, UP, Mode::Block, &[5])];
+        let plan = sweep_plan(&owned, &[line(1, 5001, "http://gw")], |_| true);
+        assert_eq!(plan.stop, Vec::<u32>::new());
+        assert_eq!(plan.keep, Vec::<Owned>::new());
+        assert_eq!(plan.restart, [mine(1, 5001, UP, Mode::Block, &[5])]);
+        // nobody left: nothing to stop (it is not ours) and nothing to restart
+        assert_eq!(sweep_plan(&owned, &[line(1, 5001, "http://gw")], |_| false), Plan::default());
+    }
+
+    #[test]
+    fn a_sweep_restarts_ours_when_the_same_upstream_runs_on_another_port() {
+        let owned = [mine(1, 5001, UP, Mode::Block, &[5])];
+        let plan = sweep_plan(&owned, &[line(1, 5002, UP)], |_| true);
+        assert_eq!((plan.keep.len(), plan.stop.len()), (0, 0));
+        assert_eq!(plan.restart[0].port, 5001, "restarted on the SAME port");
+        assert_eq!(sweep_plan(&owned, &[line(1, 5002, UP)], |_| false), Plan::default());
+    }
+
+    #[test]
+    fn a_sweep_stops_ours_under_its_new_id_and_never_the_users_proxy_holding_our_old_id() {
+        let owned = [mine(1, 5001, UP, Mode::Block, &[9])];
+        // id 1 now belongs to the user's own proxy on 6000; ours shows as id 4
+        let ls = [line(1, 6000, UP), line(4, 5001, UP)];
+        assert_eq!(sweep_plan(&owned, &ls, |_| false).stop, [4]);
+        let plan = sweep_plan(&owned, &ls, |_| true);
+        assert_eq!(plan.keep, [mine(4, 5001, UP, Mode::Block, &[9])]);
+        assert!(plan.stop.is_empty() && plan.restart.is_empty());
+    }
+
+    #[test]
+    fn a_sweep_with_an_empty_ls_restarts_what_is_needed_and_forgets_the_rest() {
+        let owned = [mine(1, 5001, UP, Mode::Block, &[5]), mine(2, 5002, UP, Mode::Log, &[6])];
+        let plan = sweep_plan(&owned, &[], |p| p == 5);
+        assert!(plan.keep.is_empty() && plan.stop.is_empty());
+        assert_eq!(plan.restart, [mine(1, 5001, UP, Mode::Block, &[5])]);
+        assert_eq!(sweep_plan(&owned, &[], |_| false), Plan::default());
+        assert_eq!(sweep_plan(&[], &[], |_| true), Plan::default());
+    }
+
+    #[test]
+    fn a_sweep_with_zero_pids_stops_a_running_proxy_and_forgets_a_dead_one() {
+        let owned = [mine(1, 5001, UP, Mode::Block, &[]), mine(2, 5002, UP, Mode::Block, &[])];
+        let plan = sweep_plan(&owned, &[line(1, 5001, UP)], |_| true);
+        assert_eq!(plan.stop, [1]);
+        assert!(plan.keep.is_empty() && plan.restart.is_empty());
+    }
+
+    #[test]
+    fn a_sweep_treats_a_pid_listed_twice_like_one() {
+        let owned = [mine(1, 5001, UP, Mode::Block, &[5, 5])];
+        let ls = [line(1, 5001, UP)];
+        assert_eq!(sweep_plan(&owned, &ls, |_| false).stop, [1], "both copies dead");
+        let plan = sweep_plan(&owned, &ls, |_| true);
+        assert_eq!(plan.keep.len(), 1);
+        assert!(plan.keep[0].pids.iter().all(|p| *p == 5) && !plan.keep[0].pids.is_empty());
+    }
+
+    #[test]
+    fn a_sweep_counts_pid_0_and_u32_max_as_gone() {
+        let owned = [mine(1, 5001, UP, Mode::Block, &[0, u32::MAX])];
+        let plan = sweep_plan(&owned, &[line(1, 5001, UP)], crate::platform::pid_alive);
+        assert_eq!(plan.stop, [1]);
+        assert!(plan.keep.is_empty() && plan.restart.is_empty());
+        let me = std::process::id();
+        let owned = [mine(1, 5001, UP, Mode::Block, &[0, me, u32::MAX])];
+        let plan = sweep_plan(&owned, &[line(1, 5001, UP)], crate::platform::pid_alive);
+        assert_eq!(plan.keep, [mine(1, 5001, UP, Mode::Block, &[me])]);
+    }
+
+    #[test]
+    fn a_sweep_never_stops_a_proxy_it_also_keeps_when_the_state_has_duplicates() {
+        // Two entries for one running proxy (a hand-edited or raced state): one still has an
+        // agent, the other none. Stopping the id would cut off the agent that is kept.
+        let owned = [mine(1, 5001, UP, Mode::Block, &[5]), mine(1, 5001, UP, Mode::Block, &[])];
+        let plan = sweep_plan(&owned, &[line(1, 5001, UP)], |p| p == 5);
+        assert_eq!(stopped_and_kept_overlap(&plan), Vec::<u32>::new(), "{plan:?}");
+        let owned = [mine(1, 5001, UP, Mode::Block, &[]), mine(1, 5001, UP, Mode::Block, &[5])];
+        let plan = sweep_plan(&owned, &[line(1, 5001, UP)], |p| p == 5);
+        assert_eq!(stopped_and_kept_overlap(&plan), Vec::<u32>::new(), "{plan:?}");
+    }
+
+    #[test]
+    fn log_and_block_for_one_upstream_are_two_proxies() {
+        let owned = [mine(1, 5001, UP, Mode::Log, &[1]), mine(2, 5002, UP, Mode::Block, &[2])];
+        let ls = [line(1, 5001, UP), line(2, 5002, UP)];
+        assert_eq!(reusable(&owned, &ls, UP, Mode::Log), Some(0));
+        assert_eq!(reusable(&owned, &ls, UP, Mode::Block), Some(1));
+        assert_eq!(reusable(&owned[..1], &ls, UP, Mode::Block), None, "only a Log one of ours");
+        assert_eq!(reusable(&owned, &ls, UP, Mode::Off), None);
+    }
+
+    #[test]
+    fn a_block_agent_is_never_handed_a_log_only_proxy() {
+        // Our Block entry's port now shows a `--log-only` proxy for the same upstream (the
+        // port was reused): reusing it would quietly downgrade the agent to log only.
+        let owned = [mine(1, 5001, UP, Mode::Block, &[1])];
+        let mut log_only = line(1, 5001, UP);
+        log_only.options = "--log-only --journal x".into();
+        assert_eq!(reusable(&owned, &[log_only], UP, Mode::Block), None);
+    }
+
+    #[test]
+    fn reuse_ignores_a_trailing_slash_and_host_case_but_not_the_path() {
+        let owned = [mine(1, 5001, "https://gw.example/v1", Mode::Block, &[1])];
+        let ls = [line(1, 5001, "https://gw.example/v1/")];
+        assert_eq!(reusable(&owned, &ls, "https://gw.example/v1", Mode::Block), Some(0));
+        assert_eq!(reusable(&owned, &ls, "https://gw.example/v1/", Mode::Block), Some(0));
+        assert_eq!(reusable(&owned, &ls, "https://GW.example/v1", Mode::Block), Some(0));
+        assert_eq!(reusable(&owned, &ls, "https://gw.example/V1", Mode::Block), None, "path keeps its case");
+        assert_eq!(reusable(&owned, &ls, "https://gw.example/v2", Mode::Block), None);
+        assert_eq!(reusable(&owned, &ls, "https://gw.example", Mode::Block), None);
+        assert_eq!(reusable(&owned, &ls, "http://gw.example/v1", Mode::Block), None, "scheme counts");
+        assert_eq!(reusable(&owned, &ls, "https://gw.example:443/v1", Mode::Block), None, "no port folding");
+    }
+
+    fn state_dir(tag: &str) -> PathBuf {
+        dirs(tag).home
+    }
+
+    fn cleanup(state: &Path) {
+        let _ = std::fs::remove_dir_all(state.parent().unwrap());
+    }
+
+    #[test]
+    fn a_state_file_that_is_not_a_list_of_entries_is_empty() {
+        let state = state_dir("state-bad");
+        let file = state.join("safeagents.json");
+        let good = r#"{"id":1,"port":5001,"upstream":"https://api.anthropic.com","mode":"block","pids":[5]}"#;
+        for text in [
+            String::new(),
+            " \r\n".into(),
+            "null".into(),
+            "{}".into(),
+            good.into(),
+            "[1,2,3]".into(),
+            r#"[{"id":1}]"#.into(),
+            format!("[{good}"),
+            good[..good.len() / 2].to_string(),
+            format!("[{good}, 7]"),
+            good.replace("\"block\"", "\"Block\""),
+            good.replace("[5]", "[-1]"),
+            good.replace("5001", "70000"),
+            good.replace("\"id\":1", "\"id\":-1"),
+            format!("\u{feff}[{good}]"),
+        ] {
+            std::fs::write(&file, &text).unwrap();
+            assert!(load(&state).is_empty(), "{text:?}");
+        }
+        // a file that is not UTF-8 at all
+        std::fs::write(&file, [0xffu8, 0xfe, 0x00, 0x5b]).unwrap();
+        assert!(load(&state).is_empty());
+        // a folder in the file's place
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        assert!(load(&state).is_empty());
+        cleanup(&state);
+    }
+
+    #[test]
+    fn a_state_file_keeps_edge_values_and_ignores_unknown_fields() {
+        let state = state_dir("state-edges");
+        let owned = vec![
+            mine(0, 1, UP, Mode::Log, &[0, u32::MAX, 7, 7]),
+            mine(u32::MAX, u16::MAX, "http://gw/x", Mode::Block, &[]),
+            mine(0, 1, UP, Mode::Log, &[0, u32::MAX, 7, 7]),
+        ];
+        save(&state, &owned);
+        assert_eq!(load(&state), owned, "duplicates and edge pids round-trip as written");
+        assert!(!state.join("safeagents.tmp").exists(), "no temp file left behind");
+        let extra = r#"[{"id":1,"port":5001,"upstream":"u","mode":"log","pids":[],"later":true}]"#;
+        std::fs::write(state.join("safeagents.json"), extra).unwrap();
+        assert_eq!(load(&state), [mine(1, 5001, "u", Mode::Log, &[])]);
+        cleanup(&state);
+    }
+
+    #[test]
+    fn a_huge_state_file_round_trips() {
+        let state = state_dir("state-huge");
+        let owned: Vec<Owned> =
+            (0..5000u32).map(|i| mine(i, (i % 60000) as u16 + 1, UP, Mode::Block, &[i, i + 1])).collect();
+        save(&state, &owned);
+        assert_eq!(load(&state), owned);
+        save(&state, &owned[..1]);
+        assert_eq!(load(&state), owned[..1], "a smaller save replaces the whole file");
+        cleanup(&state);
+    }
+
+    #[test]
+    fn the_state_lives_in_a_folder_with_spaces_and_non_ascii_and_a_missing_folder_is_empty() {
+        let state = state_dir("state-path").join("Jöhn Dœ state");
+        std::fs::create_dir_all(&state).unwrap();
+        let owned = vec![mine(1, 5001, UP, Mode::Block, &[5])];
+        save(&state, &owned);
+        assert_eq!(load(&state), owned);
+        save(&state, &[]);
+        assert!(!state.join("safeagents.json").exists());
+        save(&state, &[]); // removing what is already gone is fine
+        let missing = state.join("not here");
+        assert!(load(&missing).is_empty());
+        save(&missing, &owned); // cannot be written: no panic, and nothing appears
+        assert!(load(&missing).is_empty());
+        cleanup(state.parent().unwrap());
+    }
+
+    #[test]
+    fn free_port_never_hands_out_8787_or_a_port_in_use() {
+        // There is no separate guard to drive with 8787; this only samples the OS.
+        let held: Vec<std::net::TcpListener> =
+            (0..20).map(|_| std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap()).collect();
+        let taken: Vec<u16> = held.iter().map(|l| l.local_addr().unwrap().port()).collect();
+        for _ in 0..200 {
+            let port = free_port().unwrap();
+            assert_ne!(port, 8787);
+            assert_ne!(port, 0);
+            assert!(!taken.contains(&port), "{port} is held by us");
+        }
+    }
+
+    /// A loopback listener that runs `serve` on every connection; returns its port.
+    fn listener(serve: fn(std::net::TcpStream)) -> u16 {
+        let l = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for s in l.incoming().flatten().take(50) {
+                std::thread::spawn(move || serve(s));
+            }
+        });
+        port
+    }
+
+    #[test]
+    fn health_gives_up_on_a_proxy_that_accepts_and_never_replies() {
+        let port = listener(|s| {
+            std::thread::sleep(Duration::from_secs(20));
+            drop(s);
+        });
+        let at = Instant::now();
+        assert_eq!(healthy(port, Duration::from_secs(1)), Err("the guard did not answer".into()));
+        let took = at.elapsed();
+        assert!(took >= Duration::from_millis(900), "returned before the limit: {took:?}");
+        assert!(took < Duration::from_secs(4), "the limit was not honored: {took:?}");
+    }
+
+    #[test]
+    fn health_counts_any_http_status_and_an_early_reply() {
+        use std::io::{Read, Write};
+        let five_hundred = listener(|mut s| {
+            let mut buf = [0u8; 256];
+            let _ = s.read(&mut buf);
+            let _ = s.write_all(b"HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\n\r\n");
+        });
+        assert_eq!(healthy(five_hundred, Duration::from_secs(3)), Ok(()));
+        // replies before reading the request
+        let early = listener(|mut s| {
+            let _ = s.write_all(b"HTTP/1.0 200 OK\r\n\r\n");
+            std::thread::sleep(Duration::from_millis(500));
+        });
+        assert_eq!(healthy(early, Duration::from_secs(3)), Ok(()));
+    }
+
+    #[test]
+    fn health_refuses_a_non_http_short_or_closed_reply() {
+        use std::io::{Read, Write};
+        let short = listener(|mut s| {
+            let mut buf = [0u8; 256];
+            let _ = s.read(&mut buf);
+            let _ = s.write_all(b"HTT");
+        });
+        assert!(healthy(short, Duration::from_millis(700)).is_err());
+        let lower = listener(|mut s| {
+            let mut buf = [0u8; 256];
+            let _ = s.read(&mut buf);
+            let _ = s.write_all(b"http/1.1 200 OK\r\n\r\n");
+        });
+        assert!(healthy(lower, Duration::from_millis(700)).is_err());
+        let ssh = listener(|mut s| {
+            let _ = s.write_all(b"SSH-2.0-OpenSSH_9.6\r\n");
+        });
+        assert!(healthy(ssh, Duration::from_millis(700)).is_err());
+        let slams = listener(drop);
+        let at = Instant::now();
+        assert_eq!(healthy(slams, Duration::from_millis(700)), Err("the guard did not answer".into()));
+        assert!(at.elapsed() < Duration::from_secs(4));
+    }
+
+    #[test]
+    fn health_waits_for_a_proxy_that_starts_listening_late() {
+        use std::io::{Read, Write};
+        let port = free_port().unwrap();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(600));
+            let l = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+            for mut s in l.incoming().flatten().take(5) {
+                let mut buf = [0u8; 256];
+                let _ = s.read(&mut buf);
+                let _ = s.write_all(b"HTTP/1.1 404 Not Found\r\n\r\n");
+            }
+        });
+        assert_eq!(healthy(port, Duration::from_secs(5)), Ok(()));
+    }
+
+    #[test]
+    fn health_with_no_time_left_still_returns_promptly() {
+        let closed = free_port().unwrap();
+        let at = Instant::now();
+        assert!(healthy(closed, Duration::ZERO).is_err());
+        assert!(at.elapsed() < Duration::from_secs(3), "{:?}", at.elapsed());
+    }
+
+    #[test]
+    fn ensure_refuses_an_upstream_that_is_not_http_before_running_anything() {
+        let state = state_dir("ensure-bad");
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        for upstream in ["", " ", "ftp://x", "file:///etc/passwd", "httpx://a", "http:/a", " https://a", "//a", "C:\\x"]
+        {
+            let got = rt.block_on(ensure(&state, Mode::Block, upstream, std::process::id()));
+            assert_eq!(got, Err("the upstream is not an http(s) URL".into()), "{upstream:?}");
+        }
+        assert!(!state.join("safeagents.json").exists(), "a refusal records nothing");
+        assert!(!state.join("safeagents-out.txt").exists(), "a refusal runs nothing");
+        cleanup(&state);
+    }
+
+    #[test]
+    fn a_second_ensure_waits_while_another_start_holds_the_lock() {
+        // Documents the serialization that makes two ensures for one key start one proxy:
+        // while a start is in flight (held here), even an ensure that is refused at once waits.
+        let state = state_dir("ensure-wait");
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let held = BUSY.lock().await;
+            let waiting = ensure(&state, Mode::Block, "ftp://x", 1);
+            assert!(tokio::time::timeout(Duration::from_millis(300), waiting).await.is_err());
+            drop(held);
+            let got = tokio::time::timeout(Duration::from_secs(5), ensure(&state, Mode::Block, "ftp://x", 1)).await;
+            assert_eq!(got, Ok(Err("the upstream is not an http(s) URL".into())));
+        });
+        cleanup(&state);
+    }
+
+    #[test]
+    fn stop_all_and_a_sweep_with_no_state_do_nothing() {
+        let state = state_dir("stop-empty");
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(stop_all(&state));
+        sweep_now(&state);
+        assert!(!state.join("safeagents.json").exists());
+        assert!(!state.join("safeagents-out.txt").exists(), "nothing was run");
+        cleanup(&state);
+    }
+
+    #[test]
+    fn each_failure_reason_is_short_and_readable() {
+        assert_eq!(
+            reason("safeagents: 127.0.0.1:18788 is already in use\r\n"),
+            "safeagents: 127.0.0.1:18788 is already in use"
+        );
+        assert_eq!(reason(" \r\n\t\r\n"), "no answer");
+        let wide = reason(&"é".repeat(500));
+        assert_eq!(wide.chars().count(), 120, "cut by characters, never inside one");
+        assert_eq!(reason(&fixture("start-port-busy.txt")), "safeagents: 127.0.0.1:18788 is already in use");
+    }
+
+    #[test]
+    fn the_rpc_answer_is_exactly_one_of_url_off_or_error() {
+        use crate::api::SafeEnsureResult;
+        let json = |r: SafeEnsureResult| serde_json::to_value(r).unwrap();
+        assert_eq!(json(SafeEnsureResult { off: Some(true), ..Default::default() }), serde_json::json!({"off": true}));
+        assert_eq!(
+            json(SafeEnsureResult { url: Some("http://127.0.0.1:5001".into()), ..Default::default() }),
+            serde_json::json!({"url": "http://127.0.0.1:5001"})
+        );
+        assert_eq!(
+            json(SafeEnsureResult { error: Some("the guard did not answer".into()), ..Default::default() }),
+            serde_json::json!({"error": "the guard did not answer"})
+        );
+    }
+
+    #[test]
+    fn an_owned_proxy_listens_on_loopback_only() {
+        assert_eq!(mine(1, 5001, UP, Mode::Block, &[]).listen(), "http://127.0.0.1:5001");
+        assert_eq!(mine(1, u16::MAX, UP, Mode::Block, &[]).listen(), "http://127.0.0.1:65535");
+    }
 }

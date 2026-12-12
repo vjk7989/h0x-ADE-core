@@ -1242,6 +1242,40 @@ mod tests {
     }
 
     #[test]
+    fn safe_ensure_is_an_api_only_method_with_no_command() {
+        assert!(crate::api::METHOD_NAMES.contains(&"safe.ensure"));
+        assert!(API_ONLY.contains(&"safe.ensure"));
+        assert!(!COMMANDS.iter().any(|(_, m)| *m == "safe.ensure"), "safe.ensure has a command");
+    }
+
+    /// Every `.rs` file below `dir`.
+    fn rust_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                rust_files(&path, out);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                out.push(path);
+            }
+        }
+    }
+
+    #[test]
+    fn no_safe_method_is_named_in_the_remote_or_bridge_code() {
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = vec![src.join("remote.rs")];
+        rust_files(&src.join("remote"), &mut files);
+        rust_files(&src.join("bridge"), &mut files);
+        assert!(files.len() > 3, "the remote and bridge sources were not found: {files:?}");
+        for file in files {
+            let text = std::fs::read_to_string(&file).unwrap();
+            for needle in ["\"safe.", "safe_ensure", "safeagents::"] {
+                assert!(!text.contains(needle), "{} names `{needle}`: safe.* is local only", file.display());
+            }
+        }
+    }
+
+    #[test]
     fn a_command_line_becomes_the_api_request() {
         let Cmd::Send(p) = parsed(&["send", "t3", "hi there", "--if", "idle", "--wait", "--timeout", "2.5"]) else {
             panic!()

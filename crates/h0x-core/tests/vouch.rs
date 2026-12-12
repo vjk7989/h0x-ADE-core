@@ -81,6 +81,25 @@ fn pid_0_and_1_are_never_a_way_in() {
     assert!(descends_from(1, 1));
 }
 
+#[test]
+fn pid_alive_is_true_for_us_and_a_running_child_and_false_once_it_is_gone() {
+    use h0x_core::platform::pid_alive;
+    assert!(pid_alive(std::process::id()));
+    assert!(pid_alive(parent_pid()), "a process that is not ours counts too");
+    let child = sleeper();
+    let pid = child.id();
+    assert!(pid_alive(pid), "a running child");
+    end(child); // killed and reaped (Unix) / its handle closed (Windows)
+    let at = Instant::now();
+    while pid_alive(pid) {
+        assert!(at.elapsed() < Duration::from_secs(5), "an ended child still looks alive");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!pid_alive(0), "no pid");
+    assert!(!pid_alive(u32::MAX), "-1 on Unix: never `kill(-1, 0)`, which means every process");
+    assert!(!pid_alive(u32::MAX - 3), "a Windows-shaped pid that never existed");
+}
+
 /// `h0x-core hook session <args>` with `input` on stdin, run outside any terminal: no
 /// terminal variables unless `env` adds them, and an isolated core session name.
 fn hook(args: &[&str], env: &[(&str, &str)], input: &[u8]) -> (Output, Duration) {
