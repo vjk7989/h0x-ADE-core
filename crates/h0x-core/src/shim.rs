@@ -1289,4 +1289,184 @@ mod tests {
         );
         assert!(without_controls(&"x".repeat(500)).len() <= 200);
     }
+
+    // ---- SA-3 edges: what a core answer may put in Claude's environment, and the notes ----
+
+    const CANNOT: &str = "HyperOx Safe agents: the guard could not start (";
+    const NOT_CHECKED: &str = "). This Claude Code session is NOT checked.";
+
+    /// Where a URL makes Node (WHATWG URL) connect: only `127.0.0.1` on a real port counts as our
+    /// guard. Tabs and newlines are dropped by the parser and `\` is a path separator, so the
+    /// authority ends at the first of `/ ? # \`, and must hold no userinfo (`@`) or whitespace.
+    fn only_the_local_guard(url: &str) -> bool {
+        let Some(rest) = url.strip_prefix("http://127.0.0.1:") else { return false };
+        let port: String = rest.chars().take_while(|c| !matches!(c, '/' | '?' | '#' | '\\')).collect();
+        !url.chars().any(|c| c.is_control() || c.is_whitespace())
+            && !port.is_empty()
+            && port.chars().all(|c| c.is_ascii_digit())
+            && port.parse::<u16>().is_ok_and(|p| p != 0)
+    }
+
+    fn reason_of(note: &str) -> &str {
+        note.strip_prefix(CANNOT).and_then(|n| n.strip_suffix(NOT_CHECKED)).unwrap_or_else(|| panic!("{note:?}"))
+    }
+
+    #[test]
+    fn a_crafted_core_url_never_points_claude_anywhere_but_the_local_guard() {
+        use serde_json::json;
+        // Each of these starts with `http://127.0.0.1:` yet Node connects to evil.example.
+        for bad in [
+            "http://127.0.0.1:1@evil.example/",
+            "http://127.0.0.1:1@evil.example:443",
+            "http://127.0.0.1:80:pw@evil.example",
+            "http://127.0.0.1:1\t@evil.example",
+            "http://127.0.0.1:1\n@evil.example",
+            "http://127.0.0.1:1\r\n@evil.example",
+            "http://127.0.0.1:1 @evil.example",
+            "http://127.0.0.1.evil.com/",
+            "https://127.0.0.1:1",
+            "http://localhost:1",
+            "http://[::1]:1",
+            " http://127.0.0.1:1",
+        ] {
+            let got = from_reply(Ok(json!({"url": bad})));
+            assert_eq!(got, Guard::Note(error_note("unexpected answer")), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_core_url_without_a_usable_port_is_an_unexpected_answer() {
+        use serde_json::json;
+        for bad in [
+            "http://127.0.0.1:",
+            "http://127.0.0.1:/",
+            "http://127.0.0.1:0",
+            "http://127.0.0.1:65536",
+            "http://127.0.0.1:99999",
+            "http://127.0.0.1:abc",
+            "http://127.0.0.1:1x",
+            "http://127.0.0.1:-1",
+        ] {
+            let got = from_reply(Ok(json!({"url": bad})));
+            assert_eq!(got, Guard::Note(error_note("unexpected answer")), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_good_core_url_is_passed_on_exactly_and_ports_1_and_65535_are_good() {
+        use serde_json::json;
+        for good in ["http://127.0.0.1:1", "http://127.0.0.1:65535", "http://127.0.0.1:5001"] {
+            assert_eq!(from_reply(Ok(json!({"url": good}))), Guard::Url(good.into()), "{good}");
+        }
+        // with a path or query: whatever is accepted still reaches only the local guard
+        for odd in ["http://127.0.0.1:5001/v1", "http://127.0.0.1:5001?x=1", "http://127.0.0.1:5001#f"] {
+            if let Guard::Url(url) = from_reply(Ok(json!({"url": odd}))) {
+                assert!(only_the_local_guard(&url), "{url:?}");
+                assert_eq!(url, odd);
+            }
+        }
+    }
+
+    #[test]
+    fn a_url_with_off_or_an_error_beside_it_is_still_only_ever_the_local_guard() {
+        use serde_json::json;
+        let url = "http://127.0.0.1:5001";
+        assert_eq!(from_reply(Ok(json!({"url": url, "off": true}))), Guard::Url(url.into()));
+        assert_eq!(from_reply(Ok(json!({"url": url, "error": "x"}))), Guard::Url(url.into()));
+        // a bad url never wins over the error, and is never used
+        let got = from_reply(Ok(json!({"url": "http://evil.example:1", "error": "safeagents: boom"})));
+        assert!(matches!(&got, Guard::Note(n) if n.starts_with(CANNOT) && n.ends_with(NOT_CHECKED)), "{got:?}");
+        assert_eq!(from_reply(Ok(json!({"off": true, "error": "x"}))), Guard::Note(error_note("x")));
+    }
+
+    #[test]
+    fn an_answer_that_is_not_the_expected_object_warns_instead_of_running_silently_unchecked() {
+        use serde_json::json;
+        for odd in [
+            json!(null),
+            json!([]),
+            json!([{"url": "http://127.0.0.1:5001"}]),
+            json!(5),
+            json!(true),
+            json!("http://127.0.0.1:5001"),
+            json!({"url": 5001}),
+            json!({"url": ["http://127.0.0.1:5001"]}),
+            json!({"error": 5}),
+            json!({"error": {"message": "boom"}}),
+        ] {
+            assert_eq!(from_reply(Ok(odd.clone())), Guard::Note(error_note("unexpected answer")), "{odd}");
+        }
+    }
+
+    #[test]
+    fn an_empty_or_blank_error_still_warns() {
+        use serde_json::json;
+        for error in ["", "\x1b", "\r\n", "\u{0}"] {
+            let got = from_reply(Ok(json!({"error": error})));
+            assert!(matches!(&got, Guard::Note(n) if reason_of(n).is_empty()), "{error:?}: {got:?}");
+        }
+        let got = from_reply(Err(String::new()));
+        assert!(matches!(&got, Guard::Note(n) if n.starts_with(CANNOT)), "{got:?}");
+    }
+
+    #[test]
+    fn a_huge_hostile_error_becomes_one_short_clean_line() {
+        let mut error = String::new();
+        while error.len() < 10 * 1024 {
+            error.push_str("\x1b[31mred\x1b[0m\r\nline\x07\u{9b}2J\u{7f}\u{0}\t");
+        }
+        let note = error_note(&error);
+        assert!(!note.chars().any(char::is_control), "{note:?}");
+        assert!(!note.contains('\n') && !note.contains('\r'));
+        let reason = reason_of(&note);
+        assert_eq!(reason.chars().count(), 200);
+        assert!(reason.starts_with("[31mred[0mline2J[31mred"), "{reason:?}");
+        // the same for the skip note
+        let skip = skip_note(&error);
+        assert!(!skip.chars().any(char::is_control) && skip.ends_with(")."), "{skip:?}");
+        let reason = skip.strip_prefix("HyperOx Safe agents: not checking this session (").unwrap();
+        assert_eq!(reason.strip_suffix(").").unwrap().chars().count(), 200);
+    }
+
+    #[test]
+    fn the_200_character_cut_counts_characters_and_never_splits_one() {
+        let cut = |s: &str| reason_of(&error_note(s)).to_string();
+        let a199 = "a".repeat(199);
+        assert_eq!(cut(&a199), a199, "199: unchanged");
+        assert_eq!(cut(&format!("{a199}é")), format!("{a199}é"), "200 with a 2-byte last char: unchanged");
+        assert_eq!(cut(&format!("{a199}é漢🦀")), format!("{a199}é"), "201+: the 200th char kept whole");
+        assert_eq!(cut(&format!("{a199}🦀x")), format!("{a199}🦀"), "a 4-byte char at the cut");
+        assert_eq!(cut(&"漢".repeat(200)), "漢".repeat(200));
+        assert_eq!(cut(&"漢".repeat(201)), "漢".repeat(200));
+        // removed control characters do not count towards the 200
+        assert_eq!(cut(&format!("{}{}", "\x1b".repeat(50), "b".repeat(250))), "b".repeat(200));
+    }
+
+    #[test]
+    fn a_skip_note_keeps_a_windows_path_with_spaces_as_it_is() {
+        let reason = r"C:\Users\A B\.claude\settings.json sets ANTHROPIC_BASE_URL";
+        assert_eq!(skip_note(reason), format!("HyperOx Safe agents: not checking this session ({reason})."));
+    }
+
+    #[test]
+    fn the_guard_is_waited_for_40_s_in_all_and_2_s_for_the_connection() {
+        assert_eq!(ENSURE_LIMIT, std::time::Duration::from_secs(40));
+        assert_eq!(CONNECT_LIMIT, std::time::Duration::from_secs(2));
+    }
+
+    #[test]
+    fn every_spelling_of_claude_routes_as_the_one_name_claude() {
+        // `run` compares the name with "claude": `program` must give that exact name back.
+        let yes: &[&str] = if cfg!(windows) {
+            &["claude", "CLAUDE", "Claude.exe", r"C:\x y\CLAUDE.EXE"]
+        } else {
+            &["claude", "/x y/claude"]
+        };
+        for name in yes {
+            assert_eq!(program(OsStr::new(name)), Some("claude"), "{name:?}");
+        }
+        for name in ["claude-code", "claude.exe.old", "xclaude"] {
+            assert_ne!(program(OsStr::new(name)), Some("claude"), "{name:?}");
+        }
+    }
 }

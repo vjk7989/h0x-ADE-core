@@ -949,3 +949,53 @@ fn a_plain_terminal_and_other_agents_are_never_guarded() {
     }
     assert_eq!(safeagents_calls(&s), Vec::<String>::new(), "no guard was started for any of them");
 }
+
+#[cfg(unix)]
+#[test]
+fn a_persons_gateway_becomes_the_guards_upstream_and_an_empty_address_counts_as_unset() {
+    let rig = Rig::new("guard-gateway");
+    fake_with_base(&rig);
+    let s = guarded_session(Some("block"));
+    let starts = |s: &common::Session| -> Vec<String> {
+        safeagents_calls(s).into_iter().filter(|l| l.starts_with("start ")).collect()
+    };
+    // their own gateway (with a trailing slash): the guard sits in front of it, claude gets the guard
+    let out = in_session(&rig, &s, &rig.shim, &["x"], &[("ANTHROPIC_BASE_URL", "http://gw.example:8443/")]);
+    let base = base_of(&out);
+    assert_eq!(stderr_of(&out), "", "nothing printed, the guard address least of all");
+    assert!(base.starts_with("http://127.0.0.1:") && !base.contains("gw.example"), "{base}");
+    assert!(!lines(&out).iter().any(|l| l.contains("127.0.0.1") && !l.starts_with("BASE=")), "argv unchanged");
+    assert_eq!(starts(&s).len(), 1);
+    assert!(starts(&s)[0].starts_with("start http://gw.example:8443 127.0.0.1:"), "{:?}", starts(&s));
+    // "" and blanks are no address: the default upstream, never a Skip note
+    for empty in ["", "   "] {
+        let out = in_session(&rig, &s, &rig.shim, &["x"], &[("ANTHROPIC_BASE_URL", empty)]);
+        assert_eq!(stderr_of(&out), "", "{empty:?}");
+        let got = base_of(&out);
+        assert!(got.starts_with("http://127.0.0.1:") && got != base, "{empty:?}: {got}");
+    }
+    let to_default = starts(&s).into_iter().filter(|l| l.starts_with("start https://api.anthropic.com ")).count();
+    assert_eq!(to_default, 1, "one guard for the default upstream, reused: {:?}", starts(&s));
+    // our own guard's address with a trailing slash is still ours: reused, nothing started, nothing printed
+    let with_slash = format!("{base}/");
+    let out = in_session(&rig, &s, &rig.shim, &["x"], &[("ANTHROPIC_BASE_URL", with_slash.as_str())]);
+    assert_eq!((stderr_of(&out), base_of(&out).trim_end_matches('/').to_string()), (String::new(), base.clone()));
+    assert_eq!(starts(&s).len(), 2, "{:?}", starts(&s));
+}
+
+#[cfg(unix)]
+#[test]
+fn two_claudes_started_at_once_in_one_terminal_share_one_guard() {
+    let rig = Rig::new("guard-twice");
+    fake_with_base(&rig);
+    let s = guarded_session(Some("log"));
+    let shim = rig.shim.to_str().unwrap();
+    let out = in_session(&rig, &s, Path::new("/bin/sh"), &["-c", "\"$0\" a & \"$0\" b; wait", shim], &[]);
+    assert_eq!(stderr_of(&out), "");
+    let bases: Vec<String> =
+        lines(&out).into_iter().filter_map(|l| l.strip_prefix("BASE=").map(String::from)).collect();
+    assert_eq!(bases.len(), 2, "{:?}", lines(&out));
+    assert!(bases[0].starts_with("http://127.0.0.1:") && bases[0] == bases[1], "{bases:?}");
+    let starts: Vec<String> = safeagents_calls(&s).into_iter().filter(|l| l.starts_with("start ")).collect();
+    assert_eq!(starts.len(), 1, "{starts:?}");
+}
