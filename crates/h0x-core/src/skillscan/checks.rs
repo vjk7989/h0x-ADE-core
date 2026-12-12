@@ -5,8 +5,8 @@ use super::{Finding, Severity};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-const MAX_FILES: usize = 10_000;
-const MAX_DEPTH: usize = 20;
+pub(super) const MAX_FILES: usize = 10_000;
+pub(super) const MAX_DEPTH: usize = 20;
 /// Content checks read at most this much of a file.
 const READ_CAP: u64 = 4 << 20;
 const LARGE: u64 = 1 << 20;
@@ -92,7 +92,7 @@ fn rel(root: &Path, path: &Path) -> String {
 }
 
 /// A symlink, or on Windows any reparse point (junction, symlink).
-fn is_link(meta: &std::fs::Metadata) -> bool {
+pub(super) fn is_link(meta: &std::fs::Metadata) -> bool {
     if meta.file_type().is_symlink() {
         return true;
     }
@@ -117,7 +117,7 @@ fn escapes(root: &Path, link: &Path) -> bool {
 }
 
 /// CON, PRN, AUX, NUL, COM1-9, LPT1-9 with any extension and case: Windows opens the device, not a file.
-fn is_reserved_name(path: &Path) -> bool {
+pub(super) fn is_reserved_name(path: &Path) -> bool {
     let Some(file) = path.file_name().map(|n| n.to_string_lossy().to_ascii_uppercase()) else { return false };
     let stem = file.split('.').next().unwrap_or("").trim_end();
     matches!(stem, "CON" | "PRN" | "AUX" | "NUL")

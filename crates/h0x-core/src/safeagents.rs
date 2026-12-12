@@ -37,7 +37,17 @@ fn var<'a>(env: &'a HashMap<String, String>, key: &str) -> Option<&'a str> {
 /// `~/.local/bin`, then `PATH`. Only absolute folders count: an empty or relative
 /// entry would resolve against the current folder (binary planting).
 pub fn find_binary(env: &HashMap<String, String>, home: &Path, exists: impl Fn(&Path) -> bool) -> Option<PathBuf> {
-    let name = if cfg!(windows) { "safeagents.exe" } else { "safeagents" };
+    find_program("safeagents", env, home, exists)
+}
+
+/// The same search for any uv-installed program (`program` without the Windows `.exe`).
+pub(crate) fn find_program(
+    program: &str,
+    env: &HashMap<String, String>,
+    home: &Path,
+    exists: impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    let name = if cfg!(windows) { format!("{program}.exe") } else { program.to_string() };
     let dir = |k: &str| var(env, k).map(PathBuf::from);
     let first = [dir("UV_TOOL_BIN_DIR"), dir("XDG_BIN_HOME"), Some(home.join(".local").join("bin"))];
     let path = var(env, "PATH").map(|p| std::env::split_paths(p).collect::<Vec<_>>()).unwrap_or_default();
@@ -49,8 +59,15 @@ pub fn find_binary(env: &HashMap<String, String>, home: &Path, exists: impl Fn(&
         .chain(path)
         .chain(ours)
         .filter(|d| d.is_absolute())
-        .map(|d| d.join(name))
+        .map(|d| d.join(&name))
         .find(|p| exists(p))
+}
+
+/// Where `program` is installed for this core's state folder, or None.
+pub(crate) fn locate(state: &Path, program: &str) -> Option<PathBuf> {
+    let env = search_env(&install_root(state));
+    let home = var(&env, "HOME").or_else(|| var(&env, "USERPROFILE")).filter(|h| !h.is_empty())?;
+    find_program(program, &env, Path::new(home), |p| p.is_file())
 }
 
 /// Set by `search_env` only: the folder `safe install` puts the binary in.
