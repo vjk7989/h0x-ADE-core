@@ -179,8 +179,25 @@ const ENSURE_LIMIT: std::time::Duration = std::time::Duration::from_secs(40);
 /// A core that does not take the connection at all is given up on after this.
 const CONNECT_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// Unicode format characters (category Cf): zero-width and bidi controls that hide or reorder text.
+fn is_format(c: char) -> bool {
+    matches!(c as u32,
+        0xAD | 0x600..=0x605 | 0x61C | 0x6DD | 0x70F | 0x180E | 0x200B..=0x200F | 0x202A..=0x202E
+        | 0x2060..=0x2064 | 0x2066..=0x206F | 0xFEFF | 0xFFF9..=0xFFFB | 0xE0001 | 0xE0020..=0xE007F)
+}
+
+/// A reason fit for one terminal line: no control or format characters, no secrets, at most 200 characters.
 fn without_controls(text: &str) -> String {
-    text.chars().filter(|c| !c.is_control()).take(200).collect()
+    let plain: String = text.chars().filter(|c| !c.is_control() && !is_format(*c)).collect();
+    crate::safeagents::scrub(&plain).chars().take(200).collect()
+}
+
+/// `http://127.0.0.1:<port>`, one optional trailing `/`, a port of 1 to 65535 in digits, nothing else
+/// (no userinfo, whitespace, path, query or fragment): the only address the core may hand to Claude.
+fn is_local_guard_url(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("http://127.0.0.1:") else { return false };
+    let port = rest.strip_suffix('/').unwrap_or(rest);
+    !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok_and(|p| p != 0)
 }
 
 fn skip_note(reason: &str) -> String {
@@ -194,16 +211,22 @@ fn error_note(reason: &str) -> String {
     )
 }
 
-/// The core's answer to `safe.ensure`, or why there is none.
+/// The core's answer to `safe.ensure`, or why there is none. Only `{url}` (our loopback guard),
+/// `{off: true}` and `{error}` are understood; anything else warns and runs unchecked.
 fn from_reply(reply: Result<serde_json::Value, String>) -> Guard {
-    match reply {
-        Ok(r) => match (r["url"].as_str(), r["error"].as_str()) {
-            (Some(url), _) if url.starts_with("http://127.0.0.1:") => Guard::Url(url.to_string()),
-            (Some(_), _) => Guard::Note(error_note("unexpected answer")),
-            (None, Some(error)) => Guard::Note(error_note(error)),
-            (None, None) => Guard::Off,
-        },
-        Err(e) => Guard::Note(error_note(&e)),
+    let r = match reply {
+        Ok(r) => r,
+        Err(e) => return Guard::Note(error_note(&e)),
+    };
+    let field = |name: &str| r.get(name);
+    if let Some(url) = field("url").and_then(|u| u.as_str()).filter(|u| is_local_guard_url(u)) {
+        Guard::Url(url.to_string())
+    } else if let Some(error) = field("error").and_then(|e| e.as_str()) {
+        Guard::Note(error_note(error))
+    } else if r.is_object() && field("off") == Some(&serde_json::Value::Bool(true)) && field("url").is_none() {
+        Guard::Off
+    } else {
+        Guard::Note(error_note("unexpected answer"))
     }
 }
 
@@ -218,6 +241,7 @@ fn guard_for_claude() -> Guard {
     let (Some(home), Ok(cwd)) = (home, std::env::current_dir()) else { return Guard::Off };
     match upstream(&env, &home, &cwd, &owned_urls(&paths.state)) {
         Upstream::Skip(reason) => Guard::Note(skip_note(&reason)),
+        // Even a stale address of ours is fine: this process already held it, and so does the child.
         Upstream::Reuse(url) => Guard::Url(url),
         Upstream::Route(url) => {
             let (Ok(terminal), Ok(scope)) = (std::env::var("H0X_TERMINAL_ID"), std::env::var("H0X_SCOPE")) else {
@@ -1261,7 +1285,7 @@ mod tests {
         let url = "http://127.0.0.1:5001";
         assert_eq!(from_reply(Ok(json!({"url": url}))), Guard::Url(url.into()));
         assert_eq!(from_reply(Ok(json!({"off": true}))), Guard::Off);
-        assert_eq!(from_reply(Ok(json!({}))), Guard::Off);
+        assert_eq!(from_reply(Ok(json!({}))), Guard::Note(error_note("unexpected answer")));
         assert_eq!(
             from_reply(Ok(json!({"error": "safeagents: boom"}))),
             Guard::Note(
@@ -1468,5 +1492,19 @@ mod tests {
         for name in ["claude-code", "claude.exe.old", "xclaude"] {
             assert_ne!(program(OsStr::new(name)), Some("claude"), "{name:?}");
         }
+    }
+
+    #[test]
+    fn format_characters_and_url_secrets_never_reach_a_note() {
+        // bidi controls, zero-width characters and a BOM are dropped like control characters
+        let note = error_note("a\u{202E}b\u{2066}c\u{2069}d\u{200B}e\u{FEFF}f\u{AD}g");
+        assert_eq!(reason_of(&note), "abcdefg");
+        assert!(!is_format('a') && !is_format('é') && !is_format('漢') && !is_format('🦀'));
+        // userinfo, query and fragment are cut from any URL; tokens are redacted
+        let note = error_note("cannot reach https://user:pass@gw.example/v1?key=abc#frag now");
+        assert_eq!(reason_of(&note), "cannot reach https://gw.example/v1 now");
+        let note = skip_note("see http://a:b@h:1/x?token=1");
+        assert_eq!(note, "HyperOx Safe agents: not checking this session (see http://h:1/x).");
+        assert!(!error_note("password=hunter2 failed").contains("hunter2"));
     }
 }

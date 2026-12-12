@@ -474,10 +474,28 @@ impl Tools {
     }
 }
 
-/// A short reason from what safeagents printed.
+/// A short reason from what safeagents printed, without secrets.
 fn reason(out: &str) -> String {
     let line = out.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("no answer");
-    line.chars().take(120).collect()
+    scrub(line).chars().take(120).collect()
+}
+
+/// `text` with keys and tokens redacted, and every URL cut down to scheme, host and path:
+/// no `user:password@`, no query, no fragment.
+pub fn scrub(text: &str) -> String {
+    let plain: String = text
+        .split_inclusive(char::is_whitespace)
+        .map(|word| {
+            let Some((scheme, rest)) = word.split_once("://") else { return word.to_string() };
+            let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+            let (authority, tail) = rest.split_at(end);
+            let host = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
+            let tail = &tail[..tail.find(['?', '#']).unwrap_or(tail.len())];
+            let space = &word[word.trim_end().len()..];
+            format!("{scheme}://{host}{tail}{space}")
+        })
+        .collect();
+    crate::bridge::redact(&plain)
 }
 
 /// Ports we never hand out: 0 and 8787.
@@ -1776,5 +1794,17 @@ mod tests {
     fn two_ports_are_never_handed_out() {
         assert!(!usable_port(0) && !usable_port(8787));
         assert!(usable_port(1) && usable_port(8786) && usable_port(8788) && usable_port(u16::MAX));
+    }
+
+    #[test]
+    fn a_reason_has_no_url_secrets() {
+        assert_eq!(reason("failed: https://u:p@gw.example:8443/v1?key=sk-abc#x"), "failed: https://gw.example:8443/v1");
+        assert_eq!(scrub("a http://h/p?q=1 b"), "a http://h/p b");
+        assert_eq!(scrub("no url here"), "no url here");
+        assert!(!reason("password=hunter2 boom").contains("hunter2"));
+        assert_eq!(
+            reason("safeagents: 127.0.0.1:18788 is already in use"),
+            "safeagents: 127.0.0.1:18788 is already in use"
+        );
     }
 }
