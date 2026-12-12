@@ -235,8 +235,13 @@ fn sk1_windows_reserved_names_do_not_hang() {
     let dir = t.0.clone();
     let f = within(30, move || check_skill(&dir));
     eprintln!("reserved-name findings: {f:?}");
-    for name in ["AUX", "COM1", "CON"] {
-        assert!(f.iter().any(|f| f.file == name && f.id == "remote-script"), "{name} was not checked: {f:?}");
+    // Decided (SK-1 fix round 1): reserved device names are never opened; each gets one Low note instead.
+    for name in names {
+        assert!(
+            f.iter().any(|f| f.file == name && f.id == "reserved-name" && f.severity == Severity::Low),
+            "{name} has no reserved-name note: {f:?}"
+        );
+        assert!(!f.iter().any(|f| f.file == name && f.id == "remote-script"), "{name} was read: {f:?}");
     }
     for name in names {
         let _ = std::fs::remove_file(PathBuf::from(format!(r"\\?\{}\{name}", t.0.display())));

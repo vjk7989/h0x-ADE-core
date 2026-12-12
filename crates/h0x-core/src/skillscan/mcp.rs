@@ -48,25 +48,25 @@ pub fn check_mcp(home: &Path, cwd: &Path) -> Vec<Finding> {
     out
 }
 
-/// The text of a file, or None (a note is added when it exists but cannot be read).
+/// The text of a file, or None (a note is added when it exists but cannot be read or is too big).
 fn read(path: &Path, label: &str, out: &mut Vec<Finding>) -> Option<String> {
-    let file = match std::fs::File::open(path) {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
-        Err(_) => {
-            out.push(finding("mcp-unreadable", Severity::Low, "could not read this config".into(), label));
-            return None;
-        }
+    let unreadable = |out: &mut Vec<Finding>| {
+        out.push(finding("mcp-unreadable", Severity::Low, "could not read this config".into(), label));
+        None
     };
+    match std::fs::metadata(path) {
+        Ok(m) if m.len() > READ_CAP => return unreadable(out),
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(_) => return unreadable(out),
+    }
+    let Ok(file) = std::fs::File::open(path) else { return unreadable(out) };
     let mut data = Vec::new();
     match file.take(READ_CAP + 1).read_to_end(&mut data) {
         Ok(_) if data.len() as u64 <= READ_CAP => {
             Some(String::from_utf8_lossy(&data).trim_start_matches('\u{feff}').to_string())
         }
-        _ => {
-            out.push(finding("mcp-unreadable", Severity::Low, "could not read this config".into(), label));
-            None
-        }
+        _ => unreadable(out),
     }
 }
 
@@ -195,9 +195,17 @@ fn base_name(cmd: &str) -> String {
     base
 }
 
+/// A command given as one string (`"npx -y pkg"`) becomes its words.
+fn split_single(tokens: &mut Vec<String>) {
+    if tokens.len() == 1 {
+        let words: Vec<String> = tokens[0].trim_matches(['"', '\'']).split_whitespace().map(String::from).collect();
+        *tokens = words;
+    }
+}
+
 /// A message when the server runs a package without a pinned version (`npx`, `bunx`, `uvx`, `pnpm dlx`).
 fn unpinned(tokens: &mut Vec<String>) -> Option<String> {
-    // Look through `env ...` and `cmd /c ...` wrappers.
+    // Look through `env ...`, `cmd /c ...` and `powershell -Command ...` wrappers.
     while let Some(first) = tokens.first().map(|t| base_name(t)) {
         match first.as_str() {
             "env" => {
@@ -208,9 +216,17 @@ fn unpinned(tokens: &mut Vec<String>) -> Option<String> {
             }
             "cmd" => {
                 tokens.remove(0);
-                while tokens.first().is_some_and(|t| t.eq_ignore_ascii_case("/c") || t.eq_ignore_ascii_case("/k")) {
+                while tokens.first().is_some_and(|t| t.len() == 2 && t.starts_with('/')) {
                     tokens.remove(0);
                 }
+                split_single(tokens);
+            }
+            "powershell" | "pwsh" => {
+                tokens.remove(0);
+                let at =
+                    tokens.iter().position(|t| t.eq_ignore_ascii_case("-c") || t.eq_ignore_ascii_case("-command"))?;
+                tokens.drain(..=at);
+                split_single(tokens);
             }
             _ => break,
         }
@@ -224,8 +240,13 @@ fn unpinned(tokens: &mut Vec<String>) -> Option<String> {
         _ => return None,
     };
     let spec = package_spec(rest)?;
+    let drive = spec
+        .as_bytes()
+        .get(..3)
+        .is_some_and(|b| b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/'));
     if spec.contains("://")
-        || spec.starts_with(['.', '/', '~'])
+        || spec.starts_with(['.', '/', '~', '\\'])
+        || drive
         || spec.starts_with("git+")
         || spec.starts_with("file:")
     {
@@ -277,27 +298,56 @@ fn exact_version(v: &str) -> bool {
         && v.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'))
 }
 
-/// The host of an `http://` URL that is not this machine.
+/// The host of an `http://` URL that is not this machine. A `\` counts as `/` (as URL parsers read it).
 fn plain_http_host(url: &str) -> Option<String> {
     let rest = url.trim();
     let rest = rest.get(..7).filter(|p| p.eq_ignore_ascii_case("http://")).map(|_| &rest[7..])?;
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let authority = rest.split(['/', '\\', '?', '#']).next().unwrap_or("");
     let hostport = authority.rsplit('@').next().unwrap_or("");
     let host = if let Some(v6) = hostport.strip_prefix('[') {
         format!("[{}]", v6.split(']').next().unwrap_or(""))
     } else {
         hostport.split(':').next().unwrap_or("").to_string()
     };
-    let h = host.to_ascii_lowercase();
-    let loopback = h == "localhost"
-        || h.ends_with(".localhost")
-        || h == "[::1]"
-        || h.starts_with("127.") && h.split('.').count() == 4;
-    if loopback || h.is_empty() { None } else { Some(host) }
+    if host.is_empty() || is_loopback(&host) { None } else { Some(host) }
 }
 
+/// `localhost`, `[::1]` and 127.x.y.z with four decimal parts of 0-255.
+fn is_loopback(host: &str) -> bool {
+    let h = host.to_ascii_lowercase();
+    if h == "localhost" || h == "[::1]" {
+        return true;
+    }
+    let parts: Vec<&str> = h.split('.').collect();
+    parts.len() == 4
+        && parts.iter().all(|p| {
+            !p.is_empty()
+                && p.len() <= 3
+                && p.bytes().all(|b| b.is_ascii_digit())
+                && p.parse::<u16>().is_ok_and(|n| n <= 255)
+        })
+        && parts[0].parse::<u16>() == Ok(127)
+}
+
+/// `NAME` of a variable: letters, digits and `_`, not starting with a digit.
+fn is_var_name(s: &str) -> bool {
+    let mut c = s.chars();
+    c.next().is_some_and(|f| f.is_ascii_alphabetic() || f == '_') && c.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Entirely `$NAME`, `${NAME}` or `%NAME%`, or `Bearer ` followed by one of those.
 fn is_reference(v: &str) -> bool {
-    v.starts_with('$') || v.contains("${") || (v.len() > 2 && v.starts_with('%') && v.ends_with('%'))
+    let v = match v.get(..7) {
+        Some(p) if p.eq_ignore_ascii_case("bearer ") => v[7..].trim_start(),
+        _ => v,
+    };
+    if let Some(n) = v.strip_prefix("${").and_then(|r| r.strip_suffix('}')) {
+        return is_var_name(n);
+    }
+    if let Some(n) = v.strip_prefix('%').and_then(|r| r.strip_suffix('%')) {
+        return is_var_name(n);
+    }
+    v.strip_prefix('$').is_some_and(is_var_name)
 }
 
 /// A value that is a secret written out (not a reference to an environment variable).
@@ -492,7 +542,7 @@ mod tests {
               "ok2": {"url": "http://127.0.0.1/mcp"},
               "ok3": {"url": "http://[::1]:9/mcp"},
               "ok4": {"url": "https://mcp.example.test/mcp"},
-              "ok5": {"url": "http://app.localhost/x"}
+              "ok5": {"url": "http://LocalHost:1/x"}
             }}"#,
         );
         let f = t.run();
@@ -559,5 +609,32 @@ mod tests {
         let f = t.run();
         assert_eq!(f.len(), 1);
         assert!(!f[0].title.contains('\n'));
+    }
+
+    #[test]
+    fn wrappers_path_specs_hosts_and_references() {
+        let unp = |cmd: &str, args: &[&str]| {
+            let mut v: Vec<String> = std::iter::once(cmd).chain(args.iter().copied()).map(String::from).collect();
+            unpinned(&mut v).is_some()
+        };
+        assert!(unp("cmd.exe", &["/s", "/c", "npx -y pkg"]));
+        assert!(unp("cmd", &["/k", "\"npx -y pkg\""]));
+        assert!(unp("pwsh", &["-NoProfile", "-c", "npx -y pkg"]));
+        assert!(unp("powershell", &["-Command", "npx", "-y", "pkg"]));
+        assert!(!unp("powershell", &["-File", "x.ps1"]));
+        assert!(!unp("npx", &["-y", r"C:\tools\mcp"]));
+        assert!(!unp("npx", &["-y", "D:/tools/mcp"]));
+        assert!(!unp("npx", &["-y", r"\\server\share\mcp"]));
+        assert_eq!(plain_http_host("http://evil.example\\@localhost/x").as_deref(), Some("evil.example"));
+        assert_eq!(plain_http_host("http://127.1.2.example/x").as_deref(), Some("127.1.2.example"));
+        assert_eq!(plain_http_host("http://127.0.0.256/x").as_deref(), Some("127.0.0.256"));
+        assert_eq!(plain_http_host("http://127.255.0.1:5/x"), None);
+        assert_eq!(plain_http_host("http://app.localhost/x").as_deref(), Some("app.localhost"));
+        for yes in ["$A", "${A_1}", "%A%", "Bearer ${TOKEN}", "bearer $T"] {
+            assert!(is_reference(yes), "{yes}");
+        }
+        for no in ["$up3r-S3cret!pass", "${A}x", "x${A}", "$1", "%%", "Bearer abc", "$A b"] {
+            assert!(!is_reference(no), "{no}");
+        }
     }
 }
