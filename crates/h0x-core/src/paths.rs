@@ -15,6 +15,12 @@ pub struct Paths {
 
 impl Paths {
     pub fn from_env() -> Result<Paths, RpcError> {
+        Paths::from_env_for(true)
+    }
+
+    /// `from_env`; with `needs_core` false the socket paths are not checked for length: a command
+    /// that never talks to the core (`safe status`) works wherever its state folder is.
+    pub fn from_env_for(needs_core: bool) -> Result<Paths, RpcError> {
         let session = session(std::env::var("H0X_CORE_SESSION").ok())?;
         let xdg = |var: &str, fallback: PathBuf| {
             std::env::var_os(var).filter(|v| !v.is_empty()).map_or(fallback, PathBuf::from)
@@ -36,7 +42,7 @@ impl Paths {
         // Holders listen on `<holder_socket minus .sock>.<id>.sock`: the longest path.
         let longest = holder_socket.as_os_str().len() + 1 + HOLDER_ID;
         let max = crate::platform::MAX_SOCKET_PATH;
-        if socket.as_os_str().len().max(longest) > max {
+        if needs_core && socket.as_os_str().len().max(longest) > max {
             return Err(RpcError::new(
                 "usage",
                 format!(

@@ -379,7 +379,7 @@ mod tests {
             let steps = plan(&root, "windows", "x86_64").unwrap();
             assert_eq!(steps.len(), 5);
             let Step::Run { args, program, .. } = &steps[4] else { panic!() };
-            assert_eq!(program, &root.join("uv").join("uv.exe"));
+            assert_eq!(program, &root.join("uv").join(if cfg!(windows) { "uv.exe" } else { "uv" }));
             assert_eq!(
                 args.join(" "),
                 "tool install --python 3.12 --exclude-newer 2026-12-12 safeagents @ https://github.com/huggingface/safeagents/archive/fbc06c774bc22c8f0cc2abd463bc07ecda9cd6cc.zip"
