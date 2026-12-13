@@ -70,6 +70,9 @@ impl Drop for Tmp {
 }
 
 /// A directory link: a junction on Windows (no admin needed), a symlink elsewhere. False when it cannot be made.
+/// One way of writing a skill folder's path.
+type Spelling = Box<dyn Fn(&Path) -> PathBuf>;
+
 fn link_dir(link: &Path, target: &Path) -> bool {
     #[cfg(windows)]
     {
@@ -114,7 +117,7 @@ fn trailing_separators_dot_and_dotdot_spellings_reach_the_listed_skill_and_same_
     let skills = t.p("home/.claude/skills");
     t.skill("home/.claude/skills/b");
     #[cfg_attr(not(windows), allow(unused_mut))]
-    let mut spellings: Vec<Box<dyn Fn(&Path) -> PathBuf>> = vec![
+    let mut spellings: Vec<Spelling> = vec![
         Box::new(|a: &Path| PathBuf::from(format!("{}/", a.display()))),
         Box::new(|a: &Path| a.join(".")),
         Box::new(|a: &Path| a.parent().unwrap().join("b").join("..").join("a")),

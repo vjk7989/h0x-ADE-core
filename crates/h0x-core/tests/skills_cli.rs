@@ -107,7 +107,7 @@ fn keys(v: &Value) -> Vec<String> {
 fn report_before_any_scan_has_the_report_shape_and_a_no_scan_yet_note() {
     let h = Home::new("empty");
     let v = h.json(&["skills", "report", "--json"]);
-    assert_eq!(keys(&v), ["mcp", "notes", "skills"]);
+    assert_eq!(keys(&v), ["mcp", "notes", "report_path", "skills"]);
     assert_eq!(v["skills"], serde_json::json!([]));
     assert_eq!(keys(&v["mcp"]), ["color", "findings"]);
     assert_eq!(v["mcp"]["color"], "none");
@@ -126,7 +126,7 @@ fn scan_checks_every_skill_saves_the_report_and_report_prints_the_same_without_s
     )
     .unwrap();
     let scan = h.json(&["skills", "scan", "--json"]);
-    assert_eq!(keys(&scan), ["mcp", "notes", "skills"]);
+    assert_eq!(keys(&scan), ["mcp", "notes", "report_path", "skills"]);
     let skills = scan["skills"].as_array().unwrap();
     assert_eq!(skills.len(), 3, "{scan}");
     let by = |name: &str| skills.iter().find(|s| s["name"] == name).unwrap_or_else(|| panic!("{name}: {scan}"));
@@ -143,6 +143,22 @@ fn scan_checks_every_skill_saves_the_report_and_report_prints_the_same_without_s
     let saved = h.json(&["skills", "report", "--json"]);
     assert_eq!(saved, scan, "the report is the saved one");
     assert!(h.state().join("skillscan-report.md").is_file());
+}
+
+#[test]
+fn both_report_commands_name_the_markdown_report_by_an_absolute_path() {
+    let h = Home::new("path");
+    let want = h.state().join("skillscan-report.md");
+    let before = h.json(&["skills", "report", "--json"]);
+    let p = PathBuf::from(before["report_path"].as_str().unwrap());
+    assert!(p.is_absolute() && p.ends_with("skillscan-report.md") && !p.exists(), "where it will be written: {before}");
+    assert_eq!(p, want);
+    h.skill("home/.claude/skills/a", &[]);
+    let scan = h.json(&["skills", "scan", "--json"]);
+    assert_eq!(scan["report_path"], before["report_path"]);
+    assert!(want.is_file(), "the path names the written report");
+    let after = h.json(&["skills", "report", "--json"]);
+    assert_eq!(after, scan, "the saved report stays readable with the extra field");
 }
 
 #[test]

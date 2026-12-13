@@ -264,9 +264,10 @@ pub fn install(state: &Path, log: &mut dyn FnMut(&str)) -> Result<(), RpcError> 
 pub fn install_skillspector(state: &Path, log: &mut dyn FnMut(&str)) -> Result<(), RpcError> {
     let root = crate::safeagents::install_root(state);
     let steps = plan_skillspector(&root, std::env::consts::OS, std::env::consts::ARCH)?;
-    run_plan(state, &steps, "skillspector", log)?;
+    let done = run_plan(state, &steps, "skillspector", log);
+    // The cache goes whether the install worked or not.
     let _ = std::fs::remove_dir_all(dirs(&root).cache);
-    Ok(())
+    done
 }
 
 fn run_plan(state: &Path, steps: &[Step], label: &str, log: &mut dyn FnMut(&str)) -> Result<(), RpcError> {

@@ -310,7 +310,8 @@ pub fn run(state: &Path, home: &Path, cwd: &Path, scanner: &dyn Fn(&Path) -> Sca
     let mut fresh = CacheFile { rules: RULES_VERSION, ..CacheFile::default() };
     let mut skills = Vec::new();
     for (root, name, dir) in discover(home, cwd, &mut notes) {
-        let path = dir.display().to_string();
+        // The user's spelling, made absolute (never canonical: links stay as they are).
+        let path = std::path::absolute(&dir).unwrap_or_else(|_| dir.clone()).display().to_string();
         let digest = digest_skill(&dir);
         let (result, reused, scanned) = match old.skills.get(&path) {
             Some(e) if e.digest == digest && e.scanned => (e.result.clone(), true, true),

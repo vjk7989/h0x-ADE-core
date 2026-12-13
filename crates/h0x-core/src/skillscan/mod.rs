@@ -37,7 +37,9 @@ pub fn home_dir() -> Option<PathBuf> {
 /// and save the report under `state`.
 pub fn scan_now(state: &Path, cwd: &Path) -> Result<cache::Report, RpcError> {
     let home = home_dir().ok_or_else(|| RpcError::internal("no home folder".to_string()))?;
-    Ok(cache::run(state, &home, cwd, &|dir| scanners::scan_skill(state, dir)))
+    // Saved paths must not depend on the folder a later command runs in.
+    let cwd = std::path::absolute(cwd).map_err(|e| RpcError::internal(e.to_string()))?;
+    Ok(cache::run(state, &home, &cwd, &|dir| scanners::scan_skill(state, dir)))
 }
 
 /// `YYYYMMDD-HHMMSS` in UTC.
@@ -65,11 +67,12 @@ pub fn quarantine(state: &Path, given: &Path, now: u64) -> Result<PathBuf, RpcEr
         RpcError::new("refused", why.to_string(), "run `h0x-core skills scan`, then quarantine a skill it lists")
     };
     let report = cache::last_report(state);
+    let given = std::path::absolute(given).map_err(|_| refuse("that folder does not exist"))?;
     let want = std::fs::canonicalize(given).map_err(|_| refuse("that folder does not exist"))?;
     let listed = report
         .skills
         .iter()
-        .map(|s| PathBuf::from(&s.path))
+        .filter_map(|s| std::path::absolute(&s.path).ok())
         .find(|p| std::fs::canonicalize(p).is_ok_and(|c| c == want))
         .ok_or_else(|| refuse("that folder is not a skill in the last report"))?;
     let meta = std::fs::symlink_metadata(&listed).map_err(|_| refuse("that folder does not exist"))?;
@@ -93,7 +96,8 @@ pub fn quarantine(state: &Path, given: &Path, now: u64) -> Result<PathBuf, RpcEr
     for n in 0..1000 {
         let tail = if n == 0 { String::new() } else { format!("-{n}") };
         let dest = quarantine.join(format!("{name}-{}{tail}", utc_stamp(now)));
-        if dest.exists() {
+        // A dangling link is a taken name too: never rename onto anything.
+        if std::fs::symlink_metadata(&dest).is_ok() {
             continue;
         }
         return std::fs::rename(&listed, &dest)

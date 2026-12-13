@@ -135,7 +135,7 @@ fn piped_output_is_json_without_the_flag() {
     h.skill("home/.claude/skills/a");
     for args in [&["skills", "report"][..], &["skills", "scan"]] {
         let v = h.json(args);
-        assert_eq!(keys(&v), ["mcp", "notes", "skills"], "{args:?}: {v}");
+        assert_eq!(keys(&v), ["mcp", "notes", "report_path", "skills"], "{args:?}: {v}");
     }
     let v = h.json(&["skills", "report"]);
     assert_eq!(names(&v), ["a"], "the report after the scan: {v}");
@@ -172,7 +172,7 @@ fn report_with_no_state_folder_at_all_is_the_empty_report() {
     let missing = h.p("missing state").join("deeper");
     let out = h.run_in(&h.p("proj"), &["skills", "report", "--json"], &[("XDG_STATE_HOME", missing.into())]);
     let v = Home::json_of(out, &["skills", "report"]);
-    assert_eq!(keys(&v), ["mcp", "notes", "skills"]);
+    assert_eq!(keys(&v), ["mcp", "notes", "report_path", "skills"]);
     assert_eq!(v["mcp"]["color"], "none");
     assert!(no_scan_yet(&v), "{v}");
 }
@@ -235,7 +235,10 @@ fn scan_with_a_cwd_that_is_a_file_or_missing_never_lists_a_project_skill() {
             let v = Home::json_of(out, &args);
             assert_eq!(names(&v), ["h"], "{cwd:?}: only the home skills, never the process's own folder: {v}");
         } else {
-            Home::fails_of(out, &args);
+            // A usage error (exit 2), as for the RPC's bad folder: nothing on stdout, the JSON error on stderr.
+            assert_eq!(out.status.code(), Some(2), "{cwd:?}: {}", String::from_utf8_lossy(&out.stderr));
+            assert!(out.stdout.is_empty(), "{cwd:?}: stdout must stay empty");
+            assert!(String::from_utf8_lossy(&out.stderr).contains("not an existing folder"), "{cwd:?}");
         }
     }
     assert!(file.is_file() && !h.p("proj/nope").exists(), "a scan creates nothing in the project");

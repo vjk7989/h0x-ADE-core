@@ -352,6 +352,18 @@ struct Out {
     human: String,
 }
 
+/// The report as JSON, plus `report_path`: the absolute path of the Markdown report (where it will be written
+/// when there is none yet), for "Open report".
+fn skills_json(r: &crate::skillscan::cache::Report, state: &std::path::Path) -> Value {
+    let mut v = serde_json::to_value(r).unwrap_or_default();
+    let path = crate::skillscan::cache::report_path(state);
+    let path = std::path::absolute(&path).unwrap_or(path);
+    if let Some(o) = v.as_object_mut() {
+        o.insert("report_path".into(), Value::String(path.display().to_string()));
+    }
+    v
+}
+
 /// Where the report is and one line on what it says.
 fn skills_summary(r: &crate::skillscan::cache::Report, state: &std::path::Path) -> String {
     use crate::skillscan::cache::Color;
@@ -578,17 +590,25 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
             // Files and the local scanner only: no core is started or asked.
             SkillsAction::Scan { cwd } => {
                 let cwd = match cwd {
-                    Some(c) => c,
+                    Some(c) => std::path::absolute(&c)
+                        .map_err(|e| RpcError::new("usage", format!("--cwd {}: {e}", c.display()), ""))?,
                     None => std::env::current_dir().map_err(|e| RpcError::internal(e.to_string()))?,
                 };
+                if !cwd.is_dir() {
+                    return Err(RpcError::new(
+                        "usage",
+                        format!("--cwd {} is not an existing folder", cwd.display()),
+                        "see `h0x-core skills scan --help`",
+                    ));
+                }
                 let report = crate::skillscan::scan_now(&paths.state, &cwd)?;
                 let human = skills_summary(&report, &paths.state);
-                Out { json: serde_json::to_value(&report).unwrap_or_default(), human }
+                Out { json: skills_json(&report, &paths.state), human }
             }
             SkillsAction::Report => {
                 let report = crate::skillscan::cache::last_report(&paths.state);
                 let human = skills_summary(&report, &paths.state);
-                Out { json: serde_json::to_value(&report).unwrap_or_default(), human }
+                Out { json: skills_json(&report, &paths.state), human }
             }
             SkillsAction::Quarantine { path } => {
                 let now = std::time::SystemTime::now()
