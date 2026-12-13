@@ -461,7 +461,7 @@ fn bare(paths: &Paths, json: bool) -> Result<Option<Out>, RpcError> {
 /// `json`: print JSON (asked, or piped). `asked`: `--json` itself, not a
 /// program's argument that happens to read `--json`.
 fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcError> {
-    let paths = Paths::from_env()?;
+    let paths = Paths::from_env_for(!matches!(cmd, Some(Cmd::Safe { .. })))?;
     let Some(cmd) = cmd else {
         return bare(&paths, json);
     };

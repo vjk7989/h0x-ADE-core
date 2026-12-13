@@ -44,6 +44,13 @@ impl Home {
         }
         let home = self.root.join("home");
         let tmp = self.root.join("tmp");
+        // A short socket path: macOS allows 103 bytes and a temp folder name can use them all.
+        #[cfg(unix)]
+        {
+            static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            cmd.env("H0X_CORE_SOCKET", format!("/tmp/h0x-sc-{}-{n}.sock", std::process::id()));
+        }
         cmd.env("HOME", &home)
             .env("USERPROFILE", &home)
             .env("H0X_CORE_SESSION", "test")
