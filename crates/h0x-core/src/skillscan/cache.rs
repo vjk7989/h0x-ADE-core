@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 
 const CACHE_FILE: &str = "skillscan.json";
 const REPORT_FILE: &str = "skillscan-report.md";
+const REPORT_JSON: &str = "skillscan-report.json";
 /// Each file is hashed up to this much (its size is hashed in any case).
 const HASH_CAP: u64 = 64 << 20;
 const NONE_TEXT: &str = "No known issues found.";
@@ -74,7 +75,7 @@ pub struct SkillResult {
     pub scanner: Option<ScannerSummary>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SkillReport {
     pub name: String,
     /// Where it was found: `~/.claude/skills`, `.claude/skills` or `~/.codex/skills`.
@@ -86,13 +87,13 @@ pub struct SkillReport {
     pub result: SkillResult,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpReport {
     pub color: Color,
     pub findings: Vec<ReportFinding>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Report {
     pub skills: Vec<SkillReport>,
     pub mcp: McpReport,
@@ -333,7 +334,24 @@ pub fn run(state: &Path, home: &Path, cwd: &Path, scanner: &dyn Fn(&Path) -> Sca
     if crate::paths::write_atomic(&state.join(REPORT_FILE), markdown(&report).as_bytes()).is_err() {
         report.notes.push(note("report-not-written", "could not write the report file", "."));
     }
+    // The structured copy `skills report` reads (never a rescan).
+    let _ = serde_json::to_vec(&report).map(|b| crate::paths::write_atomic(&state.join(REPORT_JSON), &b));
     report
+}
+
+/// The report of the last scan, or the empty one with a "No scan yet" note.
+pub fn last_report(state: &Path) -> Report {
+    let saved = std::fs::read(state.join(REPORT_JSON)).ok().and_then(|b| serde_json::from_slice::<Report>(&b).ok());
+    saved.unwrap_or_else(|| Report {
+        skills: Vec::new(),
+        mcp: McpReport { color: Color::None, findings: Vec::new() },
+        notes: vec![note("no-scan-yet", "No scan yet", ".")],
+    })
+}
+
+/// Where the Markdown report is written.
+pub fn report_path(state: &Path) -> PathBuf {
+    state.join(REPORT_FILE)
 }
 
 fn status(color: Color) -> &'static str {

@@ -49,6 +49,8 @@ More
                               control of this machine (docs/bridge.md)
   safe status|install|calls   agent security guard for Claude Code: set safe_agents = "log" or
                               "block" in config.toml; install puts it in HyperOx's own folder
+  skills scan|report|quarantine|install   check skills and MCP configs an agent can use
+                              (SkillSpector + own checks, offline); quarantine moves a skill aside
   connect                     the API over stdin/stdout (ssh box h0x-core connect)
   schema                      the API as JSON Schema, for app builders
 

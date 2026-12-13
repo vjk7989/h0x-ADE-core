@@ -90,6 +90,9 @@ methods! { Ctx<'_>;
     "safe.ensure" => safe_ensure, SafeEnsureParams => SafeEnsureResult,
         "The agent security guard's address for an agent that is starting in this live terminal, starting the guard when needed (about 5 s the first time). Answers `off` when the setting is off or the caller is not vouched, and `error` with a short reason when the guard cannot start (the agent then runs unguarded). Local only.",
         errors [];
+    "skills.scan" => skills_scan, SkillsScanParams => SkillsScanResult,
+        "Check the skills and MCP servers for an agent that is starting in this live terminal, in the background: returns at once. Does nothing (`started: false`) when the `skill_scan` setting is not true, the caller is not vouched, or a scan is already running. The report is saved on this machine (`h0x-core skills report`). Local only.",
+        errors [];
     "terminal.list" => terminal_list, ListParams => ListResult,
         "Live terminals (all with `all`), optionally filtered by labels.",
         errors [];
@@ -301,6 +304,32 @@ async fn safe_ensure(core: Ctx<'_>, p: SafeEnsureParams) -> Result<SafeEnsureRes
         Ok(url) => SafeEnsureResult { url: Some(url), ..Default::default() },
         Err(error) => SafeEnsureResult { error: Some(error), ..Default::default() },
     })
+}
+
+/// One background scan at a time.
+static SCAN_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+async fn skills_scan(core: Ctx<'_>, p: SkillsScanParams) -> Result<SkillsScanResult, RpcError> {
+    use std::sync::atomic::Ordering;
+    let no = SkillsScanResult { started: false };
+    if from_afar(core) || !vouch_ok(core, &p.terminal, &p.scope).await {
+        return Ok(no);
+    }
+    let on = crate::config::load(&core.paths.config).map(|c| c.skill_scan == Some(true)).unwrap_or(false);
+    let cwd = std::path::PathBuf::from(&p.cwd);
+    if !on || !cwd.is_absolute() || !cwd.is_dir() {
+        return Ok(no);
+    }
+    if SCAN_RUNNING.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+        return Ok(no);
+    }
+    let state = core.paths.state.clone();
+    std::thread::spawn(move || {
+        // A panic must not leave the flag set.
+        let _ = std::panic::catch_unwind(|| crate::skillscan::scan_now(&state, &cwd));
+        SCAN_RUNNING.store(false, Ordering::SeqCst);
+    });
+    Ok(SkillsScanResult { started: true })
 }
 
 /// Whether the caller is inside this live terminal (its secret, and its process below the terminal's program).

@@ -1000,3 +1000,98 @@ fn two_claudes_started_at_once_in_one_terminal_share_one_guard() {
     let starts: Vec<String> = safeagents_calls(&s).into_iter().filter(|l| l.starts_with("start ")).collect();
     assert_eq!(starts.len(), 1, "{starts:?}");
 }
+
+// ---------------------------------------------------------------- SK-5b: skills.scan on a vouched start
+
+impl Rig {
+    /// A `codex` shim beside the `claude` one, and a fake `codex` that exits 0.
+    fn with_codex(&self) -> PathBuf {
+        let shim_dir = self.root.join("shim");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(BIN, shim_dir.join("codex")).unwrap();
+            write_fake(&self.real.join("codex"), "#!/bin/sh\nexit 0\n");
+        }
+        #[cfg(windows)]
+        {
+            std::fs::copy(BIN, shim_dir.join("codex.exe")).unwrap();
+            write_fake(&self.real.join("codex.cmd"), "@echo off\r\nexit /b 0\r\n");
+        }
+        shim_dir.join(if cfg!(windows) { "codex.exe" } else { "codex" })
+    }
+}
+
+/// Runs `program` (a shim) in a terminal of a fresh core whose config.toml holds `config`; true when the
+/// core's background scan wrote its report within `wait_ms`.
+fn scan_fired(rig: &Rig, program: &Path, config: Option<&str>, wait_ms: u64) -> (Output, bool) {
+    let path = rig.path();
+    let env = [("PATH", path.as_str()), ("FAKE_EXIT", "0")];
+    let (out, report) = {
+        #[cfg(unix)]
+        {
+            let s = common::Session::new();
+            write_config(&s.root.join("config/h0x-core"), config);
+            let out = common::in_terminal_as(&s, program.to_str().unwrap(), &["x"], b"", None, &env);
+            let report = s.root.join("state/h0x-core/test/skillscan-report.json");
+            (out, wait_for(&report, wait_ms))
+        }
+        #[cfg(windows)]
+        {
+            let s = inside::Session::new();
+            write_config(&s.root.join("config").join("h0x-core"), config);
+            let out = inside::in_terminal_as(&|a| s.cmd(a), &s.root.join("it"), program, &["x"], b"", None, &env);
+            let report = s.root.join("state").join("h0x-core").join(&s.name).join("skillscan-report.json");
+            (out, wait_for(&report, wait_ms))
+        }
+    };
+    (out, report)
+}
+
+fn write_config(dir: &Path, config: Option<&str>) {
+    if let Some(text) = config {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("config.toml"), text).unwrap();
+    }
+}
+
+fn wait_for(file: &Path, ms: u64) -> bool {
+    let end = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+    while std::time::Instant::now() < end {
+        if file.is_file() {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    file.is_file()
+}
+
+#[test]
+fn a_vouched_claude_start_fires_the_skill_scan_and_still_runs_claude() {
+    let rig = Rig::new("scan-claude");
+    rig.fake();
+    let (out, fired) = scan_fired(&rig, &rig.shim, Some("skill_scan = true\n"), 20_000);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(fired, "the core started a scan in the background");
+    #[cfg(unix)]
+    assert_eq!(lines(&out).last().map(String::as_str), Some("[x]"), "{:?}", lines(&out));
+}
+
+#[test]
+fn a_vouched_codex_start_fires_the_skill_scan_too() {
+    let rig = Rig::new("scan-codex");
+    let codex = rig.with_codex();
+    let (out, fired) = scan_fired(&rig, &codex, Some("skill_scan = true\n"), 20_000);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(fired, "codex starts the scan as well");
+}
+
+#[test]
+fn without_a_real_true_the_launch_sends_nothing_and_nothing_is_scanned() {
+    let rig = Rig::new("scan-off");
+    rig.fake();
+    for config in [None, Some("skill_scan = false\n"), Some("skill_scan = \"true\"\n"), Some("skill_scan = 1\n")] {
+        let (out, fired) = scan_fired(&rig, &rig.shim, config, 2_500);
+        assert!(out.status.success(), "{config:?}: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(!fired, "{config:?}: no scan");
+    }
+}

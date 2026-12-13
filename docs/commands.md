@@ -59,6 +59,8 @@ More
                               control of this machine (docs/bridge.md)
   safe status|install|calls   agent security guard for Claude Code: set safe_agents = "log" or
                               "block" in config.toml; install puts it in HyperOx's own folder
+  skills scan|report|quarantine|install   check skills and MCP configs an agent can use
+                              (SkillSpector + own checks, offline); quarantine moves a skill aside
   connect                     the API over stdin/stdout (ssh box h0x-core connect)
   schema                      the API as JSON Schema, for app builders
 
@@ -982,6 +984,77 @@ Options:
       --json          JSON output even in a terminal
       --on <MACHINE>  On another machine (see `h0x-core machine ls`)
   -h, --help          Print help
+```
+
+## h0x-core skills
+
+```text
+Check the skills and MCP servers an agent can use: scan, last report, quarantine, install the scanner
+
+Usage: h0x-core skills [OPTIONS] <COMMAND>
+
+Commands:
+  scan        Check every skill and MCP config now (own checks plus SkillSpector when installed) and save the report
+  report      Print the last saved report, without scanning again
+  quarantine  Move a skill the last report lists to `skills-quarantine` beside its skills folder (nothing is deleted)
+  install     Download and install the skill scanner (SkillSpector, pinned and offline) into HyperOx's own folder
+  help        Print this message or the help of the given subcommand(s)
+
+Options:
+      --json  JSON output even in a terminal
+  -h, --help  Print help
+```
+
+## h0x-core skills install
+
+```text
+Download and install the skill scanner (SkillSpector, pinned and offline) into HyperOx's own folder
+
+Usage: h0x-core skills install [OPTIONS]
+
+Options:
+      --json  JSON output even in a terminal
+  -h, --help  Print help
+```
+
+## h0x-core skills quarantine
+
+```text
+Move a skill the last report lists to `skills-quarantine` beside its skills folder (nothing is deleted)
+
+Usage: h0x-core skills quarantine [OPTIONS] <PATH>
+
+Arguments:
+  <PATH>  The skill's folder
+
+Options:
+      --json  JSON output even in a terminal
+  -h, --help  Print help
+```
+
+## h0x-core skills report
+
+```text
+Print the last saved report, without scanning again
+
+Usage: h0x-core skills report [OPTIONS]
+
+Options:
+      --json  JSON output even in a terminal
+  -h, --help  Print help
+```
+
+## h0x-core skills scan
+
+```text
+Check every skill and MCP config now (own checks plus SkillSpector when installed) and save the report
+
+Usage: h0x-core skills scan [OPTIONS]
+
+Options:
+      --cwd <CWD>  The project whose `.claude/skills` and `.mcp.json` count (default: here)
+      --json       JSON output even in a terminal
+  -h, --help       Print help
 ```
 
 ## h0x-core templates

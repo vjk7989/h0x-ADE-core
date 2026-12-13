@@ -197,6 +197,24 @@ pub struct InitialSize {
     pub rows: u16,
 }
 
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct SkillsScanParams {
+    /// The calling terminal: `t7` or a name on this machine.
+    pub terminal: String,
+    /// The terminal's secret (`H0X_SCOPE` in its environment).
+    #[serde(default)]
+    pub scope: String,
+    /// The agent's working folder (its project's skills and MCP config are checked too).
+    pub cwd: String,
+}
+
+#[derive(Serialize, JsonSchema, Debug, PartialEq)]
+pub struct SkillsScanResult {
+    /// True when a scan was started in the background; false when nothing was done (the setting is off, the
+    /// caller is not vouched, a scan is already running, or the folder is not usable).
+    pub started: bool,
+}
+
 #[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
 pub struct RunParams {
     /// Program and arguments, or a template name and its task. With neither

@@ -109,6 +109,11 @@ enum Cmd {
         #[command(subcommand)]
         action: SafeAction,
     },
+    /// Check the skills and MCP servers an agent can use: scan, last report, quarantine, install the scanner.
+    Skills {
+        #[command(subcommand)]
+        action: SkillsAction,
+    },
     /// Swap this h0x-core for another build and restart (terminals keep running).
     Update {
         /// A release archive (h0x-core-<target>.tar.gz or .zip) to use, with its
@@ -192,6 +197,25 @@ enum SafeAction {
         #[arg(long, default_value_t = 50)]
         limit: usize,
     },
+}
+
+#[derive(Subcommand)]
+enum SkillsAction {
+    /// Check every skill and MCP config now (own checks plus SkillSpector when installed) and save the report.
+    Scan {
+        /// The project whose `.claude/skills` and `.mcp.json` count (default: here).
+        #[arg(long)]
+        cwd: Option<std::path::PathBuf>,
+    },
+    /// Print the last saved report, without scanning again.
+    Report,
+    /// Move a skill the last report lists to `skills-quarantine` beside its skills folder (nothing is deleted).
+    Quarantine {
+        /// The skill's folder.
+        path: std::path::PathBuf,
+    },
+    /// Download and install the skill scanner (SkillSpector, pinned and offline) into HyperOx's own folder.
+    Install,
 }
 
 #[derive(Subcommand)]
@@ -326,6 +350,21 @@ fn usage_message(e: &clap::Error) -> String {
 struct Out {
     json: Value,
     human: String,
+}
+
+/// Where the report is and one line on what it says.
+fn skills_summary(r: &crate::skillscan::cache::Report, state: &std::path::Path) -> String {
+    use crate::skillscan::cache::Color;
+    let count = |c: Color| r.skills.iter().filter(|s| s.result.color == c).count();
+    format!(
+        "{}\n{} skills: {} red, {} yellow, {} with no known issues found; MCP servers: {}",
+        crate::skillscan::cache::report_path(state).display(),
+        r.skills.len(),
+        count(Color::Red),
+        count(Color::Yellow),
+        count(Color::None),
+        r.mcp.color.name()
+    )
 }
 
 fn print(out: &Out, json: bool) {
@@ -533,6 +572,39 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
                     .collect();
                 let human = if rows.is_empty() { "no flagged or blocked calls".to_string() } else { rows.join("\n") };
                 Out { json, human }
+            }
+        },
+        Cmd::Skills { action } => match action {
+            // Files and the local scanner only: no core is started or asked.
+            SkillsAction::Scan { cwd } => {
+                let cwd = match cwd {
+                    Some(c) => c,
+                    None => std::env::current_dir().map_err(|e| RpcError::internal(e.to_string()))?,
+                };
+                let report = crate::skillscan::scan_now(&paths.state, &cwd)?;
+                let human = skills_summary(&report, &paths.state);
+                Out { json: serde_json::to_value(&report).unwrap_or_default(), human }
+            }
+            SkillsAction::Report => {
+                let report = crate::skillscan::cache::last_report(&paths.state);
+                let human = skills_summary(&report, &paths.state);
+                Out { json: serde_json::to_value(&report).unwrap_or_default(), human }
+            }
+            SkillsAction::Quarantine { path } => {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or_default();
+                let moved = crate::skillscan::quarantine(&paths.state, &path, now)?;
+                Out {
+                    json: json!({"quarantined": moved.display().to_string()}),
+                    human: format!("moved to {}", moved.display()),
+                }
+            }
+            SkillsAction::Install => {
+                let _one = crate::safeagents::install_lock(&paths.state)?;
+                crate::safe_install::install_skillspector(&paths.state, &mut |line| eprintln!("{line}"))?;
+                Out { json: json!({"installed": true}), human: "SkillSpector installed".into() }
             }
         },
         Cmd::Hold { socket } => {
@@ -1161,7 +1233,8 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("machine rm", "machine.rm"),
 ];
 /// Client-only methods: handshake, opaque document storage, the rules-only `route` (its hidden command reads stdin, not a request), `text.redact` and the hooks' `terminal.vouch`.
-pub const API_ONLY: &[&str] = &["hello", "doc.get", "doc.set", "route", "text.redact", "terminal.vouch", "safe.ensure"];
+pub const API_ONLY: &[&str] =
+    &["hello", "doc.get", "doc.set", "route", "text.redact", "terminal.vouch", "safe.ensure", "skills.scan"];
 
 #[cfg(test)]
 mod tests {
@@ -1328,8 +1401,12 @@ mod tests {
         assert!(files.len() > 3, "the remote and bridge sources were not found: {files:?}");
         for file in files {
             let text = std::fs::read_to_string(&file).unwrap();
-            for needle in ["\"safe.", "safe_ensure", "safeagents::"] {
-                assert!(!text.contains(needle), "{} names `{needle}`: safe.* is local only", file.display());
+            for needle in ["\"safe.", "safe_ensure", "safeagents::", "\"skills.", "skillscan::", "skills_scan"] {
+                assert!(
+                    !text.contains(needle),
+                    "{} names `{needle}`: safe.* and skills.* are local only",
+                    file.display()
+                );
             }
         }
     }
@@ -1590,5 +1667,34 @@ mod tests {
         forward(&mut std::io::BufReader::new(&b"{\"id\":1}\n{\"id\":2}\n"[..]), &mut gone, &owed);
         assert_eq!(gone.0, 1, "no write after the first failed");
         assert_eq!(owed.lock().unwrap().replies, 1);
+    }
+
+    #[test]
+    fn skills_has_four_actions_and_skills_scan_is_api_only() {
+        assert!(command_names().contains(&"skills".to_string()));
+        assert!(matches!(parsed(&["skills", "scan"]), Cmd::Skills { action: SkillsAction::Scan { cwd: None } }));
+        assert!(matches!(
+            parsed(&["skills", "scan", "--cwd", "/p"]),
+            Cmd::Skills { action: SkillsAction::Scan { cwd: Some(_) } }
+        ));
+        assert!(matches!(parsed(&["skills", "report"]), Cmd::Skills { action: SkillsAction::Report }));
+        assert!(matches!(parsed(&["skills", "install"]), Cmd::Skills { action: SkillsAction::Install }));
+        assert!(matches!(
+            parsed(&["skills", "quarantine", "/a b/c"]),
+            Cmd::Skills { action: SkillsAction::Quarantine { .. } }
+        ));
+        for bad in [&["skills"][..], &["skills", "quarantine"], &["skills", "stop"]] {
+            assert!(Cli::try_parse_from(std::iter::once("h0x-core").chain(bad.iter().copied())).is_err(), "{bad:?}");
+        }
+        assert!(API_ONLY.contains(&"skills.scan") && crate::api::METHOD_NAMES.contains(&"skills.scan"));
+        assert!(!COMMANDS.iter().any(|(_, m)| *m == "skills.scan"));
+    }
+
+    #[test]
+    fn the_skills_summary_names_the_report_and_never_says_safe() {
+        let r = crate::skillscan::cache::last_report(std::path::Path::new("state"));
+        let text = skills_summary(&r, std::path::Path::new("state"));
+        assert!(text.contains("skillscan-report.md") && text.contains("0 skills: 0 red, 0 yellow"), "{text}");
+        assert!(!text.to_lowercase().contains("safe"));
     }
 }

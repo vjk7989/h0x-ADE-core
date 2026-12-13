@@ -866,6 +866,27 @@ mod tests {
         toml::from_str(text).unwrap()
     }
 
+    #[test]
+    fn skill_scan_is_on_only_for_a_real_true() {
+        assert_eq!(cfg("skill_scan = true\n").skill_scan, Some(true));
+        assert_eq!(cfg("skill_scan = false\n").skill_scan, Some(false));
+        for off in [
+            "skill_scan = \"true\"\n",
+            "skill_scan = 1\n",
+            "skill_scan = \"yes\"\n",
+            "skill_scan = [true]\n",
+            "skill_scan = 1.5\n",
+            "",
+        ] {
+            assert_ne!(cfg(off).skill_scan, Some(true), "{off:?}");
+        }
+        assert_eq!(
+            cfg("notes = false\nskill_scan = 3\n").skill_scan,
+            None,
+            "a wrong type never fails the rest of the config"
+        );
+    }
+
     fn env(pairs: &[(&str, &str)]) -> HashMap<String, String> {
         pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
     }

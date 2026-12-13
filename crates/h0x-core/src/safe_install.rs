@@ -13,6 +13,10 @@ use std::process::Command;
 
 const UV_VERSION: &str = "0.13.15";
 const EXCLUDE_NEWER: &str = "2026-12-12";
+/// SkillSpector, pinned (Python 3.13 and a later cut-off date than safeagents).
+const SKILLSPECTOR_PYTHON: &str = "3.13";
+const SKILLSPECTOR_EXCLUDE_NEWER: &str = "2026-12-13";
+const SKILLSPECTOR: &str = "skillspector==2.13.8";
 const SAFEAGENTS: &str =
     "safeagents @ https://github.com/huggingface/safeagents/archive/fbc06c774bc22c8f0cc2abd463bc07ecda9cd6cc.zip";
 
@@ -200,6 +204,13 @@ fn uv_env(d: &Dirs) -> Vec<(&'static str, PathBuf)> {
 /// The steps that install uv and safeagents under `root` for `os`/`arch`
 /// (`std::env::consts` names). Never a shell, never an unchecked download.
 pub fn plan(root: &Path, os: &str, arch: &str) -> Result<Vec<Step>, RpcError> {
+    plan_tool(root, os, arch, true, ["3.12", EXCLUDE_NEWER, SAFEAGENTS])
+}
+
+/// The steps that install uv (unless `fetch_uv` is false) and then `spec` with `uv tool install --python <python>
+/// --exclude-newer <date>` (`tool` = [python, date, spec]).
+fn plan_tool(root: &Path, os: &str, arch: &str, fetch_uv: bool, tool: [&str; 3]) -> Result<Vec<Step>, RpcError> {
+    let [python, exclude_newer, spec] = tool;
     let (_, _, target, ext, sha) = UV_ARCHIVES.iter().find(|r| r.0 == os && r.1 == arch).ok_or_else(|| {
         RpcError::new("refused", format!("no pinned uv for {os} {arch}"), "install safeagents with uv yourself")
     })?;
@@ -211,24 +222,34 @@ pub fn plan(root: &Path, os: &str, arch: &str) -> Result<Vec<Step>, RpcError> {
     let url = format!("https://github.com/astral-sh/uv/releases/download/{UV_VERSION}/uv-{target}.{ext}");
     let uv = uv_binary(&d);
     let env = uv_env(&d);
-    let args = ["tool", "install", "--python", "3.12", "--exclude-newer", EXCLUDE_NEWER, SAFEAGENTS]
-        .map(String::from)
-        .to_vec();
+    let args =
+        ["tool", "install", "--python", python, "--exclude-newer", exclude_newer, spec].map(String::from).to_vec();
+    let mkdir = Step::Mkdir(vec![
+        d.uv.clone(),
+        d.tool.clone(),
+        d.tool_bin.clone(),
+        d.python.clone(),
+        d.cache.clone(),
+        d.downloads.clone(),
+    ]);
+    let run = Step::Run { program: uv, args, env };
+    if !fetch_uv {
+        return Ok(vec![mkdir, run]);
+    }
     Ok(vec![
-        Step::Mkdir(vec![
-            d.uv.clone(),
-            d.tool.clone(),
-            d.tool_bin.clone(),
-            d.python.clone(),
-            d.cache.clone(),
-            d.downloads.clone(),
-        ]),
+        mkdir,
         Step::Download { url, to: archive.clone() },
         Step::Verify { file: archive.clone(), sha256: sha },
         // Windows zips are flat; the tar.gz ones hold one `uv-<target>` folder.
         Step::Extract { archive, into: d.uv.clone(), strip: ext == &"tar.gz" },
-        Step::Run { program: uv, args, env },
+        run,
     ])
+}
+
+/// The steps that install SkillSpector: uv is downloaded only when it is not there yet.
+pub fn plan_skillspector(root: &Path, os: &str, arch: &str) -> Result<Vec<Step>, RpcError> {
+    let fetch_uv = !uv_binary(&dirs(root)).is_file();
+    plan_tool(root, os, arch, fetch_uv, [SKILLSPECTOR_PYTHON, SKILLSPECTOR_EXCLUDE_NEWER, SKILLSPECTOR])
 }
 
 /// Runs the plan for this machine. Every line goes to `log` and to
@@ -236,9 +257,23 @@ pub fn plan(root: &Path, os: &str, arch: &str) -> Result<Vec<Step>, RpcError> {
 pub fn install(state: &Path, log: &mut dyn FnMut(&str)) -> Result<(), RpcError> {
     // The same folder `safe status` and the core's lookup use.
     let steps = plan(&crate::safeagents::install_root(state), std::env::consts::OS, std::env::consts::ARCH)?;
+    run_plan(state, &steps, "safeagents", log)
+}
+
+/// Install SkillSpector under the same root as safeagents, then empty the uv cache it used.
+pub fn install_skillspector(state: &Path, log: &mut dyn FnMut(&str)) -> Result<(), RpcError> {
+    let root = crate::safeagents::install_root(state);
+    let steps = plan_skillspector(&root, std::env::consts::OS, std::env::consts::ARCH)?;
+    run_plan(state, &steps, "skillspector", log)?;
+    let _ = std::fs::remove_dir_all(dirs(&root).cache);
+    Ok(())
+}
+
+fn run_plan(state: &Path, steps: &[Step], label: &str, log: &mut dyn FnMut(&str)) -> Result<(), RpcError> {
     let logs = state.join("logs");
     let _ = std::fs::create_dir_all(&logs);
-    let mut file = std::fs::OpenOptions::new().create(true).append(true).open(logs.join("safeagents-install.log")).ok();
+    let log_name = format!("{label}-install.log");
+    let mut file = std::fs::OpenOptions::new().create(true).append(true).open(logs.join(&log_name)).ok();
     let mut say = |line: &str| {
         if line.trim().is_empty() {
             return;
@@ -249,19 +284,19 @@ pub fn install(state: &Path, log: &mut dyn FnMut(&str)) -> Result<(), RpcError> 
         log(line);
     };
     let mut last = String::new();
-    for step in &steps {
+    for step in steps {
         if let Err(why) = run_step(step, &mut say) {
             let line = if why.is_empty() { last } else { why };
             say(&format!("failed: {line}"));
             return Err(RpcError::new(
                 "failed",
-                format!("safeagents install failed: {line}"),
-                format!("see {}", logs.join("safeagents-install.log").display()),
+                format!("{label} install failed: {line}"),
+                format!("see {}", logs.join(&log_name).display()),
             ));
         }
         last = describe(step);
     }
-    say("safeagents installed");
+    say(&format!("{label} installed"));
     Ok(())
 }
 
@@ -354,6 +389,24 @@ mod tests {
             let Step::Download { url, .. } = &steps[1] else { panic!() };
             assert_eq!(url, "https://github.com/astral-sh/uv/releases/download/0.13.15/uv-x86_64-pc-windows-msvc.zip");
         }
+    }
+
+    #[test]
+    fn skillspector_plan_has_the_pinned_line_and_fetches_uv_only_when_it_is_missing() {
+        let root = std::env::temp_dir().join(format!("h0x ss plan é {}", std::process::id()));
+        let steps = plan_skillspector(&root, "windows", "x86_64").unwrap();
+        assert_eq!(steps.len(), 5, "uv is not there yet: the same download steps as safeagents");
+        let Step::Run { args, env, .. } = &steps[4] else { panic!() };
+        assert_eq!(args.join(" "), "tool install --python 3.13 --exclude-newer 2026-12-13 skillspector==2.13.8");
+        assert!(env.iter().all(|(_, v)| v.starts_with(&root) && !v.as_os_str().is_empty()), "{env:?}");
+        assert_eq!(env.len(), 5);
+        let d = dirs(&root);
+        std::fs::create_dir_all(&d.uv).unwrap();
+        std::fs::write(uv_binary(&d), b"x").unwrap();
+        let steps = plan_skillspector(&root, "windows", "x86_64").unwrap();
+        assert_eq!(steps.len(), 2, "uv is there: only the folders and the install");
+        assert!(matches!(steps[0], Step::Mkdir(_)) && matches!(steps[1], Step::Run { .. }));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

@@ -139,6 +139,7 @@ pub fn run(name: &str, mut args: Vec<OsString>) -> i32 {
     };
     let mut guard = Guard::Off;
     if crate::client::vouched() {
+        fire_skill_scan();
         if name == "claude" {
             if !has_settings(&args) {
                 let token_saver = std::env::var_os("H0X_TOKEN_SAVER").is_none_or(|v| v != "0");
@@ -220,6 +221,26 @@ fn from_reply(reply: Result<serde_json::Value, String>) -> Guard {
     } else {
         Guard::Note(error_note("unexpected answer"))
     }
+}
+
+/// How long the launch may wait for the core to take the "check my skills" request.
+const SCAN_CONNECT_LIMIT: std::time::Duration = std::time::Duration::from_millis(100);
+const SCAN_LIMIT: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// Ask the core to check the skills and MCP configs in the background (`skills.scan`). Sent only from a
+/// vouched terminal and only when `skill_scan = true` in the config; waits at most 200 ms; every error is ignored.
+fn fire_skill_scan() {
+    let Ok(paths) = Paths::from_env() else { return };
+    if !crate::config::load(&paths.config).is_ok_and(|c| c.skill_scan == Some(true)) {
+        return;
+    }
+    let (Ok(terminal), Ok(scope), Ok(cwd)) =
+        (std::env::var("H0X_TERMINAL_ID"), std::env::var("H0X_SCOPE"), std::env::current_dir())
+    else {
+        return;
+    };
+    let params = json!({"terminal": terminal, "scope": scope, "cwd": cwd.display().to_string()});
+    let _ = crate::client::ask_local("skills.scan", params, SCAN_CONNECT_LIMIT, SCAN_LIMIT);
 }
 
 fn guard_for_claude() -> Guard {
@@ -1499,5 +1520,11 @@ mod tests {
         let note = skip_note("see http://a:b@h:1/x?token=1");
         assert_eq!(note, "HyperOx Safe agents: not checking this session (see http://h:1/x).");
         assert!(!error_note("password=hunter2 failed").contains("hunter2"));
+    }
+
+    #[test]
+    fn the_scan_request_never_holds_the_launch_longer_than_200_ms() {
+        assert!(SCAN_LIMIT <= std::time::Duration::from_millis(200));
+        assert!(SCAN_CONNECT_LIMIT <= SCAN_LIMIT);
     }
 }

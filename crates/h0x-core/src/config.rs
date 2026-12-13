@@ -36,6 +36,10 @@ pub struct Config {
     /// value so a wrong type never fails the whole config.
     #[serde(default, deserialize_with = "raw_string")]
     pub safe_agents: Option<String>,
+    /// Skill and MCP checks when a vouched agent starts: only a real `true` turns it on (the app writes it
+    /// when Agent security is available). Any other value or type is off.
+    #[serde(default, deserialize_with = "raw_bool")]
+    pub skill_scan: Option<bool>,
     /// Remote control limits (`h0x-core bridge`).
     #[serde(default)]
     pub bridge: BridgeConfig,
@@ -45,6 +49,14 @@ pub struct Config {
 fn raw_string<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
     Ok(match toml::Value::deserialize(d)? {
         toml::Value::String(s) => Some(s),
+        _ => None,
+    })
+}
+
+/// A boolean value, or `None` for any other type.
+fn raw_bool<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+    Ok(match toml::Value::deserialize(d)? {
+        toml::Value::Boolean(b) => Some(b),
         _ => None,
     })
 }
