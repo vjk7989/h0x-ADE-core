@@ -78,8 +78,16 @@ pub fn read_state<T: serde::de::DeserializeOwned + Default>(path: &Path) -> io::
     }
 }
 
-/// Writes beside `path` under a name no other writer shares (`<file>.<pid>.<n>.tmp`), then renames into place.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, bytes)?;
+    std::fs::OpenOptions::new().write(true).open(&tmp)?.sync_all()?;
+    std::fs::rename(tmp, path)
+}
+
+/// `write_atomic` under a name no other writer shares (`<file>.<pid>.<n>.tmp`), for files several processes or
+/// threads may write at once (the skill scan's cache and report). The temporary is removed when the write fails.
+pub(crate) fn write_atomic_unique(path: &Path, bytes: &[u8]) -> io::Result<()> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let mut name = path.file_name().unwrap_or_default().to_os_string();

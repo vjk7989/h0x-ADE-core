@@ -328,15 +328,15 @@ pub fn run(state: &Path, home: &Path, cwd: &Path, scanner: &dyn Fn(&Path) -> Sca
     let mut report = Report { skills, mcp, notes };
     let saved = serde_json::to_vec(&fresh)
         .ok()
-        .is_some_and(|b| crate::paths::write_atomic(&state.join(CACHE_FILE), &b).is_ok());
+        .is_some_and(|b| crate::paths::write_atomic_unique(&state.join(CACHE_FILE), &b).is_ok());
     if !saved {
         report.notes.push(note("cache-not-saved", "could not save the scan results", "."));
     }
-    if crate::paths::write_atomic(&state.join(REPORT_FILE), markdown(&report).as_bytes()).is_err() {
+    if crate::paths::write_atomic_unique(&state.join(REPORT_FILE), markdown(&report).as_bytes()).is_err() {
         report.notes.push(note("report-not-written", "could not write the report file", "."));
     }
     // The structured copy `skills report` reads (never a rescan).
-    let _ = serde_json::to_vec(&report).map(|b| crate::paths::write_atomic(&state.join(REPORT_JSON), &b));
+    let _ = serde_json::to_vec(&report).map(|b| crate::paths::write_atomic_unique(&state.join(REPORT_JSON), &b));
     report
 }
 
