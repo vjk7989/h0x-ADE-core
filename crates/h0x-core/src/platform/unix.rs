@@ -325,6 +325,13 @@ fn parent_of(pid: u32) -> Option<u32> {
     }
 }
 
+/// Whether a process with this pid is still running (one that is not ours counts too).
+pub fn pid_alive(pid: u32) -> bool {
+    let pid = pid as libc::pid_t;
+    pid > 0
+        && (unsafe { libc::kill(pid, 0) } == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM))
+}
+
 /// Whether `pid` is `root` or runs below it, looking up to 64 parents. Unknown parents: false.
 pub fn descends_from(pid: u32, root: u32) -> bool {
     let mut at = pid;

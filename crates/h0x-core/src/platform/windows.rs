@@ -857,6 +857,19 @@ pub fn parent_pid() -> u32 {
     }
 }
 
+/// Whether a process with this pid is still running.
+pub fn pid_alive(pid: u32) -> bool {
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return false;
+        }
+        let handle = OwnedHandle::from_raw_handle(handle as RawHandle);
+        let mut code = 0u32;
+        GetExitCodeProcess(handle.as_raw_handle() as HANDLE, &mut code) != 0 && code == STILL_ACTIVE as u32
+    }
+}
+
 /// Whether `pid` is `root` or runs below it, looking up to 64 parents in one process snapshot. Unknown parents: false.
 pub fn descends_from(pid: u32, root: u32) -> bool {
     use windows_sys::Win32::System::Diagnostics::ToolHelp::*;

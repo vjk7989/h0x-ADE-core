@@ -32,9 +32,33 @@ pub struct Config {
     /// timeout on top), and to send anything at all before its line is
     /// given up and dialed again (default 30).
     pub machine_timeout: Option<f64>,
+    /// Agent security proxy: "log" or "block"; anything else is off. Read as a raw
+    /// value so a wrong type never fails the whole config.
+    #[serde(default, deserialize_with = "raw_string")]
+    pub safe_agents: Option<String>,
+    /// Skill and MCP checks when a vouched agent starts: only a real `true` turns it on (the app writes it
+    /// when Agent security is available). Any other value or type is off.
+    #[serde(default, deserialize_with = "raw_bool")]
+    pub skill_scan: Option<bool>,
     /// Remote control limits (`h0x-core bridge`).
     #[serde(default)]
     pub bridge: BridgeConfig,
+}
+
+/// A string value, or `None` for any other type.
+fn raw_string<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    Ok(match toml::Value::deserialize(d)? {
+        toml::Value::String(s) => Some(s),
+        _ => None,
+    })
+}
+
+/// A boolean value, or `None` for any other type.
+fn raw_bool<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+    Ok(match toml::Value::deserialize(d)? {
+        toml::Value::Boolean(b) => Some(b),
+        _ => None,
+    })
 }
 
 /// `[bridge]`: limits on what paired chat accounts may do.

@@ -1,0 +1,2 @@
+1   pid 17508   http://127.0.0.1:18788 -> http://127.0.0.1:18081  started 2026-12-12 22:17:49  --journal G:\pavii-ade\.cache\scratch\sa0\calls.jsonl
+2   pid 21040   http://127.0.0.1:18789 -> http://127.0.0.1:18081  started 2026-12-12 22:18:11  --log-only

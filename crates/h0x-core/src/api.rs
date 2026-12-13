@@ -87,6 +87,12 @@ methods! { Ctx<'_>;
     "terminal.vouch" => terminal_vouch, VouchParams => VouchResult,
         "Whether the caller is inside this live terminal: its secret matches (`H0X_SCOPE`) and the caller's process runs below the terminal's program. Any doubt is false. Never returns the secret.",
         errors [];
+    "safe.ensure" => safe_ensure, SafeEnsureParams => SafeEnsureResult,
+        "The agent security guard's address for an agent that is starting in this live terminal, starting the guard when needed (about 5 s the first time). Answers `off` when the setting is off or the caller is not vouched, and `error` with a short reason when the guard cannot start (the agent then runs unguarded). Local only.",
+        errors [];
+    "skills.scan" => skills_scan, SkillsScanParams => SkillsScanResult,
+        "Check the skills and MCP servers for an agent that is starting in this live terminal, in the background: returns at once. Does nothing (`started: false`) when the `skill_scan` setting is not true, the caller is not vouched, or a scan is already running. The report is saved on this machine (`h0x-core skills report`). Local only.",
+        errors [];
     "terminal.list" => terminal_list, ListParams => ListResult,
         "Live terminals (all with `all`), optionally filtered by labels.",
         errors [];
@@ -257,6 +263,17 @@ async fn server_stop(core: Ctx<'_>, _: Empty) -> Result<StopResult, RpcError> {
         return Err(RpcError::new("unavailable", "the core is restarting", "run it again once it has restarted"));
     }
     crate::restart::discard(&core.paths);
+    crate::safeagents::stop_all(&core.paths.state).await;
+    // A running skill scan ends with the core: its scanner is killed and no partial report is written.
+    if let Some(cancel) = SCAN_CANCEL.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
+        cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    for _ in 0..60 {
+        if !SCAN_RUNNING.load(std::sync::atomic::Ordering::SeqCst) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
     if let Err(e) = core.shutdown().await {
         let _ = writeln!(io::stderr(), "core: shutdown registry flush failed: {}", e.message);
     }
@@ -281,14 +298,65 @@ async fn text_redact(_: Ctx<'_>, params: crate::bridge::RedactParams) -> Result<
 }
 
 async fn terminal_vouch(core: Ctx<'_>, p: VouchParams) -> Result<VouchResult, RpcError> {
+    Ok(VouchResult { ok: vouch_ok(core, &p.terminal, &p.scope).await })
+}
+
+async fn safe_ensure(core: Ctx<'_>, p: SafeEnsureParams) -> Result<SafeEnsureResult, RpcError> {
+    let off = SafeEnsureResult { off: Some(true), ..Default::default() };
+    if from_afar(core) || !vouch_ok(core, &p.terminal, &p.scope).await {
+        return Ok(off);
+    }
+    let mode = crate::config::load(&core.paths.config)
+        .map(|c| crate::safeagents::mode(&c))
+        .unwrap_or(crate::safeagents::Mode::Off);
+    let Some(pid) = core.peer.filter(|_| mode != crate::safeagents::Mode::Off) else { return Ok(off) };
+    Ok(match crate::safeagents::ensure(&core.paths.state, mode, &p.upstream, pid).await {
+        Ok(url) => SafeEnsureResult { url: Some(url), ..Default::default() },
+        Err(error) => SafeEnsureResult { error: Some(error), ..Default::default() },
+    })
+}
+
+/// One background scan at a time.
+static SCAN_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The running scan's stop flag: `server.stop` sets it, which kills the scanner.
+static SCAN_CANCEL: std::sync::Mutex<Option<std::sync::Arc<std::sync::atomic::AtomicBool>>> =
+    std::sync::Mutex::new(None);
+
+async fn skills_scan(core: Ctx<'_>, p: SkillsScanParams) -> Result<SkillsScanResult, RpcError> {
+    use std::sync::atomic::Ordering;
+    let no = SkillsScanResult { started: false };
+    if from_afar(core) || !vouch_ok(core, &p.terminal, &p.scope).await {
+        return Ok(no);
+    }
+    let on = crate::config::load(&core.paths.config).map(|c| c.skill_scan == Some(true)).unwrap_or(false);
+    let cwd = std::path::PathBuf::from(&p.cwd);
+    if !on || !cwd.is_absolute() || !cwd.is_dir() {
+        return Ok(no);
+    }
+    if SCAN_RUNNING.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+        return Ok(no);
+    }
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    *SCAN_CANCEL.lock().unwrap_or_else(|p| p.into_inner()) = Some(cancel.clone());
+    let state = core.paths.state.clone();
+    std::thread::spawn(move || {
+        // A panic must not leave the flag set.
+        let _ = std::panic::catch_unwind(|| crate::skillscan::scan_now_cancellable(&state, &cwd, &cancel));
+        SCAN_RUNNING.store(false, Ordering::SeqCst);
+    });
+    Ok(SkillsScanResult { started: true })
+}
+
+/// Whether the caller is inside this live terminal (its secret, and its process below the terminal's program).
+async fn vouch_ok(core: Ctx<'_>, terminal: &str, scope: &str) -> bool {
     // A command started the instant the terminal opened can ask before the program's pid is
     // recorded: wait for it (the caller gives up after 1 s).
-    let id = resolve(core, &p.terminal).ok();
+    let id = resolve(core, terminal).ok();
     let mut program = None;
     for _ in 0..50 {
-        let (pid, waiting) = match id.and_then(|id| {
-            core.lock().reg.terminals.get(&id).map(|t| (t.vouched_pid(&p.scope), t.awaiting_pid(&p.scope)))
-        }) {
+        let (pid, waiting) = match id
+            .and_then(|id| core.lock().reg.terminals.get(&id).map(|t| (t.vouched_pid(scope), t.awaiting_pid(scope))))
+        {
             Some(found) => found,
             None => break,
         };
@@ -299,11 +367,10 @@ async fn terminal_vouch(core: Ctx<'_>, p: VouchParams) -> Result<VouchResult, Rp
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
     // The caller must descend from the program: a window detached from the terminal still carries the secret.
-    let ok = match (program, core.peer) {
+    match (program, core.peer) {
         (Some(program), Some(peer)) => crate::platform::descends_from(peer, program),
         _ => false,
-    };
-    Ok(VouchResult { ok })
+    }
 }
 
 async fn gate_stats(core: Ctx<'_>, _: Empty) -> Result<crate::gate::GateStats, RpcError> {

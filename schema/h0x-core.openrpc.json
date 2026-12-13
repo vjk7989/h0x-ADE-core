@@ -1167,6 +1167,33 @@
         ],
         "type": "object"
       },
+      "SafeEnsureResult": {
+        "description": "One of the three: `url`, `off` or `error`.",
+        "properties": {
+          "error": {
+            "description": "Why the guard could not start; the agent runs unguarded.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "off": {
+            "description": "True when no guard applies: the setting is off, or the caller is not vouched or is on another machine.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "url": {
+            "description": "The guard's address for this agent to use instead of the upstream.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
       "SendResult": {
         "properties": {
           "started": {
@@ -1285,6 +1312,18 @@
         },
         "required": [
           "trashed"
+        ],
+        "type": "object"
+      },
+      "SkillsScanResult": {
+        "properties": {
+          "started": {
+            "description": "True when a scan was started in the background; false when nothing was done (the setting is off, the\ncaller is not vouched, a scan is already running, or the folder is not usable).",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "started"
         ],
         "type": "object"
       },
@@ -2405,6 +2444,90 @@
         "name": "result",
         "schema": {
           "$ref": "#/components/schemas/VouchResult"
+        }
+      }
+    },
+    {
+      "description": "The agent security guard's address for an agent that is starting in this live terminal, starting the guard when needed (about 5 s the first time). Answers `off` when the setting is off or the caller is not vouched, and `error` with a short reason when the guard cannot start (the agent then runs unguarded). Local only.",
+      "errors": [],
+      "name": "safe.ensure",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "The terminal's secret (`H0X_SCOPE` in its environment).",
+          "name": "scope",
+          "required": false,
+          "schema": {
+            "default": "",
+            "description": "The terminal's secret (`H0X_SCOPE` in its environment).",
+            "type": "string"
+          }
+        },
+        {
+          "description": "The calling terminal: `t7` or a name on this machine.",
+          "name": "terminal",
+          "required": true,
+          "schema": {
+            "description": "The calling terminal: `t7` or a name on this machine.",
+            "type": "string"
+          }
+        },
+        {
+          "description": "The API address the agent would call, `http(s)://...`.",
+          "name": "upstream",
+          "required": true,
+          "schema": {
+            "description": "The API address the agent would call, `http(s)://...`.",
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/SafeEnsureResult"
+        }
+      }
+    },
+    {
+      "description": "Check the skills and MCP servers for an agent that is starting in this live terminal, in the background: returns at once. Does nothing (`started: false`) when the `skill_scan` setting is not true, the caller is not vouched, or a scan is already running. The report is saved on this machine (`h0x-core skills report`). Local only.",
+      "errors": [],
+      "name": "skills.scan",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "The agent's working folder (its project's skills and MCP config are checked too).",
+          "name": "cwd",
+          "required": true,
+          "schema": {
+            "description": "The agent's working folder (its project's skills and MCP config are checked too).",
+            "type": "string"
+          }
+        },
+        {
+          "description": "The terminal's secret (`H0X_SCOPE` in its environment).",
+          "name": "scope",
+          "required": false,
+          "schema": {
+            "default": "",
+            "description": "The terminal's secret (`H0X_SCOPE` in its environment).",
+            "type": "string"
+          }
+        },
+        {
+          "description": "The calling terminal: `t7` or a name on this machine.",
+          "name": "terminal",
+          "required": true,
+          "schema": {
+            "description": "The calling terminal: `t7` or a name on this machine.",
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/SkillsScanResult"
         }
       }
     },

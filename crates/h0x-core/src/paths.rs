@@ -15,6 +15,12 @@ pub struct Paths {
 
 impl Paths {
     pub fn from_env() -> Result<Paths, RpcError> {
+        Paths::from_env_for(true)
+    }
+
+    /// `from_env`; with `needs_core` false the socket paths are not checked for length: a command
+    /// that never talks to the core (`safe status`) works wherever its state folder is.
+    pub fn from_env_for(needs_core: bool) -> Result<Paths, RpcError> {
         let session = session(std::env::var("H0X_CORE_SESSION").ok())?;
         let xdg = |var: &str, fallback: PathBuf| {
             std::env::var_os(var).filter(|v| !v.is_empty()).map_or(fallback, PathBuf::from)
@@ -36,7 +42,7 @@ impl Paths {
         // Holders listen on `<holder_socket minus .sock>.<id>.sock`: the longest path.
         let longest = holder_socket.as_os_str().len() + 1 + HOLDER_ID;
         let max = crate::platform::MAX_SOCKET_PATH;
-        if socket.as_os_str().len().max(longest) > max {
+        if needs_core && socket.as_os_str().len().max(longest) > max {
             return Err(RpcError::new(
                 "usage",
                 format!(
@@ -77,6 +83,23 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     std::fs::write(&tmp, bytes)?;
     std::fs::OpenOptions::new().write(true).open(&tmp)?.sync_all()?;
     std::fs::rename(tmp, path)
+}
+
+/// `write_atomic` under a name no other writer shares (`<file>.<pid>.<n>.tmp`), for files several processes or
+/// threads may write at once (the skill scan's cache and report). The temporary is removed when the write fails.
+pub(crate) fn write_atomic_unique(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".{}.{}.tmp", std::process::id(), COUNTER.fetch_add(1, Ordering::Relaxed)));
+    let tmp = path.with_file_name(name);
+    let written = std::fs::write(&tmp, bytes)
+        .and_then(|()| std::fs::OpenOptions::new().write(true).open(&tmp)?.sync_all())
+        .and_then(|()| std::fs::rename(&tmp, path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written
 }
 
 /// Hex digits in a holder's socket name.

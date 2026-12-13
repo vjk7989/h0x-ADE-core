@@ -1,0 +1,1 @@
+1  http://127.0.0.1:18787 -> http://127.0.0.1:18081  (log: G:\pavii-ade\.cache\scratch\sa0\home\.safeagents\run\1.log)

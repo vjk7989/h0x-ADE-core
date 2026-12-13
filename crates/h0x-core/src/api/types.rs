@@ -197,6 +197,24 @@ pub struct InitialSize {
     pub rows: u16,
 }
 
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct SkillsScanParams {
+    /// The calling terminal: `t7` or a name on this machine.
+    pub terminal: String,
+    /// The terminal's secret (`H0X_SCOPE` in its environment).
+    #[serde(default)]
+    pub scope: String,
+    /// The agent's working folder (its project's skills and MCP config are checked too).
+    pub cwd: String,
+}
+
+#[derive(Serialize, JsonSchema, Debug, PartialEq)]
+pub struct SkillsScanResult {
+    /// True when a scan was started in the background; false when nothing was done (the setting is off, the
+    /// caller is not vouched, a scan is already running, or the folder is not usable).
+    pub started: bool,
+}
+
 #[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
 pub struct RunParams {
     /// Program and arguments, or a template name and its task. With neither
@@ -335,6 +353,31 @@ pub struct VouchParams {
 pub struct VouchResult {
     /// True only for a live terminal with this secret, asked from inside it.
     pub ok: bool,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct SafeEnsureParams {
+    /// The calling terminal: `t7` or a name on this machine.
+    pub terminal: String,
+    /// The terminal's secret (`H0X_SCOPE` in its environment).
+    #[serde(default)]
+    pub scope: String,
+    /// The API address the agent would call, `http(s)://...`.
+    pub upstream: String,
+}
+
+/// One of the three: `url`, `off` or `error`.
+#[derive(Serialize, JsonSchema, Default, Debug, PartialEq)]
+pub struct SafeEnsureResult {
+    /// The guard's address for this agent to use instead of the upstream.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// True when no guard applies: the setting is off, or the caller is not vouched or is on another machine.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub off: Option<bool>,
+    /// Why the guard could not start; the agent runs unguarded.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 #[derive(clap::Args, Serialize, Deserialize, JsonSchema)]

@@ -305,20 +305,47 @@ pub fn terminal_id() -> Option<String> {
 /// Whether this process runs inside a HyperOx terminal: its core vouches for `H0X_TERMINAL_ID` with
 /// `H0X_SCOPE`, asked over the terminal's own socket. At most 1 s; any failure is false.
 pub fn vouched() -> bool {
-    let (Ok(terminal), Ok(scope), Some(socket)) =
-        (std::env::var("H0X_TERMINAL_ID"), std::env::var("H0X_SCOPE"), std::env::var_os("H0X_TERMINAL_SOCKET"))
-    else {
+    let (Ok(terminal), Ok(scope)) = (std::env::var("H0X_TERMINAL_ID"), std::env::var("H0X_SCOPE")) else {
         return false;
     };
     if terminal.is_empty() || scope.is_empty() {
         return false;
     }
+    let second = Duration::from_millis(1000);
+    ask_local("terminal.vouch", json!({"terminal": terminal, "scope": scope}), second, second)
+        .is_ok_and(|r| r["ok"] == true)
+}
+
+/// One call to this terminal's core over the terminal's own socket (`H0X_TERMINAL_SOCKET`). Gives
+/// up after `connect` when nobody takes the connection, and after `total` for the whole call. The
+/// error is a short reason.
+pub fn ask_local(method: &str, params: Value, connect: Duration, total: Duration) -> Result<Value, String> {
+    enum Step {
+        Connected,
+        Done(Result<Value, String>),
+    }
+    let Some(socket) = std::env::var_os("H0X_TERMINAL_SOCKET") else { return Err("not in a terminal".into()) };
+    let method = method.to_string();
+    let started = Instant::now();
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let reply = platform::connect(std::path::Path::new(&socket))
-            .ok()
-            .and_then(|stream| call(&stream, "terminal.vouch", json!({"terminal": terminal, "scope": scope})).ok());
-        let _ = tx.send(reply.is_some_and(|r| r["ok"] == true));
+        let stream = match platform::connect(std::path::Path::new(&socket)) {
+            Ok(stream) => stream,
+            Err(e) => {
+                let _ = tx.send(Step::Done(Err(format!("cannot reach the core: {e}"))));
+                return;
+            }
+        };
+        let _ = tx.send(Step::Connected);
+        let _ = tx.send(Step::Done(call(&stream, &method, params).map_err(|e| e.message)));
     });
-    rx.recv_timeout(Duration::from_millis(1000)).unwrap_or(false)
+    match rx.recv_timeout(connect) {
+        Ok(Step::Connected) => {}
+        Ok(Step::Done(reply)) => return reply,
+        Err(_) => return Err("cannot reach the core".into()),
+    }
+    match rx.recv_timeout(total.saturating_sub(started.elapsed())) {
+        Ok(Step::Done(reply)) => reply,
+        _ => Err("timed out".into()),
+    }
 }

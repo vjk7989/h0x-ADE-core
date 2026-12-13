@@ -104,6 +104,16 @@ enum Cmd {
     },
     /// Templates you can run by name (~/.config/h0x-core/templates).
     Templates,
+    /// The agent security guard for Claude Code: status, install, and what it caught.
+    Safe {
+        #[command(subcommand)]
+        action: SafeAction,
+    },
+    /// Check the skills and MCP servers an agent can use: scan, last report, quarantine, install the scanner.
+    Skills {
+        #[command(subcommand)]
+        action: SkillsAction,
+    },
     /// Swap this h0x-core for another build and restart (terminals keep running).
     Update {
         /// A release archive (h0x-core-<target>.tar.gz or .zip) to use, with its
@@ -173,6 +183,39 @@ enum MapAction {
         #[arg(long)]
         dir: Option<std::path::PathBuf>,
     },
+}
+
+#[derive(Subcommand)]
+enum SafeAction {
+    /// Whether the guard is installed, what an install needs, and the guards running now.
+    Status,
+    /// Download and install the guard (uv and safeagents, pinned and checked) into HyperOx's own folder.
+    Install,
+    /// The guard's newest calls that were flagged or blocked, newest first.
+    Calls {
+        /// How many (1 to 200).
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
+}
+
+#[derive(Subcommand)]
+enum SkillsAction {
+    /// Check every skill and MCP config now (own checks plus SkillSpector when installed) and save the report.
+    Scan {
+        /// The project whose `.claude/skills` and `.mcp.json` count (default: here).
+        #[arg(long)]
+        cwd: Option<std::path::PathBuf>,
+    },
+    /// Print the last saved report, without scanning again.
+    Report,
+    /// Move a skill the last report lists to `skills-quarantine` beside its skills folder (nothing is deleted).
+    Quarantine {
+        /// The skill's folder.
+        path: std::path::PathBuf,
+    },
+    /// Download and install the skill scanner (SkillSpector, pinned and offline) into HyperOx's own folder.
+    Install,
 }
 
 #[derive(Subcommand)]
@@ -309,6 +352,33 @@ struct Out {
     human: String,
 }
 
+/// The report as JSON, plus `report_path`: the absolute path of the Markdown report (where it will be written
+/// when there is none yet), for "Open report".
+fn skills_json(r: &crate::skillscan::cache::Report, state: &std::path::Path) -> Value {
+    let mut v = serde_json::to_value(r).unwrap_or_default();
+    let path = crate::skillscan::cache::report_path(state);
+    let path = std::path::absolute(&path).unwrap_or(path);
+    if let Some(o) = v.as_object_mut() {
+        o.insert("report_path".into(), Value::String(path.display().to_string()));
+    }
+    v
+}
+
+/// Where the report is and one line on what it says.
+fn skills_summary(r: &crate::skillscan::cache::Report, state: &std::path::Path) -> String {
+    use crate::skillscan::cache::Color;
+    let count = |c: Color| r.skills.iter().filter(|s| s.result.color == c).count();
+    format!(
+        "{}\n{} skills: {} red, {} yellow, {} with no known issues found; MCP servers: {}",
+        crate::skillscan::cache::report_path(state).display(),
+        r.skills.len(),
+        count(Color::Red),
+        count(Color::Yellow),
+        count(Color::None),
+        r.mcp.color.name()
+    )
+}
+
 fn print(out: &Out, json: bool) {
     if json {
         println!("{}", out.json);
@@ -442,7 +512,7 @@ fn bare(paths: &Paths, json: bool) -> Result<Option<Out>, RpcError> {
 /// `json`: print JSON (asked, or piped). `asked`: `--json` itself, not a
 /// program's argument that happens to read `--json`.
 fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcError> {
-    let paths = Paths::from_env()?;
+    let paths = Paths::from_env_for(!matches!(cmd, Some(Cmd::Safe { .. } | Cmd::Skills { .. })))?;
     let Some(cmd) = cmd else {
         return bare(&paths, json);
     };
@@ -476,6 +546,87 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
             );
             Out { json, human }
         }
+        Cmd::Safe { action } => match action {
+            // Files only: no core is started or asked.
+            SafeAction::Status => {
+                let json = crate::safeagents::status_json(&paths.state, crate::safe_install::has_python312());
+                let human = if json["installed"] == true {
+                    format!("safeagents installed at {}", json["path"].as_str().unwrap_or_default())
+                } else {
+                    format!(
+                        "safeagents is not installed (needs about {} MB download, {} MB disk): h0x-core safe install",
+                        json["needs"]["total_download_mb"], json["needs"]["disk_mb"]
+                    )
+                };
+                Out { json, human }
+            }
+            SafeAction::Install => {
+                let _one = crate::safeagents::install_lock(&paths.state)?;
+                crate::safe_install::install(&paths.state, &mut |line| eprintln!("{line}"))?;
+                Out { json: json!({"installed": true}), human: "safeagents installed".into() }
+            }
+            SafeAction::Calls { limit } => {
+                let journal = crate::safeagents::journal_path()
+                    .ok_or_else(|| RpcError::internal("no home folder".to_string()))?;
+                let json = crate::safeagents::calls_json(&journal, limit);
+                let rows: Vec<String> = json["calls"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|c| {
+                        format!(
+                            "{:<6} {}  {}",
+                            c["verdict"].as_str().unwrap_or("?"),
+                            c["command"].as_str().unwrap_or(""),
+                            c["finding"].as_str().unwrap_or("")
+                        )
+                    })
+                    .collect();
+                let human = if rows.is_empty() { "no flagged or blocked calls".to_string() } else { rows.join("\n") };
+                Out { json, human }
+            }
+        },
+        Cmd::Skills { action } => match action {
+            // Files and the local scanner only: no core is started or asked.
+            SkillsAction::Scan { cwd } => {
+                let cwd = match cwd {
+                    Some(c) => std::path::absolute(&c)
+                        .map_err(|e| RpcError::new("usage", format!("--cwd {}: {e}", c.display()), ""))?,
+                    None => std::env::current_dir().map_err(|e| RpcError::internal(e.to_string()))?,
+                };
+                if !cwd.is_dir() {
+                    return Err(RpcError::new(
+                        "usage",
+                        format!("--cwd {} is not an existing folder", cwd.display()),
+                        "see `h0x-core skills scan --help`",
+                    ));
+                }
+                let report = crate::skillscan::scan_now(&paths.state, &cwd)?;
+                let human = skills_summary(&report, &paths.state);
+                Out { json: skills_json(&report, &paths.state), human }
+            }
+            SkillsAction::Report => {
+                let report = crate::skillscan::cache::last_report(&paths.state);
+                let human = skills_summary(&report, &paths.state);
+                Out { json: skills_json(&report, &paths.state), human }
+            }
+            SkillsAction::Quarantine { path } => {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or_default();
+                let moved = crate::skillscan::quarantine(&paths.state, &path, now)?;
+                Out {
+                    json: json!({"quarantined": moved.display().to_string()}),
+                    human: format!("moved to {}", moved.display()),
+                }
+            }
+            SkillsAction::Install => {
+                let _one = crate::safeagents::install_lock(&paths.state)?;
+                crate::safe_install::install_skillspector(&paths.state, &mut |line| eprintln!("{line}"))?;
+                Out { json: json!({"installed": true}), human: "SkillSpector installed".into() }
+            }
+        },
         Cmd::Hold { socket } => {
             crate::holder::run(socket).map_err(|e| RpcError::internal(e.to_string()))?;
             return Ok(None);
@@ -1102,7 +1253,8 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("machine rm", "machine.rm"),
 ];
 /// Client-only methods: handshake, opaque document storage, the rules-only `route` (its hidden command reads stdin, not a request), `text.redact` and the hooks' `terminal.vouch`.
-pub const API_ONLY: &[&str] = &["hello", "doc.get", "doc.set", "route", "text.redact", "terminal.vouch"];
+pub const API_ONLY: &[&str] =
+    &["hello", "doc.get", "doc.set", "route", "text.redact", "terminal.vouch", "safe.ensure", "skills.scan"];
 
 #[cfg(test)]
 mod tests {
@@ -1242,6 +1394,44 @@ mod tests {
     }
 
     #[test]
+    fn safe_ensure_is_an_api_only_method_with_no_command() {
+        assert!(crate::api::METHOD_NAMES.contains(&"safe.ensure"));
+        assert!(API_ONLY.contains(&"safe.ensure"));
+        assert!(!COMMANDS.iter().any(|(_, m)| *m == "safe.ensure"), "safe.ensure has a command");
+    }
+
+    /// Every `.rs` file below `dir`.
+    fn rust_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                rust_files(&path, out);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                out.push(path);
+            }
+        }
+    }
+
+    #[test]
+    fn no_safe_method_is_named_in_the_remote_or_bridge_code() {
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = vec![src.join("remote.rs")];
+        rust_files(&src.join("remote"), &mut files);
+        rust_files(&src.join("bridge"), &mut files);
+        assert!(files.len() > 3, "the remote and bridge sources were not found: {files:?}");
+        for file in files {
+            let text = std::fs::read_to_string(&file).unwrap();
+            for needle in ["\"safe.", "safe_ensure", "safeagents::", "\"skills.", "skillscan::", "skills_scan"] {
+                assert!(
+                    !text.contains(needle),
+                    "{} names `{needle}`: safe.* and skills.* are local only",
+                    file.display()
+                );
+            }
+        }
+    }
+
+    #[test]
     fn a_command_line_becomes_the_api_request() {
         let Cmd::Send(p) = parsed(&["send", "t3", "hi there", "--if", "idle", "--wait", "--timeout", "2.5"]) else {
             panic!()
@@ -1356,6 +1546,24 @@ mod tests {
         assert_eq!(to(&p), json!({"folder": "."}));
         assert!(Cli::try_parse_from(["h0x-core", "worktree", "remove"]).is_err(), "a path is required");
         assert!(!command_names().contains(&"worktree".to_string()), "worktree is hidden");
+    }
+
+    #[test]
+    fn safe_has_status_install_and_calls_with_a_limit() {
+        assert!(command_names().contains(&"safe".to_string()), "safe is listed");
+        assert!(matches!(parsed(&["safe", "status"]), Cmd::Safe { action: SafeAction::Status }));
+        assert!(matches!(parsed(&["safe", "install"]), Cmd::Safe { action: SafeAction::Install }));
+        assert!(matches!(parsed(&["safe", "calls"]), Cmd::Safe { action: SafeAction::Calls { limit: 50 } }));
+        assert!(matches!(
+            parsed(&["safe", "calls", "--limit", "7"]),
+            Cmd::Safe { action: SafeAction::Calls { limit: 7 } }
+        ));
+        for bad in
+            [&["safe"][..], &["safe", "calls", "--limit", "x"], &["safe", "calls", "--limit", "-1"], &["safe", "stop"]]
+        {
+            assert!(Cli::try_parse_from([&["h0x-core"], bad].concat()).is_err(), "{bad:?}");
+        }
+        assert!(include_str!("help.txt").contains("safe status|install|calls"));
     }
 
     #[test]
@@ -1479,5 +1687,34 @@ mod tests {
         forward(&mut std::io::BufReader::new(&b"{\"id\":1}\n{\"id\":2}\n"[..]), &mut gone, &owed);
         assert_eq!(gone.0, 1, "no write after the first failed");
         assert_eq!(owed.lock().unwrap().replies, 1);
+    }
+
+    #[test]
+    fn skills_has_four_actions_and_skills_scan_is_api_only() {
+        assert!(command_names().contains(&"skills".to_string()));
+        assert!(matches!(parsed(&["skills", "scan"]), Cmd::Skills { action: SkillsAction::Scan { cwd: None } }));
+        assert!(matches!(
+            parsed(&["skills", "scan", "--cwd", "/p"]),
+            Cmd::Skills { action: SkillsAction::Scan { cwd: Some(_) } }
+        ));
+        assert!(matches!(parsed(&["skills", "report"]), Cmd::Skills { action: SkillsAction::Report }));
+        assert!(matches!(parsed(&["skills", "install"]), Cmd::Skills { action: SkillsAction::Install }));
+        assert!(matches!(
+            parsed(&["skills", "quarantine", "/a b/c"]),
+            Cmd::Skills { action: SkillsAction::Quarantine { .. } }
+        ));
+        for bad in [&["skills"][..], &["skills", "quarantine"], &["skills", "stop"]] {
+            assert!(Cli::try_parse_from(std::iter::once("h0x-core").chain(bad.iter().copied())).is_err(), "{bad:?}");
+        }
+        assert!(API_ONLY.contains(&"skills.scan") && crate::api::METHOD_NAMES.contains(&"skills.scan"));
+        assert!(!COMMANDS.iter().any(|(_, m)| *m == "skills.scan"));
+    }
+
+    #[test]
+    fn the_skills_summary_names_the_report_and_never_says_safe() {
+        let r = crate::skillscan::cache::last_report(std::path::Path::new("state"));
+        let text = skills_summary(&r, std::path::Path::new("state"));
+        assert!(text.contains("skillscan-report.md") && text.contains("0 skills: 0 red, 0 yellow"), "{text}");
+        assert!(!text.to_lowercase().contains("safe"));
     }
 }

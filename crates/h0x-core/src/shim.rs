@@ -137,10 +137,15 @@ pub fn run(name: &str, mut args: Vec<OsString>) -> i32 {
         eprintln!("{name} not found on PATH");
         return 127;
     };
+    let mut guard = Guard::Off;
     if crate::client::vouched() {
-        if name == "claude" && !has_settings(&args) {
-            let token_saver = std::env::var_os("H0X_TOKEN_SAVER").is_none_or(|v| v != "0");
-            args.splice(0..0, [OsString::from("--settings"), claude_settings(token_saver).into()]);
+        fire_skill_scan();
+        if name == "claude" {
+            if !has_settings(&args) {
+                let token_saver = std::env::var_os("H0X_TOKEN_SAVER").is_none_or(|v| v != "0");
+                args.splice(0..0, [OsString::from("--settings"), claude_settings(token_saver).into()]);
+            }
+            guard = guard_for_claude();
         } else if name == "codex" {
             let home = crate::sessions::Roots::from_env().codex;
             let flags = codex_notify(&args, home.as_deref(), std::env::var_os("H0X_CORE_EXE").as_deref());
@@ -149,7 +154,116 @@ pub fn run(name: &str, mut args: Vec<OsString>) -> i32 {
     }
     let mut cmd = std::process::Command::new(&real);
     cmd.args(&args).env(DEPTH_VAR, depth.to_string());
+    match guard {
+        Guard::Url(url) => {
+            cmd.env("ANTHROPIC_BASE_URL", url);
+        }
+        Guard::Note(line) => eprintln!("{line}"),
+        Guard::Off => {}
+    }
     launch(name, &real, cmd)
+}
+
+/// What the agent security guard does for this launch of Claude Code.
+#[derive(Debug, PartialEq)]
+enum Guard {
+    /// Nothing: the setting is off, or the core says no guard applies.
+    Off,
+    /// Claude's API address goes through the guard (set in its process environment only).
+    Url(String),
+    /// Run unchanged, and say why on stderr.
+    Note(String),
+}
+
+/// Start waiting no longer than this for the guard (it starts in ~5 s, at most 30 s + 8 s of health check).
+const ENSURE_LIMIT: std::time::Duration = std::time::Duration::from_secs(40);
+/// A core that does not take the connection at all is given up on after this.
+const CONNECT_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// A reason fit for one terminal line: no control or format characters, no secrets, at most 200 characters.
+fn without_controls(text: &str) -> String {
+    crate::safeagents::one_line(text).chars().take(200).collect()
+}
+
+/// `http://127.0.0.1:<port>`, one optional trailing `/`, a port of 1 to 65535 in digits, nothing else
+/// (no userinfo, whitespace, path, query or fragment): the only address the core may hand to Claude.
+fn is_local_guard_url(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("http://127.0.0.1:") else { return false };
+    let port = rest.strip_suffix('/').unwrap_or(rest);
+    !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok_and(|p| p != 0)
+}
+
+fn skip_note(reason: &str) -> String {
+    format!("HyperOx Safe agents: not checking this session ({}).", without_controls(reason))
+}
+
+fn error_note(reason: &str) -> String {
+    format!(
+        "HyperOx Safe agents: the guard could not start ({}). This Claude Code session is NOT checked.",
+        without_controls(reason)
+    )
+}
+
+/// The core's answer to `safe.ensure`, or why there is none. Only `{url}` (our loopback guard),
+/// `{off: true}` and `{error}` are understood; anything else warns and runs unchecked.
+fn from_reply(reply: Result<serde_json::Value, String>) -> Guard {
+    let r = match reply {
+        Ok(r) => r,
+        Err(e) => return Guard::Note(error_note(&e)),
+    };
+    let field = |name: &str| r.get(name);
+    if let Some(url) = field("url").and_then(|u| u.as_str()).filter(|u| is_local_guard_url(u)) {
+        Guard::Url(url.to_string())
+    } else if let Some(error) = field("error").and_then(|e| e.as_str()) {
+        Guard::Note(error_note(error))
+    } else if r.is_object() && field("off") == Some(&serde_json::Value::Bool(true)) && field("url").is_none() {
+        Guard::Off
+    } else {
+        Guard::Note(error_note("unexpected answer"))
+    }
+}
+
+/// How long the launch may wait for the core to take the "check my skills" request.
+const SCAN_CONNECT_LIMIT: std::time::Duration = std::time::Duration::from_millis(100);
+const SCAN_LIMIT: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// Ask the core to check the skills and MCP configs in the background (`skills.scan`). Sent only from a
+/// vouched terminal and only when `skill_scan = true` in the config; waits at most 200 ms; every error is ignored.
+fn fire_skill_scan() {
+    let Ok(paths) = Paths::from_env() else { return };
+    if !crate::config::load(&paths.config).is_ok_and(|c| c.skill_scan == Some(true)) {
+        return;
+    }
+    let (Ok(terminal), Ok(scope), Ok(cwd)) =
+        (std::env::var("H0X_TERMINAL_ID"), std::env::var("H0X_SCOPE"), std::env::current_dir())
+    else {
+        return;
+    };
+    let params = json!({"terminal": terminal, "scope": scope, "cwd": cwd.display().to_string()});
+    let _ = crate::client::ask_local("skills.scan", params, SCAN_CONNECT_LIMIT, SCAN_LIMIT);
+}
+
+fn guard_for_claude() -> Guard {
+    use crate::safeagents::{Mode, Upstream, mode, owned_urls, upstream};
+    let Ok(paths) = Paths::from_env() else { return Guard::Off };
+    if crate::config::load(&paths.config).map(|c| mode(&c)).unwrap_or(Mode::Off) == Mode::Off {
+        return Guard::Off;
+    }
+    let env: std::collections::HashMap<String, String> = std::env::vars().collect();
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from);
+    let (Some(home), Ok(cwd)) = (home, std::env::current_dir()) else { return Guard::Off };
+    match upstream(&env, &home, &cwd, &owned_urls(&paths.state)) {
+        Upstream::Skip(reason) => Guard::Note(skip_note(&reason)),
+        // Even a stale address of ours is fine: this process already held it, and so does the child.
+        Upstream::Reuse(url) => Guard::Url(url),
+        Upstream::Route(url) => {
+            let (Ok(terminal), Ok(scope)) = (std::env::var("H0X_TERMINAL_ID"), std::env::var("H0X_SCOPE")) else {
+                return Guard::Off;
+            };
+            let params = json!({"terminal": terminal, "scope": scope, "upstream": url});
+            from_reply(crate::client::ask_local("safe.ensure", params, CONNECT_LIMIT, ENSURE_LIMIT))
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -1176,5 +1290,241 @@ mod tests {
         assert_eq!(id(&bin.join("h0x-wt.exe")), before, "not relinked");
         assert_eq!(old_wt_ones(&bin), Vec::<String>::new());
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn the_core_answers_become_a_url_nothing_or_one_line() {
+        use serde_json::json;
+        let url = "http://127.0.0.1:5001";
+        assert_eq!(from_reply(Ok(json!({"url": url}))), Guard::Url(url.into()));
+        assert_eq!(from_reply(Ok(json!({"off": true}))), Guard::Off);
+        assert_eq!(from_reply(Ok(json!({}))), Guard::Note(error_note("unexpected answer")));
+        assert_eq!(
+            from_reply(Ok(json!({"error": "safeagents: boom"}))),
+            Guard::Note(
+                "HyperOx Safe agents: the guard could not start (safeagents: boom). This Claude Code session is NOT checked."
+                    .into()
+            )
+        );
+        assert_eq!(from_reply(Err("timed out".into())), Guard::Note(error_note("timed out")),);
+        // an address that is not our loopback proxy is never put in the environment
+        for bad in ["http://evil.example:1", "https://127.0.0.1:1", "", "http://127.0.0.1.evil:1"] {
+            assert_eq!(from_reply(Ok(json!({"url": bad}))), Guard::Note(error_note("unexpected answer")), "{bad}");
+        }
+    }
+
+    #[test]
+    fn notes_are_one_line_without_control_characters() {
+        assert_eq!(
+            skip_note("CLAUDE_CODE_USE_BEDROCK is set"),
+            "HyperOx Safe agents: not checking this session (CLAUDE_CODE_USE_BEDROCK is set)."
+        );
+        let note = error_note("a\r\nb\x1b[31mred\x07");
+        assert_eq!(
+            note,
+            "HyperOx Safe agents: the guard could not start (ab[31mred). This Claude Code session is NOT checked."
+        );
+        assert!(without_controls(&"x".repeat(500)).len() <= 200);
+    }
+
+    // ---- SA-3 edges: what a core answer may put in Claude's environment, and the notes ----
+
+    const CANNOT: &str = "HyperOx Safe agents: the guard could not start (";
+    const NOT_CHECKED: &str = "). This Claude Code session is NOT checked.";
+
+    /// Where a URL makes Node (WHATWG URL) connect: only `127.0.0.1` on a real port counts as our
+    /// guard. Tabs and newlines are dropped by the parser and `\` is a path separator, so the
+    /// authority ends at the first of `/ ? # \`, and must hold no userinfo (`@`) or whitespace.
+    fn only_the_local_guard(url: &str) -> bool {
+        let Some(rest) = url.strip_prefix("http://127.0.0.1:") else { return false };
+        let port: String = rest.chars().take_while(|c| !matches!(c, '/' | '?' | '#' | '\\')).collect();
+        !url.chars().any(|c| c.is_control() || c.is_whitespace())
+            && !port.is_empty()
+            && port.chars().all(|c| c.is_ascii_digit())
+            && port.parse::<u16>().is_ok_and(|p| p != 0)
+    }
+
+    fn reason_of(note: &str) -> &str {
+        note.strip_prefix(CANNOT).and_then(|n| n.strip_suffix(NOT_CHECKED)).unwrap_or_else(|| panic!("{note:?}"))
+    }
+
+    #[test]
+    fn a_crafted_core_url_never_points_claude_anywhere_but_the_local_guard() {
+        use serde_json::json;
+        // Each of these starts with `http://127.0.0.1:` yet Node connects to evil.example.
+        for bad in [
+            "http://127.0.0.1:1@evil.example/",
+            "http://127.0.0.1:1@evil.example:443",
+            "http://127.0.0.1:80:pw@evil.example",
+            "http://127.0.0.1:1\t@evil.example",
+            "http://127.0.0.1:1\n@evil.example",
+            "http://127.0.0.1:1\r\n@evil.example",
+            "http://127.0.0.1:1 @evil.example",
+            "http://127.0.0.1.evil.com/",
+            "https://127.0.0.1:1",
+            "http://localhost:1",
+            "http://[::1]:1",
+            " http://127.0.0.1:1",
+        ] {
+            let got = from_reply(Ok(json!({"url": bad})));
+            assert_eq!(got, Guard::Note(error_note("unexpected answer")), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_core_url_without_a_usable_port_is_an_unexpected_answer() {
+        use serde_json::json;
+        for bad in [
+            "http://127.0.0.1:",
+            "http://127.0.0.1:/",
+            "http://127.0.0.1:0",
+            "http://127.0.0.1:65536",
+            "http://127.0.0.1:99999",
+            "http://127.0.0.1:abc",
+            "http://127.0.0.1:1x",
+            "http://127.0.0.1:-1",
+        ] {
+            let got = from_reply(Ok(json!({"url": bad})));
+            assert_eq!(got, Guard::Note(error_note("unexpected answer")), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_good_core_url_is_passed_on_exactly_and_ports_1_and_65535_are_good() {
+        use serde_json::json;
+        for good in ["http://127.0.0.1:1", "http://127.0.0.1:65535", "http://127.0.0.1:5001"] {
+            assert_eq!(from_reply(Ok(json!({"url": good}))), Guard::Url(good.into()), "{good}");
+        }
+        // with a path or query: whatever is accepted still reaches only the local guard
+        for odd in ["http://127.0.0.1:5001/v1", "http://127.0.0.1:5001?x=1", "http://127.0.0.1:5001#f"] {
+            if let Guard::Url(url) = from_reply(Ok(json!({"url": odd}))) {
+                assert!(only_the_local_guard(&url), "{url:?}");
+                assert_eq!(url, odd);
+            }
+        }
+    }
+
+    #[test]
+    fn a_url_with_off_or_an_error_beside_it_is_still_only_ever_the_local_guard() {
+        use serde_json::json;
+        let url = "http://127.0.0.1:5001";
+        assert_eq!(from_reply(Ok(json!({"url": url, "off": true}))), Guard::Url(url.into()));
+        assert_eq!(from_reply(Ok(json!({"url": url, "error": "x"}))), Guard::Url(url.into()));
+        // a bad url never wins over the error, and is never used
+        let got = from_reply(Ok(json!({"url": "http://evil.example:1", "error": "safeagents: boom"})));
+        assert!(matches!(&got, Guard::Note(n) if n.starts_with(CANNOT) && n.ends_with(NOT_CHECKED)), "{got:?}");
+        assert_eq!(from_reply(Ok(json!({"off": true, "error": "x"}))), Guard::Note(error_note("x")));
+    }
+
+    #[test]
+    fn an_answer_that_is_not_the_expected_object_warns_instead_of_running_silently_unchecked() {
+        use serde_json::json;
+        for odd in [
+            json!(null),
+            json!([]),
+            json!([{"url": "http://127.0.0.1:5001"}]),
+            json!(5),
+            json!(true),
+            json!("http://127.0.0.1:5001"),
+            json!({"url": 5001}),
+            json!({"url": ["http://127.0.0.1:5001"]}),
+            json!({"error": 5}),
+            json!({"error": {"message": "boom"}}),
+        ] {
+            assert_eq!(from_reply(Ok(odd.clone())), Guard::Note(error_note("unexpected answer")), "{odd}");
+        }
+    }
+
+    #[test]
+    fn an_empty_or_blank_error_still_warns() {
+        use serde_json::json;
+        for error in ["", "\x1b", "\r\n", "\u{0}"] {
+            let got = from_reply(Ok(json!({"error": error})));
+            assert!(matches!(&got, Guard::Note(n) if reason_of(n).is_empty()), "{error:?}: {got:?}");
+        }
+        let got = from_reply(Err(String::new()));
+        assert!(matches!(&got, Guard::Note(n) if n.starts_with(CANNOT)), "{got:?}");
+    }
+
+    #[test]
+    fn a_huge_hostile_error_becomes_one_short_clean_line() {
+        let mut error = String::new();
+        while error.len() < 10 * 1024 {
+            error.push_str("\x1b[31mred\x1b[0m\r\nline\x07\u{9b}2J\u{7f}\u{0}\t");
+        }
+        let note = error_note(&error);
+        assert!(!note.chars().any(char::is_control), "{note:?}");
+        assert!(!note.contains('\n') && !note.contains('\r'));
+        let reason = reason_of(&note);
+        assert_eq!(reason.chars().count(), 200);
+        assert!(reason.starts_with("[31mred[0mline2J[31mred"), "{reason:?}");
+        // the same for the skip note
+        let skip = skip_note(&error);
+        assert!(!skip.chars().any(char::is_control) && skip.ends_with(")."), "{skip:?}");
+        let reason = skip.strip_prefix("HyperOx Safe agents: not checking this session (").unwrap();
+        assert_eq!(reason.strip_suffix(").").unwrap().chars().count(), 200);
+    }
+
+    #[test]
+    fn the_200_character_cut_counts_characters_and_never_splits_one() {
+        let cut = |s: &str| reason_of(&error_note(s)).to_string();
+        let a199 = "a".repeat(199);
+        assert_eq!(cut(&a199), a199, "199: unchanged");
+        assert_eq!(cut(&format!("{a199}é")), format!("{a199}é"), "200 with a 2-byte last char: unchanged");
+        assert_eq!(cut(&format!("{a199}é漢🦀")), format!("{a199}é"), "201+: the 200th char kept whole");
+        assert_eq!(cut(&format!("{a199}🦀x")), format!("{a199}🦀"), "a 4-byte char at the cut");
+        assert_eq!(cut(&"漢".repeat(200)), "漢".repeat(200));
+        assert_eq!(cut(&"漢".repeat(201)), "漢".repeat(200));
+        // removed control characters do not count towards the 200
+        assert_eq!(cut(&format!("{}{}", "\x1b".repeat(50), "b".repeat(250))), "b".repeat(200));
+    }
+
+    #[test]
+    fn a_skip_note_keeps_a_windows_path_with_spaces_as_it_is() {
+        let reason = r"C:\Users\A B\.claude\settings.json sets ANTHROPIC_BASE_URL";
+        assert_eq!(skip_note(reason), format!("HyperOx Safe agents: not checking this session ({reason})."));
+    }
+
+    #[test]
+    fn the_guard_is_waited_for_40_s_in_all_and_2_s_for_the_connection() {
+        assert_eq!(ENSURE_LIMIT, std::time::Duration::from_secs(40));
+        assert_eq!(CONNECT_LIMIT, std::time::Duration::from_secs(2));
+    }
+
+    #[test]
+    fn every_spelling_of_claude_routes_as_the_one_name_claude() {
+        // `run` compares the name with "claude": `program` must give that exact name back.
+        let yes: &[&str] = if cfg!(windows) {
+            &["claude", "CLAUDE", "Claude.exe", r"C:\x y\CLAUDE.EXE"]
+        } else {
+            &["claude", "/x y/claude"]
+        };
+        for name in yes {
+            assert_eq!(program(OsStr::new(name)), Some("claude"), "{name:?}");
+        }
+        for name in ["claude-code", "claude.exe.old", "xclaude"] {
+            assert_ne!(program(OsStr::new(name)), Some("claude"), "{name:?}");
+        }
+    }
+
+    #[test]
+    fn format_characters_and_url_secrets_never_reach_a_note() {
+        // bidi controls, zero-width characters and a BOM are dropped like control characters
+        let note = error_note("a\u{202E}b\u{2066}c\u{2069}d\u{200B}e\u{FEFF}f\u{AD}g");
+        assert_eq!(reason_of(&note), "abcdefg");
+        let format = crate::safeagents::is_format;
+        assert!(!format('a') && !format('é') && !format('漢') && !format('🦀'));
+        // userinfo, query and fragment are cut from any URL; tokens are redacted
+        let note = error_note("cannot reach https://user:pass@gw.example/v1?key=abc#frag now");
+        assert_eq!(reason_of(&note), "cannot reach https://gw.example/v1 now");
+        let note = skip_note("see http://a:b@h:1/x?token=1");
+        assert_eq!(note, "HyperOx Safe agents: not checking this session (see http://h:1/x).");
+        assert!(!error_note("password=hunter2 failed").contains("hunter2"));
+    }
+
+    #[test]
+    fn the_scan_request_never_holds_the_launch_longer_than_200_ms() {
+        assert!(SCAN_LIMIT <= std::time::Duration::from_millis(200));
+        assert!(SCAN_CONNECT_LIMIT <= SCAN_LIMIT);
     }
 }
