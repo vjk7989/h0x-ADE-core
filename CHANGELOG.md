@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+## [0.1.25] - 2026-12-13
+
+Agent security (Enterprise preview, off by default) and dependency security fixes.
+
+### Added
+- Safe agents: Claude Code started in a HyperOx terminal can be checked by the safeagents guard (`h0x-core safe status|install|calls`, `safe.ensure`). Log-only by default; blocking is a separate setting. If the guard cannot start, the session runs with a clear "NOT checked" warning.
+- Skill & MCP scan: `h0x-core skills scan|report|quarantine|install` and `skills.scan` check agent skills (own checks plus NVIDIA SkillSpector, run offline) and MCP server settings; quarantine moves a flagged skill aside only when asked.
+
+### Security
+- serde_json 1.0.157 (RUSTSEC-2026-0649, -0650, -0659).
+
 ## [0.1.24] - 2026-12-03
 
 Easier phone pairing.
