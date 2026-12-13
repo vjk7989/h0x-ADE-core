@@ -47,6 +47,13 @@ impl Home {
         }
         let home = self.root.join("home");
         let tmp = self.root.join("tmp");
+        #[cfg(unix)]
+        {
+            // A long temp root makes the session socket path too long (macOS allows 103 bytes).
+            static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            cmd.env("H0X_CORE_SOCKET", format!("/tmp/h0x-sk-{}-{n}.sock", std::process::id()));
+        }
         cmd.env("HOME", &home)
             .env("USERPROFILE", &home)
             .env("H0X_CORE_SESSION", "test")
