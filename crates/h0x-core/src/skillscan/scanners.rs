@@ -7,6 +7,7 @@ use serde_json::Value;
 use std::ffi::OsString;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 /// One skill may take this long (the tool needs about 11 s to start).
@@ -42,6 +43,8 @@ pub struct SpectorIssue {
 pub enum ScanOutcome {
     Done(SpectorReport),
     NotInstalled,
+    /// The core is stopping: the scanner was killed, nothing is reported.
+    Stopped,
     /// A short reason, no secrets.
     Failed(String),
 }
@@ -131,7 +134,15 @@ pub fn parse_report(stdout: &str) -> Result<SpectorReport, String> {
 
 /// Scan one skill folder with the installed SkillSpector. `state` holds the install and the scratch files.
 pub fn scan_skill(state: &Path, dir: &Path) -> ScanOutcome {
-    scan_with(crate::safeagents::locate(state, PROGRAM), dir, state, SCAN_LIMIT)
+    scan_skill_cancellable(state, dir, &AtomicBool::new(false))
+}
+
+/// `scan_skill`, ended early (the scanner's process tree killed) when `cancel` becomes true.
+pub fn scan_skill_cancellable(state: &Path, dir: &Path, cancel: &AtomicBool) -> ScanOutcome {
+    match crate::safeagents::locate(state, PROGRAM) {
+        Some(bin) => run_cancellable(&bin, dir, state, SCAN_LIMIT, cancel),
+        None => ScanOutcome::NotInstalled,
+    }
 }
 
 /// `scan_skill` with the program and the time limit given (None: not installed).
@@ -144,11 +155,16 @@ pub fn scan_with(program: Option<PathBuf>, dir: &Path, work: &Path, limit: Durat
 
 /// Run `bin` on `dir` from the neutral folder `work` (its scratch files go there too). Killed after `limit`.
 pub fn run(bin: &Path, dir: &Path, work: &Path, limit: Duration) -> ScanOutcome {
+    run_cancellable(bin, dir, work, limit, &AtomicBool::new(false))
+}
+
+/// `run`, ended early (scanner tree killed) when `cancel` becomes true.
+fn run_cancellable(bin: &Path, dir: &Path, work: &Path, limit: Duration, cancel: &AtomicBool) -> ScanOutcome {
     use std::sync::atomic::{AtomicU32, Ordering};
     static N: AtomicU32 = AtomicU32::new(0);
     let tag = format!("skillscan-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed));
     let (out, err) = (work.join(format!("{tag}.out")), work.join(format!("{tag}.err")));
-    let outcome = run_files(bin, dir, work, &out, &err, limit);
+    let outcome = run_files(bin, dir, work, [&out, &err], limit, cancel);
     remove_scratch(&out);
     remove_scratch(&err);
     outcome
@@ -190,7 +206,14 @@ fn limit_text(limit: Duration) -> String {
     if limit < Duration::from_secs(1) { format!("{} ms", limit.as_millis()) } else { format!("{} s", limit.as_secs()) }
 }
 
-fn run_files(bin: &Path, dir: &Path, work: &Path, out: &Path, err: &Path, limit: Duration) -> ScanOutcome {
+fn run_files(
+    bin: &Path,
+    dir: &Path,
+    work: &Path,
+    [out, err]: [&Path; 2],
+    limit: Duration,
+    cancel: &AtomicBool,
+) -> ScanOutcome {
     let files = std::fs::File::create(out).and_then(|o| std::fs::File::create(err).map(|e| (o, e)));
     let Ok((out_file, err_file)) = files else { return ScanOutcome::Failed("cannot run SkillSpector".into()) };
     let mut cmd = std::process::Command::new(bin);
@@ -211,6 +234,10 @@ fn run_files(bin: &Path, dir: &Path, work: &Path, out: &Path, err: &Path, limit:
     let Ok(mut child) = cmd.spawn() else { return ScanOutcome::Failed("cannot run SkillSpector".into()) };
     let end = Instant::now() + limit;
     let status = loop {
+        if cancel.load(Ordering::SeqCst) {
+            kill_tree(&mut child);
+            return ScanOutcome::Stopped;
+        }
         match child.try_wait() {
             Ok(Some(s)) => break s,
             Ok(None) if Instant::now() < end => std::thread::sleep(Duration::from_millis(50)),
@@ -475,5 +502,24 @@ mod tests {
         let mut text = fixture("spector-clean.json");
         text.push_str("\nINFO done\nWARNING x\n");
         assert_eq!(parse_report(&text).unwrap().score, 8);
+    }
+
+    #[test]
+    fn cancelling_kills_a_running_scanner_and_its_children_at_once() {
+        let w = work();
+        let body = if cfg!(windows) { "ping -n 60 127.0.0.1 >nul" } else { "sleep 60" };
+        let bin = fake(&w, body);
+        let flag = std::sync::Arc::new(AtomicBool::new(false));
+        let setter = flag.clone();
+        let canceller = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(700));
+            setter.store(true, Ordering::SeqCst);
+        });
+        let t = Instant::now();
+        let out = run_cancellable(&bin, &w, &w, Duration::from_secs(60), &flag);
+        canceller.join().unwrap();
+        assert_eq!(out, ScanOutcome::Stopped);
+        assert!(t.elapsed() < Duration::from_secs(15), "{:?}", t.elapsed());
+        cleanup(&w);
     }
 }

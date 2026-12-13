@@ -36,10 +36,19 @@ pub fn home_dir() -> Option<PathBuf> {
 /// Scan every skill and the MCP configs for `cwd` now, with the installed SkillSpector (a missing one is a note),
 /// and save the report under `state`.
 pub fn scan_now(state: &Path, cwd: &Path) -> Result<cache::Report, RpcError> {
+    scan_now_cancellable(state, cwd, &std::sync::atomic::AtomicBool::new(false))
+}
+
+/// `scan_now`, stopped early (the scanner killed, no report written) when `cancel` becomes true.
+pub fn scan_now_cancellable(
+    state: &Path,
+    cwd: &Path,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<cache::Report, RpcError> {
     let home = home_dir().ok_or_else(|| RpcError::internal("no home folder".to_string()))?;
     // Saved paths must not depend on the folder a later command runs in.
     let cwd = std::path::absolute(cwd).map_err(|e| RpcError::internal(e.to_string()))?;
-    Ok(cache::run(state, &home, &cwd, &|dir| scanners::scan_skill(state, dir)))
+    Ok(cache::run(state, &home, &cwd, &|dir| scanners::scan_skill_cancellable(state, dir, cancel)))
 }
 
 /// `YYYYMMDD-HHMMSS` in UTC.

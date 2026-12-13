@@ -199,7 +199,8 @@ fn help_is_for_people_and_points_agents_to_their_own() {
     assert!(!agent.starts_with("---"), "manual has no skill frontmatter");
     let names =
         |text: &str, name: &str| text.split(|c: char| !c.is_ascii_alphanumeric() && c != '-').any(|word| word == name);
-    let for_people = ["events", "connect", "server", "schema", "update"];
+    // `safe` and `skills` install tools and move skills aside: for people and the app, never for agents.
+    let for_people = ["events", "connect", "server", "schema", "update", "safe", "skills"];
     for name in h0x_core::cli::command_names() {
         assert!(names(&help, &name), "help misses `{name}`");
         assert!(for_people.contains(&name.as_str()) || names(&agent, &name), "skill misses `{name}`");

@@ -264,6 +264,16 @@ async fn server_stop(core: Ctx<'_>, _: Empty) -> Result<StopResult, RpcError> {
     }
     crate::restart::discard(&core.paths);
     crate::safeagents::stop_all(&core.paths.state).await;
+    // A running skill scan ends with the core: its scanner is killed and no partial report is written.
+    if let Some(cancel) = SCAN_CANCEL.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
+        cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    for _ in 0..60 {
+        if !SCAN_RUNNING.load(std::sync::atomic::Ordering::SeqCst) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
     if let Err(e) = core.shutdown().await {
         let _ = writeln!(io::stderr(), "core: shutdown registry flush failed: {}", e.message);
     }
@@ -308,6 +318,9 @@ async fn safe_ensure(core: Ctx<'_>, p: SafeEnsureParams) -> Result<SafeEnsureRes
 
 /// One background scan at a time.
 static SCAN_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The running scan's stop flag: `server.stop` sets it, which kills the scanner.
+static SCAN_CANCEL: std::sync::Mutex<Option<std::sync::Arc<std::sync::atomic::AtomicBool>>> =
+    std::sync::Mutex::new(None);
 
 async fn skills_scan(core: Ctx<'_>, p: SkillsScanParams) -> Result<SkillsScanResult, RpcError> {
     use std::sync::atomic::Ordering;
@@ -323,10 +336,12 @@ async fn skills_scan(core: Ctx<'_>, p: SkillsScanParams) -> Result<SkillsScanRes
     if SCAN_RUNNING.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
         return Ok(no);
     }
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    *SCAN_CANCEL.lock().unwrap_or_else(|p| p.into_inner()) = Some(cancel.clone());
     let state = core.paths.state.clone();
     std::thread::spawn(move || {
         // A panic must not leave the flag set.
-        let _ = std::panic::catch_unwind(|| crate::skillscan::scan_now(&state, &cwd));
+        let _ = std::panic::catch_unwind(|| crate::skillscan::scan_now_cancellable(&state, &cwd, &cancel));
         SCAN_RUNNING.store(false, Ordering::SeqCst);
     });
     Ok(SkillsScanResult { started: true })

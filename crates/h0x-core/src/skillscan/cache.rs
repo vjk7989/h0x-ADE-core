@@ -175,6 +175,7 @@ fn merge(own: &[Finding], outcome: &ScanOutcome) -> SkillResult {
             findings.push(note("scanner-missing", "SkillSpector not installed: only HyperOx's own checks ran", "."));
         }
         ScanOutcome::Failed(m) => findings.push(note("scanner-error", &clean(m), ".")),
+        ScanOutcome::Stopped => findings.push(note("scanner-error", "the scan was stopped", ".")),
     }
     findings.sort_by_key(|f| std::cmp::Reverse(f.severity));
     let color = color_of(&findings, scanner.as_ref().and_then(|s| s.recommendation.as_deref()));
@@ -309,6 +310,7 @@ pub fn run(state: &Path, home: &Path, cwd: &Path, scanner: &dyn Fn(&Path) -> Sca
     let old = load(state);
     let mut fresh = CacheFile { rules: RULES_VERSION, ..CacheFile::default() };
     let mut skills = Vec::new();
+    let mut stopped = false;
     for (root, name, dir) in discover(home, cwd, &mut notes) {
         // The user's spelling, made absolute (never canonical: links stay as they are).
         let path = std::path::absolute(&dir).unwrap_or_else(|_| dir.clone()).display().to_string();
@@ -317,11 +319,19 @@ pub fn run(state: &Path, home: &Path, cwd: &Path, scanner: &dyn Fn(&Path) -> Sca
             Some(e) if e.digest == digest && e.scanned => (e.result.clone(), true, true),
             _ => {
                 let outcome = scanner(&dir);
+                if outcome == ScanOutcome::Stopped {
+                    stopped = true;
+                    break;
+                }
                 (merge(&check_skill(&dir), &outcome), false, matches!(outcome, ScanOutcome::Done(_)))
             }
         };
         fresh.skills.insert(path.clone(), Entry { digest: digest.clone(), scanned, result: result.clone() });
         skills.push(SkillReport { name, root, path, digest, reused, result });
+    }
+    // The core is stopping: a partial report would be wrong, so nothing is written.
+    if stopped {
+        return Report { skills, mcp: McpReport { color: Color::None, findings: Vec::new() }, notes };
     }
     let findings: Vec<ReportFinding> = check_mcp(home, cwd).iter().map(ReportFinding::from).collect();
     let mcp = McpReport { color: color_of(&findings, None), findings };
