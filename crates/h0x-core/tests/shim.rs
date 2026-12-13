@@ -937,7 +937,8 @@ fn a_plain_terminal_and_other_agents_are_never_guarded() {
     let out = in_session(&rig, &s, &rig.shim, &["x"], &[("H0X_SCOPE", "wrong")]);
     assert_eq!((stderr_of(&out), base_of(&out)), (String::new(), "unset".to_string()));
     // codex inside a guarded terminal (gemini has no shim)
-    for name in ["codex"] {
+    {
+        let name = "codex";
         let link = rig.root.join("shim").join(name);
         std::os::unix::fs::symlink(BIN, &link).unwrap();
         write_fake(
@@ -979,7 +980,7 @@ fn a_persons_gateway_becomes_the_guards_upstream_and_an_empty_address_counts_as_
     // our own guard's address with a trailing slash is still ours: reused, nothing started, nothing printed
     let with_slash = format!("{base}/");
     let out = in_session(&rig, &s, &rig.shim, &["x"], &[("ANTHROPIC_BASE_URL", with_slash.as_str())]);
-    assert_eq!((stderr_of(&out), base_of(&out).trim_end_matches('/').to_string()), (String::new(), base.clone()));
+    assert_eq!((stderr_of(&out), base_of(&out).trim_end_matches('/').to_string()), (String::new(), base));
     assert_eq!(starts(&s).len(), 2, "{:?}", starts(&s));
 }
 
