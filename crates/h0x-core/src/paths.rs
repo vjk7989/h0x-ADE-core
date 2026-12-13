@@ -72,11 +72,20 @@ pub fn read_state<T: serde::de::DeserializeOwned + Default>(path: &Path) -> io::
     }
 }
 
+/// Writes beside `path` under a name no other writer shares (`<file>.<pid>.<n>.tmp`), then renames into place.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, bytes)?;
-    std::fs::OpenOptions::new().write(true).open(&tmp)?.sync_all()?;
-    std::fs::rename(tmp, path)
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".{}.{}.tmp", std::process::id(), COUNTER.fetch_add(1, Ordering::Relaxed)));
+    let tmp = path.with_file_name(name);
+    let written = std::fs::write(&tmp, bytes)
+        .and_then(|()| std::fs::OpenOptions::new().write(true).open(&tmp)?.sync_all())
+        .and_then(|()| std::fs::rename(&tmp, path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written
 }
 
 /// Hex digits in a holder's socket name.

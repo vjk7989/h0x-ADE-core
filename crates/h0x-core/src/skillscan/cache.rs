@@ -15,7 +15,9 @@ const CACHE_FILE: &str = "skillscan.json";
 const REPORT_FILE: &str = "skillscan-report.md";
 /// Each file is hashed up to this much (its size is hashed in any case).
 const HASH_CAP: u64 = 64 << 20;
-const NONE_TEXT: &str = "No known issues found";
+const NONE_TEXT: &str = "No known issues found.";
+/// Bumped when the own checks or the scanner parsing change: a cache from another version is not trusted.
+pub const RULES_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -108,6 +110,9 @@ struct Entry {
 
 #[derive(Default, Serialize, Deserialize)]
 struct CacheFile {
+    /// `RULES_VERSION` that wrote it (a file without it counts as 0).
+    #[serde(default)]
+    rules: u32,
     skills: BTreeMap<String, Entry>,
 }
 
@@ -115,8 +120,15 @@ fn note(id: &str, title: &str, file: &str) -> ReportFinding {
     ReportFinding { id: id.into(), severity: Severity::Low, title: title.into(), file: file.into(), line: None }
 }
 
+/// A user's own folder name: control characters out, nothing else changed.
 fn one_line(s: &str) -> String {
-    s.chars().filter(|c| !c.is_control()).take(160).collect()
+    s.chars().filter(|c| !c.is_control()).collect()
+}
+
+/// Text that came from a program: the same cleaner as the safeagents notes (control and hidden characters
+/// out, URLs and keys redacted), and short.
+fn clean(s: &str) -> String {
+    crate::safeagents::one_line(s).chars().take(160).collect()
 }
 
 /// Red for High or Critical (or a "do not install" verdict), yellow for Medium (or "caution"), else none.
@@ -142,8 +154,8 @@ fn merge(own: &[Finding], outcome: &ScanOutcome) -> SkillResult {
                 findings.push(ReportFinding {
                     id: format!("spector:{}", i.id),
                     severity: i.severity,
-                    title: one_line(&title),
-                    file: i.file.clone().unwrap_or_else(|| ".".into()),
+                    title: clean(&title),
+                    file: i.file.as_deref().map(clean).unwrap_or_else(|| ".".into()),
                     line: i.line,
                 });
             }
@@ -156,12 +168,12 @@ fn merge(own: &[Finding], outcome: &ScanOutcome) -> SkillResult {
             }
             let recommendation =
                 matches!(r.recommendation.as_str(), "DO_NOT_INSTALL" | "CAUTION").then(|| r.recommendation.clone());
-            scanner = Some(ScannerSummary { score: r.score, severity: one_line(&r.severity), recommendation });
+            scanner = Some(ScannerSummary { score: r.score, severity: clean(&r.severity), recommendation });
         }
         ScanOutcome::NotInstalled => {
             findings.push(note("scanner-missing", "SkillSpector not installed: only HyperOx's own checks ran", "."));
         }
-        ScanOutcome::Failed(m) => findings.push(note("scanner-error", &one_line(m), ".")),
+        ScanOutcome::Failed(m) => findings.push(note("scanner-error", &clean(m), ".")),
     }
     findings.sort_by_key(|f| std::cmp::Reverse(f.severity));
     let color = color_of(&findings, scanner.as_ref().and_then(|s| s.recommendation.as_deref()));
@@ -283,7 +295,9 @@ fn discover(home: &Path, cwd: &Path, notes: &mut Vec<ReportFinding>) -> Vec<(Str
 }
 
 fn load(state: &Path) -> CacheFile {
-    std::fs::read(state.join(CACHE_FILE)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    let file: CacheFile =
+        std::fs::read(state.join(CACHE_FILE)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    if file.rules == RULES_VERSION { file } else { CacheFile::default() }
 }
 
 /// Scan every skill and the MCP configs, reuse results of unchanged skills, write `skillscan.json` and
@@ -292,7 +306,7 @@ pub fn run(state: &Path, home: &Path, cwd: &Path, scanner: &dyn Fn(&Path) -> Sca
     let _ = std::fs::create_dir_all(state);
     let mut notes = Vec::new();
     let old = load(state);
-    let mut fresh = CacheFile::default();
+    let mut fresh = CacheFile { rules: RULES_VERSION, ..CacheFile::default() };
     let mut skills = Vec::new();
     for (root, name, dir) in discover(home, cwd, &mut notes) {
         let path = dir.display().to_string();
@@ -346,6 +360,17 @@ fn lines(findings: &[ReportFinding], out: &mut String) {
     }
 }
 
+/// Findings of Medium and above, then the Low ones under their own "Notes" heading (they are not issues).
+fn grouped(findings: &[ReportFinding], out: &mut String) {
+    let (low, rest): (Vec<ReportFinding>, Vec<ReportFinding>) =
+        findings.iter().cloned().partition(|f| f.severity == Severity::Low);
+    lines(&rest, out);
+    if !low.is_empty() {
+        out.push_str("\n### Notes\n\n");
+        lines(&low, out);
+    }
+}
+
 /// The report as Markdown, findings grouped per skill, then the MCP servers, then notes.
 pub fn markdown(r: &Report) -> String {
     let mut s = String::from(
@@ -366,11 +391,11 @@ pub fn markdown(r: &Report) -> String {
             };
             s.push_str(&format!("SkillSpector score {} ({}){verdict}\n\n", sc.score, sc.severity));
         }
-        lines(&k.result.findings, &mut s);
+        grouped(&k.result.findings, &mut s);
         s.push('\n');
     }
     s.push_str(&format!("## MCP servers\n\nResult: {}\n\n", status(r.mcp.color)));
-    lines(&r.mcp.findings, &mut s);
+    grouped(&r.mcp.findings, &mut s);
     if !r.notes.is_empty() {
         s.push_str("\n## Notes\n\n");
         lines(&r.notes, &mut s);
@@ -628,12 +653,15 @@ mod tests {
                 ScanOutcome::NotInstalled
             }
         });
-        let json = serde_json::to_string(&r).unwrap().to_lowercase();
-        let md = std::fs::read_to_string(t.0.join("state/skillscan-report.md")).unwrap().to_lowercase();
+        // Paths and names are the user's own text (the temp folder may contain "safe"): take them out first.
+        let base = t.0.display().to_string();
+        let strip = |s: String| s.replace(&base, "").replace(&base.replace('\\', "\\\\"), "").to_lowercase();
+        let json = strip(serde_json::to_string(&r).unwrap());
+        let md = strip(std::fs::read_to_string(t.0.join("state/skillscan-report.md")).unwrap());
         for (what, text) in [
             ("json", &json),
             ("markdown", &md),
-            ("cache", &std::fs::read_to_string(t.0.join("state/skillscan.json")).unwrap().to_lowercase()),
+            ("cache", &strip(std::fs::read_to_string(t.0.join("state/skillscan.json")).unwrap())),
         ] {
             assert!(!text.contains("safe"), "{what}: {text}");
         }

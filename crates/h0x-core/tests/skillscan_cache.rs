@@ -356,7 +356,7 @@ fn sk3_digest_skips_reserved_device_names() {
         eprintln!("skipped: cannot create reserved names here");
         return;
     }
-    let d = dir.clone();
+    let d = dir;
     assert_eq!(within(30, move || cache::digest_skill(&d)), base, "reserved names are skipped, never opened");
     for p in made {
         let _ = std::fs::remove_file(p);
@@ -370,6 +370,7 @@ fn write_cache(t: &Tmp, path: &Path, entry: Value, extra_top: Option<(&str, Valu
     skills.insert(path.display().to_string(), entry);
     let mut top = serde_json::Map::new();
     top.insert("skills".into(), Value::Object(skills));
+    top.insert("rules".into(), json!(cache::RULES_VERSION));
     if let Some((k, v)) = extra_top {
         top.insert(k.into(), v);
     }

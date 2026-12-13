@@ -6,7 +6,7 @@ use super::Severity;
 use serde_json::Value;
 use std::ffi::OsString;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 /// One skill may take this long (the tool needs about 11 s to start).
@@ -82,7 +82,13 @@ fn text(v: &Value, key: &str) -> String {
 
 /// Read SkillSpector's JSON report (a BOM and CRLF line ends are fine).
 pub fn parse_report(stdout: &str) -> Result<SpectorReport, String> {
-    let root: Value = serde_json::from_str(stdout.trim_start_matches('\u{feff}')).map_err(|_| "unreadable report")?;
+    // Only the first JSON value counts: log lines after it are ignored.
+    let body = stdout.trim_start_matches('\u{feff}');
+    let root: Value = serde_json::Deserializer::from_str(body)
+        .into_iter::<Value>()
+        .next()
+        .ok_or("unreadable report")?
+        .map_err(|_| "unreadable report")?;
     let risk = root.get("risk_assessment").filter(|r| r.is_object()).ok_or("unexpected report")?;
     let score = risk.get("score").and_then(Value::as_u64).ok_or("unexpected report")?;
     let issues = root
@@ -125,8 +131,13 @@ pub fn parse_report(stdout: &str) -> Result<SpectorReport, String> {
 
 /// Scan one skill folder with the installed SkillSpector. `state` holds the install and the scratch files.
 pub fn scan_skill(state: &Path, dir: &Path) -> ScanOutcome {
-    match crate::safeagents::locate(state, PROGRAM) {
-        Some(bin) => run(&bin, dir, state, SCAN_LIMIT),
+    scan_with(crate::safeagents::locate(state, PROGRAM), dir, state, SCAN_LIMIT)
+}
+
+/// `scan_skill` with the program and the time limit given (None: not installed).
+pub fn scan_with(program: Option<PathBuf>, dir: &Path, work: &Path, limit: Duration) -> ScanOutcome {
+    match program {
+        Some(bin) => run(&bin, dir, work, limit),
         None => ScanOutcome::NotInstalled,
     }
 }
@@ -138,9 +149,45 @@ pub fn run(bin: &Path, dir: &Path, work: &Path, limit: Duration) -> ScanOutcome 
     let tag = format!("skillscan-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed));
     let (out, err) = (work.join(format!("{tag}.out")), work.join(format!("{tag}.err")));
     let outcome = run_files(bin, dir, work, &out, &err, limit);
-    let _ = std::fs::remove_file(&out);
-    let _ = std::fs::remove_file(&err);
+    remove_scratch(&out);
+    remove_scratch(&err);
     outcome
+}
+
+/// A killed program's last process may hold the file for a moment (Windows): try a few times.
+fn remove_scratch(path: &Path) {
+    for _ in 0..40 {
+        if std::fs::remove_file(path).is_ok() || !path.exists() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Kill the program and everything it started (a batch file's `ping`, a script's `sleep`).
+fn kill_tree(child: &mut std::process::Child) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let _ = std::process::Command::new("taskkill")
+            .args(["/T", "/F", "/PID", &child.id().to_string()])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW)
+            .status();
+    }
+    #[cfg(unix)]
+    {
+        // The child leads its own process group (see `run_files`).
+        unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn limit_text(limit: Duration) -> String {
+    if limit < Duration::from_secs(1) { format!("{} ms", limit.as_millis()) } else { format!("{} s", limit.as_secs()) }
 }
 
 fn run_files(bin: &Path, dir: &Path, work: &Path, out: &Path, err: &Path, limit: Duration) -> ScanOutcome {
@@ -156,6 +203,11 @@ fn run_files(bin: &Path, dir: &Path, work: &Path, out: &Path, err: &Path, limit:
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
     let Ok(mut child) = cmd.spawn() else { return ScanOutcome::Failed("cannot run SkillSpector".into()) };
     let end = Instant::now() + limit;
     let status = loop {
@@ -163,9 +215,8 @@ fn run_files(bin: &Path, dir: &Path, work: &Path, out: &Path, err: &Path, limit:
             Ok(Some(s)) => break s,
             Ok(None) if Instant::now() < end => std::thread::sleep(Duration::from_millis(50)),
             Ok(None) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return ScanOutcome::Failed(format!("SkillSpector did not finish in {} s", limit.as_secs()));
+                kill_tree(&mut child);
+                return ScanOutcome::Failed(format!("SkillSpector did not finish in {}", limit_text(limit)));
             }
             Err(_) => return ScanOutcome::Failed("cannot run SkillSpector".into()),
         }
@@ -401,5 +452,28 @@ mod tests {
             assert_eq!(scan_skill(&w, &w), ScanOutcome::NotInstalled);
         }
         cleanup(&w);
+    }
+
+    #[test]
+    fn scan_with_runs_the_given_program_or_reports_not_installed() {
+        let w = work();
+        assert_eq!(scan_with(None, &w, &w, Duration::from_secs(5)), ScanOutcome::NotInstalled);
+        let bin = fake(&w, &format!("{}\n{}", cat("spector-clean.json"), exit(0)));
+        assert!(matches!(scan_with(Some(bin), &w, &w, Duration::from_secs(60)), ScanOutcome::Done(r) if r.score == 8));
+        cleanup(&w);
+    }
+
+    #[test]
+    fn a_short_limit_is_shown_in_milliseconds() {
+        assert_eq!(limit_text(Duration::from_millis(500)), "500 ms");
+        assert_eq!(limit_text(Duration::from_secs(120)), "120 s");
+        assert_eq!(limit_text(Duration::from_millis(1500)), "1 s");
+    }
+
+    #[test]
+    fn only_the_first_json_value_is_read() {
+        let mut text = fixture("spector-clean.json");
+        text.push_str("\nINFO done\nWARNING x\n");
+        assert_eq!(parse_report(&text).unwrap().score, 8);
     }
 }
