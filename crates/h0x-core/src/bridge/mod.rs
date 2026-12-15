@@ -8,6 +8,7 @@
 //! `audit.jsonl` (append-only, 0600). Limits are `[bridge]` in config.toml.
 
 mod command;
+mod login;
 mod notice;
 mod redact;
 mod secret;
@@ -15,6 +16,7 @@ pub mod telegram;
 pub mod web;
 
 pub use command::{Command, Key, Reply, Sender, Session};
+pub use login::{LoginSetup, LoginStatus};
 pub use notice::{Kind, Notice, Notices, watch};
 pub use redact::{RedactParams, RedactResult, redact, redact_rpc};
 
@@ -104,6 +106,9 @@ struct State {
     /// without one (from before sessions expired) counts as made when first seen.
     #[serde(default)]
     session_times: BTreeMap<String, u64>,
+    /// The web panel login (its hash and TOTP seed are in the secret store).
+    #[serde(default)]
+    login: Option<login::LoginState>,
 }
 
 /// The one live pairing code.
