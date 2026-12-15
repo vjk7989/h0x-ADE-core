@@ -184,3 +184,24 @@ test('the fingerprint comparison looks at every character and the length', async
   assert.equal(same('', ''), true);
   assert.equal(same(V.fp, ''), false);
 });
+
+test('learning takes an unknown key only when nothing is wanted; a wanted fingerprint stays strict', async () => {
+  for (const page of await pages()) {
+    const { name, w } = page;
+    const establish = w.run('establish');
+    const learnt = await establish(await fixed(page), V.server_hello, '', true);
+    assert.equal(learnt.fp, V.fp, `${name}: the presented key is reported for pinning`);
+    assert.equal((await establish(await fixed(page), V.server_hello, V.fp, true)).fp, V.fp, name);
+    for (const want of [`${V.fp.slice(0, 42)}${V.fp.endsWith('A') ? 'B' : 'A'}`, V.fp.slice(1), `${V.fp}A`]) {
+      assert.equal((await establish(await fixed(page), V.server_hello, want, true).catch((e) => e)).block, true, `${name}: "${want}"`);
+    }
+    for (const learn of [false, undefined]) {
+      assert.equal((await establish(await fixed(page), V.server_hello, '', learn).catch((e) => e)).block, true, `${name}: learn ${learn}`);
+    }
+    // Learning does not relax the hello checks.
+    const short = V.server_hello.replace(/"s":"[^"]+"/, '"s":"AAAA"');
+    const bad = await establish(await fixed(page), short, '', true).catch((e) => e);
+    assert.equal(bad.message, 'bad server hello', name);
+    assert.notEqual(bad.block, true, name);
+  }
+});
