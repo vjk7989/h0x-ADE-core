@@ -418,7 +418,10 @@ function connect() {
     return block('This link is for a different computer than the one this device is paired with, so it was not opened. Someone may be impersonating it; to switch computers, forget this one below.');
   }
   const want = linkFp || pinned;
-  if (!want && !loginReq) return needPair('Scan the QR code again: this page needs the fingerprint that is in the QR code link.');
+  if (!want && !loginReq) {
+    pairCode = null; // refused: a later sign-in must not carry it
+    return needPair('Scan the QR code again: this page needs the fingerprint that is in the QR code link.');
+  }
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
   const sock = new WebSocket(`${proto}//${location.host}/ws`);
   sock.binaryType = 'arraybuffer';
@@ -466,6 +469,11 @@ function connect() {
     lastHeard = Date.now();
     let msg;
     try { msg = JSON.parse(text); } catch { return; }
+    if (logging && !ready && msg.name !== 'paired' && msg.name !== 'error') {
+      sock.dead = true; // a sign-in gets a session or a refusal, nothing else
+      sock.close();
+      return;
+    }
     if (!ready && msg.name === 'error') {
       sock.refused = String((msg.data && msg.data.message) || 'refused');
       if (logging) sock.reply = msg.data || {};
@@ -514,6 +522,7 @@ function loginText(reply, refused) {
 
 // Any reply (or none) ends the attempt: the secrets leave the form.
 function loginDone() {
+  loginReq = null;
   $('login-password').value = '';
   $('login-code').value = '';
   $('login-go').disabled = false;
@@ -844,7 +853,12 @@ $('login-form').addEventListener('submit', (e) => {
   const password = $('login-password').value;
   const raw = $('login-code').value.trim();
   const code = recovery ? raw.toLowerCase() : raw.replace(/\s/g, '');
+  if (blocked) return loginDone(); // the blocked message stays; no password is kept
   if (!user || !password || !code) return;
+  if ($('login-go').disabled) { // one attempt at a time: this one ends it
+    if (ws) ws.close();
+    return;
+  }
   loginReq = { user, password, code };
   $('login-why').textContent = '';
   $('login-go').disabled = true;
