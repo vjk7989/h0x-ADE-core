@@ -562,4 +562,176 @@ mod tests {
         assert!(!b.login_status().unwrap().enabled);
         cleanup(&b);
     }
+
+    #[test]
+    fn set_refuses_unicode_empty_and_oversized_fields_at_the_boundaries() {
+        let b = scratch();
+        for user in ["", "ána", "ü", "用户", &"x".repeat(65)] {
+            assert_eq!(b.login_set(user, Some("a long password!"), NOW).unwrap_err().kind, "bad_user", "{user:?}");
+        }
+        for password in ["", "elevenchars", &"p".repeat(1025)] {
+            assert_eq!(b.login_set("ana", Some(password), NOW).unwrap_err().kind, "weak_password");
+        }
+        assert!(!b.login_status().unwrap().enabled);
+        assert_eq!(b.secret_get(SECRET).unwrap(), None);
+        // Exactly at the limits is fine.
+        let user = "x".repeat(64);
+        b.login_set(&user, Some("twelve chars"), NOW).unwrap();
+        let code = code_at(&seed_of(&b), NOW);
+        assert!(b.login_check(&user, "twelve chars", &code, NOW).unwrap());
+        cleanup(&b);
+    }
+
+    #[test]
+    fn check_with_empty_unicode_or_oversized_fields_is_false_and_uses_nothing() {
+        let b = scratch();
+        let s = b.login_set("ana", Some("a long password!"), NOW).unwrap();
+        let code = code_at(&seed_of(&b), NOW);
+        let (huge_user, huge_password) = ("a".repeat(100_000), "p".repeat(100_000));
+        for (u, p, c) in [
+            ("", "a long password!", code.as_str()),
+            ("ana", "", code.as_str()),
+            ("ana", "a long password!", ""),
+            ("ána", "a long password!", code.as_str()),
+            (huge_user.as_str(), "a long password!", code.as_str()),
+            ("ana", huge_password.as_str(), code.as_str()),
+            ("ana", "a long password!", huge_password.as_str()),
+            ("ana", "a long password!", " "),
+        ] {
+            assert!(!b.login_check(u, p, c, NOW).unwrap(), "{:?} {} {}", &u[..u.len().min(8)], p.len(), c.len());
+        }
+        let login = b.load().unwrap().login.unwrap();
+        assert_eq!(login.last_step, 0);
+        assert_eq!(login.recovery.len(), 10);
+        assert!(b.login_check("ana", "a long password!", &code, NOW).unwrap());
+        assert_eq!(s.recovery.len(), 10);
+        cleanup(&b);
+    }
+
+    #[test]
+    fn check_accepts_one_step_each_way_refuses_two_and_never_goes_back() {
+        let b = scratch();
+        b.login_set("ana", Some("a long password!"), NOW).unwrap();
+        let seed = seed_of(&b);
+        let at = |k: i64| code_at(&seed, NOW.wrapping_add_signed(k * 30_000));
+        assert!(!b.login_check("ana", "a long password!", &at(-2), NOW).unwrap());
+        assert!(!b.login_check("ana", "a long password!", &at(2), NOW).unwrap());
+        assert!(b.login_check("ana", "a long password!", &at(-1), NOW).unwrap());
+        assert!(b.login_check("ana", "a long password!", &at(0), NOW).unwrap());
+        assert!(b.login_check("ana", "a long password!", &at(1), NOW).unwrap());
+        assert_eq!(b.load().unwrap().login.unwrap().last_step, NOW / 1000 / 30 + 1);
+        // Still inside the window, but at or below the last accepted step: replays.
+        for k in [-1, 0, 1] {
+            assert!(!b.login_check("ana", "a long password!", &at(k), NOW).unwrap(), "offset {k}");
+        }
+        cleanup(&b);
+    }
+
+    #[test]
+    fn a_recovery_code_is_not_spent_by_a_wrong_user_and_leaves_the_totp_step_alone() {
+        let b = scratch();
+        let s = b.login_set("ana", Some("a long password!"), NOW).unwrap();
+        let code = &s.recovery[0];
+        assert!(!b.login_check("bob", "a long password!", code, NOW).unwrap());
+        assert!(!b.login_check("ANA", "a long password!", code, NOW).unwrap());
+        assert_eq!(b.login_status().unwrap().recovery_left, 10);
+        // The design gives the codes as `xxxxx-xxxxx`; without the dash it is not one.
+        assert!(!b.login_check("ana", "a long password!", &code.replace('-', ""), NOW).unwrap());
+        assert_eq!(b.login_status().unwrap().recovery_left, 10);
+        assert!(b.login_check("ana", "a long password!", code, NOW).unwrap());
+        assert_eq!(b.login_status().unwrap().recovery_left, 9);
+        assert!(!b.login_check("ana", "a long password!", &code.to_uppercase(), NOW).unwrap());
+        assert_eq!(b.login_status().unwrap().recovery_left, 9);
+        // A recovery code moved no TOTP step: the current code still works.
+        assert_eq!(b.load().unwrap().login.unwrap().last_step, 0);
+        assert!(b.login_check("ana", "a long password!", &code_at(&seed_of(&b), NOW), NOW).unwrap());
+        cleanup(&b);
+    }
+
+    #[test]
+    fn every_recovery_code_works_once_until_none_are_left() {
+        let b = scratch();
+        let s = b.login_set("ana", Some("a long password!"), NOW).unwrap();
+        for (used, code) in s.recovery.iter().enumerate() {
+            assert!(b.login_check("ana", "a long password!", code, NOW).unwrap(), "{code}");
+            assert_eq!(b.login_status().unwrap().recovery_left, 9 - used);
+        }
+        for code in &s.recovery {
+            assert!(!b.login_check("ana", "a long password!", code, NOW).unwrap(), "{code}");
+        }
+        assert!(b.login_status().unwrap().enabled);
+        cleanup(&b);
+    }
+
+    #[test]
+    fn set_again_revokes_new_login_sessions_and_old_credentials_only() {
+        let b = scratch();
+        b.login_set("ana", Some("a long password!"), NOW).unwrap();
+        let old_seed = seed_of(&b);
+        assert!(b.login_check("ana", "a long password!", &code_at(&old_seed, NOW), NOW).unwrap());
+        web_session(&b, 1, "qr", "Pixel");
+        web_session(&b, 2, "lg1", "login:ana");
+        let s = b.login_set("bea", Some("another password"), NOW + 60_000).unwrap();
+        assert_eq!(s.revoked, 1);
+        let st = b.load().unwrap();
+        assert_eq!(st.identities.iter().map(|i| i.user_id.as_str()).collect::<Vec<_>>(), ["qr"]);
+        assert_eq!(st.sessions.keys().collect::<Vec<_>>(), ["qr"]);
+        let login = st.login.unwrap();
+        assert_eq!((login.user.as_str(), login.created_ms, login.last_step), ("bea", NOW + 60_000, 0));
+        let later = NOW + 60_000;
+        let new_code = code_at(&seed_of(&b), later);
+        assert!(!b.login_check("ana", "a long password!", &new_code, later).unwrap());
+        assert!(!b.login_check("bea", "a long password!", &new_code, later).unwrap());
+        assert!(!b.login_check("bea", "another password", &code_at(&old_seed, later), later).unwrap());
+        assert!(b.login_check("bea", "another password", &new_code, later).unwrap());
+        cleanup(&b);
+    }
+
+    #[test]
+    fn off_revokes_only_web_identities_whose_label_starts_with_login() {
+        let b = scratch();
+        b.login_set("ana", Some("a long password!"), NOW).unwrap();
+        web_session(&b, 1, "lg", "login:ana");
+        web_session(&b, 2, "w1", "Login:ana");
+        web_session(&b, 3, "w2", "my login:ana");
+        let mut st = b.load().unwrap();
+        st.identities.push(Identity {
+            id: 4,
+            transport: "telegram".into(),
+            user_id: "42".into(),
+            label: "login:ana".into(),
+            paired_at_ms: NOW,
+        });
+        b.save(&st).unwrap();
+        assert_eq!(b.login_off(NOW).unwrap(), 1);
+        let st = b.load().unwrap();
+        assert_eq!(st.identities.iter().map(|i| i.user_id.as_str()).collect::<Vec<_>>(), ["w1", "w2", "42"]);
+        assert_eq!(st.sessions.keys().collect::<Vec<_>>(), ["w1", "w2"]);
+        cleanup(&b);
+    }
+
+    #[test]
+    fn check_without_the_stored_secret_is_false_not_an_error() {
+        let b = scratch();
+        b.login_set("ana", Some("a long password!"), NOW).unwrap();
+        let code = code_at(&seed_of(&b), NOW);
+        b.secret_del(SECRET).unwrap();
+        assert!(!b.login_check("ana", "a long password!", &code, NOW).unwrap());
+        assert_eq!(b.load().unwrap().login.unwrap().last_step, 0);
+        cleanup(&b);
+    }
+
+    #[test]
+    fn a_state_file_with_a_null_login_still_loads() {
+        let b = scratch();
+        std::fs::create_dir_all(&b.dir).unwrap();
+        std::fs::write(b.dir.join("state.json"), br#"{"identities":[],"last_id":1,"login":null}"#).unwrap();
+        assert!(b.load().unwrap().login.is_none());
+        assert_eq!(
+            b.login_status().unwrap(),
+            LoginStatus { enabled: false, user: None, created_ms: None, recovery_left: 0 }
+        );
+        assert!(!b.login_check("ana", "a long password!", "123456", NOW).unwrap());
+        cleanup(&b);
+    }
 }
