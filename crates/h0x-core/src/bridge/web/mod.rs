@@ -692,7 +692,12 @@ impl Web {
         }
         let label = data["label"].as_str().unwrap_or_default().replace(char::is_control, "");
         let label: String = label.trim().chars().take(40).collect();
-        let label = if label.is_empty() { "web device".to_string() } else { label };
+        // Only a login stores the `login:` prefix; `login set`/`off` sign out by it.
+        let mut label = label.as_str();
+        while let Some(rest) = label.strip_prefix(super::login::LABEL) {
+            label = rest;
+        }
+        let label = if label.is_empty() { "web device".to_string() } else { label.to_string() };
         let user = crate::platform::random_hex()[..16].to_string();
         let bridge = self.bridge.lock().unwrap();
         let me = match bridge.pair_verify("web", &user, &label, token, now) {
@@ -723,10 +728,12 @@ impl Web {
     fn login(&self, conn: &mut Conn, data: &Value, now: u64) -> Step {
         let Some(device_key) = conn.device_key else { return refuse("no device key") };
         let field = |name: &str| data[name].as_str().unwrap_or_default();
-        let name: String = field("user").chars().take(64).collect();
+        let name = field("user");
         let who = conn.peer.map_or_else(|| "unknown".to_string(), |ip| ip.to_string());
         // What the log keeps of a typed name: no control characters, never the password or code.
-        let shown: String = name.replace(char::is_control, "");
+        let shown: String = name.replace(char::is_control, "").chars().take(64).collect();
+        // The lock key is cut so a flood of long names stays small; the check below sees the whole name.
+        let key: String = name.chars().take(64).collect();
         let audit = |result: &str, failed: bool| {
             let entry = json!({"time_ms": now, "identity": format!("web:{who}"), "command": "login", "what": shown, "result": result});
             let bridge = self.bridge.lock().unwrap();
@@ -742,20 +749,31 @@ impl Web {
             audit("refused: not https or a private address", true);
             return refuse_code("login_insecure", "sign in over https or from your own network", None);
         }
-        let locked = [conn.peer.and_then(|ip| self.login_ips.left(&ip, now)), self.login_users.left(&name, now)];
+        let locked = [conn.peer.and_then(|ip| self.login_ips.left(&ip, now)), self.login_users.left(&key, now)];
         if let Some(left) = locked.into_iter().flatten().max() {
             audit("refused: locked", true);
             return refuse_code("login_locked", "too many failed attempts; try again later", Some(left));
         }
-        let checked = self.bridge.lock().unwrap().login_check(&name, field("password"), field("code"), now);
+        // A locked bridge signs no one in, and must not spend a code finding out.
+        let checked = {
+            let bridge = self.bridge.lock().unwrap();
+            match bridge.locked() {
+                Ok(false) => bridge.login_check(name, field("password"), field("code"), now),
+                Ok(true) => return refuse("remote control is locked"),
+                Err(e) => return refuse(&e.message),
+            }
+        };
         match checked {
             Ok(true) => {}
             Ok(false) => {
                 let locked_ip = conn.peer.is_some_and(|ip| self.login_ips.add(ip, now));
-                let locked_user = self.login_users.add(name, now);
+                let locked_user = self.login_users.add(key, now);
                 audit("refused: wrong login", true);
-                if locked_ip || locked_user {
-                    audit(if locked_ip { "locked: address" } else { "locked: user" }, true);
+                if locked_ip {
+                    audit("locked: address", false);
+                }
+                if locked_user {
+                    audit("locked: user", false);
                 }
                 return refuse_code("login_failed", "wrong user name, password or code", None);
             }
@@ -764,7 +782,7 @@ impl Web {
         if let Some(ip) = conn.peer {
             self.login_ips.clear(&ip);
         }
-        self.login_users.clear(&name);
+        self.login_users.clear(&key);
         let page_label = field("label").replace(char::is_control, "");
         let page_label: String = page_label.trim().chars().take(40).collect();
         let user = crate::platform::random_hex()[..16].to_string();
@@ -772,7 +790,7 @@ impl Web {
         crate::platform::random_bytes(&mut secret);
         let session = sha::hex(&secret);
         let added =
-            self.bridge.lock().unwrap().add_login_session(&name, &page_label, &user, &session, &device_key, now);
+            self.bridge.lock().unwrap().add_login_session(&shown, &page_label, &user, &session, &device_key, now);
         let me = match added {
             Ok(me) => me,
             Err(e) => return refuse(&e.message),
