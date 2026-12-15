@@ -225,7 +225,8 @@ fn read_password() -> Result<String, RpcError> {
 }
 
 fn first_line(text: &str) -> Result<String, RpcError> {
-    match text.lines().next() {
+    // A file piped from Windows PowerShell 5.1 or Notepad starts with a BOM.
+    match text.trim_start_matches('\u{feff}').lines().next() {
         Some(line) if !line.is_empty() => Ok(line.to_string()),
         _ => Err(RpcError::new("no_stdin", "no password on stdin", "pipe one line in, or use --generate")),
     }
@@ -472,7 +473,8 @@ mod tests {
         assert_eq!(super::first_line("correct horse battery\n").unwrap(), "correct horse battery");
         assert_eq!(super::first_line("correct horse battery\r\nsecond").unwrap(), "correct horse battery");
         assert_eq!(super::first_line("no newline").unwrap(), "no newline");
-        for empty in ["", "\n", "\r\n"] {
+        assert_eq!(super::first_line("\u{feff}pw-with-bom-123\n").unwrap(), "pw-with-bom-123");
+        for empty in ["", "\n", "\r\n", "\u{feff}", "\u{feff}\n"] {
             assert_eq!(super::first_line(empty).unwrap_err().kind, "no_stdin", "{empty:?}");
         }
     }
