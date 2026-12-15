@@ -91,6 +91,11 @@ pub(super) enum BridgeCmd {
         #[command(flatten)]
         how: TunnelArgs,
     },
+    /// The web panel's browser login (user, password and an authenticator code).
+    Login {
+        #[command(subcommand)]
+        action: LoginCmd,
+    },
     /// Turn "access from anywhere" (a Cloudflare tunnel) on or off for the running web panel.
     Tunnel {
         #[command(subcommand)]
@@ -117,6 +122,27 @@ pub(super) enum TunnelCmd {
         how: TunnelArgs,
     },
     /// Stop the tunnel.
+    Off,
+}
+
+#[derive(Subcommand)]
+pub(super) enum LoginCmd {
+    /// Whether a login is set, for whom, and how many recovery codes are left.
+    Status,
+    /// Set (or replace) the login: prints the authenticator link and QR code and 10 recovery
+    /// codes once, and signs out every browser signed in with the old login.
+    Set {
+        /// The user name (1 to 64 letters, digits, '.', '_' or '-').
+        #[arg(long)]
+        user: String,
+        /// Make up a strong password and print it once.
+        #[arg(long, required_unless_present = "password_stdin", conflicts_with = "password_stdin")]
+        generate: bool,
+        /// Read the password (12 to 1024 characters) from the first line of stdin.
+        #[arg(long)]
+        password_stdin: bool,
+    },
+    /// Turn the login off and sign out the browsers signed in with it.
     Off,
 }
 
@@ -189,6 +215,20 @@ fn read_token(file: Option<&std::path::Path>) -> Result<String, RpcError> {
     }
     eprintln!();
     String::from_utf8(token).map_err(|_| RpcError::invalid_params("that is not a bot token"))
+}
+
+/// The password: the first line of stdin, without its line end.
+fn read_password() -> Result<String, RpcError> {
+    let mut text = String::new();
+    std::io::stdin().read_to_string(&mut text).map_err(|e| RpcError::internal(e.to_string()))?;
+    first_line(&text)
+}
+
+fn first_line(text: &str) -> Result<String, RpcError> {
+    match text.lines().next() {
+        Some(line) if !line.is_empty() => Ok(line.to_string()),
+        _ => Err(RpcError::new("no_stdin", "no password on stdin", "pipe one line in, or use --generate")),
+    }
 }
 
 /// The bytes of a spaces file; one bigger than any valid list is refused unread.
@@ -283,6 +323,46 @@ pub(super) fn bridge(paths: &Paths, action: BridgeCmd, json: bool) -> Result<Out
         BridgeCmd::Qr { text } => {
             Out { json: crate::bridge::web::qr_json(&text)?, human: crate::bridge::web::qr(&text) }
         }
+        BridgeCmd::Login { action: LoginCmd::Status } => {
+            let st = bridge.login_status()?;
+            let human = match &st.user {
+                Some(user) => format!("login on for {user}; {} recovery code(s) left", st.recovery_left),
+                None => "login off".into(),
+            };
+            let json = json!({
+                "enabled": st.enabled, "user": st.user, "created_ms": st.created_ms, "recovery_left": st.recovery_left
+            });
+            Out { json, human }
+        }
+        BridgeCmd::Login { action: LoginCmd::Set { user, generate, password_stdin: _ } } => {
+            let password = if generate { None } else { Some(read_password()?) };
+            let set = bridge.login_set(&user, password.as_deref(), now)?;
+            let mut human = format!("login set for {}", set.user);
+            if let Some(password) = &set.password {
+                human.push_str(&format!("\npassword (shown once): {password}"));
+            }
+            human.push_str(&format!(
+                "\nscan in an authenticator app:\n{}\nor add by link: {}\nrecovery codes (each works once, shown once):\n  {}",
+                crate::bridge::web::qr(&set.otpauth),
+                set.otpauth,
+                set.recovery.join("\n  ")
+            ));
+            if set.revoked > 0 {
+                human.push_str(&format!("\nsigned out {} browser(s)", set.revoked));
+            }
+            let json = json!({
+                "user": set.user, "password": set.password, "otpauth": set.otpauth,
+                "qr": crate::bridge::web::qr_json(&set.otpauth)?, "recovery": set.recovery, "revoked": set.revoked
+            });
+            Out { json, human }
+        }
+        BridgeCmd::Login { action: LoginCmd::Off } => {
+            let revoked = bridge.login_off(now)?;
+            Out {
+                json: json!({"enabled": false, "revoked": revoked}),
+                human: format!("login off; signed out {revoked} browser(s)"),
+            }
+        }
         BridgeCmd::Telegram { action: TelegramCmd::Token { clear: false, file } } => {
             bridge.set_telegram_token(&read_token(file.as_deref())?)?;
             let note =
@@ -355,6 +435,48 @@ pub(super) fn bridge(paths: &Paths, action: BridgeCmd, json: bool) -> Result<Out
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn login_set_takes_a_user_and_exactly_one_password_source() {
+        use super::{BridgeCmd, LoginCmd};
+        use clap::Parser;
+        let parse = |args: &[&str]| {
+            let cli = crate::cli::Cli::try_parse_from([&["h0x-core", "bridge", "login"], args].concat());
+            match cli.map_err(|e| e.kind())?.cmd {
+                Some(crate::cli::Cmd::Bridge { action: BridgeCmd::Login { action } }) => Ok(action),
+                _ => panic!("bridge login"),
+            }
+        };
+        assert!(matches!(parse(&["status"]), Ok(LoginCmd::Status)));
+        assert!(matches!(parse(&["off"]), Ok(LoginCmd::Off)));
+        assert!(matches!(
+            parse(&["set", "--user", "ana", "--generate"]),
+            Ok(LoginCmd::Set { user, generate: true, password_stdin: false }) if user == "ana"
+        ));
+        assert!(matches!(
+            parse(&["set", "--user", "ana", "--password-stdin"]),
+            Ok(LoginCmd::Set { generate: false, password_stdin: true, .. })
+        ));
+        let err = |args: &[&str]| parse(args).err();
+        assert_eq!(err(&["set", "--generate"]), Some(clap::error::ErrorKind::MissingRequiredArgument));
+        assert_eq!(err(&["set", "--user", "ana"]), Some(clap::error::ErrorKind::MissingRequiredArgument));
+        assert_eq!(
+            err(&["set", "--user", "ana", "--generate", "--password-stdin"]),
+            Some(clap::error::ErrorKind::ArgumentConflict)
+        );
+        assert_eq!(err(&["set", "--user"]), Some(clap::error::ErrorKind::InvalidValue));
+        assert_eq!(err(&["status", "--user", "ana"]), Some(clap::error::ErrorKind::UnknownArgument));
+    }
+
+    #[test]
+    fn the_password_is_the_first_stdin_line_and_nothing_is_no_stdin() {
+        assert_eq!(super::first_line("correct horse battery\n").unwrap(), "correct horse battery");
+        assert_eq!(super::first_line("correct horse battery\r\nsecond").unwrap(), "correct horse battery");
+        assert_eq!(super::first_line("no newline").unwrap(), "no newline");
+        for empty in ["", "\n", "\r\n"] {
+            assert_eq!(super::first_line(empty).unwrap_err().kind, "no_stdin", "{empty:?}");
+        }
+    }
+
     #[test]
     fn ages_read_like_people_say_them() {
         let ago = |s: u64| super::ago(1_000_000_000 + s * 1000, 1_000_000_000);
