@@ -4,6 +4,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createECDH, createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { V, arrayBuffer, load } from './fakepage.mjs';
 
 // A page with an authenticated socket.
@@ -909,4 +910,325 @@ test('an unusable stored device key is replaced, the session dropped, and a new 
     assert.equal(again.ws().sent[0].name, 'pair');
     assert.equal(JSON.parse(again.ws().hellos[0]).d, Buffer.from(Array.from(idb.get('device').pub)).toString('base64url'));
   }
+});
+
+// ---- sign in (web login) ----
+
+function signIn(w, user = 'ana', password = 'pw-123456789012', code = '123456') {
+  w.$('login-user').value = user;
+  w.$('login-password').value = password;
+  w.$('login-code').value = code;
+  w.$('login-form').fire('submit');
+}
+
+test('the sign-in form shows with no fragment and no session, and nothing connects yet', () => {
+  const w = load({ pinned: null });
+  assert.equal(w.sockets.length, 0);
+  assert.equal(w.$('pair').hidden, false);
+  assert.equal(w.$('login-form').hidden, false);
+  const html = readFileSync(new URL('./page.html', import.meta.url), 'utf8');
+  for (const want of ['autocomplete="username"', 'autocomplete="current-password"', 'autocomplete="one-time-code"', 'inputmode="numeric"', 'for="login-user"', 'for="login-password"', 'for="login-code"']) {
+    assert.ok(html.includes(want), want);
+  }
+});
+
+test('login is sent like pair: same framing and label, plus user, password and code; paired stores the session', async () => {
+  const w = load({ pinned: null });
+  signIn(w, '  ana ', 'pw-123456789012', ' 123 456 ');
+  assert.equal(w.$('login-go').disabled, true, 'disabled while waiting');
+  await w.ws().open();
+  assert.deepEqual(w.ws().sent, [{ name: 'login', data: { user: 'ana', password: 'pw-123456789012', code: '123456', label: 'Linux browser' } }]);
+  assert.equal(w.saved.has('h0x-fp'), false, 'not pinned before the server accepted the login');
+  await w.ws().msg('paired', { session: 'S7', device: 'Linux browser' });
+  assert.equal(w.saved.get('h0x-session'), 'S7');
+  assert.equal(w.saved.get('h0x-fp'), V.fp, 'the computer that accepted the login is pinned');
+  assert.equal(w.$('list').hidden, false);
+  assert.equal(w.$('login-password').value, '');
+  assert.equal(w.$('login-code').value, '');
+  assert.equal(w.$('login-go').disabled, false);
+  await w.ws().close();
+  w.reconnect();
+  await w.ws().open();
+  assert.deepEqual(w.ws().sent, [{ name: 'auth', data: { session: 'S7' } }], 'the password is not sent again');
+
+  const pair = load({ href: 'http://192.168.1.20:8377/#pair=ABCD2345' });
+  await pair.ws().open();
+  assert.equal(pair.ws().sent[0].data.label, 'Linux browser', 'the same label field as pair');
+});
+
+test('a login with a pinned computer checks the pinned fingerprint', async () => {
+  const w = load({ pinned: 'AAAA' });
+  signIn(w);
+  await w.ws().open();
+  assert.equal(w.ws().sent.length, 0, 'nothing sent to a computer that is not the pinned one');
+  assert.equal(w.$('login-password').value, '');
+});
+
+test('each login error has its own text, and the fields are cleared after the reply', async () => {
+  for (const [code, text] of [
+    ['login_off', 'Browser login is off on this computer. Use the pairing link from HyperOx (Settings → Remote).'],
+    ['login_insecure', 'Sign-in only works over a secure link (https) or your local network.'],
+    ['login_failed', 'Wrong username, password or code.'],
+    ['login_locked', 'Too many tries. Try again in 15 minutes.'],
+  ]) {
+    const w = load({ pinned: null });
+    signIn(w);
+    await w.ws().open();
+    await w.ws().msg('error', { code, message: 'x', retry_ms: 900000 });
+    await w.ws().close();
+    assert.equal(w.$('login-why').textContent, text, code);
+    assert.equal(w.$('pair').hidden, false, code);
+    assert.equal(w.$('login-password').value, '', code);
+    assert.equal(w.$('login-code').value, '', code);
+    assert.equal(w.$('login-go').disabled, false, code);
+    assert.equal(w.timers.size, 0, 'no retry with a used password');
+  }
+});
+
+test('the lock time rounds up to whole minutes', async () => {
+  for (const [ms, text] of [
+    [1, '1 minute'],
+    [59_001, '1 minute'],
+    [60_000, '1 minute'],
+    [60_001, '2 minutes'],
+    [900_000, '15 minutes'],
+    [900_001, '16 minutes'],
+    [undefined, '1 minute'],
+  ]) {
+    const w = load({ pinned: null });
+    signIn(w);
+    await w.ws().open();
+    await w.ws().msg('error', { code: 'login_locked', message: 'x', retry_ms: ms });
+    await w.ws().close();
+    assert.equal(w.$('login-why').textContent, `Too many tries. Try again in ${text}.`, String(ms));
+  }
+});
+
+test('an unknown error or a closed socket still ends the attempt with cleared fields', async () => {
+  const odd = load({ pinned: null });
+  signIn(odd);
+  await odd.ws().open();
+  await odd.ws().msg('error', { message: 'server busy' });
+  await odd.ws().close();
+  assert.equal(odd.$('login-why').textContent, 'Sign-in failed: server busy');
+  assert.equal(odd.$('login-password').value, '');
+
+  const silent = load({ pinned: null });
+  signIn(silent);
+  await silent.ws().open();
+  await silent.ws().close();
+  assert.equal(silent.$('login-why').textContent, 'Sign-in failed.');
+  assert.equal(silent.$('login-go').disabled, false);
+});
+
+test('empty fields are not sent; the recovery toggle takes xxxxx-xxxxx in lower case', async () => {
+  const w = load({ pinned: null });
+  signIn(w, '', 'pw', '123456');
+  signIn(w, 'ana', '', '123456');
+  signIn(w, 'ana', 'pw', '   ');
+  assert.equal(w.sockets.length, 0);
+  w.$('login-recovery').fire('click');
+  assert.equal(w.$('login-recovery').textContent, 'Use the 6-digit code');
+  assert.equal(w.$('login-code').attrs.inputmode, 'text');
+  signIn(w, 'ana', 'pw', ' ABCDE-23456 ');
+  await w.ws().open();
+  assert.equal(w.ws().sent[0].data.code, 'abcde-23456');
+  w.$('login-recovery').fire('click');
+  assert.equal(w.$('login-code').attrs.inputmode, 'numeric');
+});
+
+test('a rejected stored session shows the pair screen with the sign-in form, and pairing still works', async () => {
+  const w = load({ stored: 'S1' });
+  await w.ws().open();
+  await w.ws().msg('error', { message: 'unknown or revoked session; pair again' });
+  await w.ws().close();
+  assert.equal(w.$('pair').hidden, false);
+  assert.equal(w.saved.has('h0x-session'), false);
+  signIn(w);
+  await w.ws().open();
+  assert.equal(w.ws().sent[0].name, 'login');
+});
+
+// All the messages the page sent over every socket it opened.
+const allSent = (w) => w.sockets.flatMap((s) => s.sent);
+
+test('a lock with a zero, negative, odd or huge retry_ms still says at least one whole minute', async () => {
+  for (const [ms, text] of [
+    [0, '1 minute'],
+    [-1, '1 minute'],
+    [-120_000, '1 minute'],
+    [null, '1 minute'],
+    ['soon', '1 minute'],
+    ['120000', '2 minutes'],
+    [1e12, '16666667 minutes'],
+  ]) {
+    const w = load({ pinned: null });
+    signIn(w);
+    await w.ws().open();
+    await w.ws().msg('error', { code: 'login_locked', retry_ms: ms });
+    await w.ws().close();
+    assert.equal(w.$('login-why').textContent, `Too many tries. Try again in ${text}.`, String(ms));
+  }
+  const missing = load({ pinned: null });
+  signIn(missing);
+  await missing.ws().open();
+  await missing.ws().msg('error', { code: 'login_locked' });
+  await missing.ws().close();
+  assert.equal(missing.$('login-why').textContent, 'Too many tries. Try again in 1 minute.', 'no retry_ms at all');
+});
+
+test('a known code without a message keeps its text; an unknown code or no data falls back to a generic failure', async () => {
+  for (const [data, text] of [
+    [{ code: 'login_failed' }, 'Wrong username, password or code.'],
+    [{ code: 'login_nope' }, 'Sign-in failed: refused'],
+    [{ code: 'login_nope', message: 'try later' }, 'Sign-in failed: try later'],
+    [null, 'Sign-in failed: refused'],
+  ]) {
+    const w = load({ pinned: null });
+    signIn(w);
+    await w.ws().open();
+    await w.ws().msg('error', data);
+    await w.ws().close();
+    assert.equal(w.$('login-why').textContent, text, JSON.stringify(data));
+    assert.equal(w.saved.has('h0x-session'), false);
+    assert.equal(w.$('login-go').disabled, false);
+  }
+});
+
+test('the 6-digit code drops every blank, whitespace-only fields block the submit, and the recovery toggle clears the code', async () => {
+  const w = load({ pinned: null });
+  signIn(w, '   ', 'pw', '123456');
+  signIn(w, 'ana', 'pw', ' \t ');
+  assert.equal(w.sockets.length, 0, 'nothing sent for a blank user or code');
+  assert.equal(w.$('login-go').disabled, false, 'a blocked submit does not wait for anything');
+  assert.equal(w.$('login-why').textContent, '');
+
+  w.$('login-code').value = '12345';
+  w.$('login-recovery').fire('click');
+  assert.equal(w.$('login-code').value, '', 'switching to a recovery code clears a half-typed code');
+  assert.equal(w.$('login-code').attrs.maxlength, '11');
+  assert.equal(w.$('login-code-label').textContent, 'Recovery code');
+  w.$('login-recovery').fire('click');
+  assert.equal(w.$('login-code').attrs.maxlength, '7');
+  assert.equal(w.$('login-code-label').textContent, '6-digit code');
+  assert.equal(w.$('login-recovery').textContent, 'Use a recovery code');
+
+  signIn(w, 'ana', 'pw', '\t12 34\t56 ');
+  await w.ws().open();
+  assert.deepEqual(allSent(w).map((m) => m.data.code), ['123456']);
+});
+
+test('a login to a computer whose key differs from the pinned one is blocked and nothing is sent or pinned', async () => {
+  const serverKey = '7'.repeat(64);
+  const pinnedFp = load({ pinned: V.fp, serverKey });
+  signIn(pinnedFp);
+  await pinnedFp.ws().open();
+  assert.deepEqual(allSent(pinnedFp), [], 'the password never reaches an impostor');
+  assert.equal(pinnedFp.saved.get('h0x-fp'), V.fp, 'the pinned key is kept');
+  assert.equal(pinnedFp.saved.has('h0x-session'), false);
+  assert.equal(pinnedFp.$('login-password').value, '');
+  assert.equal(pinnedFp.$('forget').hidden, false);
+
+  const link = load({ href: `http://192.168.1.20:8377/#fp=${V.fp}`, pinned: null, serverKey });
+  signIn(link);
+  await link.ws().open();
+  assert.deepEqual(allSent(link), [], 'a link fingerprint stays strict for a login');
+  assert.equal(link.saved.has('h0x-fp'), false);
+});
+
+test('a second submit while a login is pending sends no second login, now or on a later socket', async () => {
+  const w = load({ pinned: V.fp });
+  signIn(w, 'ana', 'first-password1');
+  await w.ws().open();
+  signIn(w, 'ana', 'second-password');
+  await w.settle();
+  const logins = allSent(w).filter((m) => m.name === 'login');
+  assert.equal(logins.length, 1);
+  assert.equal(logins[0].data.password, 'first-password1');
+  assert.equal(w.$('login-password').value, '');
+  assert.equal(w.$('login-go').disabled, false);
+
+  // A later pairing, then a reconnect: pair, then auth; the second password never leaves.
+  await pairThenReconnect(w);
+  assert.equal(allSent(w).filter((m) => m.name === 'login').length, 1, 'the second password is never sent');
+  assert.deepEqual(w.ws().sent, [{ name: 'auth', data: { session: 'S8' } }]);
+});
+
+// Pairs with a typed code over a new socket, then lets that socket drop and reconnects.
+async function pairThenReconnect(w) {
+  w.$('pair-code').value = 'ABCD2345';
+  w.$('pair-form').fire('submit');
+  await w.settle();
+  await w.ws().open();
+  assert.equal(w.ws().sent[0].name, 'pair');
+  await w.ws().msg('paired', { session: 'S8' });
+  const before = w.sockets.length;
+  await w.ws().close();
+  if (w.sockets.length === before) w.reconnect(); // else the page reconnected at once
+  await w.ws().open();
+}
+
+test('a socket that closes before the handshake ends the login and forgets the typed password', async () => {
+  const w = load({ pinned: V.fp });
+  signIn(w, 'ana', 'never-sent-pass');
+  await w.ws().close();
+  assert.equal(w.$('login-password').value, '');
+  assert.equal(w.$('login-code').value, '');
+  assert.equal(w.$('login-go').disabled, false);
+  assert.equal(w.$('login-why').textContent, 'Sign-in failed.');
+  assert.equal(w.timers.size, 0, 'no retry with the typed password');
+  // The password does not wait in memory for a later socket.
+  await pairThenReconnect(w);
+  assert.equal(allSent(w).filter((m) => m.name === 'login').length, 0, 'the unsent password is never sent later');
+});
+
+test('a sign-in on a blocked page does not leave the button disabled', async () => {
+  const w = load({ pinned: V.fp, serverKey: '7'.repeat(64) });
+  signIn(w);
+  await w.ws().open();
+  assert.equal(w.run('blocked'), true);
+  signIn(w);
+  await w.settle();
+  assert.equal(w.sockets.length, 1, 'a blocked page does not connect');
+  assert.equal(w.$('login-go').disabled, false, 'the button is usable again');
+});
+
+test('pairing without a fingerprint stays refused when a sign-in is submitted, and the pair code is never sent', async () => {
+  const w = load({ href: 'http://192.168.1.20:8377/#pair=ABCD2345', pinned: null });
+  assert.equal(w.sockets.length, 0);
+  signIn(w);
+  for (const s of w.sockets) await s.open();
+  assert.equal(allSent(w).filter((m) => m.name === 'pair').length, 0, 'no pair token to an unverified key');
+});
+
+test('the learn flag is only set on a login socket: pair and auth sockets check the fingerprint', async () => {
+  const serverKey = '7'.repeat(64);
+  const auth = load({ stored: 'S1', pinned: V.fp, serverKey });
+  await auth.ws().open();
+  assert.deepEqual(allSent(auth), [], 'auth to an impostor');
+  assert.equal(auth.run('blocked'), true);
+
+  const pair = load({ href: `http://192.168.1.20:8377/#pair=ABCD2345&fp=${V.fp}`, pinned: null, serverKey });
+  await pair.ws().open();
+  assert.deepEqual(allSent(pair), [], 'pair to an impostor');
+  assert.equal(pair.run('blocked'), true);
+});
+
+test('no password or code is ever written to storage, on success or failure', async () => {
+  const secret = 'pw-very-secret-77';
+  const ok = load({ pinned: null });
+  signIn(ok, 'ana', secret, '654321');
+  await ok.ws().open();
+  await ok.ws().msg('paired', { session: 'S9' });
+  const bad = load({ pinned: null });
+  signIn(bad, 'ana', secret, '654321');
+  await bad.ws().open();
+  await bad.ws().msg('error', { code: 'login_failed' });
+  await bad.ws().close();
+  for (const w of [ok, bad]) {
+    for (const v of [...w.saved.values(), ...[...w.idb.values()].map((v) => JSON.stringify(v))]) {
+      assert.ok(!String(v).includes(secret) && !String(v).includes('654321'), String(v));
+    }
+  }
+  assert.equal(readFileSync(new URL('./app.js', import.meta.url), 'utf8').includes('sessionStorage'), false);
 });
