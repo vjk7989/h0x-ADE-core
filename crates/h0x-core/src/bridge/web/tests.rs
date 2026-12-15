@@ -52,6 +52,8 @@ fn fixture_via(hosts: Vec<String>, public: Option<&str>) -> Fixture {
         unauthenticated: Default::default(),
         strikes: Default::default(),
         pair_strikes: Default::default(),
+        login_ips: Default::default(),
+        login_users: Default::default(),
     };
     Fixture { web: Arc::new(web), dir }
 }
@@ -2649,4 +2651,226 @@ fn the_ready_line_mode_is_each_of_the_five_words() {
         assert_eq!(line["mode"], mode);
         assert_eq!(line.as_object().unwrap().len(), 6, "url, pair, tunnel, via, warning kept");
     }
+}
+
+const PASSWORD: &str = "a long password!";
+
+/// A fixture with the browser login on for `ana`, and her ten recovery codes.
+fn login_fixture() -> (Fixture, Vec<String>) {
+    let f = fixture(Vec::new());
+    let setup = f.web.bridge.lock().unwrap().login_set("ana", Some(PASSWORD), T).unwrap();
+    (f, setup.recovery)
+}
+
+fn attempt(f: &Fixture, ip: &str, user: &str, password: &str, code: &str, now: u64) -> Step {
+    f.say(&mut from(ip), "login", json!({"user": user, "password": password, "code": code, "label": "laptop"}), now)
+}
+
+fn code_of(step: &Step) -> &Value {
+    &step.out[0]["data"]["code"]
+}
+
+fn recovery_left(f: &Fixture) -> usize {
+    f.web.bridge.lock().unwrap().login_status().unwrap().recovery_left
+}
+
+#[test]
+fn a_login_pairs_a_device_like_a_pairing_and_its_session_authenticates() {
+    let (f, recovery) = login_fixture();
+    let mut conn = from("192.168.1.7");
+    let step = f.say(
+        &mut conn,
+        "login",
+        json!({"user": "ana", "password": PASSWORD, "code": recovery[0], "label": " laptop "}),
+        T,
+    );
+    assert_eq!((names(&step), step.close), (vec!["paired", "snapshot"], false));
+    let session = step.out[0]["data"]["session"].as_str().unwrap();
+    assert_eq!(session.len(), 64);
+    assert_eq!(step.out[0]["data"]["device"], "login:ana · laptop");
+    assert!(conn.device.is_some());
+    let me = f.web.bridge.lock().unwrap().identities().unwrap().into_iter().find(|i| i.transport == "web").unwrap();
+    assert_eq!(me.label, "login:ana · laptop");
+    let state = std::fs::read_to_string(f.dir.join("state.json")).unwrap();
+    assert!(!state.contains(session), "only its hash is kept");
+    // The session works on a new socket from the same device, and the log has the login but no secret.
+    let back = f.say(&mut from("192.168.1.7"), "auth", json!({"session": session}), T + 1);
+    assert_eq!(names(&back), ["hello", "snapshot"]);
+    let audit = std::fs::read_to_string(f.dir.join("audit.jsonl")).unwrap();
+    assert!(audit.contains(r#""command":"login""#) && audit.contains(r#""what":"ana""#), "{audit}");
+    assert!(!audit.contains(PASSWORD) && !audit.contains(&recovery[0]));
+    // A login without a page label is just `login:<user>`.
+    let plain =
+        f.say(&mut from("192.168.1.7"), "login", json!({"user": "ana", "password": PASSWORD, "code": recovery[1]}), T);
+    assert_eq!(plain.out[0]["data"]["device"], "login:ana");
+}
+
+#[test]
+fn a_wrong_user_password_or_code_all_give_the_same_reply() {
+    let (f, recovery) = login_fixture();
+    let replies = [
+        attempt(&f, "10.0.0.1", "bob", PASSWORD, &recovery[0], T),
+        attempt(&f, "10.0.0.2", "ana", "not the password", &recovery[0], T),
+        attempt(&f, "10.0.0.3", "ana", PASSWORD, "000000", T),
+        attempt(&f, "10.0.0.4", "", "", "", T),
+    ];
+    for step in &replies {
+        assert_eq!(step.out, replies[0].out);
+        assert!(step.close);
+        assert_eq!(code_of(step), "login_failed");
+        assert!(step.out[0]["data"].get("retry_ms").is_none());
+    }
+    assert_eq!(recovery_left(&f), 10, "nothing was used up");
+    let bridge = f.web.bridge.lock().unwrap();
+    assert!(bridge.identities().unwrap().is_empty());
+}
+
+#[test]
+fn the_fifth_wrong_login_still_fails_and_the_sixth_is_locked_with_the_time_left() {
+    let (f, recovery) = login_fixture();
+    for n in 0..5 {
+        let step = attempt(&f, "10.0.0.1", "ana", "wrong wrong wrong", "000000", T + n);
+        assert_eq!(code_of(&step), "login_failed", "failure {}", n + 1);
+    }
+    let locked = attempt(&f, "10.0.0.1", "ana", PASSWORD, &recovery[0], T + 10);
+    assert_eq!((code_of(&locked), locked.close), (&json!("login_locked"), true));
+    assert_eq!(locked.out[0]["data"]["retry_ms"], LOGIN_LOCK_MS - 6);
+    assert_eq!(recovery_left(&f), 10, "a locked attempt never reached the check, even with right secrets");
+    assert_eq!(f.web.bridge.lock().unwrap().load().unwrap().login.unwrap().last_step, 0);
+    // The lock ends on time and the right login then works and clears the count.
+    let end = T + 4 + LOGIN_LOCK_MS;
+    assert_eq!(code_of(&attempt(&f, "10.0.0.1", "ana", PASSWORD, &recovery[0], end - 1)), "login_locked");
+    let ok = attempt(&f, "10.0.0.1", "ana", PASSWORD, &recovery[0], end);
+    assert_eq!(names(&ok), ["paired", "snapshot"]);
+    for n in 0..4 {
+        assert_eq!(code_of(&attempt(&f, "10.0.0.1", "ana", "wrong wrong wrong", "0", end + n)), "login_failed");
+    }
+}
+
+#[test]
+fn an_address_and_a_user_name_are_locked_independently() {
+    let (f, recovery) = login_fixture();
+    // One address, many names: the address locks, another address still gets in.
+    for n in 0..5 {
+        attempt(&f, "10.0.0.1", &format!("user{n}"), "x", "0", T);
+    }
+    assert_eq!(code_of(&attempt(&f, "10.0.0.1", "ana", PASSWORD, &recovery[0], T + 1)), "login_locked");
+    assert_eq!(names(&attempt(&f, "10.0.0.2", "ana", PASSWORD, &recovery[0], T + 1)), ["paired", "snapshot"]);
+    // One name, many addresses: the name locks, a fresh name from a fresh address is fine.
+    for n in 0..5 {
+        attempt(&f, &format!("10.0.1.{n}"), "bob", "x", "0", T);
+    }
+    let locked = attempt(&f, "10.0.2.1", "bob", "x", "0", T + 1);
+    assert_eq!(code_of(&locked), "login_locked");
+    assert_eq!(code_of(&attempt(&f, "10.0.2.1", "carol", "x", "0", T + 1)), "login_failed");
+    // A locked name also locks the real user's own address: ana from a clean address is unaffected.
+    assert_eq!(names(&attempt(&f, "10.0.3.1", "ana", PASSWORD, &recovery[1], T + 1)), ["paired", "snapshot"]);
+}
+
+#[test]
+fn each_further_lock_doubles_up_to_a_day() {
+    let locks = Lockouts::<u8>::default();
+    let mut now = T;
+    let mut seen = Vec::new();
+    for _ in 0..9 {
+        for n in 0..LOGIN_STRIKES {
+            assert_eq!(locks.add(1, now), n + 1 == LOGIN_STRIKES);
+        }
+        let left = locks.left(&1, now).unwrap();
+        seen.push(left);
+        now += left;
+        assert_eq!(locks.left(&1, now), None, "free the moment it ends");
+    }
+    let min = LOGIN_LOCK_MS;
+    assert_eq!(seen[..4], [min, 2 * min, 4 * min, 8 * min]);
+    assert_eq!(seen[6], 64 * min, "16 h");
+    assert_eq!(seen[7], LOGIN_LOCK_MAX_MS, "128 x 15 min is capped at 24 h");
+    assert_eq!(seen[8], LOGIN_LOCK_MAX_MS);
+    locks.clear(&1);
+    assert_eq!(locks.left(&1, now), None);
+    for _ in 0..LOGIN_STRIKES {
+        locks.add(1, now);
+    }
+    assert_eq!(locks.left(&1, now), Some(min), "a success starts the doubling over");
+}
+
+#[test]
+fn a_full_lockout_map_stays_bounded_and_forgets_only_idle_entries() {
+    let locks = Lockouts::<u32>::default();
+    for _ in 0..LOGIN_STRIKES {
+        locks.add(0, T);
+    }
+    for n in 1..u32::try_from(MAX_SOURCES).unwrap() {
+        locks.add(n, T);
+    }
+    locks.add(u32::MAX, T + 1);
+    assert_eq!(locks.0.lock().unwrap().len(), MAX_SOURCES);
+    assert!(locks.left(&0, T + 1).is_some(), "a locked key stays locked at the cap");
+}
+
+#[test]
+fn a_public_address_over_plain_http_may_not_log_in_but_the_private_ranges_and_https_may() {
+    let (f, recovery) = login_fixture();
+    let refused = attempt(&f, "203.0.113.7", "ana", PASSWORD, &recovery[0], T);
+    assert_eq!((code_of(&refused), refused.close), (&json!("login_insecure"), true));
+    assert_eq!(recovery_left(&f), 10);
+    assert_eq!(code_of(&attempt(&f, "2001:db8::1", "ana", PASSWORD, &recovery[0], T)), "login_insecure");
+    assert_eq!(
+        code_of(&attempt(&f, "172.32.0.1", "ana", PASSWORD, &recovery[0], T)),
+        "login_insecure",
+        "just outside 172.16/12"
+    );
+    assert_eq!(
+        code_of(&attempt(&f, "100.128.0.1", "ana", PASSWORD, &recovery[0], T)),
+        "login_insecure",
+        "just outside 100.64/10"
+    );
+    // Refusals for the address do not count as wrong tries.
+    for _ in 0..6 {
+        attempt(&f, "203.0.113.7", "ana", "x", "0", T);
+    }
+    assert_eq!(f.web.login_users.left(&"ana".to_string(), T), None);
+    for (n, ip) in [
+        "127.0.0.1",
+        "::1",
+        "::ffff:127.0.0.1",
+        "10.1.2.3",
+        "172.16.0.1",
+        "192.168.0.9",
+        "169.254.1.1",
+        "100.64.0.1",
+        "100.127.255.1",
+        "fd7a:115c:a1e0::1",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let step = attempt(&f, ip, "ana", PASSWORD, &recovery[n], T);
+        assert_eq!(names(&step), ["paired", "snapshot"], "{ip}");
+    }
+    // Through the https tunnel any visitor address will do.
+    let mut via = Conn { tunnel: true, peer: Some("203.0.113.7".parse().unwrap()), ..phone() };
+    let step = f.say(&mut via, "login", json!({"user": "ana", "password": PASSWORD, "code": "zzzzz-zzzzz"}), T);
+    assert_eq!(code_of(&step), "login_failed", "not refused as insecure");
+}
+
+#[test]
+fn login_is_refused_while_it_is_off() {
+    let f = fixture(Vec::new());
+    let step = attempt(&f, "10.0.0.1", "ana", PASSWORD, "000000", T);
+    assert_eq!((code_of(&step), step.close), (&json!("login_off"), true));
+    let (f, recovery) = login_fixture();
+    f.web.bridge.lock().unwrap().login_off(T).unwrap();
+    assert_eq!(code_of(&attempt(&f, "10.0.0.1", "ana", PASSWORD, &recovery[0], T)), "login_off");
+}
+
+#[test]
+fn a_login_needs_a_device_key_and_pairing_by_link_still_works_while_login_is_on() {
+    let (f, _) = login_fixture();
+    let keyless = f.web.incoming(&mut Conn::default(), r#"{"name":"login","data":{"user":"ana"}}"#, T);
+    assert!(keyless.close && keyless.out[0]["data"]["message"] == "no device key");
+    assert!(f.say(&mut phone(), "login", Value::Null, T).close, "a login with no fields");
+    let (conn, session) = f.paired();
+    assert!(conn.device.is_some());
+    assert_eq!(names(&f.say(&mut phone(), "auth", json!({"session": session}), T + 1)), ["hello", "snapshot"]);
 }
