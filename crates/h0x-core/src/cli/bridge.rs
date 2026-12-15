@@ -478,6 +478,73 @@ mod tests {
     }
 
     #[test]
+    fn a_blank_first_line_is_no_stdin_even_with_more_below_and_spaces_and_unicode_are_kept() {
+        assert_eq!(super::first_line("\ncorrect horse battery").unwrap_err().kind, "no_stdin");
+        assert_eq!(super::first_line("\r\ncorrect horse battery\n").unwrap_err().kind, "no_stdin");
+        assert_eq!(super::first_line("  pässwört 🔑 lang  \n").unwrap(), "  pässwört 🔑 lang  ");
+        assert_eq!(super::first_line("tab\tinside password\n").unwrap(), "tab\tinside password");
+    }
+
+    #[test]
+    fn login_json_matches_the_contract_from_off_to_set_to_off_and_bad_users_change_nothing() {
+        use clap::Parser;
+        use serde_json::json;
+        let dir = std::env::temp_dir().join(format!("h0x-core-login-cli-{}", crate::platform::random_hex()));
+        let paths = crate::paths::Paths {
+            socket: dir.join("socket"),
+            holder_socket: dir.join("holder"),
+            state: dir.join("state"),
+            config: dir.join("config.toml"),
+        };
+        let run = |args: &[&str]| {
+            let cli = crate::cli::Cli::try_parse_from([&["h0x-core", "bridge", "login"], args].concat()).unwrap();
+            let Some(crate::cli::Cmd::Bridge { action }) = cli.cmd else { panic!("bridge login {args:?}") };
+            super::bridge(&paths, action, true)
+        };
+        let off = json!({"enabled": false, "user": null, "created_ms": null, "recovery_left": 0});
+
+        // Off from the start: the status shape, and `off` again is not an error.
+        let status = run(&["status"]).unwrap();
+        assert_eq!((status.json, status.human.as_str()), (off.clone(), "login off"));
+        assert_eq!(run(&["off"]).unwrap().json, json!({"enabled": false, "revoked": 0}));
+
+        // Set with a generated password: exactly the contract's keys.
+        let set = run(&["set", "--user", "ana", "--generate"]).unwrap().json;
+        let mut keys: Vec<&str> = set.as_object().unwrap().keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["otpauth", "password", "qr", "recovery", "revoked", "user"]);
+        assert_eq!((&set["user"], &set["revoked"]), (&json!("ana"), &json!(0)));
+        let password = set["password"].as_str().expect("a generated password is printed");
+        assert_eq!((password.len(), password.matches('-').count()), (23, 3), "{password}");
+        let otpauth = set["otpauth"].as_str().unwrap();
+        assert!(otpauth.starts_with("otpauth://totp/HyperOx:ana?secret="), "{otpauth}");
+        assert_eq!(set["qr"], crate::bridge::web::qr_json(otpauth).unwrap(), "the same shape as `bridge qr --json`");
+        let recovery = set["recovery"].as_array().unwrap();
+        assert_eq!(recovery.len(), 10);
+        assert!(recovery.iter().all(|c| c.as_str().is_some_and(|c| c.len() == 11)), "{recovery:?}");
+
+        let on = run(&["status"]).unwrap();
+        assert_eq!(
+            (&on.json["enabled"], &on.json["user"], &on.json["recovery_left"]),
+            (&json!(true), &json!("ana"), &json!(10))
+        );
+        assert!(on.json["created_ms"].is_u64());
+        assert_eq!(on.json.as_object().unwrap().len(), 4);
+        assert_eq!(on.human, "login on for ana; 10 recovery code(s) left");
+
+        // A refused user name is `bad_user` and leaves ana's login as it was.
+        for bad in ["", "a b", "anä", r"C:\Users\ana", "ana\u{0}", &"a".repeat(65)] {
+            let err = run(&["set", "--user", bad, "--generate"]).err().map(|e| e.kind);
+            assert_eq!(err.as_deref(), Some("bad_user"), "{bad:?}");
+            assert_eq!(run(&["status"]).unwrap().json, on.json, "{bad:?}");
+        }
+
+        assert_eq!(run(&["off"]).unwrap().json, json!({"enabled": false, "revoked": 0}));
+        assert_eq!(run(&["status"]).unwrap().json, off);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn ages_read_like_people_say_them() {
         let ago = |s: u64| super::ago(1_000_000_000 + s * 1000, 1_000_000_000);
         assert_eq!(
