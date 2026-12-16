@@ -224,9 +224,10 @@ fn start_with_retries(
         result = start();
     }
     result.map_err(|e| {
-        if platform::start_failed(e.raw_os_error()) {
+        if let Some(code) = e.raw_os_error().filter(|&c| platform::start_failed(Some(c))) {
             format!(
-                "cannot start core: Windows is low on memory (exit code {e}); close programs or raise the page file"
+                "cannot start core: Windows is low on memory (exit code 0x{:08X}); close programs or raise the page file",
+                code as u32
             )
         } else {
             format!("cannot start core: {e}")
@@ -500,7 +501,7 @@ mod start_retry_tests {
             assert_eq!(tries, 4);
             assert_eq!(waits.iter().sum::<Duration>(), Duration::from_millis(3500));
             assert!(message.contains("Windows is low on memory"), "{message}");
-            assert!(message.contains("-1073741502"), "{message}");
+            assert!(message.contains("exit code 0xC0000142"), "{message}");
         } else {
             assert_eq!(tries, 1);
             assert!(!message.contains("low on memory"), "{message}");
