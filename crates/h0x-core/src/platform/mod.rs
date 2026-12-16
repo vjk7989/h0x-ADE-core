@@ -58,6 +58,21 @@ fn start_failed_is_the_two_memory_exit_codes() {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn start_failed_rejects_neighbouring_codes_and_i32_extremes() {
+    let expected = cfg!(windows);
+    // The same two codes written as the signed exit codes a process reports.
+    assert_eq!(start_failed(Some(-1_073_741_523)), expected);
+    assert_eq!(start_failed(Some(-1_073_741_502)), expected);
+    for code in [0xC000_012C_u32, 0xC000_012E, 0xC000_0141, 0xC000_0143, 0xC000_0005, 0x0000_012D, 0x0000_0142] {
+        assert!(!start_failed(Some(code as i32)), "{code:#X}");
+    }
+    for code in [i32::MIN, i32::MAX, i32::MIN + 1, 0x012D, 0x0142] {
+        assert!(!start_failed(Some(code)), "{code}");
+    }
+}
+
 /// Run before threads or runtime setup: a launchd launcher forks the core here.
 pub fn daemon_startup() -> bool {
     #[cfg(target_os = "macos")]

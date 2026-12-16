@@ -433,4 +433,91 @@ mod start_retry_tests {
         assert_eq!(tries, 1);
         assert_eq!(result.unwrap_err(), "cannot start core: no such file");
     }
+
+    #[test]
+    fn a_first_try_success_never_sleeps() {
+        let mut tries = 0;
+        let result = start_with_retries(
+            || {
+                tries += 1;
+                Ok(())
+            },
+            |_| panic!("no wait after a success"),
+        );
+        assert_eq!(result, Ok(()));
+        assert_eq!(tries, 1);
+    }
+
+    #[test]
+    fn an_os_error_that_is_not_a_start_failure_is_not_retried() {
+        for code in [0xC000_012C_u32 as i32, 0xC000_0143_u32 as i32, 0xC000_0005_u32 as i32, 5, 2] {
+            let mut tries = 0;
+            let result = start_with_retries(
+                || {
+                    tries += 1;
+                    Err(std::io::Error::from_raw_os_error(code))
+                },
+                |_| panic!("no wait for os error {code}"),
+            );
+            assert_eq!(tries, 1, "os error {code}");
+            let expected = format!("cannot start core: {}", std::io::Error::from_raw_os_error(code));
+            assert_eq!(result.unwrap_err(), expected);
+        }
+    }
+
+    #[test]
+    fn a_start_failure_then_another_error_stops_with_the_other_error() {
+        let (mut tries, mut waits) = (0, vec![]);
+        let result = start_with_retries(
+            || {
+                tries += 1;
+                if tries == 1 { low_memory() } else { Err(std::io::Error::other("access denied")) }
+            },
+            |d| waits.push(d),
+        );
+        if cfg!(windows) {
+            assert_eq!(tries, 2);
+            assert_eq!(waits, [Duration::from_millis(500)]);
+            assert_eq!(result.unwrap_err(), "cannot start core: access denied");
+        } else {
+            assert_eq!(tries, 1);
+            assert!(waits.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_dll_init_failure_waits_three_and_a_half_seconds_and_names_the_code() {
+        let (mut tries, mut waits) = (0, vec![]);
+        let result = start_with_retries(
+            || {
+                tries += 1;
+                Err(std::io::Error::from_raw_os_error(0xC000_0142_u32 as i32))
+            },
+            |d| waits.push(d),
+        );
+        let message = result.unwrap_err();
+        if cfg!(windows) {
+            assert_eq!(tries, 4);
+            assert_eq!(waits.iter().sum::<Duration>(), Duration::from_millis(3500));
+            assert!(message.contains("Windows is low on memory"), "{message}");
+            assert!(message.contains("-1073741502"), "{message}");
+        } else {
+            assert_eq!(tries, 1);
+            assert!(!message.contains("low on memory"), "{message}");
+        }
+    }
+
+    #[test]
+    fn success_on_the_fourth_try_is_accepted() {
+        let (mut tries, mut waits) = (0, 0);
+        let result = start_with_retries(
+            || {
+                tries += 1;
+                if tries < 4 && cfg!(windows) { low_memory() } else { Ok(()) }
+            },
+            |_| waits += 1,
+        );
+        assert_eq!(result, Ok(()));
+        assert_eq!((tries, waits), if cfg!(windows) { (4, 3) } else { (1, 0) });
+    }
 }
