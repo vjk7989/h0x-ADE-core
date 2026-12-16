@@ -29,6 +29,7 @@ function cleanCode(raw) {
 }
 const hash = new URLSearchParams(location.hash.slice(1));
 let pairCode = cleanCode(hash.get('pair'));
+let loginReq = null; // {user, password, code} typed in the sign-in form, sent once as `login`
 const linkFp = String(hash.get('fp') || '').trim();
 // The one-time code leaves the address bar (and the history) at once.
 if (location.hash) history.replaceState(null, '', location.pathname + location.search);
@@ -344,7 +345,7 @@ async function frame(be, lane, op, data) {
 // Our half of the handshake: the hello to send first.
 async function begin(be) {
   const { rec: dev, replaced } = await device(be);
-  if (replaced && !pairCode) {
+  if (replaced && !pairCode && !loginReq) {
     const e = new Error('the device key was replaced');
     e.rescan = true; // the server knows the old key: a new pairing is needed
     throw e;
@@ -357,7 +358,7 @@ async function begin(be) {
 
 // The server hello (its exact text) against the pinned fingerprint `want`:
 // the two lanes. A wrong fingerprint is `block`ed, never retried.
-async function establish(hs, text, want) {
+async function establish(hs, text, want, learn = false) {
   const { be } = hs;
   let hello;
   try { hello = JSON.parse(text); } catch { throw new Error('bad server hello'); }
@@ -366,7 +367,10 @@ async function establish(hs, text, want) {
   const esPub = unb64(hello.e);
   const sNonce = unb64(hello.n);
   if (sPub.length !== 65 || esPub.length !== 65 || sNonce.length !== 32) throw new Error('bad server hello');
-  if (!same(b64(await be.sha256(sPub)), want)) {
+  const fp = b64(await be.sha256(sPub));
+  // `learn`: a first sign-in (no link, nothing pinned) takes the computer's key
+  // as it is; it is pinned once the login succeeds.
+  if (!(learn && !want) && !same(fp, want)) {
     const e = new Error('identity mismatch');
     e.block = true;
     throw e;
@@ -374,7 +378,7 @@ async function establish(hs, text, want) {
   const ikm = concat(await be.ecdh(hs.eph.secret, esPub), await be.ecdh(hs.eph.secret, sPub), await be.ecdh(hs.dev.secret, esPub));
   const info = concat(PROTO, await be.sha256(concat(hs.hello, enc.encode(text))));
   const okm = await be.hkdf(ikm, concat(hs.nonce, sNonce), info);
-  return { be, out: await lane(be, okm.slice(0, 32), C2S), inn: await lane(be, okm.slice(32, 64), S2C) };
+  return { be, fp, out: await lane(be, okm.slice(0, 32), C2S), inn: await lane(be, okm.slice(32, 64), S2C) };
 }
 
 // ---- connection ----
@@ -409,12 +413,15 @@ function stop(sock, e) {
 function connect() {
   clearTimeout(retryTimer);
   if (ws || blocked) return;
-  if (!session && !pairCode) return needPair('This device is not paired yet.');
+  if (!session && !pairCode && !loginReq) return needPair('This device is not paired yet.');
   if (linkFp && pinned && linkFp !== pinned) {
     return block('This link is for a different computer than the one this device is paired with, so it was not opened. Someone may be impersonating it; to switch computers, forget this one below.');
   }
   const want = linkFp || pinned;
-  if (!want) return needPair('Scan the QR code again: this page needs the fingerprint that is in the QR code link.');
+  if (!want && !loginReq) {
+    pairCode = null; // refused: a later sign-in must not carry it
+    return needPair('Scan the QR code again: this page needs the fingerprint that is in the QR code link.');
+  }
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
   const sock = new WebSocket(`${proto}//${location.host}/ws`);
   sock.binaryType = 'arraybuffer';
@@ -422,6 +429,7 @@ function connect() {
   chan = null;
   let hs = null;
   let pairing = false;
+  const logging = !pairCode && !!loginReq; // this socket carries a sign-in
   sock.refused = '';
   sock.addEventListener('open', () => {
     lastHeard = Date.now();
@@ -438,16 +446,19 @@ function connect() {
   sock.addEventListener('message', (event) => step(sock, async () => {
     if (!chan) {
       if (!hs || typeof event.data !== 'string') throw new Error('unexpected frame during the handshake');
-      chan = await establish(hs, event.data, want);
+      chan = await establish(hs, event.data, want, logging);
       if (failToast) failToast.remove();
       failToast = null;
-      usedFp = want;
+      usedFp = chan.fp;
       lastHeard = Date.now();
+      const label = `${(navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || 'browser'} browser`;
       if (pairCode) {
         pairing = true;
-        const label = (navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || 'browser';
-        send('pair', { token: pairCode, label: `${label} browser` });
+        send('pair', { token: pairCode, label });
         pairCode = null; // works once, either way
+      } else if (loginReq) {
+        send('login', { ...loginReq, label });
+        loginReq = null; // works once, either way
       } else {
         send('auth', { session });
       }
@@ -458,7 +469,15 @@ function connect() {
     lastHeard = Date.now();
     let msg;
     try { msg = JSON.parse(text); } catch { return; }
-    if (!ready && msg.name === 'error') sock.refused = String((msg.data && msg.data.message) || 'refused');
+    if (logging && !ready && msg.name !== 'paired' && msg.name !== 'error') {
+      sock.dead = true; // a sign-in gets a session or a refusal, nothing else
+      sock.close();
+      return;
+    }
+    if (!ready && msg.name === 'error') {
+      sock.refused = String((msg.data && msg.data.message) || 'refused');
+      if (logging) sock.reply = msg.data || {};
+    }
     receive(msg.name, msg.data || {});
   }));
   sock.addEventListener('close', () => step(sock, async () => {
@@ -470,16 +489,48 @@ function connect() {
     ready = false;
     for (const [, done] of pending) done({ kind: 'failed', message: 'connection lost' });
     pending.clear();
+    if (logging) loginDone();
     if (blocked || sock.keep) return;
+    if (!was && logging) return loginFailed(sock.reply, refused);
     if (!was && pairing) return needPair(refused ? `Pairing failed: ${refused}` : 'Pairing failed.');
     if (!was && refused && /pair/i.test(refused)) return needPair(`This device is no longer paired (${refused}).`);
-    if (pairCode && !sock.dead) return connect(); // a code was typed while this one closed
-    if (!session && !pairCode) return needPair('');
+    if ((pairCode || loginReq) && !sock.dead) return connect(); // a code was typed while this one closed
+    if (!session && !pairCode && !loginReq) return needPair('');
     const wait = Math.min(30, 2 ** Math.min(retries, 5));
     retries += 1;
     pill(`Reconnecting in ${wait}s`, 'wait');
     retryTimer = setTimeout(connect, wait * 1000);
   }, true));
+}
+
+// ---- sign in ----
+
+const LOGIN_ERRORS = {
+  login_off: 'Browser login is off on this computer. Use the pairing link from HyperOx (Settings → Remote).',
+  login_insecure: 'Sign-in only works over a secure link (https) or your local network.',
+  login_failed: 'Wrong username, password or code.',
+};
+
+function loginText(reply, refused) {
+  const code = reply && reply.code;
+  if (code === 'login_locked') {
+    const minutes = Math.max(1, Math.ceil(Number(reply.retry_ms) / 60000) || 1);
+    return `Too many tries. Try again in ${minutes} ${minutes === 1 ? 'minute' : 'minutes'}.`;
+  }
+  return LOGIN_ERRORS[code] || (refused ? `Sign-in failed: ${refused}` : 'Sign-in failed.');
+}
+
+// Any reply (or none) ends the attempt: the secrets leave the form.
+function loginDone() {
+  loginReq = null;
+  $('login-password').value = '';
+  $('login-code').value = '';
+  $('login-go').disabled = false;
+}
+
+function loginFailed(reply, refused) {
+  needPair('');
+  $('login-why').textContent = loginText(reply, refused);
 }
 
 function send(name, data) {
@@ -501,6 +552,7 @@ function command(cmd, args, done = () => {}) {
 function receive(name, data) {
   switch (name) {
     case 'paired':
+      loginDone();
       session = data.session;
       store.set(session);
       pinned = usedFp; // this computer, from now on
@@ -780,6 +832,37 @@ $('pair-form').addEventListener('submit', (e) => {
   $('pair-code').value = '';
   pairCode = code;
   pill('Pairing', 'wait');
+  if (ws) ws.close();
+  else connect();
+});
+
+// A code from the authenticator app (digits) or a recovery code (xxxxx-xxxxx).
+let recovery = false;
+$('login-recovery').addEventListener('click', () => {
+  recovery = !recovery;
+  $('login-code').value = '';
+  $('login-code').setAttribute('inputmode', recovery ? 'text' : 'numeric');
+  $('login-code').setAttribute('maxlength', recovery ? '11' : '7');
+  $('login-code-label').textContent = recovery ? 'Recovery code' : '6-digit code';
+  $('login-recovery').textContent = recovery ? 'Use the 6-digit code' : 'Use a recovery code';
+});
+
+$('login-form').addEventListener('submit', (e) => {
+  e.preventDefault();
+  const user = $('login-user').value.trim();
+  const password = $('login-password').value;
+  const raw = $('login-code').value.trim();
+  const code = recovery ? raw.toLowerCase() : raw.replace(/\s/g, '');
+  if (blocked) return loginDone(); // the blocked message stays; no password is kept
+  if (!user || !password || !code) return;
+  if ($('login-go').disabled) { // one attempt at a time: this one ends it
+    if (ws) ws.close();
+    return;
+  }
+  loginReq = { user, password, code };
+  $('login-why').textContent = '';
+  $('login-go').disabled = true;
+  pill('Signing in', 'wait');
   if (ws) ws.close();
   else connect();
 });

@@ -41,6 +41,11 @@ const AUTH_STRIKES: u32 = 5;
 const AUTH_BLOCK_MS: u64 = 60_000;
 /// The same for wrong pairing codes: [`AUTH_STRIKES`] from one source, then [`PAIR_BLOCK_MS`].
 const PAIR_BLOCK_MS: u64 = 10 * 60_000;
+/// After this many wrong `login`s from one address, or for one user name, it is locked for
+/// [`LOGIN_LOCK_MS`]; each further lock doubles, up to [`LOGIN_LOCK_MAX_MS`].
+const LOGIN_STRIKES: u32 = 5;
+const LOGIN_LOCK_MS: u64 = 15 * 60_000;
+const LOGIN_LOCK_MAX_MS: u64 = 24 * 60 * 60_000;
 /// Sources remembered at once; the map never grows past this.
 const MAX_SOURCES: usize = 4096;
 /// A web session lives this long from pairing; then the device pairs again.
@@ -175,6 +180,35 @@ fn emit(line: &Value) {
 }
 
 impl Bridge {
+    /// A web device that signed in with the login `name`: its identity, session token (hashed) and device key.
+    fn add_login_session(
+        &self,
+        name: &str,
+        page_label: &str,
+        user: &str,
+        token: &str,
+        device: &[u8],
+        now: u64,
+    ) -> Result<super::Identity, RpcError> {
+        let mut st = self.load()?;
+        if st.locked {
+            return Err(RpcError::new("bridge", "remote control is locked", "unlock it on that machine"));
+        }
+        st.last_id += 1;
+        let label = match page_label {
+            "" => format!("{}{name}", super::login::LABEL),
+            page => format!("{}{name} · {page}", super::login::LABEL),
+        };
+        let identity =
+            super::Identity { id: st.last_id, transport: "web".into(), user_id: user.into(), label, paired_at_ms: now };
+        st.identities.push(identity.clone());
+        st.sessions.insert(user.into(), sha::hex(&sha::sha256(token.as_bytes())));
+        st.session_times.insert(user.into(), now);
+        st.devices.insert(user.into(), e2e::b64(device));
+        self.save(&st)?;
+        Ok(identity)
+    }
+
     /// Remembers a web device's session token, hashed, and the device key it paired with.
     fn add_session(&self, user: &str, token: &str, device: &[u8], now: u64) -> Result<(), RpcError> {
         let mut st = self.load()?;
@@ -360,6 +394,9 @@ pub(crate) struct Web {
     strikes: Strikes,
     /// Wrong pairing codes per source address, counted before the code is checked.
     pair_strikes: Strikes,
+    /// Wrong `login`s per source address and per user name, counted apart.
+    login_ips: Lockouts<IpAddr>,
+    login_users: Lockouts<String>,
 }
 
 /// Failures per source address: (strikes, refused until ms).
@@ -396,6 +433,63 @@ impl Strikes {
             self.0.lock().unwrap().remove(&ip);
         }
     }
+}
+
+/// Wrong logins per key: (failures since the last lock, locks so far, locked until ms).
+struct Lockouts<K>(Mutex<std::collections::HashMap<K, (u32, u32, u64)>>);
+
+impl<K> Default for Lockouts<K> {
+    fn default() -> Self {
+        Self(Mutex::default())
+    }
+}
+
+impl<K: std::hash::Hash + Eq> Lockouts<K> {
+    /// How long `key` stays locked from `now`, if it is.
+    fn left(&self, key: &K, now: u64) -> Option<u64> {
+        self.0.lock().unwrap().get(key).and_then(|s| s.2.checked_sub(now)).filter(|left| *left > 0)
+    }
+
+    /// One more failure; the [`LOGIN_STRIKES`]th locks `key`. Whether it just did.
+    fn add(&self, key: K, now: u64) -> bool {
+        let mut map = self.0.lock().unwrap();
+        // Never past the cap, as for [`Strikes`].
+        if !map.contains_key(&key) && map.len() >= MAX_SOURCES {
+            map.retain(|_, s| s.0 > 0 || now < s.2);
+            if map.len() >= MAX_SOURCES {
+                return false;
+            }
+        }
+        let state = map.entry(key).or_default();
+        state.0 += 1;
+        if state.0 < LOGIN_STRIKES {
+            return false;
+        }
+        state.1 += 1;
+        let ms = (LOGIN_LOCK_MS << (state.1 - 1).min(16)).min(LOGIN_LOCK_MAX_MS);
+        (state.0, state.2) = (0, now + ms);
+        true
+    }
+
+    fn clear(&self, key: &K) {
+        self.0.lock().unwrap().remove(key);
+    }
+}
+
+/// Where a password login may be typed: this machine, a private network, or a tailnet (the
+/// last is inside fc00::/7 and 100.64.0.0/10 below).
+fn private_address(ip: IpAddr) -> bool {
+    let ip = match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
+        v4 => v4,
+    };
+    tunnel::loopback(ip)
+        || match ip {
+            IpAddr::V4(v4) => {
+                v4.is_private() || v4.is_link_local() || (v4.octets()[0] == 100 && v4.octets()[1] & 0xc0 == 64)
+            }
+            IpAddr::V6(v6) => v6.segments()[0] & 0xfe00 == 0xfc00 || v6.segments()[0] & 0xffc0 == 0xfe80,
+        }
 }
 
 /// Connections not yet authenticated, per source address.
@@ -457,6 +551,15 @@ fn message(name: &str, data: Value) -> Value {
 
 fn refuse(why: &str) -> Step {
     Step { out: vec![message("error", json!({"message": why}))], close: true }
+}
+
+/// A refusal carrying a machine-readable `code` (and `retry_ms` while locked).
+fn refuse_code(code: &str, why: &str, retry_ms: Option<u64>) -> Step {
+    let mut data = json!({"message": why, "code": code});
+    if let Some(ms) = retry_ms {
+        data["retry_ms"] = json!(ms);
+    }
+    Step { out: vec![message("error", data)], close: true }
 }
 
 /// A reply as the client sees it; `id` is the client's, echoed.
@@ -552,6 +655,7 @@ impl Web {
             return match name {
                 "pair" => self.pair(conn, data, now),
                 "auth" => self.auth(conn, data, now),
+                "login" => self.login(conn, data, now),
                 _ => refuse("pair or auth first"),
             };
         };
@@ -588,7 +692,12 @@ impl Web {
         }
         let label = data["label"].as_str().unwrap_or_default().replace(char::is_control, "");
         let label: String = label.trim().chars().take(40).collect();
-        let label = if label.is_empty() { "web device".to_string() } else { label };
+        // Only a login stores the `login:` prefix; `login set`/`off` sign out by it.
+        let mut label = label.as_str();
+        while let Some(rest) = label.strip_prefix(super::login::LABEL) {
+            label = rest;
+        }
+        let label = if label.is_empty() { "web device".to_string() } else { label.to_string() };
         let user = crate::platform::random_hex()[..16].to_string();
         let bridge = self.bridge.lock().unwrap();
         let me = match bridge.pair_verify("web", &user, &label, token, now) {
@@ -607,6 +716,86 @@ impl Web {
             return refuse(&e.message);
         }
         drop(bridge);
+        let from = Sender { transport: "web".into(), user_id: user };
+        conn.device = Some(from.clone());
+        let paired = message("paired", json!({"session": session, "device": me.label, "id": me.id}));
+        Step { out: vec![paired, self.snapshot(conn, &from, now)], close: false }
+    }
+
+    /// A user name, password and code become a device and its session token, as a pairing does.
+    /// Refused where a password would cross an open network, and while the address or the user
+    /// name is locked (checked before any password work). Every wrong try gives the same reply.
+    fn login(&self, conn: &mut Conn, data: &Value, now: u64) -> Step {
+        let Some(device_key) = conn.device_key else { return refuse("no device key") };
+        let field = |name: &str| data[name].as_str().unwrap_or_default();
+        let name = field("user");
+        let who = conn.peer.map_or_else(|| "unknown".to_string(), |ip| ip.to_string());
+        // What the log keeps of a typed name: no control characters, never the password or code.
+        let shown: String = name.replace(char::is_control, "").chars().take(64).collect();
+        // The lock key is cut so a flood of long names stays small; the check below sees the whole name.
+        let key: String = name.chars().take(64).collect();
+        let audit = |result: &str, failed: bool| {
+            let entry = json!({"time_ms": now, "identity": format!("web:{who}"), "command": "login", "what": shown, "result": result});
+            let bridge = self.bridge.lock().unwrap();
+            let _ = if failed { bridge.audit_failed(entry) } else { bridge.audit(entry) };
+        };
+        let enabled = self.bridge.lock().unwrap().login_status().map(|s| s.enabled);
+        match enabled {
+            Ok(true) => {}
+            Ok(false) => return refuse_code("login_off", "browser login is off", None),
+            Err(e) => return refuse(&e.message),
+        }
+        if !(conn.tunnel || conn.peer.is_some_and(private_address)) {
+            audit("refused: not https or a private address", true);
+            return refuse_code("login_insecure", "sign in over https or from your own network", None);
+        }
+        let locked = [conn.peer.and_then(|ip| self.login_ips.left(&ip, now)), self.login_users.left(&key, now)];
+        if let Some(left) = locked.into_iter().flatten().max() {
+            audit("refused: locked", true);
+            return refuse_code("login_locked", "too many failed attempts; try again later", Some(left));
+        }
+        // A locked bridge signs no one in, and must not spend a code finding out.
+        let checked = {
+            let bridge = self.bridge.lock().unwrap();
+            match bridge.locked() {
+                Ok(false) => bridge.login_check(name, field("password"), field("code"), now),
+                Ok(true) => return refuse("remote control is locked"),
+                Err(e) => return refuse(&e.message),
+            }
+        };
+        match checked {
+            Ok(true) => {}
+            Ok(false) => {
+                let locked_ip = conn.peer.is_some_and(|ip| self.login_ips.add(ip, now));
+                let locked_user = self.login_users.add(key, now);
+                audit("refused: wrong login", true);
+                if locked_ip {
+                    audit("locked: address", false);
+                }
+                if locked_user {
+                    audit("locked: user", false);
+                }
+                return refuse_code("login_failed", "wrong user name, password or code", None);
+            }
+            Err(e) => return refuse(&e.message),
+        }
+        if let Some(ip) = conn.peer {
+            self.login_ips.clear(&ip);
+        }
+        self.login_users.clear(&key);
+        let page_label = field("label").replace(char::is_control, "");
+        let page_label: String = page_label.trim().chars().take(40).collect();
+        let user = crate::platform::random_hex()[..16].to_string();
+        let mut secret = [0u8; 32];
+        crate::platform::random_bytes(&mut secret);
+        let session = sha::hex(&secret);
+        let added =
+            self.bridge.lock().unwrap().add_login_session(&shown, &page_label, &user, &session, &device_key, now);
+        let me = match added {
+            Ok(me) => me,
+            Err(e) => return refuse(&e.message),
+        };
+        audit("ok", false);
         let from = Sender { transport: "web".into(), user_id: user };
         conn.device = Some(from.clone());
         let paired = message("paired", json!({"session": session, "device": me.label, "id": me.id}));
@@ -1063,6 +1252,8 @@ pub fn run(
         unauthenticated: Default::default(),
         strikes: Default::default(),
         pair_strikes: Default::default(),
+        login_ips: Default::default(),
+        login_users: Default::default(),
     });
     let runtime =
         tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| failed(e.to_string()))?;

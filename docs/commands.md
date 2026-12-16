@@ -119,6 +119,7 @@ Commands:
   spaces    Store the app's saved spaces for the bot's /projects: a JSON file of [{"name": "...", "folder": "/absolute/path"}] (at most 1000), or --clear
   run       Run the Telegram bot until stopped: answers paired accounts, sends notices. Under core: h0x-core run --bg --keep -- h0x-core bridge run
   web       Serve the web panel until stopped: a page and a WebSocket API for paired devices. On 127.0.0.1; --lan: this machine's private network address (plain http); --tailscale: its Tailscale address
+  login     The web panel's browser login (user, password and an authenticator code)
   tunnel    Turn "access from anywhere" (a Cloudflare tunnel) on or off for the running web panel
   help      Print this message or the help of the given subcommand(s)
 
@@ -149,6 +150,63 @@ Usage: h0x-core bridge log [OPTIONS]
 Options:
       --json  JSON output even in a terminal
   -n <N>      How many entries [default: 20]
+  -h, --help  Print help
+```
+
+## h0x-core bridge login
+
+```text
+The web panel's browser login (user, password and an authenticator code)
+
+Usage: h0x-core bridge login [OPTIONS] <COMMAND>
+
+Commands:
+  status  Whether a login is set, for whom, and how many recovery codes are left
+  set     Set (or replace) the login: prints the authenticator link and QR code and 10 recovery codes once, and signs out every browser signed in with the old login
+  off     Turn the login off and sign out the browsers signed in with it
+  help    Print this message or the help of the given subcommand(s)
+
+Options:
+      --json  JSON output even in a terminal
+  -h, --help  Print help
+```
+
+## h0x-core bridge login off
+
+```text
+Turn the login off and sign out the browsers signed in with it
+
+Usage: h0x-core bridge login off [OPTIONS]
+
+Options:
+      --json  JSON output even in a terminal
+  -h, --help  Print help
+```
+
+## h0x-core bridge login set
+
+```text
+Set (or replace) the login: prints the authenticator link and QR code and 10 recovery codes once, and signs out every browser signed in with the old login
+
+Usage: h0x-core bridge login set [OPTIONS] --user <USER>
+
+Options:
+      --json            JSON output even in a terminal
+      --user <USER>     The user name (1 to 64 letters, digits, '.', '_' or '-')
+      --generate        Make up a strong password and print it once
+      --password-stdin  Read the password (12 to 1024 characters) from the first line of stdin
+  -h, --help            Print help
+```
+
+## h0x-core bridge login status
+
+```text
+Whether a login is set, for whom, and how many recovery codes are left
+
+Usage: h0x-core bridge login status [OPTIONS]
+
+Options:
+      --json  JSON output even in a terminal
   -h, --help  Print help
 ```
 

@@ -100,7 +100,7 @@ fn style_loads_nothing() {
 #[test]
 fn assets_stay_small() {
     let total = PAGE.len() + SCRIPT.len() + STYLE.len();
-    assert!(total < 40 * 1024, "{total} bytes");
+    assert!(total < 48 * 1024, "{total} bytes");
 }
 
 /// app.test.mjs runs app.js against a fake page with node's own test runner;
