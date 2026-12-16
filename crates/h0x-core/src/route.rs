@@ -96,8 +96,12 @@ fn is_source(name: &str) -> bool {
 }
 
 /// A manifest in the directory, or at least `SRC_MIN` source files in it and one level down
-/// (`src`, `lib`, `crates`). Unreadable means no.
+/// (`src`, `lib`, `crates`). Unreadable means no. A path starting with `\` (UNC or rooted) is
+/// refused on every platform before any filesystem call, so it never touches a network share.
 fn is_code_repo(dir: &Path) -> bool {
+    if dir.to_string_lossy().starts_with('\\') {
+        return false;
+    }
     let Ok(entries) = std::fs::read_dir(dir) else { return false };
     let names: Vec<String> = entries.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
     if names.iter().any(|n| MANIFESTS.contains(&n.as_str())) {
@@ -415,6 +419,20 @@ mod tests {
             let ro = route(&RouteParams { cwd: Some(cwd.into()), prompt: RO.into() });
             assert!(!ro.graft, "{cwd}");
         }
+    }
+
+    #[test]
+    fn backslash_rooted_cwds_are_refused_but_normal_paths_work() {
+        for cwd in [r"\\server\share", r"\\?\UNC\server\share", r"\foo", ""] {
+            assert!(!is_code_repo(Path::new(cwd)), "{cwd:?}");
+            let d = route(&RouteParams { cwd: Some(cwd.into()), prompt: RO.into() });
+            assert!(!d.code && !d.graft, "{cwd:?}");
+        }
+        // A drive path is not refused by the guard (it is simply absent here).
+        assert!(!is_code_repo(Path::new(r"C:\repo")));
+        let r = repo();
+        assert!(is_code_repo(r.path()));
+        assert!(go(Some(r.path()), "Fix it").code);
     }
 
     #[test]
