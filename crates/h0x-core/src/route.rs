@@ -436,6 +436,37 @@ mod tests {
     }
 
     #[test]
+    fn verbatim_device_and_bare_backslash_cwds_are_refused_even_for_a_real_repo() {
+        let r = repo();
+        let real = r.path().display().to_string();
+        // A verbatim local drive path (what `fs::canonicalize` returns on Windows) is refused too.
+        for cwd in [format!(r"\\?\{real}"), r"\\?\C:\repo".into(), r"\\.\pipe\h0x".into(), r"\".into(), r"\\".into()] {
+            assert!(!is_code_repo(Path::new(&cwd)), "{cwd:?}");
+            let d = route(&RouteParams { cwd: Some(cwd.clone()), prompt: format!("{RO} Who calls main?") });
+            assert!(!d.code && !d.graft, "{cwd:?}");
+            assert_eq!(d.kind, "logs-data-general", "{cwd:?}");
+        }
+        assert!(is_code_repo(r.path()));
+    }
+
+    #[test]
+    fn forward_slash_relative_and_whitespace_led_cwds_are_not_caught_by_the_guard() {
+        let r = repo();
+        // Forward slashes reach the same repo on every platform.
+        let forward = r.path().to_string_lossy().replace('\\', "/");
+        assert!(is_code_repo(Path::new(&forward)), "{forward}");
+        // Relative paths resolve against the process directory (the crate root under cargo test).
+        assert!(is_code_repo(Path::new(".")));
+        assert!(is_code_repo(Path::new("src")));
+        assert!(!is_code_repo(Path::new("no-such-dir-h0x")));
+        // A leading blank is not a backslash start: the guard lets it through, the lookup finds nothing.
+        for cwd in [r" \foo", "\t\\foo", r" \\?\C:\no-such-dir-h0x"] {
+            assert!(!is_code_repo(Path::new(cwd)), "{cwd:?}");
+            assert!(!go(Some(Path::new(cwd)), "Fix it").code, "{cwd:?}");
+        }
+    }
+
+    #[test]
     fn manifests_make_a_repo() {
         for m in MANIFESTS {
             let d = plain();
