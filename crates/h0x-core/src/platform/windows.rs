@@ -815,7 +815,15 @@ pub fn spawn_detached(cmd: Command, log: File) -> io::Result<()> {
             return Err(err);
         }
         CloseHandle(pi.hThread);
+        // A process Windows could not give memory to dies at once: report its code.
+        let mut code = 0u32;
+        let died = WaitForSingleObject(pi.hProcess, 250) == WAIT_OBJECT_0
+            && GetExitCodeProcess(pi.hProcess, &mut code) != 0
+            && super::start_failed(Some(code as i32));
         CloseHandle(pi.hProcess);
+        if died {
+            return Err(io::Error::from_raw_os_error(code as i32));
+        }
     }
     Ok(())
 }

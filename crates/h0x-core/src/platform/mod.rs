@@ -29,6 +29,35 @@ pub fn foreground_tracks_jobs() -> bool {
     cfg!(unix)
 }
 
+/// No blocking system dialog for this process or its children when one fails to
+/// start or crashes (Windows only).
+pub fn quiet_errors() {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Diagnostics::Debug::{
+            SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SEM_NOOPENFILEERRORBOX, SetErrorMode,
+        };
+        unsafe { SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX) };
+    }
+}
+
+/// Whether a process died at startup because Windows had no memory to give it
+/// (STATUS_COMMITMENT_LIMIT, STATUS_DLL_INIT_FAILED).
+pub fn start_failed(code: Option<i32>) -> bool {
+    cfg!(windows) && matches!(code.map(|c| c as u32), Some(0xC000_012D | 0xC000_0142))
+}
+
+#[cfg(test)]
+#[test]
+fn start_failed_is_the_two_memory_exit_codes() {
+    let expected = cfg!(windows);
+    assert_eq!(start_failed(Some(0xC000_012D_u32 as i32)), expected);
+    assert_eq!(start_failed(Some(0xC000_0142_u32 as i32)), expected);
+    for code in [Some(0), Some(1), Some(-1), None] {
+        assert!(!start_failed(code));
+    }
+}
+
 /// Run before threads or runtime setup: a launchd launcher forks the core here.
 pub fn daemon_startup() -> bool {
     #[cfg(target_os = "macos")]

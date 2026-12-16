@@ -272,6 +272,7 @@ fn quiet_on_broken_pipe() {
 }
 
 pub fn main() -> i32 {
+    crate::platform::quiet_errors();
     let mut argv = std::env::args_os();
     if let Some(name) = argv.next().and_then(|a| crate::shim::program(&a)) {
         return crate::shim::run(name, argv.collect());

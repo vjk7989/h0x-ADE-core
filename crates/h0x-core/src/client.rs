@@ -204,7 +204,34 @@ fn the_build_is_named_by_the_linkers_build_id() {
 }
 
 pub fn spawn_core(paths: &Paths) -> Result<(), RpcError> {
-    spawn_detached(paths, &["serve"], "core.log").map_err(|e| unavailable(format!("cannot start core: {e}")))
+    start_with_retries(|| spawn_detached(paths, &["serve"], "core.log"), std::thread::sleep).map_err(unavailable)
+}
+
+/// Waits before each retry of a start that Windows refused for lack of memory.
+const START_BACKOFF: [Duration; 3] = [Duration::from_millis(500), Duration::from_secs(1), Duration::from_secs(2)];
+
+/// Runs `start`; while it fails with a low-memory exit code, sleeps and tries again.
+fn start_with_retries(
+    mut start: impl FnMut() -> std::io::Result<()>,
+    mut sleep: impl FnMut(Duration),
+) -> Result<(), String> {
+    let mut result = start();
+    for wait in START_BACKOFF {
+        if !matches!(&result, Err(e) if platform::start_failed(e.raw_os_error())) {
+            break;
+        }
+        sleep(wait);
+        result = start();
+    }
+    result.map_err(|e| {
+        if platform::start_failed(e.raw_os_error()) {
+            format!(
+                "cannot start core: Windows is low on memory (exit code {e}); close programs or raise the page file"
+            )
+        } else {
+            format!("cannot start core: {e}")
+        }
+    })
 }
 
 /// Starts `h0x-core <args>` on its own (Linux: as a user service), logging
@@ -347,5 +374,63 @@ pub fn ask_local(method: &str, params: Value, connect: Duration, total: Duration
     match rx.recv_timeout(total.saturating_sub(started.elapsed())) {
         Ok(Step::Done(reply)) => reply,
         _ => Err("timed out".into()),
+    }
+}
+
+#[cfg(test)]
+mod start_retry_tests {
+    use super::*;
+
+    fn low_memory() -> std::io::Result<()> {
+        Err(std::io::Error::from_raw_os_error(0xC000_012D_u32 as i32))
+    }
+
+    #[test]
+    fn gives_up_after_four_tries_with_a_memory_message() {
+        let (mut tries, mut waits) = (0, vec![]);
+        let result = start_with_retries(
+            || {
+                tries += 1;
+                low_memory()
+            },
+            |d| waits.push(d),
+        );
+        if cfg!(windows) {
+            assert_eq!(tries, 4);
+            assert_eq!(waits, START_BACKOFF);
+            assert!(result.unwrap_err().contains("Windows is low on memory"));
+        } else {
+            assert_eq!(tries, 1);
+            assert!(waits.is_empty());
+            assert!(result.unwrap_err().starts_with("cannot start core: "));
+        }
+    }
+
+    #[test]
+    fn stops_on_the_first_success() {
+        let mut tries = 0;
+        let result = start_with_retries(
+            || {
+                tries += 1;
+                if tries < 3 && cfg!(windows) { low_memory() } else { Ok(()) }
+            },
+            |_| {},
+        );
+        assert!(result.is_ok());
+        assert_eq!(tries, if cfg!(windows) { 3 } else { 1 });
+    }
+
+    #[test]
+    fn other_errors_are_not_retried() {
+        let mut tries = 0;
+        let result = start_with_retries(
+            || {
+                tries += 1;
+                Err(std::io::Error::other("no such file"))
+            },
+            |_| panic!("no wait for an ordinary error"),
+        );
+        assert_eq!(tries, 1);
+        assert_eq!(result.unwrap_err(), "cannot start core: no such file");
     }
 }
