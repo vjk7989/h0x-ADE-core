@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+## [0.1.26] - 2026-12-16
+
+Browser login for the web panel.
+
+### Added
+- Browser login: sign in to the web panel with a username, password and authenticator code, as an alternative to QR pairing (`h0x-core bridge login status|set|off`). Passwords are stored with Argon2id; codes are standard 6-digit TOTP; 10 single-use recovery codes. Login works only over https or from this machine, a private network or Tailscale. Five failed tries lock the address and the username for 15 minutes, doubling up to a day. Every attempt is written to the audit log, never the password or code. Turning login off or setting a new one signs out the browsers signed in with it.
+
+### Security
+- ecdsa 0.17.1 (RUSTSEC-2026-0675); yanked serde 1.0.229 and pin-project-lite 0.2.17 replaced.
+
 ## [0.1.25] - 2026-12-13
 
 Agent security (Enterprise preview, off by default) and dependency security fixes.
