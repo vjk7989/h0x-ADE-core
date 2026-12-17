@@ -12,6 +12,8 @@ use std::sync::{Mutex, OnceLock};
 const FILE: &str = "agent-usage.json";
 /// Rows kept; past this the least recently updated one is dropped.
 const MAX_ROWS: usize = 1000;
+/// Bytes kept of each label an agent sends (terminal, agent, model, session).
+const MAX_LABEL: usize = 128;
 
 /// Summed usage of one key.
 #[derive(Serialize, Deserialize, JsonSchema, Default, Clone, PartialEq, Debug)]
@@ -101,7 +103,9 @@ fn attr<'a>(list: Option<&'a Value>, key: &str) -> Option<&'a Value> {
 }
 
 fn text(v: Option<&Value>) -> String {
-    v.and_then(|v| v["stringValue"].as_str()).unwrap_or_default().to_string()
+    let s = v.and_then(|v| v["stringValue"].as_str()).unwrap_or_default();
+    let end = (0..=s.len().min(MAX_LABEL)).rev().find(|&i| s.is_char_boundary(i)).unwrap_or(0);
+    s[..end].to_string()
 }
 
 /// A number of any OTLP flavour: int as a string or number, double, or a numeric string.
@@ -160,7 +164,7 @@ fn book(state: &mut AgentUsage, row: UsageRow) {
     };
     let (u, add) = (&mut kept.usage, &row.usage);
     u.requests = u.requests.saturating_add(add.requests);
-    u.cost_usd += add.cost_usd;
+    u.cost_usd = (u.cost_usd + add.cost_usd).min(f64::MAX);
     u.input_tokens = u.input_tokens.saturating_add(add.input_tokens);
     u.output_tokens = u.output_tokens.saturating_add(add.output_tokens);
     u.cache_read_tokens = u.cache_read_tokens.saturating_add(add.cache_read_tokens);

@@ -83,8 +83,9 @@ async fn handle(stream: &mut TcpStream, state: &Path) -> u16 {
             return 400;
         }
         if name.eq_ignore_ascii_case("content-length") {
-            match value.trim().parse::<usize>() {
-                Ok(n) if length.is_none() => length = Some(n),
+            let digits = value.trim();
+            match digits.bytes().all(|b| b.is_ascii_digit()).then(|| digits.parse::<usize>()).and_then(Result::ok) {
+                Some(n) if length.is_none() => length = Some(n),
                 _ => return 400,
             }
         }
@@ -262,6 +263,7 @@ mod tests {
         }
         for bad in [
             "Content-Length: -1",
+            "Content-Length: +5",
             "Content-Length:",
             "Content-Length: 2, 2",
             "Content-Length: 2\r\nContent-Length: 2",
