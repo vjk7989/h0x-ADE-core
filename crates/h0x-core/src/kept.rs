@@ -136,16 +136,68 @@ impl Core {
         }
     }
 
+    /// Stops the idle agent in terminal `id` (ctrl+c twice) and types the line that resumes its
+    /// session once the shell is back. Returns the agent and the session. Nothing is pressed
+    /// unless the agent can be resumed; the line is worked out before the shell takes over.
+    pub(crate) async fn restart_agent(&self, id: u32) -> Result<(String, String), crate::rpc::RpcError> {
+        let _guard = RestartGuard::take(self, id)?;
+        let (agent, session, line, seen, pid) = self
+            .type_in(id, Duration::ZERO, false, |st, t| {
+                let (agent, session, line) = restart_plan(&st.reg, id)?;
+                let ctrl_c = crate::keys::encode(st.screens.get(&id).expect("live terminal has a screen"), "ctrl+c")?;
+                let seen = st.output_seq.get(&id).copied().unwrap_or(0);
+                debug_assert!(t.is_live());
+                let steps =
+                    vec![Step::Write(ctrl_c.clone()), Step::Pause(Duration::from_millis(300)), Step::Write(ctrl_c)];
+                Ok(((agent, session, line, seen, t.pid), steps))
+            })
+            .await?;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        // The agent clearing means the shell is back, unless the shell itself went (the terminal
+        // finished, or a kept one lost its program): then there is nothing to type into.
+        loop {
+            match self.lock().reg.terminals.get(&id) {
+                Some(t) if t.is_live() && t.pid == pid => {
+                    if t.agent.is_none() {
+                        break;
+                    }
+                }
+                _ => return Err(shell_ended(id)),
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(crate::rpc::RpcError::new(
+                    "agent_did_not_exit",
+                    format!("{agent} did not stop in {}", crate::terminals::address(id)),
+                    "it may be busy; stop it yourself, nothing was typed",
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        self.type_line(id, seen, &line, pid).await?;
+        Ok((agent, session))
+    }
+
     /// Types `line` into the replacement shell of terminal `id` once its prompt has
     /// settled (it printed since `seen` and went quiet); after 10 s, anyway: the
     /// terminal holds the input for the shell.
     async fn type_resume(self: Arc<Self>, id: u32, seen: u64, line: String) {
+        match self.type_line(id, seen, &line, None).await {
+            Err(e) if e.kind != "finished" => {
+                let _ = writeln!(io::stderr(), "core: resume line not typed: {}", e.message);
+            }
+            _ => {}
+        }
+    }
+
+    /// Waits as `type_resume` says, then types `line` and Enter (`finished` if the terminal ended).
+    /// With `pid` (a restart): the shell it started with must still be there.
+    async fn type_line(&self, id: u32, seen: u64, line: &str, pid: Option<u32>) -> Result<(), crate::rpc::RpcError> {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         loop {
             let ready = {
                 let st = self.lock();
                 if !st.reg.terminals.get(&id).is_some_and(|t| t.is_live()) {
-                    return;
+                    break; // typing says it has finished
                 }
                 st.output_seq.get(&id).copied().unwrap_or(0) > seen
                     && st.last_output.get(&id).is_some_and(|at| at.elapsed() >= crate::input::OUTPUT_SETTLE)
@@ -156,26 +208,71 @@ impl Core {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         let bytes = format!("{line}\r").into_bytes();
-        let typed = self.type_in(id, Duration::ZERO, false, |_, _| Ok(((), vec![Step::Write(bytes)]))).await;
-        if let Err(e) = typed {
-            let _ = writeln!(io::stderr(), "core: resume line not typed: {}", e.message);
+        self.type_in(id, Duration::ZERO, false, |_, t| {
+            if pid.is_some() && t.pid != pid {
+                return Err(shell_ended(id));
+            }
+            Ok(((), vec![Step::Write(bytes)]))
+        })
+        .await
+    }
+}
+
+fn shell_ended(id: u32) -> crate::rpc::RpcError {
+    let address = crate::terminals::address(id);
+    crate::rpc::RpcError::new(
+        "finished",
+        format!("{address} ended while its agent was stopping"),
+        format!("nothing was typed; see h0x-core read {address}"),
+    )
+}
+
+/// Marks terminal `id` as restarting until dropped.
+struct RestartGuard<'a>(&'a Core, u32);
+
+impl<'a> RestartGuard<'a> {
+    fn take(core: &'a Core, id: u32) -> Result<Self, crate::rpc::RpcError> {
+        if core.lock().restarting.insert(id) {
+            Ok(Self(core, id))
+        } else {
+            Err(crate::rpc::RpcError::new(
+                "restarting",
+                "A restart is already running in this terminal",
+                "wait for it to finish",
+            ))
         }
     }
 }
 
-/// The session a lost terminal's agent resumes and the line that types it into
-/// `shell`. None if resume is off (`h0x.resume=off`), no agent was running, no
-/// session can be told, or the shell cannot take a line. Never a session in `claimed`.
+impl Drop for RestartGuard<'_> {
+    fn drop(&mut self) {
+        self.0.lock().restarting.remove(&self.1);
+    }
+}
+
+/// `session_line` for a lost terminal, unless resume is off (`h0x.resume=off`).
 fn resume_line(
     reg: &crate::terminals::Registry,
     id: u32,
     shell: &Path,
     claimed: &HashSet<String>,
 ) -> Option<(String, String)> {
-    let t = reg.terminals.get(&id)?;
-    if t.labels.get("h0x.resume").is_some_and(|v| v == "off") {
+    if reg.terminals.get(&id)?.labels.get("h0x.resume").is_some_and(|v| v == "off") {
         return None;
     }
+    session_line(reg, id, shell, claimed)
+}
+
+/// The session a terminal's agent resumes and the line that types it into `shell`.
+/// None if no agent was running, no session can be told, or the shell cannot take
+/// a line. Never a session in `claimed`.
+fn session_line(
+    reg: &crate::terminals::Registry,
+    id: u32,
+    shell: &Path,
+    claimed: &HashSet<String>,
+) -> Option<(String, String)> {
+    let t = reg.terminals.get(&id)?;
     let run = t.agent.as_ref()?;
     let labelled = |o: &Terminal| {
         let (agent, session) = o.labels.get("h0x.session")?.split_once(':')?;
@@ -197,6 +294,58 @@ fn resume_line(
         })
         .filter(|s| !claimed.contains(s))?;
     Some((session.clone(), crate::sessions::resume_line(run, &session, shell)?))
+}
+
+/// Whether `argv` is a shell given a command to run (`-c`, `-lc`, pwsh `-Command`): it
+/// exits with that command, so there is no shell to type into afterwards.
+fn runs_a_command(argv: &[String]) -> bool {
+    let name = argv.first().map_or("", |a| a.rsplit(['/', '\\']).next().unwrap_or_default()).to_ascii_lowercase();
+    let powershell = name.starts_with("pwsh") || name.starts_with("powershell");
+    argv.iter().skip(1).map(|a| a.to_ascii_lowercase()).any(|a| {
+        if powershell {
+            a.len() >= 2 && "-command".starts_with(a.as_str())
+        } else {
+            a.len() > 1 && a.starts_with('-') && a[1..].chars().all(|c| c.is_ascii_alphabetic()) && a.contains('c')
+        }
+    })
+}
+
+/// The agent, session and resume line for restarting the agent in terminal `id`: it must be
+/// running, neither working nor blocked, with a session and a shell that can take the line.
+fn restart_plan(reg: &crate::terminals::Registry, id: u32) -> Result<(String, String, String), crate::rpc::RpcError> {
+    use crate::rpc::RpcError;
+    let address = crate::terminals::address(id);
+    let t = reg
+        .terminals
+        .get(&id)
+        .ok_or_else(|| RpcError::new("not_found", format!("{address} was removed"), "see `h0x-core ls --all`"))?;
+    let Some(run) = &t.agent else {
+        return Err(RpcError::new("no_agent", format!("No coding agent is running in {address}"), "nothing was typed"));
+    };
+    if let Some(word) =
+        crate::input::state_word(t).map(|w| w.to_ascii_lowercase()).filter(|w| w == "working" || w == "blocked")
+    {
+        return Err(RpcError::new(
+            "status_mismatch",
+            format!("{address} is {word}, not idle"),
+            "wait until the agent is idle; nothing was typed",
+        ));
+    }
+    let shell = Path::new(t.argv.first().map_or("", String::as_str));
+    let (session, line) = Some(shell)
+        .filter(|_| !runs_a_command(&t.argv))
+        .and_then(|shell| session_line(reg, id, shell, &HashSet::new()))
+        .ok_or_else(|| {
+            RpcError::new(
+                "cannot_resume",
+                format!(
+                    "{} can't be resumed here: no session was found, or this shell can't take a resume command",
+                    run.agent
+                ),
+                "nothing was typed",
+            )
+        })?;
+    Ok((run.agent.clone(), session, line))
 }
 
 #[cfg(test)]
@@ -507,6 +656,302 @@ mod tests {
             let (session, typed) = line(&reg, id, &[]).unwrap();
             assert_eq!(session, "explicit_2", "{agent}");
             assert_eq!(typed, format!("'{command}' '{}' 'explicit_2'", words[0]), "{agent}");
+        }
+    }
+
+    fn plan(reg: &Registry, id: u32) -> Result<(String, String, String), crate::rpc::RpcError> {
+        restart_plan(reg, id)
+    }
+
+    fn status(reg: &mut Registry, id: u32, state: &str) {
+        reg.terminals.get_mut(&id).unwrap().status = Some(crate::status::Status {
+            state: state.into(),
+            kind: None,
+            progress: None,
+            app: String::new(),
+            title: String::new(),
+            msg: String::new(),
+        });
+    }
+
+    #[test]
+    fn restart_plan_names_the_agent_the_session_and_the_quoted_line_for_the_terminals_shell() {
+        let mut reg = Registry::default();
+        let id = lost(&mut reg, "codex", Some(UUID));
+        for (shell, want) in [
+            ("/bin/bash", format!("'codex' 'resume' '{UUID}'")),
+            (
+                r"C:\Program Files\PowerShell\7\pwsh.exe",
+                format!("& {{ $PSNativeCommandArgumentPassing = 'Legacy'; & 'codex' 'resume' '{UUID}' }}"),
+            ),
+        ] {
+            reg.terminals.get_mut(&id).unwrap().argv = vec![shell.into(), "-NoLogo".into()];
+            status(&mut reg, id, "idle");
+            let (agent, session, line) = plan(&reg, id).unwrap();
+            assert_eq!((agent.as_str(), session.as_str()), ("codex", UUID), "{shell}");
+            assert_eq!(line, want, "{shell}");
+        }
+    }
+
+    #[test]
+    fn restart_plan_works_for_a_program_that_never_reported_status() {
+        let mut reg = Registry::default();
+        let id = lost(&mut reg, "codex", Some(UUID));
+        assert!(reg.terminals[&id].status.is_none());
+        assert!(plan(&reg, id).is_ok());
+    }
+
+    #[test]
+    fn restart_plan_refuses_with_a_code_and_a_hint_that_nothing_was_typed() {
+        let mut reg = Registry::default();
+        let err = |reg: &Registry, id| plan(reg, id).unwrap_err();
+        assert_eq!(err(&reg, 99).kind, "not_found");
+        let plain = reg.create(NewTerminal { argv: vec!["sh".into()], keep: true, ..Default::default() }, 0).unwrap();
+        assert_eq!(err(&reg, plain).kind, "no_agent");
+        let id = lost(&mut reg, "codex", Some(UUID));
+        for state in ["working", "blocked"] {
+            status(&mut reg, id, state);
+            let e = err(&reg, id);
+            assert_eq!(e.kind, "status_mismatch", "{state}");
+            assert!(e.message.contains(state), "{}", e.message);
+        }
+        status(&mut reg, id, "idle");
+        for shell in ["cmd.exe", r"C:\WINDOWS\system32\CMD.EXE", "/usr/bin/nu", ""] {
+            reg.terminals.get_mut(&id).unwrap().argv = vec![shell.into()];
+            let e = err(&reg, id);
+            assert_eq!(e.kind, "cannot_resume", "{shell:?}");
+            assert!(e.message.contains("can't be resumed"), "{}", e.message);
+        }
+        reg.terminals.get_mut(&id).unwrap().argv.clear();
+        assert_eq!(err(&reg, id).kind, "cannot_resume", "no argv: no shell");
+    }
+
+    #[test]
+    fn restart_plan_has_no_session_to_resume_without_an_id_a_label_or_a_store() {
+        let mut reg = Registry::default();
+        let id = nowhere(&mut reg, "claude", None);
+        assert_eq!(plan(&reg, id).unwrap_err().kind, "cannot_resume");
+    }
+
+    #[test]
+    fn restart_plan_refuses_a_session_id_of_an_odd_shape() {
+        let mut reg = Registry::default();
+        for odd in ["--evil", "a b", "'; rm -rf ~", ""] {
+            let id = lost(&mut reg, "claude", Some(odd));
+            reg.terminals.get_mut(&id).unwrap().last_cwd = Some(
+                std::env::temp_dir().join(format!("h0x-none-{}", crate::platform::random_hex())).display().to_string(),
+            );
+            assert_eq!(plan(&reg, id).unwrap_err().kind, "cannot_resume", "{odd:?}");
+        }
+    }
+
+    #[test]
+    fn restart_plan_resumes_the_session_a_label_names_and_quotes_a_cwd_with_spaces() {
+        let mut reg = Registry::default();
+        let id = nowhere(&mut reg, "claude", None);
+        let t = reg.terminals.get_mut(&id).unwrap();
+        t.labels.insert("h0x.session".into(), format!("claude:{UUID}"));
+        t.cwd = r"C:\Users\Some One\My Project".into();
+        t.argv = vec![r"C:\Program Files\Git\bin\bash.exe".into()];
+        let (agent, session, line) = plan(&reg, id).unwrap();
+        assert_eq!((agent.as_str(), session.as_str()), ("claude", UUID));
+        assert!(line.contains(UUID) && !line.contains("Some One"), "{line}");
+    }
+
+    #[test]
+    fn restart_plan_edge_an_explicit_restart_ignores_the_auto_resume_off_label() {
+        let mut reg = Registry::default();
+        let id = lost(&mut reg, "codex", Some(UUID));
+        reg.terminals.get_mut(&id).unwrap().labels.insert("h0x.resume".into(), "off".into());
+        status(&mut reg, id, "idle");
+        // `h0x.resume=off` only turns off the automatic resume after a loss.
+        assert!(line(&reg, id, &[]).is_none(), "auto resume stays off");
+        let (agent, session, typed) = plan(&reg, id).expect("the person asked for this restart");
+        assert_eq!((agent.as_str(), session.as_str()), ("codex", UUID));
+        assert_eq!(typed, format!("'codex' 'resume' '{UUID}'"));
+    }
+
+    #[test]
+    fn restart_plan_edge_a_session_label_names_only_its_own_agents_session() {
+        let mut reg = Registry::default();
+        for (running, label) in [("claude", format!("codex:{UUID}")), ("codex", format!("claude:{UUID}"))] {
+            let id = nowhere(&mut reg, running, None);
+            reg.terminals.get_mut(&id).unwrap().labels.insert("h0x.session".into(), label.clone());
+            assert_eq!(plan(&reg, id).unwrap_err().kind, "cannot_resume", "{running} with {label}");
+        }
+        let id = nowhere(&mut reg, "codex", None);
+        reg.terminals.get_mut(&id).unwrap().labels.insert("h0x.session".into(), format!("codex:{OTHER}"));
+        let (agent, session, typed) = plan(&reg, id).unwrap();
+        assert_eq!((agent.as_str(), session.as_str()), ("codex", OTHER));
+        assert_eq!(typed, format!("'codex' 'resume' '{OTHER}'"));
+    }
+
+    #[test]
+    fn restart_plan_edge_an_empty_or_mangled_labelled_id_is_refused_and_never_echoed() {
+        let mut reg = Registry::default();
+        for (agent, id) in [
+            ("claude", String::new()),
+            ("claude", format!("{UUID}\n")),
+            ("claude", format!("{UUID}\r")),
+            ("claude", format!("{UUID};rm -rf ~")),
+            ("claude", "$(touch pwned)".to_string()),
+            ("claude", "`touch pwned`".to_string()),
+            ("claude", format!("{UUID} --dangerously-skip-permissions")),
+            ("claude", "--dangerously-skip-permissions".to_string()),
+            ("claude", "../../etc/passwd".to_string()),
+            ("claude", r"C:\Users\a b\.claude\x.jsonl".to_string()),
+            ("claude", UUID.to_uppercase().replace('E', "G")),
+            ("opencode", "ses_".to_string()),
+            ("opencode", "ses_a b".to_string()),
+            ("opencode", "ses_a;b".to_string()),
+            ("opencode", "abc".to_string()),
+            ("codex", "ses_abc".to_string()),
+        ] {
+            let t = nowhere(&mut reg, agent, None);
+            reg.terminals.get_mut(&t).unwrap().labels.insert("h0x.session".into(), format!("{agent}:{id}"));
+            let e = plan(&reg, t).unwrap_err();
+            assert_eq!(e.kind, "cannot_resume", "{agent} {id:?}");
+            assert!(id.is_empty() || !e.message.contains(&id), "{id:?} echoed in {}", e.message);
+        }
+    }
+
+    #[test]
+    fn restart_plan_edge_codex_and_opencode_rows_type_their_own_resume_words() {
+        let mut reg = Registry::default();
+        let id = nowhere(&mut reg, "opencode", Some("ses_abc123XYZ"));
+        let (agent, session, typed) = plan(&reg, id).unwrap();
+        assert_eq!((agent.as_str(), session.as_str()), ("opencode", "ses_abc123XYZ"));
+        assert_eq!(typed, "'opencode' '--session' 'ses_abc123XYZ'");
+        let id = nowhere(&mut reg, "codex", None);
+        reg.terminals.get_mut(&id).unwrap().labels.insert("h0x.session".into(), format!("codex:{UUID}"));
+        assert_eq!(plan(&reg, id).unwrap().2, format!("'codex' 'resume' '{UUID}'"));
+        // A row with no resume command refuses.
+        let id = nowhere(&mut reg, "amp", Some(UUID));
+        assert_eq!(plan(&reg, id).unwrap_err().kind, "cannot_resume");
+    }
+
+    #[test]
+    fn restart_plan_edge_never_types_the_cwd_even_with_a_quote_and_spaces() {
+        let mut reg = Registry::default();
+        let id = nowhere(&mut reg, "claude", None);
+        let t = reg.terminals.get_mut(&id).unwrap();
+        t.labels.insert("h0x.session".into(), format!("claude:{UUID}"));
+        t.cwd = r"C:\Users\a b\it's".into();
+        t.last_cwd = Some(r"C:\Users\a b\it's".into());
+        for (shell, want) in [
+            (r"C:\Program Files\Git\bin\bash.exe", format!("'claude' '--resume' '{UUID}'")),
+            ("/usr/local/bin/fish", format!("'claude' '--resume' '{UUID}'")),
+            (
+                r"C:\Program Files\PowerShell\7\pwsh.exe",
+                format!("& {{ $PSNativeCommandArgumentPassing = 'Legacy'; & 'claude' '--resume' '{UUID}' }}"),
+            ),
+        ] {
+            reg.terminals.get_mut(&id).unwrap().argv = vec![shell.into()];
+            let typed = plan(&reg, id).unwrap().2;
+            assert_eq!(typed, want, "{shell}");
+            assert!(!typed.contains("it's") && !typed.contains("a b"), "{typed}");
+        }
+    }
+
+    #[test]
+    fn restart_plan_edge_quotes_kept_flags_once_for_zsh_fish_powershell_and_pwsh() {
+        let mut reg = Registry::default();
+        let id = lost(&mut reg, "codex", Some(UUID));
+        reg.terminals.get_mut(&id).unwrap().agent.as_mut().unwrap().flags =
+            vec!["--model".into(), r"o'3\x".into(), "--dangerously-bypass-approvals-and-sandbox".into()];
+        let ps = format!(
+            "& {{ $PSNativeCommandArgumentPassing = 'Legacy'; & 'codex' '--model' 'o''3\\x' \
+             '--dangerously-bypass-approvals-and-sandbox' 'resume' '{UUID}' }}"
+        );
+        for (shell, want) in [
+            (
+                "/usr/bin/zsh",
+                format!(r"'codex' '--model' 'o'\''3\x' '--dangerously-bypass-approvals-and-sandbox' 'resume' '{UUID}'"),
+            ),
+            (
+                "/usr/local/bin/fish",
+                format!(r"'codex' '--model' 'o\'3\\x' '--dangerously-bypass-approvals-and-sandbox' 'resume' '{UUID}'"),
+            ),
+            (r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe", ps.clone()),
+            (r"C:\Program Files\PowerShell\7\PWSH.EXE", ps),
+        ] {
+            reg.terminals.get_mut(&id).unwrap().argv = vec![shell.into(), "-NoLogo".into()];
+            let typed = plan(&reg, id).unwrap().2;
+            assert_eq!(typed, want, "{shell}");
+            assert_eq!(typed.matches("'--model'").count(), 1, "{typed}");
+            assert_eq!(typed.matches("dangerously").count(), 1, "{typed}");
+        }
+    }
+
+    #[test]
+    fn restart_plan_edge_a_detected_launch_resumes_without_its_prompt_or_launch_flags() {
+        let argv = ["claude", "--model", "x", "--dangerously-skip-permissions", "--session-id", UUID, "secret prompt"]
+            .map(String::from);
+        let run = crate::sessions::detect(&argv, 5).unwrap();
+        let mut reg = Registry::default();
+        let id = nowhere(&mut reg, "claude", None);
+        reg.terminals.get_mut(&id).unwrap().agent = Some(run);
+        let (agent, session, typed) = plan(&reg, id).unwrap();
+        assert_eq!((agent.as_str(), session.as_str()), ("claude", UUID));
+        assert_eq!(typed, format!("'claude' '--resume' '{UUID}'"));
+    }
+
+    #[test]
+    fn restart_plan_edge_any_status_but_working_or_blocked_may_restart() {
+        let mut reg = Registry::default();
+        let id = lost(&mut reg, "codex", Some(UUID));
+        for state in ["idle", "done", "error"] {
+            status(&mut reg, id, state);
+            assert!(plan(&reg, id).is_ok(), "{state}");
+        }
+        status(&mut reg, id, "working");
+        assert_eq!(plan(&reg, id).unwrap_err().kind, "status_mismatch");
+        reg.terminals.get_mut(&id).unwrap().status = None;
+        assert!(plan(&reg, id).is_ok(), "no status at all");
+    }
+
+    #[test]
+    fn restart_plan_edge_the_agent_or_an_unknown_program_as_argv0_cannot_take_a_line() {
+        let mut reg = Registry::default();
+        let id = lost(&mut reg, "codex", Some(UUID));
+        status(&mut reg, id, "idle");
+        for program in [
+            "codex",
+            "claude",
+            "/usr/local/bin/codex",
+            r"C:\Users\a b\AppData\Roaming\npm\codex.cmd",
+            "node",
+            "python3",
+            "cmd",
+            r"C:\Program Files\nu\bin\nu.exe",
+            "sh-wrapper",
+        ] {
+            reg.terminals.get_mut(&id).unwrap().argv = vec![program.into(), "resume".into(), UUID.into()];
+            assert_eq!(plan(&reg, id).unwrap_err().kind, "cannot_resume", "{program}");
+        }
+        for shell in [r"C:\Program Files\Git\usr\bin\zsh.exe", r"C:\msys64\usr\bin\DASH.EXE", "/bin/sh"] {
+            reg.terminals.get_mut(&id).unwrap().argv = vec![shell.into()];
+            assert!(plan(&reg, id).is_ok(), "{shell}");
+        }
+    }
+
+    #[test]
+    fn restart_plan_refuses_a_wrapper_shell_that_exits_with_its_command() {
+        let mut reg = Registry::default();
+        let id = lost(&mut reg, "claude", Some(UUID));
+        for argv in [
+            vec!["sh", "-c", "claude"],
+            vec!["bash", "-lc", "claude"],
+            vec!["pwsh", "-Command", "claude"],
+            vec!["powershell.exe", "-c", "claude"],
+        ] {
+            reg.terminals.get_mut(&id).unwrap().argv = argv.iter().map(|s| s.to_string()).collect();
+            assert_eq!(plan(&reg, id).unwrap_err().kind, "cannot_resume", "{argv:?}");
+        }
+        for argv in [vec!["bash", "-l"], vec!["pwsh", "-NoLogo", "-ExecutionPolicy", "Bypass"], vec!["zsh", "--login"]]
+        {
+            reg.terminals.get_mut(&id).unwrap().argv = argv.iter().map(|s| s.to_string()).collect();
+            assert!(plan(&reg, id).is_ok(), "{argv:?}");
         }
     }
 }

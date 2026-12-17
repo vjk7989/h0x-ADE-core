@@ -131,6 +131,9 @@ methods! { Ctx<'_>;
     "terminal.interrupt" => terminal_interrupt, InterruptParams => InterruptResult,
         "Press the stop key (esc if it reports status, else ctrl+c), then report what was observed. Never escalates.",
         errors ["not_found", "machine_unknown", "finished", "unavailable", "invalid_params"];
+    "terminal.restart_agent" => terminal_restart_agent, RestartAgentParams => RestartAgentResult,
+        "Restart the coding agent in a terminal and resume the same session (for example after Claude Code updates itself). Only while the agent is idle.",
+        errors ["not_found", "machine_unknown", "finished", "unavailable", "no_agent", "status_mismatch", "cannot_resume", "restarting", "agent_did_not_exit"];
     "terminal.put" => terminal_put, PutParams => PutResult,
         "Write bytes to a file beside a live terminal, on its machine, for its program to read (a pasted image). Lands in a folder of its own, removed with the terminal; the name is kept (a suffix when taken). Types nothing: paste the path yourself.",
         errors ["not_found", "machine_unknown", "finished", "invalid_params"];
@@ -780,6 +783,13 @@ async fn terminal_interrupt(core: Ctx<'_>, p: InterruptParams) -> Result<Interru
     };
     core.flush_observed().await?;
     Ok(InterruptResult { outcome: outcome.into(), key })
+}
+
+async fn terminal_restart_agent(core: Ctx<'_>, p: RestartAgentParams) -> Result<RestartAgentResult, RpcError> {
+    let id = resolve(core, &p.terminal)?;
+    let (agent, session) = core.restart_agent(id).await?;
+    core.flush_observed().await?;
+    Ok(RestartAgentResult { agent, session })
 }
 
 async fn events_subscribe(core: Ctx<'_>, p: SubscribeParams) -> Result<SubscribeResult, RpcError> {

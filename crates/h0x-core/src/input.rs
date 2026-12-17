@@ -201,7 +201,7 @@ fn working(t: &Terminal) -> bool {
     t.status.as_ref().is_some_and(|s| s.state == "working")
 }
 
-fn state_word(t: &Terminal) -> Option<String> {
+pub(crate) fn state_word(t: &Terminal) -> Option<String> {
     t.status.as_ref().map(|s| s.state.clone())
 }
 

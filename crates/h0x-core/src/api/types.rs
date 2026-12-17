@@ -622,6 +622,20 @@ pub struct InterruptResult {
 }
 
 #[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
+pub struct RestartAgentParams {
+    /// The terminal: `t7`, a name, or `machine/t7`.
+    pub terminal: String,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct RestartAgentResult {
+    /// The agent that was restarted, e.g. `claude`.
+    pub agent: String,
+    /// The session id it resumed.
+    pub session: String,
+}
+
+#[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
 pub struct PutParams {
     /// The terminal: `t7`, a name, or `machine/t7`.
     pub terminal: String,
