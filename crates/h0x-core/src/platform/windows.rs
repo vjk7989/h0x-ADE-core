@@ -815,7 +815,15 @@ pub fn spawn_detached(cmd: Command, log: File) -> io::Result<()> {
             return Err(err);
         }
         CloseHandle(pi.hThread);
+        // A process Windows could not give memory to dies at once: report its code.
+        let mut code = 0u32;
+        let died = WaitForSingleObject(pi.hProcess, 250) == WAIT_OBJECT_0
+            && GetExitCodeProcess(pi.hProcess, &mut code) != 0
+            && super::start_failed(Some(code as i32));
         CloseHandle(pi.hProcess);
+        if died {
+            return Err(io::Error::from_raw_os_error(code as i32));
+        }
     }
     Ok(())
 }
@@ -1943,5 +1951,24 @@ mod tests {
         let client = super::connect(Path::new(&name)).unwrap();
         let server = listener.incoming().next().unwrap().unwrap();
         round_trip(&server, &client);
+    }
+
+    #[test]
+    fn spawn_detached_reports_only_a_child_that_dies_of_a_start_failure() {
+        let run = |args: &[&str]| {
+            let mut cmd = std::process::Command::new("cmd");
+            cmd.args(args);
+            let log = std::fs::OpenOptions::new().write(true).open("NUL").unwrap();
+            super::spawn_detached(cmd, log)
+        };
+        for code in [0xC000_012D_u32 as i32, 0xC000_0142_u32 as i32] {
+            let err = run(&["/c", "exit", &code.to_string()]).unwrap_err();
+            assert_eq!(err.raw_os_error(), Some(code));
+        }
+        // Any other exit code, or a child still running after the wait, is a start.
+        for code in [0, 3, 0xC000_012C_u32 as i32, 0xC000_0005_u32 as i32] {
+            run(&["/c", "exit", &code.to_string()]).unwrap();
+        }
+        run(&["/c", "ping", "-n", "2", "127.0.0.1"]).unwrap();
     }
 }
