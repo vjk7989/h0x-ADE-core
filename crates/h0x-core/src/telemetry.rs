@@ -380,4 +380,202 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn identity_anywhere_in_the_export_and_duplicate_keys_never_reach_a_row() {
+        let mut st = AgentUsage::default();
+        let res = vec![
+            s("h0x.terminal", "t1"),
+            s("h0x.terminal", "who@example.com"),
+            s("service.name", "claude-code"),
+            s("user.email", "who@example.com"),
+            s("user.account_uuid", "acct-1234"),
+            s("user.id", "uid-5678"),
+            s("organization.id", "org-9999"),
+        ];
+        let mut rec = record(
+            "api_request",
+            vec![
+                s("model", "opus"),
+                s("model", "org-9999"),
+                s("session.id", "s1"),
+                s("user.email", "who@example.com"),
+                s("organization.id", "org-9999"),
+                s("prompt", "secret prompt"),
+                s("response", "secret answer"),
+            ],
+        );
+        rec["body"] = json!({"stringValue": "secret prompt"});
+        let scope = json!({"scope": {"name": "who@example.com"}, "logRecords": [rec]});
+        let b = json!({"resourceLogs": [{"resource": {"attributes": res}, "scopeLogs": [scope]}]}).to_string();
+        assert_eq!(apply(&mut st, b.as_bytes()), Ok(1));
+        let row = &st.rows[0];
+        // The first of duplicate keys counts.
+        assert_eq!((&*row.terminal, &*row.agent, &*row.model, &*row.session), ("t1", "claude-code", "opus", "s1"));
+        let dir = tmp();
+        write(&dir, &st);
+        let file = std::fs::read_to_string(dir.join(FILE)).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        for out in [serde_json::to_string(&st).unwrap(), format!("{st:?}"), file] {
+            for secret in ["example.com", "acct-1234", "uid-5678", "org-9999", "secret"] {
+                assert!(!out.contains(secret), "{secret} leaked: {out}");
+            }
+        }
+    }
+
+    #[test]
+    fn labels_from_the_wire_are_bounded() {
+        let mut st = AgentUsage::default();
+        let long = "t".repeat(200_000);
+        let rec = record("api_request", vec![s("model", &long), s("session.id", &long)]);
+        apply(&mut st, &body(Some(&long), vec![rec])).unwrap();
+        let row = &st.rows[0];
+        for (name, label) in [("terminal", &row.terminal), ("model", &row.model), ("session", &row.session)] {
+            assert!(label.len() <= 256, "the {name} label keeps {} bytes", label.len());
+        }
+    }
+
+    #[test]
+    fn a_terminal_value_with_separators_or_control_characters_stays_one_opaque_label() {
+        let mut st = AgentUsage::default();
+        for t in ["t1,user.email=x@y.z", "t1\nuser.email=x@y.z", "t1\u{0}=\u{1b}[2J\u{7f}"] {
+            assert_eq!(apply(&mut st, &body(Some(t), vec![api("m", "s", dbl(0.0), 1)])), Ok(1));
+        }
+        assert_eq!(st.rows.len(), 3);
+        for row in &st.rows {
+            assert_eq!((&*row.agent, &*row.model, &*row.session), ("claude-code", "m", "s"));
+            let v = serde_json::to_value(row).unwrap();
+            let mut keys: Vec<_> = v.as_object().unwrap().keys().cloned().collect();
+            keys.sort();
+            assert_eq!(keys, ["agent", "model", "session", "terminal", "usage"]);
+        }
+        let dir = tmp();
+        write(&dir, &st);
+        let back = read(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(back, st);
+    }
+
+    #[test]
+    fn non_utf8_and_very_deep_nesting_are_errors_without_a_crash() {
+        let mut st = AgentUsage::default();
+        let mut bad =
+            br#"{"resourceLogs":[{"resource":{"attributes":[{"key":"h0x.terminal","value":{"stringValue":"t"#.to_vec();
+        bad.extend_from_slice(&[0xff, 0xfe, 0xc0]);
+        bad.extend_from_slice(br#""}}]},"scopeLogs":[]}]}"#);
+        assert!(apply(&mut st, &bad).is_err());
+        // Each within the receiver's 1 MiB body cap.
+        let depth = 500_000;
+        let arrays = format!("{{\"resourceLogs\":{}{}}}", "[".repeat(depth), "]".repeat(depth));
+        assert!(arrays.len() <= 1024 * 1024);
+        assert!(apply(&mut st, arrays.as_bytes()).is_err());
+        let objects = format!("{}1{}", "{\"a\":".repeat(170_000), "}".repeat(170_000));
+        assert!(objects.len() <= 1024 * 1024);
+        assert!(apply(&mut st, objects.as_bytes()).is_err());
+        assert!(st.rows.is_empty());
+        // Nesting well under serde_json's limit in an unrelated attribute still counts.
+        let nested: Value = serde_json::from_str(&format!("{}{}", "[".repeat(100), "]".repeat(100))).unwrap();
+        let rec = record("api_request", vec![json!({"key": "x", "value": {"arrayValue": nested}})]);
+        assert_eq!(apply(&mut st, &body(Some("t"), vec![rec])), Ok(1));
+    }
+
+    #[test]
+    fn huge_or_odd_token_numbers_saturate_or_count_as_nothing() {
+        let past_u64: Value = serde_json::from_str("18446744073709551616").unwrap();
+        let cases = [
+            (json!("18446744073709551616"), u64::MAX),
+            (past_u64, u64::MAX),
+            (json!("1e30"), u64::MAX),
+            (json!("Infinity"), 0),
+            (json!("-inf"), 0),
+            (json!("-5"), 0),
+            (json!(""), 0),
+            (json!(null), 0),
+            (json!("1.9"), 1),
+            (json!(" 42 "), 42),
+            (json!(0), 0),
+        ];
+        for (value, want) in cases {
+            let mut st = AgentUsage::default();
+            let rec = record("api_request", vec![json!({"key": "input_tokens", "value": {"intValue": value}})]);
+            assert_eq!(apply(&mut st, &body(Some("t"), vec![rec])), Ok(1), "{value}");
+            assert_eq!(st.rows[0].usage.input_tokens, want, "{value}");
+        }
+        let costs = [
+            (json!({"stringValue": "Infinity"}), 0.0),
+            (json!({"stringValue": "inf"}), 0.0),
+            (json!({"stringValue": "1e400"}), 0.0),
+            (json!({"stringValue": "-0"}), 0.0),
+            (dbl(1e308), 1e308),
+            (dbl(5e-324), 5e-324),
+        ];
+        for (cost, want) in costs {
+            let mut st = AgentUsage::default();
+            assert_eq!(apply(&mut st, &body(Some("t"), vec![api("m", "s", cost.clone(), 1)])), Ok(1));
+            assert_eq!(st.rows[0].usage.cost_usd, want, "{cost}");
+        }
+    }
+
+    #[test]
+    fn cost_sums_stay_finite_and_survive_a_save() {
+        let mut st = AgentUsage::default();
+        let records = vec![api("m", "s", dbl(f64::MAX), 1), api("m", "s", dbl(f64::MAX), 1)];
+        assert_eq!(apply(&mut st, &body(Some("t"), records)), Ok(2));
+        let cost = st.rows[0].usage.cost_usd;
+        assert!(cost.is_finite(), "the cost sum overflowed to {cost}");
+        let dir = tmp();
+        write(&dir, &st);
+        let back = read(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(back, st, "a save must not lose the totals");
+    }
+
+    #[test]
+    fn a_full_body_of_distinct_sessions_keeps_the_cap() {
+        let mut st = AgentUsage::default();
+        let n = 7000;
+        let mut records: Vec<Value> =
+            (0..n).map(|i| record("api_request", vec![s("session.id", &format!("s{i}"))])).collect();
+        records.extend(std::iter::repeat_n(json!(0), 10_000));
+        let b = body(Some("t"), records);
+        assert!(b.len() <= 1024 * 1024, "{} bytes", b.len());
+        assert_eq!(apply(&mut st, &b), Ok(n));
+        assert_eq!(st.rows.len(), MAX_ROWS);
+        assert_eq!(st.rows[0].session, format!("s{}", n - MAX_ROWS));
+        assert_eq!(st.rows.last().unwrap().session, format!("s{}", n - 1));
+    }
+
+    #[test]
+    fn a_state_dir_with_spaces_is_replaced_whole_with_no_temp_file_left() {
+        let root = tmp();
+        let dir = root.join("Program Files (x86)").join("h0x state");
+        let mut st = AgentUsage::default();
+        apply(&mut st, &body(Some("t"), vec![api("m", "s", dbl(0.5), 1)])).unwrap();
+        write(&dir, &st);
+        apply(&mut st, &body(Some("t"), vec![api("m", "s2", dbl(0.5), 1)])).unwrap();
+        write(&dir, &st);
+        let names: Vec<_> =
+            std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        let back = read(&dir);
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(names, [FILE]);
+        assert_eq!(back, st);
+    }
+
+    #[test]
+    fn a_state_dir_that_is_a_file_is_left_alone() {
+        let root = tmp();
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("not-a-dir");
+        std::fs::write(&file, b"x").unwrap();
+        let mut st = AgentUsage::default();
+        apply(&mut st, &body(Some("t"), vec![api("m", "s", dbl(0.5), 1)])).unwrap();
+        write(&file, &st);
+        let names: Vec<_> =
+            std::fs::read_dir(&root).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        let (kept, back) = (std::fs::read(&file).unwrap(), read(&file));
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(names, ["not-a-dir"]);
+        assert_eq!((kept, back), (b"x".to_vec(), AgentUsage::default()));
+    }
 }

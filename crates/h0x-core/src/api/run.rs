@@ -348,6 +348,28 @@ mod tests {
     }
 
     #[test]
+    fn claude_telemetry_keeps_a_callers_opt_out_and_appends_the_tag_last_to_odd_resource_attributes() {
+        let map = |pairs: &[(&str, &str)]| {
+            pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<std::collections::BTreeMap<_, _>>()
+        };
+        let mut off = map(&[("CLAUDE_CODE_ENABLE_TELEMETRY", "0"), ("OTEL_LOG_USER_PROMPTS", "0")]);
+        super::claude_telemetry_env(&mut off, Some(u16::MAX), "t1");
+        assert_eq!(off["CLAUDE_CODE_ENABLE_TELEMETRY"], "0");
+        assert_eq!(off["OTEL_LOG_USER_PROMPTS"], "0");
+        assert_eq!(off["OTEL_EXPORTER_OTLP_ENDPOINT"], "http://127.0.0.1:65535");
+        assert!(!off.contains_key("OTEL_LOG_ASSISTANT_RESPONSES"));
+
+        for caller in ["team=x,", " team = x ", "  ", "h0x.terminal=evil", "team=x,,"] {
+            let mut env = map(&[("OTEL_RESOURCE_ATTRIBUTES", caller)]);
+            super::claude_telemetry_env(&mut env, Some(4318), "t9");
+            let attrs = &env["OTEL_RESOURCE_ATTRIBUTES"];
+            assert!(attrs.starts_with(caller), "{caller:?} -> {attrs:?}");
+            assert!(attrs.ends_with(",h0x.terminal=t9"), "{caller:?} -> {attrs:?}");
+            assert_eq!(attrs.matches("h0x.terminal=t9").count(), 1, "{attrs:?}");
+        }
+    }
+
+    #[test]
     fn a_bare_h0x_core_is_this_core() {
         let exe = std::path::Path::new("/opt/this/h0x-core");
         let run = |a: &[&str]| {

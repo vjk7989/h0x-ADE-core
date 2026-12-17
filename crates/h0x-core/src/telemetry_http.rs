@@ -235,4 +235,119 @@ mod tests {
         let port = crate::telemetry::port().expect("port set");
         assert!(TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)).await.is_ok());
     }
+
+    #[tokio::test]
+    async fn telemetry_http_takes_a_body_of_exactly_the_cap_and_refuses_an_empty_one() {
+        let (addr, dir) = up("cap-exact").await;
+        let json = r#"{"resourceLogs":[]}"#;
+        let full = format!("{json}{}", " ".repeat(MAX_BODY - json.len()));
+        let out = send(addr, &post("/v1/logs", &full)).await;
+        assert!(out.starts_with("HTTP/1.1 200"), "{}", &out[..out.len().min(200)]);
+        assert!(dir.join("agent-usage.json").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(send(addr, &post("/v1/logs", "")).await.starts_with("HTTP/1.1 400"));
+        assert!(send(addr, &post("/v1/metrics", "")).await.starts_with("HTTP/1.1 200"));
+        assert!(!dir.exists());
+    }
+
+    #[tokio::test]
+    async fn telemetry_http_content_length_forms() {
+        let (addr, dir) = up("length-forms").await;
+        let with = |header: &str| format!("POST /v1/metrics HTTP/1.1\r\n{header}\r\n\r\n{{}}");
+        for ok in
+            ["Content-Length: 2", "CONTENT-LENGTH: 2", "content-length:2", "Content-Length: 0002", "Content-Length: 2 "]
+        {
+            let out = send(addr, &with(ok)).await;
+            assert!(out.starts_with("HTTP/1.1 200"), "{ok:?}: {out}");
+        }
+        for bad in [
+            "Content-Length: -1",
+            "Content-Length:",
+            "Content-Length: 2, 2",
+            "Content-Length: 2\r\nContent-Length: 2",
+            "Content-Length: 99999999999999999999999999",
+            "Content-Length: 0x2",
+        ] {
+            let out = send(addr, &with(bad)).await;
+            assert!(out.starts_with("HTTP/1.1 400"), "{bad:?}: {out}");
+        }
+        assert!(!dir.exists());
+    }
+
+    #[tokio::test]
+    async fn telemetry_http_malformed_heads_are_400() {
+        let (addr, dir) = up("heads").await;
+        let no_colon = "POST /v1/logs HTTP/1.1\r\ncontent-length 2\r\n\r\n{}";
+        assert!(send(addr, no_colon).await.starts_with("HTTP/1.1 400"));
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        s.write_all(b"POST /v1/logs HTTP/1.1\r\nx-name: \xff\xfe\r\ncontent-length: 2\r\n\r\n{}").await.unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).await.unwrap();
+        assert!(out.starts_with("HTTP/1.1 400"), "{out}");
+        assert!(!dir.exists());
+    }
+
+    #[tokio::test]
+    async fn telemetry_http_head_over_the_cap_is_431() {
+        let (addr, dir) = up("head-cap").await;
+        let raw = format!("POST /v1/logs HTTP/1.1\r\nx-pad: {}\r\ncontent-length: 2\r\n\r\n{{}}", "a".repeat(MAX_HEAD));
+        let out = send(addr, &raw).await;
+        assert!(out.starts_with("HTTP/1.1 431"), "{out}");
+        assert!(!dir.exists());
+    }
+
+    #[tokio::test]
+    async fn telemetry_http_paths_match_exactly_and_http_1_0_works() {
+        let (addr, dir) = up("paths").await;
+        for path in ["/v1/logs?x=1", "/v1/logs/", "//v1/logs", "/V1/LOGS", "v1/logs", "/v1/logs#x", ""] {
+            let out = send(addr, &post(path, LOGS)).await;
+            assert!(out.starts_with("HTTP/1.1 404"), "{path:?}: {out}");
+        }
+        let lower = format!("post /v1/logs HTTP/1.1\r\ncontent-length: {}\r\n\r\n{LOGS}", LOGS.len());
+        assert!(send(addr, &lower).await.starts_with("HTTP/1.1 405"));
+        assert!(!dir.exists());
+        let old = format!("POST /v1/logs HTTP/1.0\r\nContent-Length: {}\r\n\r\n{LOGS}", LOGS.len());
+        assert!(send(addr, &old).await.starts_with("HTTP/1.1 200"));
+        assert!(dir.join("agent-usage.json").exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn telemetry_http_a_body_cut_short_by_the_client_is_400() {
+        let (addr, dir) = up("short").await;
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        s.write_all(b"POST /v1/logs HTTP/1.1\r\ncontent-length: 10\r\n\r\n{}").await.unwrap();
+        s.shutdown().await.unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).await.unwrap();
+        assert!(out.starts_with("HTTP/1.1 400"), "{out}");
+        assert!(!dir.exists());
+    }
+
+    #[tokio::test]
+    async fn telemetry_http_replies_never_echo_the_request() {
+        let (addr, dir) = up("echo").await;
+        let identity = r#"{"resourceLogs":[{"resource":{"attributes":[{"key":"user.email","value":{"stringValue":"who@example.com"}},{"key":"organization.id","value":{"stringValue":"org-9999"}}]},"scopeLogs":[{"logRecords":[{"attributes":[{"key":"event.name","value":{"stringValue":"api_request"}},{"key":"prompt","value":{"stringValue":"secret prompt"}}]}]}]}]}"#;
+        let broken = &identity[..identity.len() - 1];
+        let requests = [
+            post("/v1/logs", identity),
+            post("/v1/logs", broken),
+            post("/who@example.com", identity),
+            "GET /v1/logs HTTP/1.1\r\nx-email: who@example.com\r\nx-org: org-9999\r\n\r\n".to_string(),
+        ];
+        for (raw, status) in requests.iter().zip(["200", "400", "404", "405"]) {
+            let out = send(addr, raw).await;
+            assert!(out.starts_with(&format!("HTTP/1.1 {status}")), "{out}");
+            let body = out.split_once("\r\n\r\n").map_or("", |(_, b)| b);
+            assert_eq!(body, if status == "200" { "{}" } else { "" });
+            for secret in ["example.com", "org-9999", "secret"] {
+                assert!(!out.contains(secret), "{secret} echoed: {out}");
+            }
+        }
+        let saved = std::fs::read_to_string(dir.join("agent-usage.json")).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        for secret in ["example.com", "org-9999", "secret"] {
+            assert!(!saved.contains(secret), "{secret} saved");
+        }
+    }
 }
