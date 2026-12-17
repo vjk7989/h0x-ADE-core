@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+## [0.1.27] - 2026-12-17
+
+Fewer start failures on a busy Windows PC, and safer folder checks.
+
+### Fixed
+- On Windows, h0x-core no longer lets a blocking "unable to start correctly" box appear when a program it starts cannot get memory; starting the core retries quietly (0.5 s, 1 s, 2 s) and says plainly that Windows is low on memory if it still fails.
+- Routing a folder never probes a network share or device path, and never blocks the core while it checks.
+- Checking a large JSON object for duplicate keys stays fast.
+- `session.list` describes every agent it can list, not only Claude Code, Codex and OpenCode.
+
 ## [0.1.26] - 2026-12-16
 
 Browser login for the web panel.
