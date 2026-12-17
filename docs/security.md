@@ -97,8 +97,9 @@ An update may also restart an older running core when the installed binary is al
 
 Release installers and updates download a manifest and check the archive's SHA-256 against it.
 The default release service is HTTPS at github.com/vjk7989/h0x-ADE-core/releases.
-This trusts the release service and HTTPS; a checksum is not an independently signed release manifest.
-The manifest is not verified with a separate signing key.
+Releases are also signed with a minisign key, and h0x-core embeds the public key.
+Updates download the manifest and the archive with their `.minisig` files and check both against that key.
+If a signature is missing, bad or made for another file, the update fails and nothing is installed.
 
 Windows release signing is conditional in the release workflow.
 When the signing profile is configured, the workflow signs and verifies the executable with Azure Artifact Signing.
@@ -109,3 +110,16 @@ Do not assume every downloaded build is signed.
 Its `.minisig` must sit beside it (or be given with `--signature`) and must verify against the embedded release key for that file name; a bare binary is refused in release builds, and nothing is swapped on any failure.
 `--check` only verifies. `install.sh` and `install.ps1` download the asset's `.minisig` and have the downloaded h0x-core check it before installing; that first check trusts the freshly downloaded binary itself (trust on first use, anchored in TLS to GitHub), and every later update is checked by the h0x-core already installed.
 On Windows `install.ps1` locks an install folder outside your profile (no inherited rights; only you, SYSTEM and Administrators).
+
+## Agent telemetry
+
+Agent telemetry is off by default.
+Set `telemetry = true` in `config.toml` to turn it on when the core starts.
+The core then listens on 127.0.0.1 only, on a random port, for OTLP/HTTP JSON.
+Terminals the core starts get Claude Code's telemetry settings for logs only, tagged `h0x.terminal`.
+Prompt and response logging is never turned on, and any `OTEL_*` value you set yourself wins.
+The core keeps counts per terminal, agent, model and session: requests, cost in USD and tokens.
+They are saved in `agent-usage.json` in the state directory, at most 1000 rows.
+It never stores email, account or organization ids, prompts or responses.
+Nothing leaves your machine.
+Read the counts with the `telemetry.stats` RPC.
