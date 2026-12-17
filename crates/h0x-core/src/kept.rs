@@ -678,4 +678,181 @@ mod tests {
         assert_eq!((agent.as_str(), session.as_str()), ("claude", UUID));
         assert!(line.contains(UUID) && !line.contains("Some One"), "{line}");
     }
+
+    #[test]
+    fn restart_plan_edge_an_explicit_restart_ignores_the_auto_resume_off_label() {
+        let mut reg = Registry::default();
+        let id = lost(&mut reg, "codex", Some(UUID));
+        reg.terminals.get_mut(&id).unwrap().labels.insert("h0x.resume".into(), "off".into());
+        status(&mut reg, id, "idle");
+        // `h0x.resume=off` only turns off the automatic resume after a loss.
+        assert!(line(&reg, id, &[]).is_none(), "auto resume stays off");
+        let (agent, session, typed) = plan(&reg, id).expect("the person asked for this restart");
+        assert_eq!((agent.as_str(), session.as_str()), ("codex", UUID));
+        assert_eq!(typed, format!("'codex' 'resume' '{UUID}'"));
+    }
+
+    #[test]
+    fn restart_plan_edge_a_session_label_names_only_its_own_agents_session() {
+        let mut reg = Registry::default();
+        for (running, label) in [("claude", format!("codex:{UUID}")), ("codex", format!("claude:{UUID}"))] {
+            let id = nowhere(&mut reg, running, None);
+            reg.terminals.get_mut(&id).unwrap().labels.insert("h0x.session".into(), label.clone());
+            assert_eq!(plan(&reg, id).unwrap_err().kind, "cannot_resume", "{running} with {label}");
+        }
+        let id = nowhere(&mut reg, "codex", None);
+        reg.terminals.get_mut(&id).unwrap().labels.insert("h0x.session".into(), format!("codex:{OTHER}"));
+        let (agent, session, typed) = plan(&reg, id).unwrap();
+        assert_eq!((agent.as_str(), session.as_str()), ("codex", OTHER));
+        assert_eq!(typed, format!("'codex' 'resume' '{OTHER}'"));
+    }
+
+    #[test]
+    fn restart_plan_edge_an_empty_or_mangled_labelled_id_is_refused_and_never_echoed() {
+        let mut reg = Registry::default();
+        for (agent, id) in [
+            ("claude", String::new()),
+            ("claude", format!("{UUID}\n")),
+            ("claude", format!("{UUID}\r")),
+            ("claude", format!("{UUID};rm -rf ~")),
+            ("claude", "$(touch pwned)".to_string()),
+            ("claude", "`touch pwned`".to_string()),
+            ("claude", format!("{UUID} --dangerously-skip-permissions")),
+            ("claude", "--dangerously-skip-permissions".to_string()),
+            ("claude", "../../etc/passwd".to_string()),
+            ("claude", r"C:\Users\a b\.claude\x.jsonl".to_string()),
+            ("claude", UUID.to_uppercase().replace('E', "G")),
+            ("opencode", "ses_".to_string()),
+            ("opencode", "ses_a b".to_string()),
+            ("opencode", "ses_a;b".to_string()),
+            ("opencode", "abc".to_string()),
+            ("codex", "ses_abc".to_string()),
+        ] {
+            let t = nowhere(&mut reg, agent, None);
+            reg.terminals.get_mut(&t).unwrap().labels.insert("h0x.session".into(), format!("{agent}:{id}"));
+            let e = plan(&reg, t).unwrap_err();
+            assert_eq!(e.kind, "cannot_resume", "{agent} {id:?}");
+            assert!(id.is_empty() || !e.message.contains(&id), "{id:?} echoed in {}", e.message);
+        }
+    }
+
+    #[test]
+    fn restart_plan_edge_codex_and_opencode_rows_type_their_own_resume_words() {
+        let mut reg = Registry::default();
+        let id = nowhere(&mut reg, "opencode", Some("ses_abc123XYZ"));
+        let (agent, session, typed) = plan(&reg, id).unwrap();
+        assert_eq!((agent.as_str(), session.as_str()), ("opencode", "ses_abc123XYZ"));
+        assert_eq!(typed, "'opencode' '--session' 'ses_abc123XYZ'");
+        let id = nowhere(&mut reg, "codex", None);
+        reg.terminals.get_mut(&id).unwrap().labels.insert("h0x.session".into(), format!("codex:{UUID}"));
+        assert_eq!(plan(&reg, id).unwrap().2, format!("'codex' 'resume' '{UUID}'"));
+        // A row with no resume command refuses.
+        let id = nowhere(&mut reg, "amp", Some(UUID));
+        assert_eq!(plan(&reg, id).unwrap_err().kind, "cannot_resume");
+    }
+
+    #[test]
+    fn restart_plan_edge_never_types_the_cwd_even_with_a_quote_and_spaces() {
+        let mut reg = Registry::default();
+        let id = nowhere(&mut reg, "claude", None);
+        let t = reg.terminals.get_mut(&id).unwrap();
+        t.labels.insert("h0x.session".into(), format!("claude:{UUID}"));
+        t.cwd = r"C:\Users\a b\it's".into();
+        t.last_cwd = Some(r"C:\Users\a b\it's".into());
+        for (shell, want) in [
+            (r"C:\Program Files\Git\bin\bash.exe", format!("'claude' '--resume' '{UUID}'")),
+            ("/usr/local/bin/fish", format!("'claude' '--resume' '{UUID}'")),
+            (
+                r"C:\Program Files\PowerShell\7\pwsh.exe",
+                format!("& {{ $PSNativeCommandArgumentPassing = 'Legacy'; & 'claude' '--resume' '{UUID}' }}"),
+            ),
+        ] {
+            reg.terminals.get_mut(&id).unwrap().argv = vec![shell.into()];
+            let typed = plan(&reg, id).unwrap().2;
+            assert_eq!(typed, want, "{shell}");
+            assert!(!typed.contains("it's") && !typed.contains("a b"), "{typed}");
+        }
+    }
+
+    #[test]
+    fn restart_plan_edge_quotes_kept_flags_once_for_zsh_fish_powershell_and_pwsh() {
+        let mut reg = Registry::default();
+        let id = lost(&mut reg, "codex", Some(UUID));
+        reg.terminals.get_mut(&id).unwrap().agent.as_mut().unwrap().flags =
+            vec!["--model".into(), r"o'3\x".into(), "--dangerously-bypass-approvals-and-sandbox".into()];
+        let ps = format!(
+            "& {{ $PSNativeCommandArgumentPassing = 'Legacy'; & 'codex' '--model' 'o''3\\x' \
+             '--dangerously-bypass-approvals-and-sandbox' 'resume' '{UUID}' }}"
+        );
+        for (shell, want) in [
+            (
+                "/usr/bin/zsh",
+                format!(r"'codex' '--model' 'o'\''3\x' '--dangerously-bypass-approvals-and-sandbox' 'resume' '{UUID}'"),
+            ),
+            (
+                "/usr/local/bin/fish",
+                format!(r"'codex' '--model' 'o\'3\\x' '--dangerously-bypass-approvals-and-sandbox' 'resume' '{UUID}'"),
+            ),
+            (r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe", ps.clone()),
+            (r"C:\Program Files\PowerShell\7\PWSH.EXE", ps),
+        ] {
+            reg.terminals.get_mut(&id).unwrap().argv = vec![shell.into(), "-NoLogo".into()];
+            let typed = plan(&reg, id).unwrap().2;
+            assert_eq!(typed, want, "{shell}");
+            assert_eq!(typed.matches("'--model'").count(), 1, "{typed}");
+            assert_eq!(typed.matches("dangerously").count(), 1, "{typed}");
+        }
+    }
+
+    #[test]
+    fn restart_plan_edge_a_detected_launch_resumes_without_its_prompt_or_launch_flags() {
+        let argv = ["claude", "--model", "x", "--dangerously-skip-permissions", "--session-id", UUID, "secret prompt"]
+            .map(String::from);
+        let run = crate::sessions::detect(&argv, 5).unwrap();
+        let mut reg = Registry::default();
+        let id = nowhere(&mut reg, "claude", None);
+        reg.terminals.get_mut(&id).unwrap().agent = Some(run);
+        let (agent, session, typed) = plan(&reg, id).unwrap();
+        assert_eq!((agent.as_str(), session.as_str()), ("claude", UUID));
+        assert_eq!(typed, format!("'claude' '--resume' '{UUID}'"));
+    }
+
+    #[test]
+    fn restart_plan_edge_any_status_but_working_or_blocked_may_restart() {
+        let mut reg = Registry::default();
+        let id = lost(&mut reg, "codex", Some(UUID));
+        for state in ["idle", "done", "error"] {
+            status(&mut reg, id, state);
+            assert!(plan(&reg, id).is_ok(), "{state}");
+        }
+        status(&mut reg, id, "working");
+        assert_eq!(plan(&reg, id).unwrap_err().kind, "status_mismatch");
+        reg.terminals.get_mut(&id).unwrap().status = None;
+        assert!(plan(&reg, id).is_ok(), "no status at all");
+    }
+
+    #[test]
+    fn restart_plan_edge_the_agent_or_an_unknown_program_as_argv0_cannot_take_a_line() {
+        let mut reg = Registry::default();
+        let id = lost(&mut reg, "codex", Some(UUID));
+        status(&mut reg, id, "idle");
+        for program in [
+            "codex",
+            "claude",
+            "/usr/local/bin/codex",
+            r"C:\Users\a b\AppData\Roaming\npm\codex.cmd",
+            "node",
+            "python3",
+            "cmd",
+            r"C:\Program Files\nu\bin\nu.exe",
+            "sh-wrapper",
+        ] {
+            reg.terminals.get_mut(&id).unwrap().argv = vec![program.into(), "resume".into(), UUID.into()];
+            assert_eq!(plan(&reg, id).unwrap_err().kind, "cannot_resume", "{program}");
+        }
+        for shell in [r"C:\Program Files\Git\usr\bin\zsh.exe", r"C:\msys64\usr\bin\DASH.EXE", "/bin/sh"] {
+            reg.terminals.get_mut(&id).unwrap().argv = vec![shell.into()];
+            assert!(plan(&reg, id).is_ok(), "{shell}");
+        }
+    }
 }

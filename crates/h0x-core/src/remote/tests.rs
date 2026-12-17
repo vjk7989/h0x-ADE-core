@@ -868,3 +868,37 @@ async fn worktree_calls_go_to_the_machine_named_by_on_without_it() {
     drop(core);
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[tokio::test]
+async fn restart_agent_goes_to_the_machine_its_terminal_address_names() {
+    let root =
+        crate::platform::test_scratch().join(format!("h0x-core-restart-route-{}", crate::platform::random_hex()));
+    let paths = Paths {
+        socket: root.join("core.sock"),
+        holder_socket: root.join("holder.sock"),
+        state: root.clone(),
+        config: root.join("config.toml"),
+    };
+    paths.create_dirs().unwrap();
+    let core = Core::start(paths, crate::api::CoreInfo { id: "here".into(), name: "here".into() }).unwrap();
+    let machine: Machine = serde_json::from_value(json!({
+        "name": "away", "target": "away", "id": "away-id", "host": "away", "version": "test"
+    }))
+    .unwrap();
+    core.lock().machines.push(machine);
+    let method = "terminal.restart_agent";
+    for by in ["away/t3", "away-id/t3"] {
+        let Some((To::Machine(m), sent)) = route(&core, method, &json!({"terminal": by})).unwrap() else {
+            panic!("{by} is not routed to the machine")
+        };
+        assert_eq!(m.name, "away", "{by}");
+        assert_eq!(sent, json!({"terminal": "t3"}), "{by}: the address as it is seen there");
+    }
+    // A plain address, or this core's own name, stays here.
+    assert!(route(&core, method, &json!({"terminal": "t3"})).unwrap().is_none());
+    assert!(route(&core, method, &json!({"terminal": "here/t3"})).unwrap().is_none());
+    let Err(e) = route(&core, method, &json!({"terminal": "nope/t3"})) else { panic!("an unknown machine") };
+    assert_eq!(e.kind, "machine_unknown");
+    drop(core);
+    let _ = std::fs::remove_dir_all(root);
+}

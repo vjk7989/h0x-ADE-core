@@ -157,3 +157,45 @@ fn restart_agent_with_no_agent_refuses_and_presses_nothing() {
     assert_eq!(r["error"]["data"]["kind"], "no_agent", "{r}");
     assert_eq!(get(&s, &t)["state"], "live");
 }
+
+#[test]
+fn restart_agent_types_the_resume_line_exactly_once_with_no_launch_flags() {
+    let (s, t, quit, log) = fake_agent("exit 0");
+    let r = s.connect().call(1, "terminal.restart_agent", serde_json::json!({"terminal": t}));
+    assert_eq!(r["result"]["session"], ID, "{r}");
+    wait_until("the resumed run", || runs(&log).len() == 2);
+    // Anything typed twice would run once the resumed fake ends.
+    std::fs::write(&quit, "").unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    let runs = runs(&log);
+    let settings = h0x_core::shim::claude_settings(true);
+    assert_eq!(runs.len(), 2, "{runs:?}");
+    assert_eq!(runs[1], format!("--settings {settings} --resume {ID}"), "{runs:?}");
+}
+
+#[test]
+fn restart_agent_called_twice_at_once_resumes_the_session_once() {
+    let (s, t, quit, log) = fake_agent("exit 0");
+    let replies: Vec<serde_json::Value> = std::thread::scope(|scope| {
+        let call = || s.connect().call(1, "terminal.restart_agent", serde_json::json!({"terminal": t}));
+        let calls = [scope.spawn(call), scope.spawn(call)];
+        calls.map(|c| c.join().unwrap()).into()
+    });
+    assert!(replies.iter().any(|r| r["result"]["session"] == ID), "{replies:?}");
+    wait_until("the resumed run", || runs(&log).len() >= 2);
+    std::thread::sleep(std::time::Duration::from_millis(2000));
+    std::fs::write(&quit, "").unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    assert_eq!(runs(&log).len(), 2, "one resume, never a second typed line: {replies:?}");
+}
+
+#[test]
+fn restart_agent_whose_terminal_ends_during_the_wait_returns_finished_and_types_nothing() {
+    // The fake takes its shell down with it on ctrl+c.
+    let (s, t, quit, log) = fake_agent("kill -9 $PPID; exit 0");
+    let r = s.connect().call(1, "terminal.restart_agent", serde_json::json!({"terminal": t}));
+    assert_eq!(r["error"]["data"]["kind"], "finished", "{r}");
+    assert_eq!(get(&s, &t)["state"], "finished");
+    std::fs::write(&quit, "").unwrap();
+    assert_eq!(runs(&log).len(), 1, "nothing was typed");
+}
