@@ -1254,8 +1254,17 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("machine rm", "machine.rm"),
 ];
 /// Client-only methods: handshake, opaque document storage, the rules-only `route` (its hidden command reads stdin, not a request), `text.redact` and the hooks' `terminal.vouch`.
-pub const API_ONLY: &[&str] =
-    &["hello", "doc.get", "doc.set", "route", "text.redact", "terminal.vouch", "safe.ensure", "skills.scan", "telemetry.stats"];
+pub const API_ONLY: &[&str] = &[
+    "hello",
+    "doc.get",
+    "doc.set",
+    "route",
+    "text.redact",
+    "terminal.vouch",
+    "safe.ensure",
+    "skills.scan",
+    "telemetry.stats",
+];
 
 #[cfg(test)]
 mod tests {
