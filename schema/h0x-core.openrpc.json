@@ -3665,6 +3665,13 @@
         {
           "code": -32000,
           "data": {
+            "kind": "restarting"
+          },
+          "message": "restarting"
+        },
+        {
+          "code": -32000,
+          "data": {
             "kind": "agent_did_not_exit"
           },
           "message": "agent_did_not_exit"

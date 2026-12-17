@@ -133,7 +133,7 @@ methods! { Ctx<'_>;
         errors ["not_found", "machine_unknown", "finished", "unavailable", "invalid_params"];
     "terminal.restart_agent" => terminal_restart_agent, RestartAgentParams => RestartAgentResult,
         "Restart the coding agent in a terminal and resume the same session (for example after Claude Code updates itself). Only while the agent is idle.",
-        errors ["not_found", "machine_unknown", "finished", "unavailable", "no_agent", "status_mismatch", "cannot_resume", "agent_did_not_exit"];
+        errors ["not_found", "machine_unknown", "finished", "unavailable", "no_agent", "status_mismatch", "cannot_resume", "restarting", "agent_did_not_exit"];
     "terminal.put" => terminal_put, PutParams => PutResult,
         "Write bytes to a file beside a live terminal, on its machine, for its program to read (a pasted image). Lands in a folder of its own, removed with the terminal; the name is kept (a suffix when taken). Types nothing: paste the path yourself.",
         errors ["not_found", "machine_unknown", "finished", "invalid_params"];

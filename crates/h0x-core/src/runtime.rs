@@ -75,6 +75,8 @@ pub struct State {
     /// When each terminal last printed anything, and how many times.
     pub last_output: HashMap<u32, Instant>,
     pub output_seq: HashMap<u32, u64>,
+    /// Terminals with an agent restart running (one at a time).
+    pub restarting: std::collections::HashSet<u32>,
     /// Terminals a read is scrolling right now (viewers paused).
     pub stitching: HashSet<u32>,
     /// The last stitched read per terminal, good while it prints nothing:
