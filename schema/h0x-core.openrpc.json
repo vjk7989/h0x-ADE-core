@@ -884,6 +884,23 @@
         ],
         "type": "object"
       },
+      "RestartAgentResult": {
+        "properties": {
+          "agent": {
+            "description": "The agent that was restarted, e.g. `claude`.",
+            "type": "string"
+          },
+          "session": {
+            "description": "The session id it resumed.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "agent",
+          "session"
+        ],
+        "type": "object"
+      },
       "RouteResult": {
         "properties": {
           "code": {
@@ -3590,6 +3607,86 @@
         "name": "result",
         "schema": {
           "$ref": "#/components/schemas/InterruptResult"
+        }
+      }
+    },
+    {
+      "description": "Restart the coding agent in a terminal and resume the same session (for example after Claude Code updates itself). Only while the agent is idle.",
+      "errors": [
+        {
+          "code": -32000,
+          "data": {
+            "kind": "not_found"
+          },
+          "message": "not_found"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "machine_unknown"
+          },
+          "message": "machine_unknown"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "finished"
+          },
+          "message": "finished"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "no_agent"
+          },
+          "message": "no_agent"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "status_mismatch"
+          },
+          "message": "status_mismatch"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "cannot_resume"
+          },
+          "message": "cannot_resume"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "agent_did_not_exit"
+          },
+          "message": "agent_did_not_exit"
+        }
+      ],
+      "name": "terminal.restart_agent",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "The terminal: `t7`, a name, or `machine/t7`.",
+          "name": "terminal",
+          "required": true,
+          "schema": {
+            "description": "The terminal: `t7`, a name, or `machine/t7`.",
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/RestartAgentResult"
         }
       }
     },

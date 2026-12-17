@@ -136,16 +136,56 @@ impl Core {
         }
     }
 
+    /// Stops the idle agent in terminal `id` (ctrl+c twice) and types the line that resumes its
+    /// session once the shell is back. Returns the agent and the session. Nothing is pressed
+    /// unless the agent can be resumed; the line is worked out before the shell takes over.
+    pub(crate) async fn restart_agent(&self, id: u32) -> Result<(String, String), crate::rpc::RpcError> {
+        let (agent, session, line, seen) = self
+            .type_in(id, Duration::ZERO, false, |st, t| {
+                let (agent, session, line) = restart_plan(&st.reg, id)?;
+                let ctrl_c = crate::keys::encode(st.screens.get(&id).expect("live terminal has a screen"), "ctrl+c")?;
+                let seen = st.output_seq.get(&id).copied().unwrap_or(0);
+                debug_assert!(t.is_live());
+                let steps =
+                    vec![Step::Write(ctrl_c.clone()), Step::Pause(Duration::from_millis(300)), Step::Write(ctrl_c)];
+                Ok(((agent, session, line, seen), steps))
+            })
+            .await?;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while self.lock().reg.terminals.get(&id).is_some_and(|t| t.is_live() && t.agent.is_some()) {
+            if tokio::time::Instant::now() >= deadline {
+                return Err(crate::rpc::RpcError::new(
+                    "agent_did_not_exit",
+                    format!("{agent} did not stop in {}", crate::terminals::address(id)),
+                    "it may be busy; stop it yourself, nothing was typed",
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        self.type_line(id, seen, &line).await?;
+        Ok((agent, session))
+    }
+
     /// Types `line` into the replacement shell of terminal `id` once its prompt has
     /// settled (it printed since `seen` and went quiet); after 10 s, anyway: the
     /// terminal holds the input for the shell.
     async fn type_resume(self: Arc<Self>, id: u32, seen: u64, line: String) {
+        match self.type_line(id, seen, &line).await {
+            Err(e) if e.kind != "finished" => {
+                let _ = writeln!(io::stderr(), "core: resume line not typed: {}", e.message);
+            }
+            _ => {}
+        }
+    }
+
+    /// Waits as `type_resume` says, then types `line` and Enter (`finished` if the terminal ended).
+    async fn type_line(&self, id: u32, seen: u64, line: &str) -> Result<(), crate::rpc::RpcError> {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         loop {
             let ready = {
                 let st = self.lock();
                 if !st.reg.terminals.get(&id).is_some_and(|t| t.is_live()) {
-                    return;
+                    break; // typing says it has finished
                 }
                 st.output_seq.get(&id).copied().unwrap_or(0) > seen
                     && st.last_output.get(&id).is_some_and(|at| at.elapsed() >= crate::input::OUTPUT_SETTLE)
@@ -156,10 +196,7 @@ impl Core {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         let bytes = format!("{line}\r").into_bytes();
-        let typed = self.type_in(id, Duration::ZERO, false, |_, _| Ok(((), vec![Step::Write(bytes)]))).await;
-        if let Err(e) = typed {
-            let _ = writeln!(io::stderr(), "core: resume line not typed: {}", e.message);
-        }
+        self.type_in(id, Duration::ZERO, false, |_, _| Ok(((), vec![Step::Write(bytes)]))).await
     }
 }
 
@@ -197,6 +234,39 @@ fn resume_line(
         })
         .filter(|s| !claimed.contains(s))?;
     Some((session.clone(), crate::sessions::resume_line(run, &session, shell)?))
+}
+
+/// The agent, session and resume line for restarting the agent in terminal `id`: it must be
+/// running, neither working nor blocked, with a session and a shell that can take the line.
+fn restart_plan(reg: &crate::terminals::Registry, id: u32) -> Result<(String, String, String), crate::rpc::RpcError> {
+    use crate::rpc::RpcError;
+    let address = crate::terminals::address(id);
+    let t = reg
+        .terminals
+        .get(&id)
+        .ok_or_else(|| RpcError::new("not_found", format!("{address} was removed"), "see `h0x-core ls --all`"))?;
+    let Some(run) = &t.agent else {
+        return Err(RpcError::new("no_agent", format!("No coding agent is running in {address}"), "nothing was typed"));
+    };
+    if let Some(word) = crate::input::state_word(t).filter(|w| w == "working" || w == "blocked") {
+        return Err(RpcError::new(
+            "status_mismatch",
+            format!("{address} is {word}, not idle"),
+            "wait until the agent is idle; nothing was typed",
+        ));
+    }
+    let shell = Path::new(t.argv.first().map_or("", String::as_str));
+    let (session, line) = resume_line(reg, id, shell, &HashSet::new()).ok_or_else(|| {
+        RpcError::new(
+            "cannot_resume",
+            format!(
+                "{} can't be resumed here: no session was found, or this shell can't take a resume command",
+                run.agent
+            ),
+            "nothing was typed",
+        )
+    })?;
+    Ok((run.agent.clone(), session, line))
 }
 
 #[cfg(test)]
@@ -508,5 +578,104 @@ mod tests {
             assert_eq!(session, "explicit_2", "{agent}");
             assert_eq!(typed, format!("'{command}' '{}' 'explicit_2'", words[0]), "{agent}");
         }
+    }
+
+    fn plan(reg: &Registry, id: u32) -> Result<(String, String, String), crate::rpc::RpcError> {
+        restart_plan(reg, id)
+    }
+
+    fn status(reg: &mut Registry, id: u32, state: &str) {
+        reg.terminals.get_mut(&id).unwrap().status = Some(crate::status::Status {
+            state: state.into(),
+            kind: None,
+            progress: None,
+            app: String::new(),
+            title: String::new(),
+            msg: String::new(),
+        });
+    }
+
+    #[test]
+    fn restart_plan_names_the_agent_the_session_and_the_quoted_line_for_the_terminals_shell() {
+        let mut reg = Registry::default();
+        let id = lost(&mut reg, "codex", Some(UUID));
+        for (shell, want) in [
+            ("/bin/bash", format!("'codex' 'resume' '{UUID}'")),
+            (
+                r"C:\Program Files\PowerShell\7\pwsh.exe",
+                format!("& {{ $PSNativeCommandArgumentPassing = 'Legacy'; & 'codex' 'resume' '{UUID}' }}"),
+            ),
+        ] {
+            reg.terminals.get_mut(&id).unwrap().argv = vec![shell.into(), "-NoLogo".into()];
+            status(&mut reg, id, "idle");
+            let (agent, session, line) = plan(&reg, id).unwrap();
+            assert_eq!((agent.as_str(), session.as_str()), ("codex", UUID), "{shell}");
+            assert_eq!(line, want, "{shell}");
+        }
+    }
+
+    #[test]
+    fn restart_plan_works_for_a_program_that_never_reported_status() {
+        let mut reg = Registry::default();
+        let id = lost(&mut reg, "codex", Some(UUID));
+        assert!(reg.terminals[&id].status.is_none());
+        assert!(plan(&reg, id).is_ok());
+    }
+
+    #[test]
+    fn restart_plan_refuses_with_a_code_and_a_hint_that_nothing_was_typed() {
+        let mut reg = Registry::default();
+        let err = |reg: &Registry, id| plan(reg, id).unwrap_err();
+        assert_eq!(err(&reg, 99).kind, "not_found");
+        let plain = reg.create(NewTerminal { argv: vec!["sh".into()], keep: true, ..Default::default() }, 0).unwrap();
+        assert_eq!(err(&reg, plain).kind, "no_agent");
+        let id = lost(&mut reg, "codex", Some(UUID));
+        for state in ["working", "blocked"] {
+            status(&mut reg, id, state);
+            let e = err(&reg, id);
+            assert_eq!(e.kind, "status_mismatch", "{state}");
+            assert!(e.message.contains(state), "{}", e.message);
+        }
+        status(&mut reg, id, "idle");
+        for shell in ["cmd.exe", r"C:\WINDOWS\system32\CMD.EXE", "/usr/bin/nu", ""] {
+            reg.terminals.get_mut(&id).unwrap().argv = vec![shell.into()];
+            let e = err(&reg, id);
+            assert_eq!(e.kind, "cannot_resume", "{shell:?}");
+            assert!(e.message.contains("can't be resumed"), "{}", e.message);
+        }
+        reg.terminals.get_mut(&id).unwrap().argv.clear();
+        assert_eq!(err(&reg, id).kind, "cannot_resume", "no argv: no shell");
+    }
+
+    #[test]
+    fn restart_plan_has_no_session_to_resume_without_an_id_a_label_or_a_store() {
+        let mut reg = Registry::default();
+        let id = nowhere(&mut reg, "claude", None);
+        assert_eq!(plan(&reg, id).unwrap_err().kind, "cannot_resume");
+    }
+
+    #[test]
+    fn restart_plan_refuses_a_session_id_of_an_odd_shape() {
+        let mut reg = Registry::default();
+        for odd in ["--evil", "a b", "'; rm -rf ~", ""] {
+            let id = lost(&mut reg, "claude", Some(odd));
+            reg.terminals.get_mut(&id).unwrap().last_cwd = Some(
+                std::env::temp_dir().join(format!("h0x-none-{}", crate::platform::random_hex())).display().to_string(),
+            );
+            assert_eq!(plan(&reg, id).unwrap_err().kind, "cannot_resume", "{odd:?}");
+        }
+    }
+
+    #[test]
+    fn restart_plan_resumes_the_session_a_label_names_and_quotes_a_cwd_with_spaces() {
+        let mut reg = Registry::default();
+        let id = nowhere(&mut reg, "claude", None);
+        let t = reg.terminals.get_mut(&id).unwrap();
+        t.labels.insert("h0x.session".into(), format!("claude:{UUID}"));
+        t.cwd = r"C:\Users\Some One\My Project".into();
+        t.argv = vec![r"C:\Program Files\Git\bin\bash.exe".into()];
+        let (agent, session, line) = plan(&reg, id).unwrap();
+        assert_eq!((agent.as_str(), session.as_str()), ("claude", UUID));
+        assert!(line.contains(UUID) && !line.contains("Some One"), "{line}");
     }
 }

@@ -94,3 +94,66 @@ fn the_nil_uuid_and_an_evil_session_label_leave_a_plain_shell() {
 fn an_unknown_shell_gets_no_typed_line() {
     assert_eq!(lose(&format!("claude --session-id {ID}"), None, Some("xonsh")).len(), 1);
 }
+
+/// A kept shell running a fake `claude` that logs each start; `on_int` is its shell trap for ctrl+c.
+/// Returns the session, the terminal, the file that ends the fake, and the log of its runs.
+fn fake_agent(on_int: &str) -> (Session, String, std::path::PathBuf, std::path::PathBuf) {
+    let mut s = Session::new();
+    let bin = s.root.join("fake-bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let log = s.root.join("claude.log");
+    let quit = s.root.join("quit");
+    executable_at(
+        &bin.join("claude"),
+        &format!(
+            "#!/bin/sh\ntrap '{on_int}' INT\necho \"$@\" >> {}\nwhile [ ! -e {} ]; do sleep 0.05; done\n",
+            log.display(),
+            quit.display()
+        ),
+    );
+    s.env.push(("PATH".into(), format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default())));
+    s.env.push(("SHELL".into(), "/bin/sh".into()));
+    s.env.push(("H0X_CORE_FOREGROUND_MS".into(), "30".into()));
+    let t = run(&s, &["--keep"]);
+    s.json(&["send", &t, &format!("claude --session-id {ID} --model x 'secret prompt'")]);
+    wait_until("claude runs and is recorded", || {
+        let raw = std::fs::read_to_string(s.root.join("state/h0x-core/test/terminals.json")).unwrap_or_default();
+        let state: serde_json::Value = serde_json::from_str(&raw).unwrap_or_default();
+        log.exists() && state["terminals"]["1"]["agent"]["agent"] == "claude"
+    });
+    (s, t, quit, log)
+}
+
+fn runs(log: &std::path::Path) -> Vec<String> {
+    std::fs::read_to_string(log).map(|l| l.lines().map(str::to_string).collect()).unwrap_or_default()
+}
+
+#[test]
+fn restart_agent_stops_the_agent_and_resumes_the_same_session_without_the_prompt() {
+    let (s, t, quit, log) = fake_agent("exit 0");
+    let r = s.connect().call(1, "terminal.restart_agent", serde_json::json!({"terminal": t}));
+    assert_eq!(r["result"], serde_json::json!({"agent": "claude", "session": ID}), "{r}");
+    wait_until("the resumed run", || runs(&log).len() == 2);
+    std::fs::write(&quit, "").unwrap();
+    let runs = runs(&log);
+    assert!(runs[1].ends_with(&format!("--resume {ID}")) && !runs[1].contains("secret"), "{runs:?}");
+}
+
+#[test]
+fn restart_agent_that_will_not_exit_types_nothing() {
+    let (s, t, quit, log) = fake_agent("");
+    let r = s.connect().call(1, "terminal.restart_agent", serde_json::json!({"terminal": t}));
+    assert_eq!(r["error"]["data"]["kind"], "agent_did_not_exit", "{r}");
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    assert_eq!(runs(&log).len(), 1, "nothing was typed");
+    std::fs::write(&quit, "").unwrap();
+}
+
+#[test]
+fn restart_agent_with_no_agent_refuses_and_presses_nothing() {
+    let s = Session::new();
+    let t = run(&s, &["sh", "-c", "cat"]);
+    let r = s.connect().call(1, "terminal.restart_agent", serde_json::json!({"terminal": t}));
+    assert_eq!(r["error"]["data"]["kind"], "no_agent", "{r}");
+    assert_eq!(get(&s, &t)["state"], "live");
+}

@@ -812,6 +812,7 @@ const ON_A_TERMINAL: &[&str] = &[
     "terminal.send",
     "terminal.keys",
     "terminal.interrupt",
+    "terminal.restart_agent",
     "terminal.wait",
     "terminal.put",
 ];
