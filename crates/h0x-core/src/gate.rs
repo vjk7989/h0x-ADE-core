@@ -236,7 +236,7 @@ fn shrink(ev: &Value, text: &str, bytes: usize) -> Option<String> {
 /// more than 15 significant digits (rounded to an f64) or an object with a repeated key (merged).
 fn reencode_lossy(text: &str) -> bool {
     let b = text.as_bytes();
-    let mut keys: Vec<Vec<String>> = Vec::new(); // one key list per open object; None-like for arrays
+    let mut keys: Vec<HashSet<String>> = Vec::new(); // one key set per open object; empty for arrays
     let mut is_obj: Vec<bool> = Vec::new();
     let mut i = 0;
     while i < b.len() {
@@ -254,16 +254,15 @@ fn reencode_lossy(text: &str) -> bool {
                     && let Some(k) = text.get(start..i).and_then(|raw| serde_json::from_str::<String>(raw).ok())
                 {
                     let seen = keys.last_mut().expect("object is open");
-                    if seen.contains(&k) {
+                    if !seen.insert(k) {
                         return true;
                     }
-                    seen.push(k);
                 }
                 continue;
             }
             b'{' | b'[' => {
                 is_obj.push(b[i] == b'{');
-                keys.push(Vec::new());
+                keys.push(HashSet::new());
             }
             b'}' | b']' => {
                 is_obj.pop();
@@ -1826,5 +1825,51 @@ mod tests {
         assert!(shown(process(&bash(&doc))).contains("shown re-encoded as"));
         assert!(!reencode_lossy("{\"a\": \"x\", \"a\\u0062\": 1}"));
         assert!(reencode_lossy("{\"b\": 1, \"\\u0062\": 1}"));
+    }
+
+    #[test]
+    fn many_distinct_keys_are_checked_quickly_and_a_late_duplicate_is_found() {
+        let body = (0..50_000).map(|n| format!("\"k{n}\": 1")).collect::<Vec<_>>().join(", ");
+        let started = std::time::Instant::now();
+        assert!(!reencode_lossy(&format!("{{{body}}}")));
+        assert!(reencode_lossy(&format!("{{{body}, \"k0\": 2}}")));
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn duplicate_keys_are_found_at_every_position_and_only_within_one_object() {
+        for dup in [
+            r#"{"a": 1, "a": 2, "b": 3}"#,
+            r#"{"b": 1, "c": 2, "a": 3, "a": 4}"#,
+            r#"{"a": 1, "a": 2}"#,
+            r#"{"😀": 1, "😀": 2}"#,
+            r#"{"a\"b": 1, "a\"b": 2}"#,
+            r#"{"a\\": 1, "a\\": 2}"#,
+            r#"{"a": {"x": 1}, "a": 2}"#,
+            r#"{"a": [1, {"y": 2}], "a": 3}"#,
+            r#"[{"k": 1}, {"k": 2, "k": 3}]"#,
+            r#"{"o": {"p": {"k": 1, "k": 2}}}"#,
+        ] {
+            assert!(reencode_lossy(dup), "{dup}");
+        }
+        for clean in [
+            "",
+            "{}",
+            "[]",
+            "[{}, {}]",
+            r#"{"a": "a"}"#,
+            r#"["a", "a"]"#,
+            r#"{"a": {"a": 1}, "b": 2}"#,
+            r#"{"a": 1, "A": 2, "a ": 3}"#,
+            r#"[{"k": 1}, {"k": 2}]"#,
+            r#"{"a\\": 1, "a": 2}"#,
+            r#"{"a": "b", "b": "a"}"#,
+        ] {
+            assert!(!reencode_lossy(clean), "{clean}");
+        }
+        // Truncated input is not a panic.
+        for cut in [r#"{"a"#, r#"{"a\"#, r#"{"a": 1, "a"#, "{\"\\é", "{{{{"] {
+            let _ = reencode_lossy(cut);
+        }
     }
 }

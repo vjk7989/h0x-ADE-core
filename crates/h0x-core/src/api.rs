@@ -150,7 +150,7 @@ methods! { Ctx<'_>;
         "Write an opaque JSON document (at most 1 MiB) if its version still matches. Null deletes the value but retains its version. Persists atomically and emits a doc event.",
         errors ["invalid_params", "conflict", "internal", "machine_unknown", "unavailable", "needs_update"];
     "session.list" => session_list, SessionListParams => SessionListResult,
-        "The agent sessions that ran in a folder, here or on a machine (`on`), newest first: Claude Code, Codex and OpenCode, read from each agent's own store (OpenCode's database read-only). Files that cannot be read are left out.",
+        "The agent sessions that ran in a folder, here or on a machine (`on`), newest first: every agent HyperOx has a session finder for (Claude Code, Codex, OpenCode, Gemini and more), read from each agent's own store (OpenCode's database read-only). Files that cannot be read are left out.",
         errors ["invalid_params", "machine_unknown", "unavailable", "needs_update"];
     "session.resume_argv" => session_resume_argv, SessionParams => SessionResumeResult,
         "The command (argv, never a shell string) that resumes an agent's session, here or on a machine (`on`): Claude Code, Codex, OpenCode and the other agents the runtime restores. The id must have its agent's shape.",
@@ -290,7 +290,7 @@ async fn templates_list(core: Ctx<'_>, _: Empty) -> Result<TemplatesResult, RpcE
 }
 
 async fn route(_: Ctx<'_>, params: crate::route::RouteParams) -> Result<crate::route::RouteResult, RpcError> {
-    Ok(crate::route::route(&params))
+    blocking(move || Ok(crate::route::route(&params))).await
 }
 
 async fn text_redact(_: Ctx<'_>, params: crate::bridge::RedactParams) -> Result<crate::bridge::RedactResult, RpcError> {

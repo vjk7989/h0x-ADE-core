@@ -96,8 +96,22 @@ fn is_source(name: &str) -> bool {
 }
 
 /// A manifest in the directory, or at least `SRC_MIN` source files in it and one level down
-/// (`src`, `lib`, `crates`). Unreadable means no.
+/// (`src`, `lib`, `crates`). Unreadable means no. A path starting with `\` (UNC, device or
+/// rooted) is refused before any filesystem call, so it never touches a network share; on Windows
+/// `/` counts as `\`. The verbatim disk form `\\?\C:\...` (what `canonicalize` returns) is local.
 fn is_code_repo(dir: &Path) -> bool {
+    let mut s = dir.to_string_lossy().into_owned();
+    if cfg!(windows) {
+        s = s.replace('/', "\\");
+    }
+    let b = s.as_bytes();
+    let verbatim_disk = s.starts_with(r"\\?\")
+        && b.get(4).is_some_and(u8::is_ascii_alphabetic)
+        && b.get(5) == Some(&b':')
+        && matches!(b.get(6), None | Some(b'\\'));
+    if s.starts_with('\\') && !verbatim_disk {
+        return false;
+    }
     let Ok(entries) = std::fs::read_dir(dir) else { return false };
     let names: Vec<String> = entries.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
     if names.iter().any(|n| MANIFESTS.contains(&n.as_str())) {
@@ -414,6 +428,60 @@ mod tests {
             assert_eq!(d.model, None);
             let ro = route(&RouteParams { cwd: Some(cwd.into()), prompt: RO.into() });
             assert!(!ro.graft, "{cwd}");
+        }
+    }
+
+    #[test]
+    fn backslash_rooted_cwds_are_refused_but_normal_paths_work() {
+        for cwd in [r"\\server\share", r"\\?\UNC\server\share", r"\foo", ""] {
+            assert!(!is_code_repo(Path::new(cwd)), "{cwd:?}");
+            let d = route(&RouteParams { cwd: Some(cwd.into()), prompt: RO.into() });
+            assert!(!d.code && !d.graft, "{cwd:?}");
+        }
+        // A drive path is not refused by the guard (it is simply absent here).
+        assert!(!is_code_repo(Path::new(r"C:\repo")));
+        let r = repo();
+        assert!(is_code_repo(r.path()));
+        assert!(go(Some(r.path()), "Fix it").code);
+    }
+
+    #[test]
+    fn verbatim_device_and_bare_backslash_cwds_are_refused_even_for_a_real_repo() {
+        let r = repo();
+        for cwd in [r"\\.\pipe\h0x".to_string(), r"\".into(), r"\\".into(), r"\\?\UNC\server\share".into()] {
+            assert!(!is_code_repo(Path::new(&cwd)), "{cwd:?}");
+            let d = route(&RouteParams { cwd: Some(cwd.clone()), prompt: format!("{RO} Who calls main?") });
+            assert!(!d.code && !d.graft, "{cwd:?}");
+            assert_eq!(d.kind, "logs-data-general", "{cwd:?}");
+        }
+        assert!(is_code_repo(r.path()));
+        // A verbatim local drive path (what `fs::canonicalize` returns on Windows) is not refused.
+        assert!(!is_code_repo(Path::new(r"\\?\C:\no-such-dir-h0x")));
+        assert!(!is_code_repo(Path::new(r"\\?\C:")));
+        #[cfg(windows)]
+        {
+            let real = r.path().display().to_string();
+            assert!(is_code_repo(Path::new(&format!(r"\\?\{real}"))), "verbatim real repo");
+            for cwd in ["//server/share", "//?/UNC/server/share", "//./pipe/x"] {
+                assert!(!is_code_repo(Path::new(cwd)), "{cwd:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn forward_slash_relative_and_whitespace_led_cwds_are_not_caught_by_the_guard() {
+        let r = repo();
+        // Forward slashes reach the same repo on every platform.
+        let forward = r.path().to_string_lossy().replace('\\', "/");
+        assert!(is_code_repo(Path::new(&forward)), "{forward}");
+        // Relative paths resolve against the process directory (the crate root under cargo test).
+        assert!(is_code_repo(Path::new(".")));
+        assert!(is_code_repo(Path::new("src")));
+        assert!(!is_code_repo(Path::new("no-such-dir-h0x")));
+        // A leading blank is not a backslash start: the guard lets it through, the lookup finds nothing.
+        for cwd in [r" \foo", "\t\\foo", r" \\?\C:\no-such-dir-h0x"] {
+            assert!(!is_code_repo(Path::new(cwd)), "{cwd:?}");
+            assert!(!go(Some(Path::new(cwd)), "Fix it").code, "{cwd:?}");
         }
     }
 
