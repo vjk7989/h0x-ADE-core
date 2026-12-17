@@ -44,6 +44,7 @@ pub mod status;
 pub mod stitch;
 pub mod sweep;
 pub mod telemetry;
+pub mod telemetry_http;
 pub mod templates;
 pub mod terminals;
 pub mod viewers;

@@ -106,6 +106,10 @@ pub fn serve() -> io::Result<()> {
         tokio::spawn(crate::safeagents::sweeper(core.paths.state.clone()));
         tokio::spawn(core.clone().save_when_due());
         tokio::spawn(core.clone().flush_statuses_when_due());
+        if crate::telemetry::telemetry_on(&core.paths.config) {
+            crate::telemetry::load(&core.paths.state);
+            crate::telemetry_http::start(core.paths.state.clone()).await;
+        }
         let term = platform::termination();
         tokio::pin!(term);
         loop {
