@@ -33,6 +33,19 @@
         ],
         "type": "object"
       },
+      "AgentUsage": {
+        "description": "Every row, least recently updated first.",
+        "properties": {
+          "rows": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/UsageRow"
+            },
+            "type": "array"
+          }
+        },
+        "type": "object"
+      },
       "AttachResult": {
         "properties": {
           "automatic_input": {
@@ -868,6 +881,23 @@
         "required": [
           "path",
           "branch_deleted"
+        ],
+        "type": "object"
+      },
+      "RestartAgentResult": {
+        "properties": {
+          "agent": {
+            "description": "The agent that was restarted, e.g. `claude`.",
+            "type": "string"
+          },
+          "session": {
+            "description": "The session id it resumed.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "agent",
+          "session"
         ],
         "type": "object"
       },
@@ -1749,6 +1779,80 @@
         ],
         "type": "object"
       },
+      "Usage": {
+        "description": "Summed usage of one key.",
+        "properties": {
+          "cache_creation_tokens": {
+            "default": 0,
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "cache_read_tokens": {
+            "default": 0,
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "cost_usd": {
+            "default": 0.0,
+            "format": "double",
+            "type": "number"
+          },
+          "input_tokens": {
+            "default": 0,
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "output_tokens": {
+            "default": 0,
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "requests": {
+            "default": 0,
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "UsageRow": {
+        "description": "Usage of one (terminal, agent, model, session).",
+        "properties": {
+          "agent": {
+            "default": "",
+            "type": "string"
+          },
+          "model": {
+            "default": "",
+            "type": "string"
+          },
+          "session": {
+            "default": "",
+            "type": "string"
+          },
+          "terminal": {
+            "default": "",
+            "type": "string"
+          },
+          "usage": {
+            "$ref": "#/components/schemas/Usage",
+            "default": {
+              "cache_creation_tokens": 0,
+              "cache_read_tokens": 0,
+              "cost_usd": 0.0,
+              "input_tokens": 0,
+              "output_tokens": 0,
+              "requests": 0
+            }
+          }
+        },
+        "type": "object"
+      },
       "VouchResult": {
         "properties": {
           "ok": {
@@ -1893,7 +1997,7 @@
       "name": "Apache-2.0"
     },
     "title": "h0x-core",
-    "version": "0.1.27"
+    "version": "0.1.28"
   },
   "methods": [
     {
@@ -2342,6 +2446,19 @@
         "name": "result",
         "schema": {
           "$ref": "#/components/schemas/GateStats"
+        }
+      }
+    },
+    {
+      "description": "Cost and tokens the coding agents in HyperOx terminals reported to this core (only while telemetry is on; empty otherwise). No prompts or account details are kept.",
+      "errors": [],
+      "name": "telemetry.stats",
+      "paramStructure": "by-name",
+      "params": [],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/AgentUsage"
         }
       }
     },
@@ -3490,6 +3607,93 @@
         "name": "result",
         "schema": {
           "$ref": "#/components/schemas/InterruptResult"
+        }
+      }
+    },
+    {
+      "description": "Restart the coding agent in a terminal and resume the same session (for example after Claude Code updates itself). Only while the agent is idle.",
+      "errors": [
+        {
+          "code": -32000,
+          "data": {
+            "kind": "not_found"
+          },
+          "message": "not_found"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "machine_unknown"
+          },
+          "message": "machine_unknown"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "finished"
+          },
+          "message": "finished"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "no_agent"
+          },
+          "message": "no_agent"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "status_mismatch"
+          },
+          "message": "status_mismatch"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "cannot_resume"
+          },
+          "message": "cannot_resume"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "restarting"
+          },
+          "message": "restarting"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "agent_did_not_exit"
+          },
+          "message": "agent_did_not_exit"
+        }
+      ],
+      "name": "terminal.restart_agent",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "The terminal: `t7`, a name, or `machine/t7`.",
+          "name": "terminal",
+          "required": true,
+          "schema": {
+            "description": "The terminal: `t7`, a name, or `machine/t7`.",
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/RestartAgentResult"
         }
       }
     },
