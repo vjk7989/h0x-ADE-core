@@ -232,7 +232,9 @@ pub(crate) fn terminal_env(
     cwd: &str,
     mut env: BTreeMap<String, String>,
 ) -> (BTreeMap<String, String>, String) {
-    env.insert("H0X_TERMINAL_ID".into(), crate::terminals::address(id));
+    let address = crate::terminals::address(id);
+    claude_telemetry_env(&mut env, crate::telemetry::port(), &address);
+    env.insert("H0X_TERMINAL_ID".into(), address);
     if let Some(exe) = crate::client::own_exe() {
         env.insert("H0X_CORE_EXE".into(), exe.to_string_lossy().into_owned()); // the Token Saver hook's command
     }
@@ -243,6 +245,33 @@ pub(crate) fn terminal_env(
     // Preserve the requested spelling, including symlinks.
     env.insert("PWD".into(), cwd.into());
     (env, scope)
+}
+
+/// Points Claude Code's telemetry at the core's loopback listener, tagged with the terminal.
+/// Keys the caller already set win; an existing `OTEL_RESOURCE_ATTRIBUTES` gets the tag appended.
+fn claude_telemetry_env(env: &mut BTreeMap<String, String>, port: Option<u16>, terminal: &str) {
+    let Some(port) = port else { return };
+    let tag = format!("h0x.terminal={terminal}");
+    match env.get_mut("OTEL_RESOURCE_ATTRIBUTES") {
+        Some(attrs) if !attrs.is_empty() => {
+            attrs.push(',');
+            attrs.push_str(&tag);
+        }
+        _ => {
+            env.insert("OTEL_RESOURCE_ATTRIBUTES".into(), tag);
+        }
+    }
+    let endpoint = format!("http://127.0.0.1:{port}");
+    for (key, value) in [
+        ("CLAUDE_CODE_ENABLE_TELEMETRY", "1"),
+        ("OTEL_LOGS_EXPORTER", "otlp"),
+        ("OTEL_METRICS_EXPORTER", "none"),
+        ("OTEL_TRACES_EXPORTER", "none"),
+        ("OTEL_EXPORTER_OTLP_PROTOCOL", "http/json"),
+        ("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint.as_str()),
+    ] {
+        env.entry(key.into()).or_insert_with(|| value.into());
+    }
 }
 
 /// The core's environment with its own terminal identity and explicit client overrides.
@@ -281,6 +310,43 @@ pub(crate) fn child_env(base: BTreeMap<String, String>, extra: BTreeMap<String, 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn claude_telemetry_is_added_only_when_the_listener_runs_and_never_overrides_the_caller() {
+        let map = |pairs: &[(&str, &str)]| {
+            pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<std::collections::BTreeMap<_, _>>()
+        };
+        let mut off = map(&[("A", "1")]);
+        super::claude_telemetry_env(&mut off, None, "t12");
+        assert_eq!(off, map(&[("A", "1")]));
+
+        let mut on = map(&[]);
+        super::claude_telemetry_env(&mut on, Some(4318), "t12");
+        assert_eq!(on["CLAUDE_CODE_ENABLE_TELEMETRY"], "1");
+        assert_eq!(on["OTEL_LOGS_EXPORTER"], "otlp");
+        assert_eq!(on["OTEL_METRICS_EXPORTER"], "none");
+        assert_eq!(on["OTEL_TRACES_EXPORTER"], "none");
+        assert_eq!(on["OTEL_EXPORTER_OTLP_PROTOCOL"], "http/json");
+        assert_eq!(on["OTEL_EXPORTER_OTLP_ENDPOINT"], "http://127.0.0.1:4318");
+        assert_eq!(on["OTEL_RESOURCE_ATTRIBUTES"], "h0x.terminal=t12");
+        for k in ["OTEL_LOG_USER_PROMPTS", "OTEL_LOG_ASSISTANT_RESPONSES", "OTEL_LOG_TOOL_CONTENT"] {
+            assert!(!on.contains_key(k), "{k} must stay off");
+        }
+
+        let mut own = map(&[
+            ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://collector:4318"),
+            ("OTEL_LOGS_EXPORTER", "console"),
+            ("OTEL_RESOURCE_ATTRIBUTES", "team=x"),
+        ]);
+        super::claude_telemetry_env(&mut own, Some(4318), "t3");
+        assert_eq!(own["OTEL_EXPORTER_OTLP_ENDPOINT"], "http://collector:4318");
+        assert_eq!(own["OTEL_LOGS_EXPORTER"], "console");
+        assert_eq!(own["OTEL_RESOURCE_ATTRIBUTES"], "team=x,h0x.terminal=t3");
+
+        let mut empty = map(&[("OTEL_RESOURCE_ATTRIBUTES", "")]);
+        super::claude_telemetry_env(&mut empty, Some(1), "t1");
+        assert_eq!(empty["OTEL_RESOURCE_ATTRIBUTES"], "h0x.terminal=t1");
+    }
+
     #[test]
     fn a_bare_h0x_core_is_this_core() {
         let exe = std::path::Path::new("/opt/this/h0x-core");
