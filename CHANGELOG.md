@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+## [0.1.28] - 2026-12-17
+
+Restart an agent and keep its conversation, and see what agents cost.
+
+### Added
+- `terminal.restart_agent`: restart the coding agent in a terminal and resume the same session, for example after Claude Code prints "Update installed · Restart to update". It only runs while the agent is idle, works out the resume command for the terminal's shell before stopping anything, presses ctrl+c twice, waits up to 10 s for the shell, then types the command. If the agent is busy, no session is found, the shell can't take a command (cmd, a `sh -c` wrapper), a restart is already running, the agent doesn't exit, or the terminal ends meanwhile, nothing is typed and the reason is returned. Works on remote `machine/tN` terminals and even when automatic resume is off for that terminal.
+- Agent telemetry, off by default: with `telemetry = true` in config.toml, h0x-core listens on 127.0.0.1 only for the OpenTelemetry logs Claude Code sends from terminals it starts, and keeps per terminal, agent, model and session totals of requests, USD cost and tokens in `agent-usage.json`. Prompts, responses, email and account ids are never stored; nothing leaves the machine. Read them with `telemetry.stats`.
+
+### Changed
+- `docs/security.md` now says plainly that updates are checked against the release signing key, and describes agent telemetry.
+
 ## [0.1.27] - 2026-12-17
 
 Fewer start failures on a busy Windows PC, and safer folder checks.
