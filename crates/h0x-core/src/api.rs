@@ -78,6 +78,9 @@ methods! { Ctx<'_>;
     "gate.stats" => gate_stats, Empty => crate::gate::GateStats,
         "What the Token Saver has saved on this machine: tokens, replaced outputs, bytes in and bytes shown (zeros when it never ran).",
         errors [];
+    "telemetry.stats" => telemetry_stats, Empty => crate::telemetry::AgentUsage,
+        "Cost and tokens the coding agents in HyperOx terminals reported to this core (only while telemetry is on; empty otherwise). No prompts or account details are kept.",
+        errors [];
     "route" => route, crate::route::RouteParams => crate::route::RouteResult,
         "Classify a session start from its working directory and first prompt, with rules only: the session kind, the tools it needs, whether a code map helps and whether the cheap model is enough. Without `cwd` (a remote machine) there is no code map and no model change; an empty prompt or an unreadable directory gives the edit profile.",
         errors [];
@@ -375,6 +378,10 @@ async fn vouch_ok(core: Ctx<'_>, terminal: &str, scope: &str) -> bool {
 
 async fn gate_stats(core: Ctx<'_>, _: Empty) -> Result<crate::gate::GateStats, RpcError> {
     Ok(crate::gate::read_stats(&core.paths.state))
+}
+
+async fn telemetry_stats(_: Ctx<'_>, _: Empty) -> Result<crate::telemetry::AgentUsage, RpcError> {
+    Ok(crate::telemetry::stats())
 }
 
 async fn terminal_list(core: Ctx<'_>, p: ListParams) -> Result<ListResult, RpcError> {
