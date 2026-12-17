@@ -98,6 +98,11 @@ fn an_unknown_shell_gets_no_typed_line() {
 /// A kept shell running a fake `claude` that logs each start; `on_int` is its shell trap for ctrl+c.
 /// Returns the session, the terminal, the file that ends the fake, and the log of its runs.
 fn fake_agent(on_int: &str) -> (Session, String, std::path::PathBuf, std::path::PathBuf) {
+    fake_agent_with(on_int, &["--keep"])
+}
+
+/// `fake_agent` with the options `run` gets (`--keep` or none).
+fn fake_agent_with(on_int: &str, options: &[&str]) -> (Session, String, std::path::PathBuf, std::path::PathBuf) {
     let mut s = Session::new();
     let bin = s.root.join("fake-bin");
     std::fs::create_dir_all(&bin).unwrap();
@@ -114,7 +119,7 @@ fn fake_agent(on_int: &str) -> (Session, String, std::path::PathBuf, std::path::
     s.env.push(("PATH".into(), format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default())));
     s.env.push(("SHELL".into(), "/bin/sh".into()));
     s.env.push(("H0X_CORE_FOREGROUND_MS".into(), "30".into()));
-    let t = run(&s, &["--keep"]);
+    let t = run(&s, options);
     s.json(&["send", &t, &format!("claude --session-id {ID} --model x 'secret prompt'")]);
     wait_until("claude runs and is recorded", || {
         let raw = std::fs::read_to_string(s.root.join("state/h0x-core/test/terminals.json")).unwrap_or_default();
@@ -142,7 +147,10 @@ fn restart_agent_stops_the_agent_and_resumes_the_same_session_without_the_prompt
 #[test]
 fn restart_agent_that_will_not_exit_types_nothing() {
     let (s, t, quit, log) = fake_agent("");
-    let r = s.connect().call(1, "terminal.restart_agent", serde_json::json!({"terminal": t}));
+    // The core waits 10 s for the agent to leave: longer than the helper's read timeout.
+    let mut conn = s.connect();
+    conn.writer.set_read_timeout(Some(std::time::Duration::from_secs(40))).unwrap();
+    let r = conn.call(1, "terminal.restart_agent", serde_json::json!({"terminal": t}));
     assert_eq!(r["error"]["data"]["kind"], "agent_did_not_exit", "{r}");
     std::thread::sleep(std::time::Duration::from_millis(1500));
     assert_eq!(runs(&log).len(), 1, "nothing was typed");
@@ -191,8 +199,8 @@ fn restart_agent_called_twice_at_once_resumes_the_session_once() {
 
 #[test]
 fn restart_agent_whose_terminal_ends_during_the_wait_returns_finished_and_types_nothing() {
-    // The fake takes its shell down with it on ctrl+c.
-    let (s, t, quit, log) = fake_agent("kill -9 $PPID; exit 0");
+    // The fake takes its shell down with it on ctrl+c; not kept, so the terminal ends.
+    let (s, t, quit, log) = fake_agent_with("kill -9 $PPID; exit 0", &[]);
     let r = s.connect().call(1, "terminal.restart_agent", serde_json::json!({"terminal": t}));
     assert_eq!(r["error"]["data"]["kind"], "finished", "{r}");
     assert_eq!(get(&s, &t)["state"], "finished");

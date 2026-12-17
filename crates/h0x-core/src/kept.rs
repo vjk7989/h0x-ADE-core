@@ -141,7 +141,7 @@ impl Core {
     /// unless the agent can be resumed; the line is worked out before the shell takes over.
     pub(crate) async fn restart_agent(&self, id: u32) -> Result<(String, String), crate::rpc::RpcError> {
         let _guard = RestartGuard::take(self, id)?;
-        let (agent, session, line, seen) = self
+        let (agent, session, line, seen, pid) = self
             .type_in(id, Duration::ZERO, false, |st, t| {
                 let (agent, session, line) = restart_plan(&st.reg, id)?;
                 let ctrl_c = crate::keys::encode(st.screens.get(&id).expect("live terminal has a screen"), "ctrl+c")?;
@@ -149,11 +149,21 @@ impl Core {
                 debug_assert!(t.is_live());
                 let steps =
                     vec![Step::Write(ctrl_c.clone()), Step::Pause(Duration::from_millis(300)), Step::Write(ctrl_c)];
-                Ok(((agent, session, line, seen), steps))
+                Ok(((agent, session, line, seen, t.pid), steps))
             })
             .await?;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-        while self.lock().reg.terminals.get(&id).is_some_and(|t| t.is_live() && t.agent.is_some()) {
+        // The agent clearing means the shell is back, unless the shell itself went (the terminal
+        // finished, or a kept one lost its program): then there is nothing to type into.
+        loop {
+            match self.lock().reg.terminals.get(&id) {
+                Some(t) if t.is_live() && t.pid == pid => {
+                    if t.agent.is_none() {
+                        break;
+                    }
+                }
+                _ => return Err(shell_ended(id)),
+            }
             if tokio::time::Instant::now() >= deadline {
                 return Err(crate::rpc::RpcError::new(
                     "agent_did_not_exit",
@@ -163,7 +173,7 @@ impl Core {
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        self.type_line(id, seen, &line).await?;
+        self.type_line(id, seen, &line, pid).await?;
         Ok((agent, session))
     }
 
@@ -171,7 +181,7 @@ impl Core {
     /// settled (it printed since `seen` and went quiet); after 10 s, anyway: the
     /// terminal holds the input for the shell.
     async fn type_resume(self: Arc<Self>, id: u32, seen: u64, line: String) {
-        match self.type_line(id, seen, &line).await {
+        match self.type_line(id, seen, &line, None).await {
             Err(e) if e.kind != "finished" => {
                 let _ = writeln!(io::stderr(), "core: resume line not typed: {}", e.message);
             }
@@ -180,7 +190,8 @@ impl Core {
     }
 
     /// Waits as `type_resume` says, then types `line` and Enter (`finished` if the terminal ended).
-    async fn type_line(&self, id: u32, seen: u64, line: &str) -> Result<(), crate::rpc::RpcError> {
+    /// With `pid` (a restart): the shell it started with must still be there.
+    async fn type_line(&self, id: u32, seen: u64, line: &str, pid: Option<u32>) -> Result<(), crate::rpc::RpcError> {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         loop {
             let ready = {
@@ -197,8 +208,23 @@ impl Core {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         let bytes = format!("{line}\r").into_bytes();
-        self.type_in(id, Duration::ZERO, false, |_, _| Ok(((), vec![Step::Write(bytes)]))).await
+        self.type_in(id, Duration::ZERO, false, |_, t| {
+            if pid.is_some() && t.pid != pid {
+                return Err(shell_ended(id));
+            }
+            Ok(((), vec![Step::Write(bytes)]))
+        })
+        .await
     }
+}
+
+fn shell_ended(id: u32) -> crate::rpc::RpcError {
+    let address = crate::terminals::address(id);
+    crate::rpc::RpcError::new(
+        "finished",
+        format!("{address} ended while its agent was stopping"),
+        format!("nothing was typed; see h0x-core read {address}"),
+    )
 }
 
 /// Marks terminal `id` as restarting until dropped.
