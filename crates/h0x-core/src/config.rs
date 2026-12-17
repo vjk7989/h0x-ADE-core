@@ -40,6 +40,9 @@ pub struct Config {
     /// when Agent security is available). Any other value or type is off.
     #[serde(default, deserialize_with = "raw_bool")]
     pub skill_scan: Option<bool>,
+    /// Agent usage telemetry to HyperOx's own receiver: only a real `true` turns it on. Any other value or type is off.
+    #[serde(default, deserialize_with = "raw_bool")]
+    pub telemetry: Option<bool>,
     /// Remote control limits (`h0x-core bridge`).
     #[serde(default)]
     pub bridge: BridgeConfig,

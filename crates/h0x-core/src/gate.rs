@@ -63,7 +63,7 @@ fn add_stats(state: &Path, bytes_in: usize, shown: usize) {
 
 /// Swaps `bytes` in whole through a temp file no other process shares, so racing hooks never
 /// rename each other's half-written file.
-fn write_unique(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_unique(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
     let tmp = path.with_extension(format!("{}.{nanos}.tmp", std::process::id()));
     let written = std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, path));
