@@ -4,7 +4,7 @@
 //! the finding leave this module: never `task` or the raw `arguments`.
 
 use serde::{Deserialize, Serialize};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{BufRead, Read, Seek, SeekFrom};
 use std::path::Path;
 
 /// The journal tail that is read: older calls are not looked at.
@@ -22,6 +22,23 @@ pub struct Call {
     /// `warn`, `flag` or `block`.
     pub verdict: &'static str,
     pub finding: String,
+    pub subject: Subject,
+}
+
+/// What a call touched, derived from the tool and its arguments only.
+#[derive(Debug, PartialEq, Serialize)]
+pub struct Subject {
+    /// `mcp`, `skill`, `program`, `package`, `host` or `tool`.
+    pub kind: &'static str,
+    pub name: String,
+}
+
+/// Verdict totals over a whole journal.
+#[derive(Debug, Default, PartialEq, Serialize)]
+pub struct Counts {
+    pub block: u64,
+    pub flag: u64,
+    pub warn: u64,
 }
 
 #[derive(Deserialize)]
@@ -73,14 +90,137 @@ fn call(line: &str) -> Option<Call> {
         Some(reason) => reason,
         None => first_signal(l.signals.as_ref()),
     };
+    let tool = l.tool.unwrap_or_default();
+    let args = arguments_object(l.arguments.as_ref());
+    let subject = subject(&tool, &args);
     Some(Call {
         time_ms: (l.time.filter(|t| *t >= 0.0)? * 1000.0) as u64,
         terminal: None,
-        tool: clean(&l.tool.unwrap_or_default()),
+        tool: clean(&tool),
         command: short(&clean(&command(l.arguments))),
         verdict,
         finding: clean(&finding),
+        subject,
     })
+}
+
+/// Verdict totals over the whole file, streamed line by line. Missing file: all 0.
+pub fn count(path: &Path) -> Counts {
+    #[derive(Deserialize)]
+    struct V {
+        verdict: Option<String>,
+    }
+    let mut counts = Counts::default();
+    let Ok(file) = std::fs::File::open(path) else { return counts };
+    let mut reader = std::io::BufReader::new(file);
+    let mut line = Vec::new();
+    while matches!(reader.read_until(b'\n', &mut line), Ok(n) if n > 0) {
+        if let Ok(V { verdict: Some(v) }) = serde_json::from_slice(&line) {
+            match v.as_str() {
+                "blocked" => counts.block += 1,
+                "flagged" => counts.flag += 1,
+                "suspicious" => counts.warn += 1,
+                _ => {}
+            }
+        }
+        line.clear();
+    }
+    counts
+}
+
+const NAME_CHARS: usize = 64;
+
+/// The arguments as a JSON object; a string that is not JSON is `{"command": <it>}`.
+fn arguments_object(arguments: Option<&serde_json::Value>) -> serde_json::Value {
+    use serde_json::Value;
+    match arguments {
+        Some(Value::String(s)) => match serde_json::from_str::<Value>(s) {
+            Ok(v @ Value::Object(_)) => v,
+            _ => serde_json::json!({ "command": s }),
+        },
+        Some(v @ Value::Object(_)) => v.clone(),
+        _ => Value::Null,
+    }
+}
+
+fn subject(tool: &str, args: &serde_json::Value) -> Subject {
+    let text = |k: &str| args.get(k).and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
+    let (kind, name) = if let Some(server) =
+        tool.strip_prefix("mcp__").and_then(|r| r.split("__").next()).filter(|s| !s.is_empty())
+    {
+        ("mcp", server.to_string())
+    } else if let Some(skill) =
+        Some(tool).filter(|t| t.eq_ignore_ascii_case("skill")).and_then(|_| text("skill").or_else(|| text("command")))
+    {
+        ("skill", skill.to_string())
+    } else if let Some((kind, name)) = Some(tool)
+        .filter(|t| t.eq_ignore_ascii_case("bash") || t.eq_ignore_ascii_case("powershell"))
+        .and_then(|_| text("command"))
+        .and_then(shell_subject)
+    {
+        (kind, name)
+    } else if let Some(host) = text("url").and_then(host_of) {
+        ("host", host)
+    } else {
+        ("tool", tool.to_string())
+    };
+    Subject { kind, name: clean(&name).chars().take(NAME_CHARS).collect() }
+}
+
+/// `package` for an installer command, else `program`; None for an empty command.
+fn shell_subject(command: &str) -> Option<(&'static str, String)> {
+    let mut tokens = command.split_whitespace().take(64).map(|t| t.trim_matches(['"', '\'']));
+    let mut first = None;
+    let mut wrapper = false;
+    for t in tokens.by_ref() {
+        let lower = t.to_ascii_lowercase();
+        let is_assign = t
+            .split_once('=')
+            .is_some_and(|(k, _)| !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'));
+        if is_assign || matches!(lower.as_str(), "sudo" | "env" | "time") {
+            wrapper = true;
+        } else if !(wrapper && t.starts_with('-')) {
+            first = Some(t);
+            break;
+        }
+    }
+    let program = base_name(first?);
+    let rest: Vec<&str> = tokens.collect();
+    let lower = program.to_ascii_lowercase();
+    let args: &[&str] = match (lower.as_str(), rest.as_slice()) {
+        ("npx" | "uvx", r) => r,
+        ("pip" | "pip3" | "gem" | "go" | "cargo", ["install", r @ ..]) => r,
+        ("npm" | "pnpm" | "yarn", ["add" | "i" | "install", r @ ..]) => r,
+        ("uv", ["pip", "install", r @ ..]) => r,
+        ("uv", ["add", r @ ..]) => r,
+        _ => return Some(("program", program)),
+    };
+    match args.iter().find(|a| !a.starts_with('-') && !a.is_empty()) {
+        Some(p) => Some(("package", (*p).to_string())),
+        None => Some(("program", program)),
+    }
+}
+
+/// The last path part (either separator) without a `.exe`, case kept.
+fn base_name(path: &str) -> String {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    match name.len().checked_sub(4).filter(|i| name.is_char_boundary(*i)) {
+        Some(i) if name[i..].eq_ignore_ascii_case(".exe") => name[..i].to_string(),
+        _ => name.to_string(),
+    }
+}
+
+/// The host of a URL: no scheme, userinfo, port, path, query or fragment.
+fn host_of(url: &str) -> Option<String> {
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let host = authority.rsplit('@').next()?;
+    let host = if host.starts_with('[') {
+        host.split_once(']').map_or(host, |(h, _)| &host[..=h.len()])
+    } else {
+        host.split(':').next()?
+    };
+    (!host.is_empty()).then(|| host.to_string())
 }
 
 /// `title (severity)` of the first signal, when it is an object with a string title.
@@ -572,5 +712,73 @@ mod tests {
         }
         assert_eq!(read_tail(&p, 1)[0].time_ms, 249_000);
         assert_eq!(read_tail(&p, usize::MAX).last().unwrap().time_ms, 50_000);
+    }
+
+    fn sub(tool: &str, args: &str) -> (&'static str, String) {
+        let s = subject(tool, &arguments_object(Some(&serde_json::Value::String(args.to_string()))));
+        (s.kind, s.name)
+    }
+
+    fn bash(command: &str) -> (&'static str, String) {
+        sub("Bash", &serde_json::json!({ "command": command }).to_string())
+    }
+
+    #[test]
+    fn subjects() {
+        assert_eq!(sub("mcp__github__create_issue", "{}"), ("mcp", "github".into()));
+        assert_eq!(sub("mcp__", "{}"), ("tool", "mcp__".into()));
+        assert_eq!(sub("Skill", r#"{"skill":"pdf"}"#), ("skill", "pdf".into()));
+        assert_eq!(sub("Skill", r#"{"command":"old"}"#), ("skill", "old".into()));
+        assert_eq!(sub("WebFetch", r#"{"url":"https://u:p@Example.com:8080/a?b#c"}"#), ("host", "Example.com".into()));
+        assert_eq!(sub("Read", r#"{"file_path":"/x"}"#), ("tool", "Read".into()));
+        assert_eq!(sub("Bash", ""), ("tool", "Bash".into()));
+        assert_eq!(sub("Bash", "{}"), ("tool", "Bash".into()));
+        assert_eq!(sub("Bash", "ls -la"), ("program", "ls".into()));
+        assert_eq!(bash("FOO=1 time /usr/bin/Git status"), ("program", "Git".into()));
+        assert_eq!(bash("sudo FOO=1 pip install -U x"), ("package", "x".into()));
+        assert_eq!(bash(r"C:\x\npm.exe i left-pad"), ("package", "left-pad".into()));
+        assert_eq!(bash(r"C:\x\Tool.EXE run"), ("program", "Tool".into()));
+        assert_eq!(bash("uv pip install requests"), ("package", "requests".into()));
+        assert_eq!(bash("uv add rich"), ("package", "rich".into()));
+        assert_eq!(bash("uv run x"), ("program", "uv".into()));
+        assert_eq!(bash("npx -y create-app"), ("package", "create-app".into()));
+        assert_eq!(bash("cargo install ripgrep"), ("package", "ripgrep".into()));
+        assert_eq!(bash("cargo build"), ("program", "cargo".into()));
+        assert_eq!(bash("pip install"), ("program", "pip".into()));
+        assert_eq!(bash("   "), ("tool", "Bash".into()));
+        assert_eq!(sub("PowerShell", r#"{"command":"go install x/y@latest"}"#), ("package", "x/y@latest".into()));
+    }
+
+    #[test]
+    fn subject_name_is_masked_and_capped() {
+        let (_, name) = bash(&format!("pip install {}", "a".repeat(100_000)));
+        assert_eq!(name.chars().count(), NAME_CHARS);
+        let (kind, name) = bash("curl https://user:hunter2@evil.example/x");
+        assert_eq!((kind, name.as_str()), ("program", "curl"));
+        let (_, name) = sub("WebFetch", r#"{"url":"https://user:hunter2@evil.example/x"}"#);
+        assert_eq!(name, "evil.example");
+    }
+
+    #[test]
+    fn calls_carry_a_subject() {
+        let p = temp("subject", entry(5.0, "blocked", "{\"command\":\"npm i left-pad\"}").as_bytes());
+        let calls = read_tail(&p, 5);
+        assert_eq!(calls[0].subject, Subject { kind: "package", name: "left-pad".into() });
+    }
+
+    #[test]
+    fn counts_cover_the_whole_file() {
+        assert_eq!(count(Path::new("/no/such/h0x/journal")), Counts::default());
+        assert_eq!(count(&temp("count-empty", b"")), Counts::default());
+        let mut body = String::from("bad json\n\n{\"verdict\":\"weird\"}\n");
+        for v in ["blocked", "blocked", "flagged", "suspicious"] {
+            body.push_str(&entry(1.0, v, "{}"));
+            body.push('\n');
+        }
+        // More than the 1 MB tail of padding after the first entries.
+        body.push_str(&"x".repeat(2 << 20));
+        body.push('\n');
+        body.push_str(&entry(2.0, "blocked", "{}"));
+        assert_eq!(count(&temp("count-big", body.as_bytes())), Counts { block: 3, flag: 1, warn: 1 });
     }
 }

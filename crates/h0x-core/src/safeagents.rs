@@ -497,11 +497,11 @@ pub fn calls_json(journal: &Path, limit: usize) -> serde_json::Value {
         .map(|c| {
             serde_json::json!({
                 "time_ms": c.time_ms, "terminal": c.terminal, "agent": "Claude Code", "tool": c.tool,
-                "command": c.command, "verdict": c.verdict, "finding": c.finding,
+                "command": c.command, "verdict": c.verdict, "finding": c.finding, "subject": c.subject,
             })
         })
         .collect();
-    serde_json::json!({ "calls": calls })
+    serde_json::json!({ "calls": calls, "counts": crate::safe_journal::count(journal) })
 }
 
 /// The journal HyperOx's proxies write.
@@ -2112,11 +2112,12 @@ mod tests {
     fn calls_json_has_exactly_the_contract_shape_and_clamps_the_limit() {
         let journal = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/safeagents/calls.jsonl");
         let v = calls_json(&journal, 50);
-        assert_eq!(keys(&v), ["calls"]);
+        assert_eq!(keys(&v), ["calls", "counts"]);
+        assert_eq!(keys(&v["counts"]), ["block", "flag", "warn"]);
         let calls = v["calls"].as_array().unwrap();
         assert!(!calls.is_empty());
         for c in calls {
-            assert_eq!(keys(c), ["agent", "command", "finding", "terminal", "time_ms", "tool", "verdict"]);
+            assert_eq!(keys(c), ["agent", "command", "finding", "subject", "terminal", "time_ms", "tool", "verdict"]);
             assert_eq!(c["agent"], "Claude Code");
             assert!(c["terminal"].is_null(), "the journal names no terminal");
             assert!(c["time_ms"].is_u64() && c["tool"].is_string() && c["finding"].is_string());
@@ -2126,7 +2127,10 @@ mod tests {
         assert_eq!(calls_json(&journal, 0)["calls"].as_array().unwrap().len(), 1, "0 is clamped to 1");
         assert_eq!(calls_json(&journal, 1)["calls"].as_array().unwrap().len(), 1);
         assert!(calls_json(&journal, 1_000_000)["calls"].as_array().unwrap().len() <= 200);
-        assert_eq!(calls_json(Path::new("no/such/journal"), 5), serde_json::json!({"calls": []}));
+        assert_eq!(
+            calls_json(Path::new("no/such/journal"), 5),
+            serde_json::json!({"calls": [], "counts": {"block": 0, "flag": 0, "warn": 0}})
+        );
     }
 
     #[test]
@@ -2418,7 +2422,7 @@ mod tests {
     #[test]
     fn calls_of_a_missing_empty_or_odd_journal_are_an_empty_list() {
         let (state, journal) = calls_dir("sa4c-calls-empty");
-        let empty = serde_json::json!({"calls": []});
+        let empty = serde_json::json!({"calls": [], "counts": {"block": 0, "flag": 0, "warn": 0}});
         assert_eq!(calls_json(&journal, 50), empty, "missing");
         let odd: [&[u8]; 6] =
             [b"", b"\n\n", b"not json\n", b"[1,2]\n", b"{\"verdict\":\"allowed\",\"time\":1}\n", &[0xff, 0xfe, b'\n']];
