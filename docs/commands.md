@@ -840,6 +840,7 @@ Commands:
   install  Download and install the guard (uv and safeagents, pinned and checked) into HyperOx's own folder
   calls    The guard's newest calls that were flagged or blocked, newest first
   review   Check a finished Claude Code session with the guard's checks, offline (needs the guard installed)
+  scrub    Save a copy of a Claude Code session with keys, emails, home folders and public IPs redacted (the session is not changed)
   help     Print this message or the help of the given subcommand(s)
 
 Options:
@@ -878,6 +879,20 @@ Options:
 Check a finished Claude Code session with the guard's checks, offline (needs the guard installed)
 
 Usage: h0x-core safe review [OPTIONS] --session <SESSION> --cwd <CWD>
+
+Options:
+      --json               JSON output even in a terminal
+      --session <SESSION>  The session's id (the file name in Claude's projects folder, without .jsonl)
+      --cwd <CWD>          The folder the session ran in
+  -h, --help               Print help
+```
+
+## h0x-core safe scrub
+
+```text
+Save a copy of a Claude Code session with keys, emails, home folders and public IPs redacted (the session is not changed)
+
+Usage: h0x-core safe scrub [OPTIONS] --session <SESSION> --cwd <CWD>
 
 Options:
       --json               JSON output even in a terminal
