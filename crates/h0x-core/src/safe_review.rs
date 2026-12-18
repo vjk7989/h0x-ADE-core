@@ -250,7 +250,12 @@ fn scrub_args(file: &Path, out: &Path) -> Vec<OsString> {
 
 /// The number in safeagents' "N strings to redact in M files" line.
 fn found_count(stdout: &str) -> Option<u64> {
-    stdout.lines().find(|l| l.contains(" to redact in ")).and_then(|l| l.split_whitespace().next()?.parse().ok())
+    // The last such line: finding previews above it come from the session's own text.
+    stdout.lines().rev().find_map(|l| {
+        let mut words = l.split_whitespace();
+        let count = words.next()?.parse().ok()?;
+        (words.next()?.starts_with("string") && l.contains(" to redact in ")).then_some(count)
+    })
 }
 
 /// `scrub` for a session file and a safeagents program given.
@@ -258,15 +263,19 @@ fn scrub_file(state: &Path, bin: &Path, file: &Path, id: &str, limit: Duration) 
     if !bin.is_file() {
         return Err(not_installed());
     }
-    let out_dir = state.join("safeagents-scrubbed").join(id);
+    let parent = state.join("safeagents-scrubbed");
+    // A link here could lead the removal below anywhere.
+    if std::fs::symlink_metadata(&parent).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(RpcError::internal(format!("{} is a link", parent.display())));
+    }
+    let out_dir = parent.join(id);
     // Stale copies never mix with the new one.
     match std::fs::remove_dir_all(&out_dir) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(RpcError::internal(format!("{}: {e}", out_dir.display()))),
     }
-    std::fs::create_dir_all(state.join("safeagents-scrubbed"))
-        .map_err(|e| RpcError::internal(format!("{}: {e}", state.display())))?;
+    std::fs::create_dir_all(&parent).map_err(|e| RpcError::internal(format!("{}: {e}", state.display())))?;
     let (_temp, [_, out, err]) = temp_files(state);
     let stdout = run_as("scrub", true, bin, &scrub_args(file, &out_dir), [&out, &err], limit)?;
     let unreadable = || RpcError::internal("the scrub gave an unreadable answer".to_string());
@@ -332,7 +341,7 @@ fn run(program: &Path, args: &[OsString], files: [&Path; 2], limit: Duration) ->
     run_as("review", false, program, args, files, limit)
 }
 
-/// `run` for a job called `what`. With `one_is_ok`, exit code 1 without any message on stderr is an answer too.
+/// `run` for a job called `what`. With `one_is_ok`, exit code 1 is an answer too when stdout has the scrub summary.
 fn run_as(
     what: &str,
     one_is_ok: bool,
@@ -380,19 +389,19 @@ fn run_as(
             Err(e) => return Err(failed(format!("cannot wait for the {what}: {e}"))),
         }
     };
-    let message = last_line(err);
-    if !(status.success() || (one_is_ok && status.code() == Some(1) && message.is_none())) {
-        let line = message.unwrap_or_else(|| "no message".into());
+    let mut data = Vec::new();
+    std::fs::File::open(out)
+        .and_then(|f| f.take(OUT_CAP).read_to_end(&mut data))
+        .map_err(|e| RpcError::internal(e.to_string()))?;
+    let text = String::from_utf8_lossy(&data).into_owned();
+    if !(status.success() || (one_is_ok && status.code() == Some(1) && found_count(&text).is_some())) {
+        let line = last_line(err).unwrap_or_else(|| "no message".into());
         return Err(failed(format!(
             "the {what} failed: {}",
             crate::safeagents::scrub(&line).chars().take(200).collect::<String>()
         )));
     }
-    let mut data = Vec::new();
-    std::fs::File::open(out)
-        .and_then(|f| f.take(OUT_CAP).read_to_end(&mut data))
-        .map_err(|e| RpcError::internal(e.to_string()))?;
-    Ok(String::from_utf8_lossy(&data).into_owned())
+    Ok(text)
 }
 
 /// The last non-empty line of the file's last 64 KiB.
@@ -1511,6 +1520,21 @@ time.sleep(60)
         let json = scrub_file(&state, &bin, &file, "id", LIMIT).unwrap();
         assert_eq!(std::fs::read(json["path"].as_str().unwrap()).unwrap(), CLEAN.as_bytes());
         assert!(leftovers(&state).is_empty());
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn scrub_exit_one_with_a_summary_and_a_stderr_warning_counts_as_found() {
+        let state = scratch();
+        let file = state.join("s.jsonl");
+        std::fs::write(&file, MISUSE).unwrap();
+        let bin = fake(
+            &state,
+            "mkdir -p \"$4\"; cp \"$2\" \"$4\"; echo 'warning: slow' >&2; echo '2 strings to redact in 1 files'; exit 1",
+            "mkdir \"%~4\" 2>nul\r\ncopy /y \"%~2\" \"%~4\" >nul\r\necho warning: slow 1>&2\r\necho 2 strings to redact in 1 files\r\nexit /b 1",
+        );
+        let json = scrub_file(&state, &bin, &file, "id", LIMIT).unwrap();
+        assert_eq!(json["found"], 2);
         let _ = std::fs::remove_dir_all(&state);
     }
 }

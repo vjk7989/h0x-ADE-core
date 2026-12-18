@@ -610,9 +610,10 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
             }
             SafeAction::Scrub { session, cwd } => {
                 let json = crate::safe_review::scrub(&paths.state, &session, &cwd)?;
+                let found = json["found"].as_u64().unwrap_or(0);
                 let human = format!(
-                    "{} strings redacted, copy saved at {}",
-                    json["found"],
+                    "{found} string{} redacted, copy saved at {}",
+                    if found == 1 { "" } else { "s" },
                     json["path"].as_str().unwrap_or_default()
                 );
                 Out { json, human }
