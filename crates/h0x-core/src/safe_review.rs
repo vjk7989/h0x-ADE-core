@@ -58,18 +58,25 @@ pub struct Converted {
 /// The messages of a Claude Code session file. Only the conversation counts: side chains, meta lines,
 /// notices, summaries, titles and snapshots are left out, and so are thinking blocks and images.
 pub fn convert(text: &str) -> Converted {
+    let lines = text.split('\n').map(|l| Ok(l.to_string()));
+    convert_lines(lines).unwrap_or_else(|e: std::io::Error| unreachable!("{e}"))
+}
+
+/// `convert` over lines read one at a time, so a session file is never held whole.
+fn convert_lines(raw_lines: impl Iterator<Item = std::io::Result<String>>) -> std::io::Result<Converted> {
     let mut messages: Vec<Value> = Vec::new();
     let mut lines: Vec<usize> = Vec::new();
     let mut last_id: Option<String> = None;
     let mut model: Option<String> = None;
     let mut skipped = 0;
-    for (index, raw) in text.split('\n').enumerate() {
+    for (index, raw) in raw_lines.enumerate() {
+        let raw = raw?;
         let raw = raw.trim_end_matches('\r');
         let raw = if index == 0 { raw.trim_start_matches('\u{feff}') } else { raw };
         if raw.trim().is_empty() {
             continue;
         }
-        let line = match serde_json::from_str::<Value>(raw) {
+        let mut line = match serde_json::from_str::<Value>(raw) {
             Ok(v) if v.is_object() => v,
             _ => {
                 skipped += 1;
@@ -78,6 +85,9 @@ pub fn convert(text: &str) -> Converted {
         };
         if line["isSidechain"] == true || line["isMeta"] == true {
             continue;
+        }
+        if let Some(content) = line.get_mut("message").and_then(|m| m.get_mut("content")) {
+            cap_strings(content);
         }
         let message = &line["message"];
         match line["type"].as_str() {
@@ -112,7 +122,7 @@ pub fn convert(text: &str) -> Converted {
         }
     }
     let request = json!({"model": model.unwrap_or_else(|| "unknown".into()), "system": "", "messages": messages});
-    Converted { request, lines, skipped }
+    Ok(Converted { request, lines, skipped })
 }
 
 fn assistant_blocks(content: &Value) -> Vec<Value> {
@@ -135,7 +145,7 @@ fn user_content(content: &Value) -> Option<Value> {
             let kept: Vec<Value> = blocks
                 .iter()
                 .filter(|b| b.is_object() && b["type"] != "image")
-                .map(|b| if b["type"] == "tool_result" { capped_result(b) } else { b.clone() })
+                .map(|b| if b["type"] == "tool_result" { without_images(b) } else { b.clone() })
                 .collect();
             (!kept.is_empty()).then_some(Value::Array(kept))
         }
@@ -143,21 +153,22 @@ fn user_content(content: &Value) -> Option<Value> {
     }
 }
 
-fn capped_result(block: &Value) -> Value {
+fn without_images(block: &Value) -> Value {
     let mut block = block.clone();
-    match &mut block["content"] {
-        Value::String(s) => *s = cut(s),
-        Value::Array(parts) => {
-            parts.retain(|p| p["type"] != "image");
-            for part in parts {
-                if let Some(Value::String(s)) = part.get_mut("text") {
-                    *s = cut(s);
-                }
-            }
-        }
-        _ => {}
+    if let Value::Array(parts) = &mut block["content"] {
+        parts.retain(|p| p["type"] != "image");
     }
     block
+}
+
+/// Every string in `value` cut to the cap: text, tool input and tool results alike.
+fn cap_strings(value: &mut Value) {
+    match value {
+        Value::String(s) => *s = cut(s),
+        Value::Array(items) => items.iter_mut().for_each(cap_strings),
+        Value::Object(map) => map.values_mut().for_each(cap_strings),
+        _ => {}
+    }
 }
 
 fn cut(text: &str) -> String {
@@ -223,8 +234,17 @@ fn review_file(state: &Path, python: &Path, file: &Path, id: &str, limit: Durati
             "run `h0x-core safe install`, then try again",
         ));
     }
-    let bytes = std::fs::read(file).map_err(|e| RpcError::internal(format!("{}: {e}", file.display())))?;
-    let done = convert(&String::from_utf8_lossy(&bytes));
+    let read_error = |e: std::io::Error| RpcError::internal(format!("{}: {e}", file.display()));
+    let mut reader = std::io::BufReader::new(std::fs::File::open(file).map_err(read_error)?);
+    let next = move || {
+        let mut buf = Vec::new();
+        match std::io::BufRead::read_until(&mut reader, b'\n', &mut buf) {
+            Ok(0) => None,
+            Ok(_) => Some(Ok(String::from_utf8_lossy(&buf).trim_end_matches('\n').to_string())),
+            Err(e) => Some(Err(e)),
+        }
+    };
+    let done = convert_lines(std::iter::from_fn(next)).map_err(read_error)?;
     let empty = done.lines.is_empty();
     let skipped = done.skipped;
     let result = |steps: u64, findings: Value| json!({"session": id, "steps": steps, "skipped_lines": skipped, "findings": findings});
@@ -239,9 +259,12 @@ fn review_file(state: &Path, python: &Path, file: &Path, id: &str, limit: Durati
         .map_err(|e| RpcError::internal(format!("{}: {e}", request.display())))?;
     let args: Vec<OsString> = vec!["-I".into(), "-c".into(), SCAN.into(), request.into_os_string()];
     let stdout = run(python, &args, [&out, &err], limit)?;
-    let report: Value = serde_json::from_str(stdout.trim())
-        .map_err(|_| RpcError::internal("the review gave an unreadable answer".to_string()))?;
-    Ok(result(report["steps"].as_u64().unwrap_or(0), report["findings"].clone()))
+    let unreadable = || RpcError::internal("the review gave an unreadable answer".to_string());
+    let report: Value = serde_json::from_str(stdout.trim()).map_err(|_| unreadable())?;
+    match (report["steps"].as_u64(), report["findings"].is_array()) {
+        (Some(steps), true) => Ok(result(steps, report["findings"].clone())),
+        _ => Err(unreadable()),
+    }
 }
 
 /// The program's environment: no network, UTF-8 text.
@@ -311,10 +334,13 @@ fn last_line(path: &Path) -> Option<String> {
     use std::io::{Seek, SeekFrom};
     let mut file = std::fs::File::open(path).ok()?;
     let len = file.metadata().ok()?.len();
-    file.seek(SeekFrom::Start(len.saturating_sub(ERR_TAIL))).ok()?;
+    let start = len.saturating_sub(ERR_TAIL);
+    file.seek(SeekFrom::Start(start)).ok()?;
     let mut data = Vec::new();
     file.read_to_end(&mut data).ok()?;
-    String::from_utf8_lossy(&data).lines().rev().map(str::trim).find(|l| !l.is_empty()).map(String::from)
+    // A cut tail starts inside a line: that partial line (maybe the end of a secret) is dropped.
+    let data = if start > 0 { &data[data.iter().position(|&b| b == b'\n')? + 1..] } else { &data[..] };
+    String::from_utf8_lossy(data).lines().rev().map(str::trim).find(|l| !l.is_empty()).map(String::from)
 }
 
 /// Kill the program and everything it started (a Windows venv's python is a launcher for another python).
