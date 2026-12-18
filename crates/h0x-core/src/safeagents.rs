@@ -267,8 +267,20 @@ pub struct Owned {
     #[serde(default)]
     pub proxy_pid: Option<u32>,
     /// The terminal (`t7`) each agent in `pids` runs in. An old file has none; an agent whose terminal is unknown has no entry.
-    #[serde(default)]
+    /// Read leniently: a bad pair is ignored and a map of the wrong type is empty, so the entry (a proxy to stop) always loads.
+    #[serde(default, deserialize_with = "lenient_terminals")]
     pub terminals: std::collections::BTreeMap<u32, String>,
+}
+
+fn lenient_terminals<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<std::collections::BTreeMap<u32, String>, D::Error> {
+    Ok(match serde::Deserialize::deserialize(d)? {
+        serde_json::Value::Object(map) => {
+            map.into_iter().filter_map(|(pid, t)| Some((pid.parse().ok()?, t.as_str()?.to_string()))).collect()
+        }
+        _ => Default::default(),
+    })
 }
 
 impl Owned {
@@ -769,10 +781,12 @@ fn ensure_now(state: &Path, mode: Mode, upstream: &str, pid: u32, terminal: &str
         let mut owned = load(state);
         if let Some(i) = reusable(&owned, &ls, &upstream, mode) {
             owned[i].pids.retain(|p| crate::platform::pid_alive(*p));
+            let pids = owned[i].pids.clone();
+            owned[i].terminals.retain(|p, _| pids.contains(p));
             if !owned[i].pids.contains(&pid) {
                 owned[i].pids.push(pid);
             }
-            // A pid asking again from another terminal is re-bound; it is then in no other proxy's list.
+            // The pid's terminal is recorded here; `bind` removes its binding from every other entry, so a pid has one terminal.
             bind(&mut owned, i, pid, terminal);
             save(state, &owned);
             return Ok(owned[i].listen());
