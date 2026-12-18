@@ -788,7 +788,7 @@ mod tests {
         let nowhere = [placed(&address(gone), true), placed("not an id", true), placed("", true)];
         assert!(!flag_blocks(&core, &nowhere), "nothing left to label");
         assert_eq!(seq(), before, "no event for a terminal that is gone");
-        assert!(core.lock().reg.terminals.get(&gone).is_none(), "a gone terminal is not brought back");
+        assert!(!core.lock().reg.terminals.contains_key(&gone), "a gone terminal is not brought back");
         // pinned: the record of a terminal that finished after the match still gets the count
         assert!(flag_blocks(&core, &[placed(&address(ended), true), placed(&address(gone), true)]));
         assert_eq!(guard_of(&core, ended).as_deref(), Some("1"));
