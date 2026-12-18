@@ -266,6 +266,21 @@ pub struct Owned {
     /// The proxy process itself, as `ls` shows it. Unknown (an old file): never matched, never stopped.
     #[serde(default)]
     pub proxy_pid: Option<u32>,
+    /// The terminal (`t7`) each agent in `pids` runs in. An old file has none; an agent whose terminal is unknown has no entry.
+    /// Read leniently: a bad pair is ignored and a map of the wrong type is empty, so the entry (a proxy to stop) always loads.
+    #[serde(default, deserialize_with = "lenient_terminals")]
+    pub terminals: std::collections::BTreeMap<u32, String>,
+}
+
+fn lenient_terminals<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<std::collections::BTreeMap<u32, String>, D::Error> {
+    Ok(match serde::Deserialize::deserialize(d)? {
+        serde_json::Value::Object(map) => {
+            map.into_iter().filter_map(|(pid, t)| Some((pid.parse().ok()?, t.as_str()?.to_string()))).collect()
+        }
+        _ => Default::default(),
+    })
 }
 
 impl Owned {
@@ -316,6 +331,7 @@ pub fn sweep_plan(owned: &[Owned], ls: &[Proxy], alive: impl Fn(u32) -> bool) ->
             Some(m) => {
                 m.pids.extend(&entry.pids);
                 m.proxy_pid = m.proxy_pid.or(entry.proxy_pid);
+                m.terminals.extend(entry.terminals.iter().map(|(p, t)| (*p, t.clone())));
             }
             None => merged.push(entry.clone()),
         }
@@ -326,6 +342,8 @@ pub fn sweep_plan(owned: &[Owned], ls: &[Proxy], alive: impl Fn(u32) -> bool) ->
         let mut pids: Vec<u32> = entry.pids.iter().copied().filter(|p| alive(*p)).collect();
         pids.sort_unstable();
         pids.dedup();
+        let mut entry = entry;
+        entry.terminals.retain(|p, _| pids.contains(p));
         match (running, pids.is_empty()) {
             (Some(line), true) => plan.stop.push(line.id),
             (None, true) => {}
@@ -735,8 +753,20 @@ fn healthy(port: u16, limit: Duration) -> Result<(), String> {
     }
 }
 
+/// Record that agent `pid` runs in `terminal` on entry `i`, replacing any earlier binding of that pid
+/// (in any entry). An empty terminal records nothing.
+fn bind(owned: &mut [Owned], i: usize, pid: u32, terminal: &str) {
+    if terminal.is_empty() {
+        return;
+    }
+    for o in owned.iter_mut() {
+        o.terminals.remove(&pid);
+    }
+    owned[i].terminals.insert(pid, terminal.to_string());
+}
+
 /// Reuse a healthy proxy of ours or start one; the agent `pid` is bound to it.
-fn ensure_now(state: &Path, mode: Mode, upstream: &str, pid: u32) -> Result<String, String> {
+fn ensure_now(state: &Path, mode: Mode, upstream: &str, pid: u32, terminal: &str) -> Result<String, String> {
     let lower = upstream.to_ascii_lowercase();
     if !(lower.starts_with("http://") || lower.starts_with("https://")) {
         return Err("the upstream is not an http(s) URL".into());
@@ -751,19 +781,26 @@ fn ensure_now(state: &Path, mode: Mode, upstream: &str, pid: u32) -> Result<Stri
         let mut owned = load(state);
         if let Some(i) = reusable(&owned, &ls, &upstream, mode) {
             owned[i].pids.retain(|p| crate::platform::pid_alive(*p));
+            let pids = owned[i].pids.clone();
+            owned[i].terminals.retain(|p, _| pids.contains(p));
             if !owned[i].pids.contains(&pid) {
                 owned[i].pids.push(pid);
             }
+            // The pid's terminal is recorded here; `bind` removes its binding from every other entry, so a pid has one terminal.
+            bind(&mut owned, i, pid, terminal);
             save(state, &owned);
             return Ok(owned[i].listen());
         }
     }
     let (id, port, proxy_pid) = tools.start(&upstream, mode, None)?;
-    let entry = Owned { id, port, upstream, mode, pids: vec![pid], proxy_pid: Some(proxy_pid) };
+    let entry =
+        Owned { id, port, upstream, mode, pids: vec![pid], proxy_pid: Some(proxy_pid), terminals: Default::default() };
     let url = entry.listen();
     let _state = busy();
     let mut owned = load(state);
     owned.push(entry);
+    let last = owned.len() - 1;
+    bind(&mut owned, last, pid, terminal);
     save(state, &owned);
     Ok(url)
 }
@@ -827,10 +864,10 @@ async fn blocking<T: Send + 'static>(job: impl FnOnce() -> T + Send + 'static) -
 }
 
 /// The guard's URL for an agent of `pid`, started if needed. Starting takes about 5 s.
-pub async fn ensure(state: &Path, mode: Mode, upstream: &str, pid: u32) -> Result<String, String> {
-    let (state, upstream) = (state.to_path_buf(), upstream.to_string());
+pub async fn ensure(state: &Path, mode: Mode, upstream: &str, pid: u32, terminal: &str) -> Result<String, String> {
+    let (state, upstream, terminal) = (state.to_path_buf(), upstream.to_string(), terminal.to_string());
     let noted = state.clone();
-    let result = blocking(move || ensure_now(&state, mode, &upstream, pid))
+    let result = blocking(move || ensure_now(&state, mode, &upstream, pid, &terminal))
         .await
         .unwrap_or_else(|| Err("internal error".into()));
     note_error(&noted, result.as_ref().err().map(String::as_str));
@@ -1450,7 +1487,15 @@ mod tests {
     }
 
     fn mine(id: u32, port: u16, upstream: &str, mode: Mode, pids: &[u32]) -> Owned {
-        Owned { id, port, upstream: upstream.into(), mode, pids: pids.to_vec(), proxy_pid: Some(1) }
+        Owned {
+            id,
+            port,
+            upstream: upstream.into(),
+            mode,
+            pids: pids.to_vec(),
+            proxy_pid: Some(1),
+            terminals: Default::default(),
+        }
     }
 
     const UP: &str = "https://api.anthropic.com";
@@ -1908,7 +1953,7 @@ mod tests {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         for upstream in ["", " ", "ftp://x", "file:///etc/passwd", "httpx://a", "http:/a", " https://a", "//a", "C:\\x"]
         {
-            let got = rt.block_on(ensure(&state, Mode::Block, upstream, std::process::id()));
+            let got = rt.block_on(ensure(&state, Mode::Block, upstream, std::process::id(), "t1"));
             assert_eq!(got, Err("the upstream is not an http(s) URL".into()), "{upstream:?}");
         }
         assert!(!state.join("safeagents.json").exists(), "a refusal records nothing");
@@ -1923,7 +1968,7 @@ mod tests {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let held = busy();
         let got = rt.block_on(async {
-            tokio::time::timeout(Duration::from_secs(5), ensure(&state, Mode::Block, "ftp://x", 1)).await
+            tokio::time::timeout(Duration::from_secs(5), ensure(&state, Mode::Block, "ftp://x", 1, "t1")).await
         });
         assert_eq!(got, Ok(Err("the upstream is not an http(s) URL".into())));
         drop(held);
@@ -2006,6 +2051,202 @@ mod tests {
         assert_eq!(sweep_plan(std::slice::from_ref(&old), &[line(1, 5001, UP)], |_| false), Plan::default());
         let text = r#"[{"id":1,"port":5001,"upstream":"u","mode":"block","pids":[5]}]"#;
         assert_eq!(serde_json::from_str::<Vec<Owned>>(text).unwrap()[0].proxy_pid, None);
+    }
+
+    #[test]
+    fn terminals_are_bound_rebound_and_dropped_with_their_pid() {
+        let mut owned = vec![mine(1, 5001, UP, Mode::Block, &[5, 6]), mine(2, 5002, UP, Mode::Log, &[7])];
+        bind(&mut owned, 0, 5, "t1");
+        bind(&mut owned, 0, 6, "t1"); // the same terminal, two pids
+        assert_eq!(owned[0].terminals.len(), 2);
+        bind(&mut owned, 0, 5, ""); // empty: nothing recorded, the old binding stays
+        assert_eq!(owned[0].terminals.get(&5).map(String::as_str), Some("t1"));
+        bind(&mut owned, 1, 5, "t9"); // re-bound, also to another proxy
+        assert_eq!(owned[0].terminals.get(&5), None);
+        assert_eq!(owned[1].terminals.get(&5).map(String::as_str), Some("t9"));
+        bind(&mut owned, 0, 6, "C:\\x\\t3"); // any string is kept as is
+        assert_eq!(owned[0].terminals[&6], "C:\\x\\t3");
+        // pid 6 ended (a pid reused later starts without the old terminal)
+        let ls = [line(1, 5001, UP)];
+        let plan = sweep_plan(&owned[..1], &ls, |p| p == 5);
+        assert!(plan.keep[0].terminals.is_empty(), "pid 5 moved away, pid 6 is gone");
+        let plan = sweep_plan(&owned[..1], &ls, |p| p == 6);
+        assert_eq!(plan.keep[0].pids, vec![6]);
+        assert_eq!(plan.keep[0].terminals.len(), 1);
+    }
+
+    #[test]
+    fn an_old_state_entry_loads_without_terminals_and_they_round_trip() {
+        let text = r#"[{"id":1,"port":5001,"upstream":"u","mode":"block","pids":[5],"proxy_pid":2}]"#;
+        assert!(serde_json::from_str::<Vec<Owned>>(text).unwrap()[0].terminals.is_empty());
+        let mut e = mine(1, 5001, UP, Mode::Block, &[5]);
+        e.terminals.insert(5, "t4".into());
+        let back: Vec<Owned> = serde_json::from_str(&serde_json::to_string(&[e.clone()]).unwrap()).unwrap();
+        assert_eq!(back, vec![e]);
+    }
+
+    #[test]
+    fn a_bad_terminals_map_keeps_its_entry_and_only_its_good_pairs() {
+        let state = state_dir("state-terminals");
+        let entry = |terminals: &str| {
+            format!(
+                r#"{{"id":1,"port":5001,"upstream":"u","mode":"block","pids":[5],"proxy_pid":2,"terminals":{terminals}}}"#
+            )
+        };
+        let other = r#"{"id":2,"port":5002,"upstream":"u","mode":"log","pids":[6],"proxy_pid":3}"#;
+        let none: Vec<(u32, &str)> = vec![];
+        for (terminals, want) in [
+            // bad pairs are dropped, good ones next to them stay
+            (r#"{"x":"t1"}"#, none.clone()),
+            (r#"{"5":"t1","x":"t2"}"#, vec![(5, "t1")]),
+            (r#"{"":"t1"}"#, none.clone()),
+            (r#"{"-1":"t1"}"#, none.clone()),
+            (r#"{"4294967296":"t1"}"#, none.clone()),
+            (r#"{"5":7}"#, none.clone()),
+            (r#"{"5":null}"#, none.clone()),
+            (r#"{"5":["t1"]}"#, none.clone()),
+            (r#"{"5":{"t":"t1"}}"#, none.clone()),
+            (r#"{"5":7,"6":"t6"}"#, vec![(6, "t6")]),
+            // a key Rust's integer parse takes: a leading plus sign
+            (r#"{"+5":"t1"}"#, vec![(5, "t1")]),
+            // a map of the wrong type is empty
+            ("null", none.clone()),
+            ("[]", none.clone()),
+            (r#"[[5,"t1"]]"#, none.clone()),
+            (r#""t1""#, none.clone()),
+            ("5", none.clone()),
+            ("true", none.clone()),
+            // the edges that read as written: an empty map, the largest pid, an empty or Windows-path address
+            ("{}", none.clone()),
+            (r#"{"0":"","4294967295":"t1","5":"C:\\x\\t3"}"#, vec![(0, ""), (5, "C:\\x\\t3"), (u32::MAX, "t1")]),
+        ] {
+            std::fs::write(state.join(STATE_FILE), format!("[{}, {other}]", entry(terminals))).unwrap();
+            let kept = load(&state);
+            let ports: Vec<u16> = kept.iter().map(|o| o.port).collect();
+            assert_eq!(ports, [5001, 5002], "{terminals}: the entry stays");
+            assert_eq!((kept[0].pids.clone(), kept[0].proxy_pid), (vec![5], Some(2)), "{terminals}: the rest reads");
+            let got: Vec<(u32, &str)> = kept[0].terminals.iter().map(|(p, t)| (*p, t.as_str())).collect();
+            assert_eq!(got, want, "{terminals}");
+        }
+        cleanup(&state);
+    }
+
+    #[test]
+    fn a_file_written_with_terminals_still_reads_for_a_core_without_them() {
+        // `Owned` before terminals (no deny_unknown_fields): an older core reads a newer file.
+        #[derive(Deserialize)]
+        struct Before {
+            id: u32,
+            port: u16,
+            upstream: String,
+            mode: Mode,
+            pids: Vec<u32>,
+            #[serde(default)]
+            proxy_pid: Option<u32>,
+        }
+        let state = state_dir("state-older");
+        let mut e = mine(1, 5001, UP, Mode::Block, &[5, 6]);
+        e.terminals.insert(5, "t4".into());
+        save(&state, &[e]);
+        let text = std::fs::read_to_string(state.join(STATE_FILE)).unwrap();
+        let old: Vec<Before> = serde_json::from_str(&text).unwrap();
+        let got: Vec<_> =
+            old.iter().map(|o| (o.id, o.port, o.upstream.as_str(), o.mode, o.pids.clone(), o.proxy_pid)).collect();
+        assert_eq!(got, [(1, 5001, UP, Mode::Block, vec![5, 6], Some(1))]);
+        let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(json[0]["terminals"], serde_json::json!({"5": "t4"}), "pids are written as text keys");
+        cleanup(&state);
+    }
+
+    #[test]
+    fn a_pid_moving_between_a_log_and_a_block_proxy_takes_its_terminal_along() {
+        // As ensure leaves them: the pid is in both pid lists, its terminal in one entry only.
+        let mut owned = vec![mine(1, 5001, UP, Mode::Log, &[5]), mine(2, 5002, UP, Mode::Block, &[5])];
+        bind(&mut owned, 0, 5, "t1");
+        bind(&mut owned, 1, 5, "t2");
+        assert_eq!(owned[0].terminals.get(&5), None);
+        assert_eq!(owned[1].terminals.get(&5).map(String::as_str), Some("t2"));
+        bind(&mut owned, 0, 5, "t1");
+        assert_eq!(owned[0].terminals.get(&5).map(String::as_str), Some("t1"));
+        assert!(owned[1].terminals.is_empty(), "moved back: one binding only");
+        assert_eq!((&owned[0].pids, &owned[1].pids), (&vec![5], &vec![5]), "bind leaves the pid lists alone");
+        // Both proxies are kept while the pid lives; only the one it is bound to names its terminal.
+        let ls = [log_only(line(1, 5001, UP)), line(2, 5002, UP)];
+        let plan = sweep_plan(&owned, &ls, |_| true);
+        assert_eq!(plan.keep.len(), 2);
+        let log = plan.keep.iter().find(|o| o.mode == Mode::Log).unwrap();
+        let block = plan.keep.iter().find(|o| o.mode == Mode::Block).unwrap();
+        assert_eq!(log.terminals.get(&5).map(String::as_str), Some("t1"));
+        assert!(block.terminals.is_empty());
+    }
+
+    #[test]
+    fn merging_two_entries_of_one_proxy_keeps_the_later_entrys_terminal_for_a_shared_pid() {
+        let mut first = mine(1, 5001, UP, Mode::Block, &[5, 6]);
+        first.terminals = [(5, "t1".to_string()), (6, "t6".to_string())].into();
+        let mut second = mine(1, 5001, UP, Mode::Block, &[5]);
+        second.terminals = [(5, "t2".to_string())].into();
+        let ls = [line(1, 5001, UP)];
+        let terminals = |plan: &Plan| -> Vec<(u32, String)> {
+            plan.keep[0].terminals.iter().map(|(p, t)| (*p, t.clone())).collect()
+        };
+        let plan = sweep_plan(&[first.clone(), second.clone()], &ls, |_| true);
+        assert_eq!((plan.keep.len(), &plan.keep[0].pids), (1, &vec![5, 6]));
+        assert_eq!(terminals(&plan), [(5, "t2".into()), (6, "t6".into())], "the later entry wins");
+        // File order decides, not which binding is newer.
+        let plan = sweep_plan(&[second.clone(), first.clone()], &ls, |_| true);
+        assert_eq!(terminals(&plan), [(5, "t1".into()), (6, "t6".into())]);
+        // A dead pid's terminal leaves from both entries at once.
+        let plan = sweep_plan(&[first, second], &ls, |p| p == 6);
+        assert_eq!(terminals(&plan), [(6, "t6".into())]);
+    }
+
+    #[tokio::test]
+    async fn a_refused_safe_ensure_records_no_terminal_binding() {
+        let root = std::env::temp_dir().join(format!("h0x-safeagents-refused-{}", crate::platform::random_hex()));
+        let paths = crate::paths::Paths {
+            state: root.join("state"),
+            config: root.join("config.toml"),
+            socket: root.join("run/core.sock"),
+            holder_socket: root.join("run/core.holder.sock"),
+        };
+        paths.create_dirs().unwrap();
+        std::fs::write(&paths.config, "safe_agents = \"block\"\n").unwrap();
+        let state = paths.state.clone();
+        let info = crate::api::CoreInfo { id: "test".into(), name: "test".into() };
+        let core = crate::runtime::Core::start(paths, info).unwrap();
+        let me = std::process::id();
+        let t = {
+            let mut st = core.lock();
+            let new = crate::terminals::NewTerminal { argv: vec!["sh".into()], ..Default::default() };
+            let id = st.reg.create(new, 0).unwrap();
+            let t = st.reg.terminals.get_mut(&id).unwrap();
+            (t.scope, t.pid) = (Some("s3cret".into()), Some(me));
+            crate::terminals::address(id)
+        };
+        let remote = std::sync::Arc::new(crate::wire::Conn::default());
+        crate::remote::peer_joined(&core, &remote, &serde_json::json!({"core": {"id": "p1", "name": "rohan"}}));
+        let rohan = format!("rohan/{t}");
+        let cases = [
+            (None, Some(me), t.as_str(), "wrong", "unvouched: a wrong secret"),
+            (None, Some(me), t.as_str(), "", "unvouched: no secret"),
+            (None, Some(me), "t999", "s3cret", "unvouched: no such terminal"),
+            (None, Some(me), "", "s3cret", "unvouched: an empty terminal"),
+            (None, Some(me), "C:\\Users\\x\\t1", "s3cret", "unvouched: a Windows path for a terminal"),
+            (None, Some(me), rohan.as_str(), "s3cret", "a terminal on another machine"),
+            (None, Some(u32::MAX), t.as_str(), "s3cret", "unvouched: not below the terminal's program"),
+            (None, None, t.as_str(), "s3cret", "the OS cannot tell the caller (framed, bridge)"),
+            (Some(&remote), Some(me), t.as_str(), "s3cret", "remote: a machine that dialed in"),
+        ];
+        for (conn, peer, terminal, scope, why) in cases {
+            let call = crate::api::Call { core: &core, conn, plain: None, peer };
+            let params = serde_json::json!({"terminal": terminal, "scope": scope, "upstream": UP});
+            let got = crate::api::dispatch(&call, "safe.ensure", params).await.unwrap();
+            assert_eq!(got, serde_json::json!({"off": true}), "{why}");
+            assert!(!state.join(STATE_FILE).exists(), "{why}: nothing recorded");
+        }
+        drop(core);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

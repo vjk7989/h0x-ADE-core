@@ -316,7 +316,8 @@ async fn safe_ensure(core: Ctx<'_>, p: SafeEnsureParams) -> Result<SafeEnsureRes
         .map(|c| crate::safeagents::mode(&c))
         .unwrap_or(crate::safeagents::Mode::Off);
     let Some(pid) = core.peer.filter(|_| mode != crate::safeagents::Mode::Off) else { return Ok(off) };
-    Ok(match crate::safeagents::ensure(&core.paths.state, mode, &p.upstream, pid).await {
+    let terminal = resolve(core, &p.terminal).map(crate::terminals::address).unwrap_or_default();
+    Ok(match crate::safeagents::ensure(&core.paths.state, mode, &p.upstream, pid, &terminal).await {
         Ok(url) => SafeEnsureResult { url: Some(url), ..Default::default() },
         Err(error) => SafeEnsureResult { error: Some(error), ..Default::default() },
     })
