@@ -2072,6 +2072,164 @@ mod tests {
     }
 
     #[test]
+    fn a_bad_terminals_map_drops_its_entry_and_keeps_the_others() {
+        let state = state_dir("state-terminals");
+        let entry = |terminals: &str| {
+            format!(
+                r#"{{"id":1,"port":5001,"upstream":"u","mode":"block","pids":[5],"proxy_pid":2,"terminals":{terminals}}}"#
+            )
+        };
+        let other = r#"{"id":2,"port":5002,"upstream":"u","mode":"log","pids":[6],"proxy_pid":3}"#;
+        for bad in [
+            r#"{"x":"t1"}"#,
+            r#"{"5":"t1","x":"t2"}"#,
+            r#"{"":"t1"}"#,
+            r#"{"-1":"t1"}"#,
+            r#"{"4294967296":"t1"}"#,
+            r#"{"5":7}"#,
+            r#"{"5":null}"#,
+            r#"{"5":["t1"]}"#,
+            "null",
+            "[]",
+            r#""t1""#,
+        ] {
+            std::fs::write(state.join(STATE_FILE), format!("[{}, {other}]", entry(bad))).unwrap();
+            let ports: Vec<u16> = load(&state).iter().map(|o| o.port).collect();
+            assert_eq!(ports, [5002], "{bad}: the entry is skipped, the other one stays");
+        }
+        // What does read: an empty map, the largest pid, an empty or Windows-path address, as written.
+        for (good, want) in [
+            ("{}", vec![]),
+            (r#"{"0":"","4294967295":"t1","5":"C:\\x\\t3"}"#, vec![(0, ""), (5, "C:\\x\\t3"), (u32::MAX, "t1")]),
+        ] {
+            std::fs::write(state.join(STATE_FILE), format!("[{}, {other}]", entry(good))).unwrap();
+            let kept = load(&state);
+            assert_eq!(kept.len(), 2, "{good}");
+            let got: Vec<(u32, &str)> = kept[0].terminals.iter().map(|(p, t)| (*p, t.as_str())).collect();
+            assert_eq!(got, want, "{good}");
+        }
+        cleanup(&state);
+    }
+
+    #[test]
+    fn a_file_written_with_terminals_still_reads_for_a_core_without_them() {
+        // `Owned` before terminals (no deny_unknown_fields): an older core reads a newer file.
+        #[derive(Deserialize)]
+        struct Before {
+            id: u32,
+            port: u16,
+            upstream: String,
+            mode: Mode,
+            pids: Vec<u32>,
+            #[serde(default)]
+            proxy_pid: Option<u32>,
+        }
+        let state = state_dir("state-older");
+        let mut e = mine(1, 5001, UP, Mode::Block, &[5, 6]);
+        e.terminals.insert(5, "t4".into());
+        save(&state, &[e]);
+        let text = std::fs::read_to_string(state.join(STATE_FILE)).unwrap();
+        let old: Vec<Before> = serde_json::from_str(&text).unwrap();
+        let got: Vec<_> =
+            old.iter().map(|o| (o.id, o.port, o.upstream.as_str(), o.mode, o.pids.clone(), o.proxy_pid)).collect();
+        assert_eq!(got, [(1, 5001, UP, Mode::Block, vec![5, 6], Some(1))]);
+        let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(json[0]["terminals"], serde_json::json!({"5": "t4"}), "pids are written as text keys");
+        cleanup(&state);
+    }
+
+    #[test]
+    fn a_pid_moving_between_a_log_and_a_block_proxy_takes_its_terminal_along() {
+        // As ensure leaves them: the pid is in both pid lists, its terminal in one entry only.
+        let mut owned = vec![mine(1, 5001, UP, Mode::Log, &[5]), mine(2, 5002, UP, Mode::Block, &[5])];
+        bind(&mut owned, 0, 5, "t1");
+        bind(&mut owned, 1, 5, "t2");
+        assert_eq!(owned[0].terminals.get(&5), None);
+        assert_eq!(owned[1].terminals.get(&5).map(String::as_str), Some("t2"));
+        bind(&mut owned, 0, 5, "t1");
+        assert_eq!(owned[0].terminals.get(&5).map(String::as_str), Some("t1"));
+        assert!(owned[1].terminals.is_empty(), "moved back: one binding only");
+        assert_eq!((&owned[0].pids, &owned[1].pids), (&vec![5], &vec![5]), "bind leaves the pid lists alone");
+        // Both proxies are kept while the pid lives; only the one it is bound to names its terminal.
+        let ls = [log_only(line(1, 5001, UP)), line(2, 5002, UP)];
+        let plan = sweep_plan(&owned, &ls, |_| true);
+        assert_eq!(plan.keep.len(), 2);
+        let log = plan.keep.iter().find(|o| o.mode == Mode::Log).unwrap();
+        let block = plan.keep.iter().find(|o| o.mode == Mode::Block).unwrap();
+        assert_eq!(log.terminals.get(&5).map(String::as_str), Some("t1"));
+        assert!(block.terminals.is_empty());
+    }
+
+    #[test]
+    fn merging_two_entries_of_one_proxy_keeps_the_later_entrys_terminal_for_a_shared_pid() {
+        let mut first = mine(1, 5001, UP, Mode::Block, &[5, 6]);
+        first.terminals = [(5, "t1".to_string()), (6, "t6".to_string())].into();
+        let mut second = mine(1, 5001, UP, Mode::Block, &[5]);
+        second.terminals = [(5, "t2".to_string())].into();
+        let ls = [line(1, 5001, UP)];
+        let terminals = |plan: &Plan| -> Vec<(u32, String)> {
+            plan.keep[0].terminals.iter().map(|(p, t)| (*p, t.clone())).collect()
+        };
+        let plan = sweep_plan(&[first.clone(), second.clone()], &ls, |_| true);
+        assert_eq!((plan.keep.len(), &plan.keep[0].pids), (1, &vec![5, 6]));
+        assert_eq!(terminals(&plan), [(5, "t2".into()), (6, "t6".into())], "the later entry wins");
+        // File order decides, not which binding is newer.
+        let plan = sweep_plan(&[second.clone(), first.clone()], &ls, |_| true);
+        assert_eq!(terminals(&plan), [(5, "t1".into()), (6, "t6".into())]);
+        // A dead pid's terminal leaves from both entries at once.
+        let plan = sweep_plan(&[first, second], &ls, |p| p == 6);
+        assert_eq!(terminals(&plan), [(6, "t6".into())]);
+    }
+
+    #[tokio::test]
+    async fn a_refused_safe_ensure_records_no_terminal_binding() {
+        let root = std::env::temp_dir().join(format!("h0x-safeagents-refused-{}", crate::platform::random_hex()));
+        let paths = crate::paths::Paths {
+            state: root.join("state"),
+            config: root.join("config.toml"),
+            socket: root.join("run/core.sock"),
+            holder_socket: root.join("run/core.holder.sock"),
+        };
+        paths.create_dirs().unwrap();
+        std::fs::write(&paths.config, "safe_agents = \"block\"\n").unwrap();
+        let state = paths.state.clone();
+        let info = crate::api::CoreInfo { id: "test".into(), name: "test".into() };
+        let core = crate::runtime::Core::start(paths, info).unwrap();
+        let me = std::process::id();
+        let t = {
+            let mut st = core.lock();
+            let new = crate::terminals::NewTerminal { argv: vec!["sh".into()], ..Default::default() };
+            let id = st.reg.create(new, 0).unwrap();
+            let t = st.reg.terminals.get_mut(&id).unwrap();
+            (t.scope, t.pid) = (Some("s3cret".into()), Some(me));
+            crate::terminals::address(id)
+        };
+        let remote = std::sync::Arc::new(crate::wire::Conn::default());
+        crate::remote::peer_joined(&core, &remote, &serde_json::json!({"core": {"id": "p1", "name": "rohan"}}));
+        let rohan = format!("rohan/{t}");
+        let cases = [
+            (None, Some(me), t.as_str(), "wrong", "unvouched: a wrong secret"),
+            (None, Some(me), t.as_str(), "", "unvouched: no secret"),
+            (None, Some(me), "t999", "s3cret", "unvouched: no such terminal"),
+            (None, Some(me), "", "s3cret", "unvouched: an empty terminal"),
+            (None, Some(me), "C:\\Users\\x\\t1", "s3cret", "unvouched: a Windows path for a terminal"),
+            (None, Some(me), rohan.as_str(), "s3cret", "a terminal on another machine"),
+            (None, Some(u32::MAX), t.as_str(), "s3cret", "unvouched: not below the terminal's program"),
+            (None, None, t.as_str(), "s3cret", "the OS cannot tell the caller (framed, bridge)"),
+            (Some(&remote), Some(me), t.as_str(), "s3cret", "remote: a machine that dialed in"),
+        ];
+        for (conn, peer, terminal, scope, why) in cases {
+            let call = crate::api::Call { core: &core, conn, plain: None, peer };
+            let params = serde_json::json!({"terminal": terminal, "scope": scope, "upstream": UP});
+            let got = crate::api::dispatch(&call, "safe.ensure", params).await.unwrap();
+            assert_eq!(got, serde_json::json!({"off": true}), "{why}");
+            assert!(!state.join(STATE_FILE).exists(), "{why}: nothing recorded");
+        }
+        drop(core);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn a_mode_must_match_the_ls_options_both_ways() {
         let log = [mine(1, 5001, UP, Mode::Log, &[1])];
         assert_eq!(reusable(&log, &[line(1, 5001, UP)], UP, Mode::Log), None, "a blocking proxy is not our log one");
