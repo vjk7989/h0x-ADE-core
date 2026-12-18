@@ -35,6 +35,7 @@ pub mod runtime;
 pub mod safe_install;
 pub mod safe_journal;
 pub mod safe_review;
+pub mod safe_who;
 pub mod safeagents;
 pub mod server;
 pub mod session_hook;

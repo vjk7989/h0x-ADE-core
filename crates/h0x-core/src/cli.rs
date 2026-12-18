@@ -578,7 +578,8 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
             SafeAction::Calls { limit } => {
                 let journal = crate::safeagents::journal_path()
                     .ok_or_else(|| RpcError::internal("no home folder".to_string()))?;
-                let json = crate::safeagents::calls_json(&journal, limit);
+                let mut json = crate::safeagents::calls_json(&journal, limit);
+                crate::safe_who::fill(&mut json, &paths.state);
                 let rows: Vec<String> = json["calls"]
                     .as_array()
                     .into_iter()

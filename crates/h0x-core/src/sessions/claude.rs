@@ -58,6 +58,21 @@ fn named(dir: &str, name: &str, windows: bool) -> bool {
     dir.as_bytes().get(MAX_NAME) == Some(&b'-') && dir.get(..MAX_NAME).is_some_and(|cut| same(cut, &name[..MAX_NAME]))
 }
 
+/// The last `max` bytes (whole lines) of session `id` of the folder `want`, if it exists. An id that is not
+/// plain letters, digits, `-` and `_` is none: it never reaches a path.
+pub(super) fn session_tail(root: &Path, want: &str, id: &str, max: u64) -> Option<String> {
+    if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+        return None;
+    }
+    let (name, windows) = (encode(want), windows(want));
+    let path = dirs(&root.join("projects"))
+        .filter(|dir| dir.file_name().and_then(|n| n.to_str()).is_some_and(|n| named(n, &name, windows)))
+        .map(|dir| dir.join(format!("{id}.jsonl")))
+        .find(|p| p.is_file())?;
+    let (mut file, meta) = open(&path)?;
+    Some(String::from_utf8_lossy(&tail(&path, &mut file, meta.len(), max)?).into_owned())
+}
+
 fn read(agent: &'static str, path: &Path, want: &str) -> Option<SessionInfo> {
     let id = path.file_stem()?.to_str()?;
     // An older subagent's side chain, not a session.

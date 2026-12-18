@@ -104,6 +104,7 @@ pub fn serve() -> io::Result<()> {
         tokio::spawn(core.clone().watch_foreground());
         tokio::spawn(core.clone().watch_awake());
         tokio::spawn(crate::safeagents::sweeper(core.paths.state.clone()));
+        tokio::spawn(crate::safe_who::watch(core.clone()));
         tokio::spawn(core.clone().save_when_due());
         tokio::spawn(core.clone().flush_statuses_when_due());
         if crate::telemetry::telemetry_on(&core.paths.config) {

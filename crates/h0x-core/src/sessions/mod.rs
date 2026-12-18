@@ -188,6 +188,12 @@ pub(crate) fn newest_since(name: &str, folder: &str, since_ms: u64, taken: &dyn 
     all.into_iter().filter(|s| s.last_used >= since_ms && !taken(&s.id)).max_by_key(|s| s.last_used).map(|s| s.id)
 }
 
+/// The end of Claude session `id` that ran in `folder`: its last `max` bytes, whole lines.
+pub(crate) fn claude_tail(folder: &str, id: &str, max: u64) -> Option<String> {
+    let root = claude::root(&|n| std::env::var(n).ok())?;
+    claude::session_tail(&root, &normal(folder), id, max)
+}
+
 /// Whether a path is a Windows one: a drive letter or a `\\server` share.
 fn windows(path: &str) -> bool {
     let b = path.as_bytes();

@@ -1637,3 +1637,26 @@ fn trash_edge_an_agent_without_a_trash_rule_is_invalid_params_and_moves_nothing(
     assert_eq!(std::fs::read(&db).unwrap(), db_before);
     assert_eq!(std::fs::read_dir(db.parent().unwrap()).unwrap().count(), 1, "no journal or trash beside it");
 }
+
+#[test]
+fn a_claude_session_tail_is_found_by_folder_and_plain_id_only() {
+    let home = Home::new();
+    let root = home.0.join(".claude");
+    let body: String = (0..5000).map(|i| format!("{{\"n\":{i}}}\n")).collect();
+    home.put(".claude/projects/-w-proj-one/abc-1_2.jsonl", body.as_bytes(), 1);
+    let tail = |root: &Path, folder: &str, id: &str| claude::session_tail(root, folder, id, 1000);
+    let got = tail(&root, "/w/proj one", "abc-1_2").unwrap();
+    assert!(
+        got.len() <= 1000 && got.starts_with("{\"n\":") && got.trim_end().ends_with("4999}"),
+        "whole lines from the end"
+    );
+    assert!(tail(&root, "/w/proj one", "abc-1_2").is_some_and(|t| t.ends_with('\n')));
+    for bad in ["", "../abc-1_2", "a/b", "abc-1_2.jsonl", "a b", "nope", "a\\b"] {
+        assert!(tail(&root, "/w/proj one", bad).is_none(), "{bad:?}");
+    }
+    assert!(tail(&root, "/elsewhere", "abc-1_2").is_none(), "another folder");
+    assert!(tail(&home.0.join("no root"), "/w/proj one", "abc-1_2").is_none());
+    let small = home.put(".claude/projects/-w-small/s1.jsonl", b"{\"a\":1}\n{\"b\":2}\n", 1);
+    assert_eq!(claude::session_tail(&root, "/w/small", "s1", 1000).as_deref(), Some("{\"a\":1}\n{\"b\":2}\n"));
+    assert_eq!(small.extension().unwrap(), "jsonl");
+}
