@@ -2086,7 +2086,7 @@ mod tests {
     }
 
     #[test]
-    fn a_bad_terminals_map_drops_its_entry_and_keeps_the_others() {
+    fn a_bad_terminals_map_keeps_its_entry_and_only_its_good_pairs() {
         let state = state_dir("state-terminals");
         let entry = |terminals: &str| {
             format!(
@@ -2094,33 +2094,39 @@ mod tests {
             )
         };
         let other = r#"{"id":2,"port":5002,"upstream":"u","mode":"log","pids":[6],"proxy_pid":3}"#;
-        for bad in [
-            r#"{"x":"t1"}"#,
-            r#"{"5":"t1","x":"t2"}"#,
-            r#"{"":"t1"}"#,
-            r#"{"-1":"t1"}"#,
-            r#"{"4294967296":"t1"}"#,
-            r#"{"5":7}"#,
-            r#"{"5":null}"#,
-            r#"{"5":["t1"]}"#,
-            "null",
-            "[]",
-            r#""t1""#,
-        ] {
-            std::fs::write(state.join(STATE_FILE), format!("[{}, {other}]", entry(bad))).unwrap();
-            let ports: Vec<u16> = load(&state).iter().map(|o| o.port).collect();
-            assert_eq!(ports, [5002], "{bad}: the entry is skipped, the other one stays");
-        }
-        // What does read: an empty map, the largest pid, an empty or Windows-path address, as written.
-        for (good, want) in [
-            ("{}", vec![]),
+        let none: Vec<(u32, &str)> = vec![];
+        for (terminals, want) in [
+            // bad pairs are dropped, good ones next to them stay
+            (r#"{"x":"t1"}"#, none.clone()),
+            (r#"{"5":"t1","x":"t2"}"#, vec![(5, "t1")]),
+            (r#"{"":"t1"}"#, none.clone()),
+            (r#"{"-1":"t1"}"#, none.clone()),
+            (r#"{"4294967296":"t1"}"#, none.clone()),
+            (r#"{"5":7}"#, none.clone()),
+            (r#"{"5":null}"#, none.clone()),
+            (r#"{"5":["t1"]}"#, none.clone()),
+            (r#"{"5":{"t":"t1"}}"#, none.clone()),
+            (r#"{"5":7,"6":"t6"}"#, vec![(6, "t6")]),
+            // a key Rust's integer parse takes: a leading plus sign
+            (r#"{"+5":"t1"}"#, vec![(5, "t1")]),
+            // a map of the wrong type is empty
+            ("null", none.clone()),
+            ("[]", none.clone()),
+            (r#"[[5,"t1"]]"#, none.clone()),
+            (r#""t1""#, none.clone()),
+            ("5", none.clone()),
+            ("true", none.clone()),
+            // the edges that read as written: an empty map, the largest pid, an empty or Windows-path address
+            ("{}", none.clone()),
             (r#"{"0":"","4294967295":"t1","5":"C:\\x\\t3"}"#, vec![(0, ""), (5, "C:\\x\\t3"), (u32::MAX, "t1")]),
         ] {
-            std::fs::write(state.join(STATE_FILE), format!("[{}, {other}]", entry(good))).unwrap();
+            std::fs::write(state.join(STATE_FILE), format!("[{}, {other}]", entry(terminals))).unwrap();
             let kept = load(&state);
-            assert_eq!(kept.len(), 2, "{good}");
+            let ports: Vec<u16> = kept.iter().map(|o| o.port).collect();
+            assert_eq!(ports, [5001, 5002], "{terminals}: the entry stays");
+            assert_eq!((kept[0].pids.clone(), kept[0].proxy_pid), (vec![5], Some(2)), "{terminals}: the rest reads");
             let got: Vec<(u32, &str)> = kept[0].terminals.iter().map(|(p, t)| (*p, t.as_str())).collect();
-            assert_eq!(got, want, "{good}");
+            assert_eq!(got, want, "{terminals}");
         }
         cleanup(&state);
     }
