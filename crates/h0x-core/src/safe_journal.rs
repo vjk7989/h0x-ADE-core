@@ -169,36 +169,96 @@ fn subject(tool: &str, args: &serde_json::Value) -> Subject {
 
 /// `package` for an installer command, else `program`; None for an empty command.
 fn shell_subject(command: &str) -> Option<(&'static str, String)> {
-    let mut tokens = command.split_whitespace().take(64).map(|t| t.trim_matches(['"', '\'']));
+    let tokens = shell_tokens(command);
+    let mut tokens = tokens.iter().map(String::as_str);
     let mut first = None;
-    let mut wrapper = false;
+    let (mut wrapper, mut sudo, mut skip_value) = (false, false, false);
     for t in tokens.by_ref() {
         let lower = t.to_ascii_lowercase();
-        let is_assign = t
-            .split_once('=')
-            .is_some_and(|(k, _)| !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'));
-        if is_assign || matches!(lower.as_str(), "sudo" | "env" | "time") {
+        let is_assign = t.split_once('=').is_some_and(|(k, _)| {
+            !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '$' | ':'))
+        });
+        if t == ";" {
+            (wrapper, sudo, skip_value) = (false, false, false);
+        } else if std::mem::take(&mut skip_value) {
+            // the value of a sudo flag
+        } else if is_assign || matches!(lower.as_str(), "sudo" | "env" | "time") {
             wrapper = true;
-        } else if !(wrapper && t.starts_with('-')) {
+            sudo |= lower == "sudo";
+        } else if wrapper && t.starts_with('-') {
+            skip_value = sudo && matches!(t, "-u" | "-g" | "-C" | "-h" | "-p" | "-U");
+        } else if first.is_none() && matches!(t, "&" | ".") {
+            // a PowerShell call operator
+        } else {
             first = Some(t);
             break;
         }
     }
-    let program = base_name(first?);
+    let first = first.filter(|t| !t.contains('='))?;
+    let program = base_name(first);
     let rest: Vec<&str> = tokens.collect();
     let lower = program.to_ascii_lowercase();
-    let args: &[&str] = match (lower.as_str(), rest.as_slice()) {
-        ("npx" | "uvx", r) => r,
-        ("pip" | "pip3" | "gem" | "go" | "cargo", ["install", r @ ..]) => r,
-        ("npm" | "pnpm" | "yarn", ["add" | "i" | "install", r @ ..]) => r,
-        ("uv", ["pip", "install", r @ ..]) => r,
-        ("uv", ["add", r @ ..]) => r,
+    let (args, pip): (&[&str], bool) = match (lower.as_str(), rest.as_slice()) {
+        ("npx" | "uvx", r) => (r, false),
+        ("pip" | "pip3", ["install", r @ ..]) => (r, true),
+        ("gem" | "go" | "cargo", ["install", r @ ..]) => (r, false),
+        ("npm" | "pnpm" | "yarn", ["add" | "i" | "install", r @ ..]) => (r, false),
+        ("uv", ["pip", "install", r @ ..]) => (r, true),
+        ("uv", ["add", r @ ..]) => (r, false),
         _ => return Some(("program", program)),
     };
-    match args.iter().find(|a| !a.starts_with('-') && !a.is_empty()) {
-        Some(p) => Some(("package", (*p).to_string())),
-        None => Some(("program", program)),
+    let mut args = args.iter();
+    while let Some(a) = args.next() {
+        if pip
+            && matches!(
+                *a,
+                "-r" | "--requirement"
+                    | "-c"
+                    | "--constraint"
+                    | "-i"
+                    | "--index-url"
+                    | "--extra-index-url"
+                    | "-f"
+                    | "--find-links"
+            )
+        {
+            args.next();
+        } else if !a.starts_with('-') && !a.is_empty() {
+            return Some(("package", (*a).to_string()));
+        }
     }
+    Some(("program", program))
+}
+
+/// Split on whitespace outside quotes; a `"…"` or `'…'` span (also inside a token) stays whole and its
+/// quotes go. A `;` outside quotes is a token of its own. At most 64 tokens.
+fn shell_tokens(command: &str) -> Vec<String> {
+    let (mut tokens, mut cur) = (Vec::new(), String::new());
+    let (mut quote, mut open) = (None, false);
+    for c in command.chars() {
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), c) => cur.push(c),
+            (None, '"' | '\'') => (quote, open) = (Some(c), true),
+            (None, c) if c.is_whitespace() || c == ';' => {
+                if open || !cur.is_empty() {
+                    tokens.push(std::mem::take(&mut cur));
+                    open = false;
+                }
+                if c == ';' {
+                    tokens.push(";".into());
+                }
+            }
+            (None, c) => cur.push(c),
+        }
+        if tokens.len() >= 64 {
+            return tokens;
+        }
+    }
+    if open || !cur.is_empty() {
+        tokens.push(cur);
+    }
+    tokens
 }
 
 /// The last path part (either separator) without a `.exe`, case kept.
