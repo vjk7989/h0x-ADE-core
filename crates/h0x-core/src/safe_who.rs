@@ -86,12 +86,26 @@ pub struct Watch {
     follow: Follow,
     /// Calls not placed yet, with when they were first seen.
     pending: Vec<(Entry, u64)>,
+    /// Calls placed through a session's notices, to place no more than the session shows.
+    placed: Vec<Placed>,
+}
+
+struct Placed {
+    terminal: String,
+    tool: String,
+    blocked: bool,
+    time_ms: u64,
+    at_ms: u64,
 }
 
 impl Watch {
     /// Starts at the end of the journal: calls from before are nobody's to name now.
     pub fn at_end(journal: &Path) -> Watch {
-        Watch { follow: Follow { offset: std::fs::metadata(journal).map_or(0, |m| m.len()) }, pending: Vec::new() }
+        Watch {
+            follow: Follow { offset: std::fs::metadata(journal).map_or(0, |m| m.len()) },
+            pending: Vec::new(),
+            placed: Vec::new(),
+        }
     }
 
     /// One look. `cands` and `tail` are asked for only when there is a call to place.
@@ -110,19 +124,51 @@ impl Watch {
             return Vec::new();
         }
         let cands = cands();
+        let cache: std::cell::RefCell<std::collections::HashMap<String, Option<String>>> = Default::default();
+        let tail = |c: &Cand| cache.borrow_mut().entry(c.terminal.clone()).or_insert_with(|| tail(c)).clone();
+        // The old placements are of no use once their window is over.
+        self.placed.retain(|p| now_ms.saturating_sub(p.at_ms) < 2 * WINDOW_MS + RETRY_MS);
+        let placed = &mut self.placed;
         let mut found = Vec::new();
-        self.pending.retain(|(e, first)| match pick(e, &cands, tail) {
-            Some(c) => {
-                let who = Who {
-                    time_ms: e.time_ms,
-                    tool: e.shown.clone(),
-                    terminal: c.terminal.clone(),
-                    name: c.name.clone(),
-                };
-                found.push(Found { who, blocked: e.blocked });
-                false
+        self.pending.retain(|(e, first)| {
+            let chosen = pick(e, &cands, &tail).filter(|c| {
+                // Told apart by a session: it may not name more calls than it shows.
+                cands.len() <= 1 || {
+                    let shown = tail(c).map_or(0, |t| notices(&t, e));
+                    let used = placed
+                        .iter()
+                        .filter(|p| {
+                            p.terminal == c.terminal
+                                && p.tool == e.tool
+                                && p.blocked == e.blocked
+                                && p.time_ms.abs_diff(e.time_ms) <= WINDOW_MS
+                        })
+                        .count();
+                    used < shown
+                }
+            });
+            match chosen {
+                Some(c) => {
+                    if cands.len() > 1 {
+                        placed.push(Placed {
+                            terminal: c.terminal.clone(),
+                            tool: e.tool.clone(),
+                            blocked: e.blocked,
+                            time_ms: e.time_ms,
+                            at_ms: now_ms,
+                        });
+                    }
+                    let who = Who {
+                        time_ms: e.time_ms,
+                        tool: e.shown.clone(),
+                        terminal: c.terminal.clone(),
+                        name: c.name.clone(),
+                    };
+                    found.push(Found { who, blocked: e.blocked });
+                    false
+                }
+                None => now_ms.saturating_sub(*first) < RETRY_MS,
             }
-            None => now_ms.saturating_sub(*first) < RETRY_MS,
         });
         found
     }
@@ -140,31 +186,38 @@ fn pick<'a>(e: &Entry, cands: &'a [Cand], tail: &dyn Fn(&Cand) -> Option<String>
     }
 }
 
-/// Whether the session text (JSON lines) shows this call close in time: the guard's "blocked" notice for a
-/// block, the same tool call with the same input otherwise. A subagent's side chain is not looked at.
+/// Whether the session text (JSON lines) shows this call.
 fn in_session(text: &str, e: &Entry) -> bool {
+    notices(text, e) > 0
+}
+
+/// How many times the session text shows this call close in time: the guard's "blocked" notice for a block,
+/// the same tool call with the same input otherwise. A subagent's side chain is not looked at.
+fn notices(text: &str, e: &Entry) -> usize {
     let notice = format!("[safeagents] blocked call to `{}`", e.tool);
-    text.lines().any(|line| {
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { return false };
-        if v["isSidechain"] == true || v["type"] != "assistant" {
-            return false;
-        }
-        let Some(at) = v["timestamp"].as_str().and_then(iso_ms) else { return false };
-        if at.abs_diff(e.time_ms) > WINDOW_MS {
-            return false;
-        }
-        v["message"]["content"].as_array().is_some_and(|items| {
-            items.iter().any(|item| {
-                if e.blocked {
-                    item["type"] == "text" && item["text"].as_str().is_some_and(|t| t.contains(&notice))
-                } else {
-                    item["type"] == "tool_use"
-                        && item["name"].as_str() == Some(e.tool.as_str())
-                        && item["input"] == e.input
-                }
+    text.lines()
+        .filter(|line| {
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { return false };
+            if v["isSidechain"] == true || v["type"] != "assistant" {
+                return false;
+            }
+            let Some(at) = v["timestamp"].as_str().and_then(iso_ms) else { return false };
+            if at.abs_diff(e.time_ms) > WINDOW_MS {
+                return false;
+            }
+            v["message"]["content"].as_array().is_some_and(|items| {
+                items.iter().any(|item| {
+                    if e.blocked {
+                        item["type"] == "text" && item["text"].as_str().is_some_and(|t| t.contains(&notice))
+                    } else {
+                        item["type"] == "tool_use"
+                            && item["name"].as_str() == Some(e.tool.as_str())
+                            && item["input"] == e.input
+                    }
+                })
             })
         })
-    })
+        .count()
 }
 
 /// `2026-12-18T22:23:45.123Z` as milliseconds since 1970; anything else is none.
@@ -175,7 +228,8 @@ fn iso_ms(s: &str) -> Option<u64> {
     let (hms, frac) = time.split_once('.').unwrap_or((time, ""));
     let mut t = hms.splitn(3, ':').map(|p| p.parse::<i64>().ok());
     let (h, mi, sec) = (t.next()??, t.next()??, t.next()??);
-    if !(1..=12).contains(&m)
+    if !(1970..=9999).contains(&y)
+        || !(1..=12).contains(&m)
         || !(1..=31).contains(&day)
         || !(0..24).contains(&h)
         || !(0..60).contains(&mi)
@@ -198,8 +252,8 @@ fn iso_ms(s: &str) -> Option<u64> {
 
 /// Every answer kept (the newest last); a missing or unreadable file is none.
 fn load(state: &Path) -> Vec<Who> {
-    let text = std::fs::read_to_string(state.join(WHO_FILE)).unwrap_or_default();
-    text.lines().filter_map(|l| serde_json::from_str(l).ok()).collect()
+    let bytes = std::fs::read(state.join(WHO_FILE)).unwrap_or_default();
+    String::from_utf8_lossy(&bytes).lines().filter_map(|l| serde_json::from_str(l).ok()).collect()
 }
 
 /// Add answers; past 2 MB only the newest half stays.
@@ -211,6 +265,20 @@ pub fn record(state: &Path, found: &[Who]) {
             text.push_str(&line);
             text.push('\n');
         }
+    }
+    // A torn last line (a crash, another writer) must not swallow the first new one.
+    let torn = std::fs::File::open(&file)
+        .ok()
+        .and_then(|mut f| {
+            let len = f.metadata().ok()?.len().checked_sub(1)?;
+            let mut last = [0u8];
+            f.seek(SeekFrom::Start(len)).ok()?;
+            f.read_exact(&mut last).ok()?;
+            Some(last[0] != b'\n')
+        })
+        .unwrap_or(false);
+    if torn {
+        text.insert(0, '\n');
     }
     let wrote = std::fs::OpenOptions::new()
         .create(true)
@@ -244,7 +312,7 @@ pub fn fill(json: &mut serde_json::Value, state: &Path) {
             }
         }
     }
-    let Some(calls) = json["calls"].as_array_mut() else { return };
+    let Some(calls) = json.get_mut("calls").and_then(serde_json::Value::as_array_mut) else { return };
     for c in calls {
         let (Some(time), Some(tool)) = (c["time_ms"].as_u64(), c["tool"].as_str()) else { continue };
         if let Some(Some(w)) = by_call.get(&(time, tool)) {
@@ -295,6 +363,9 @@ fn flag_blocks(core: &crate::runtime::Core, found: &[Found]) -> bool {
         let Some(t) = st.reg.terminals.get(&id) else { continue };
         let was = t.clone();
         let total = t.labels.get(GUARD_LABEL).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0).saturating_add(n);
+        if t.labels.get(GUARD_LABEL).is_some_and(|v| *v == total.to_string()) {
+            continue;
+        }
         let changes = [(GUARD_LABEL.to_string(), total.to_string())].into();
         if st.reg.label(id, &changes).is_ok() {
             let labels = serde_json::to_value(&st.reg.terminals[&id].labels).unwrap_or_default();
@@ -313,6 +384,7 @@ pub async fn watch(core: Arc<crate::runtime::Core>) {
     let Some(journal) = crate::safeagents::journal_path() else { return };
     let state = core.paths.state.clone();
     let mut watch = Watch::at_end(&journal);
+    let mut complained = false;
     loop {
         tokio::time::sleep(EVERY).await;
         let (c, s, j) = (core.clone(), state.clone(), journal.clone());
@@ -328,7 +400,13 @@ pub async fn watch(core: Arc<crate::runtime::Core>) {
         })
         .await
         else {
-            return;
+            // A panic in the task loses its state: say so once and start again from the end of the journal.
+            if !complained {
+                eprintln!("core: the safeagents attribution stopped on an internal error and restarted");
+                complained = true;
+            }
+            watch = Watch::at_end(&journal);
+            continue;
         };
         watch = back;
         if labelled {
@@ -1067,6 +1145,41 @@ mod tests {
             fill(&mut out, &d);
             assert_eq!(out, shape);
         }
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn one_notice_places_at_most_one_blocked_call() {
+        let d = dir("once");
+        let j = d.join("j.jsonl");
+        std::fs::write(&j, "").unwrap();
+        let mut w = Watch::at_end(&j);
+        let notice = session_line(
+            "2026-12-18T22:23:45.500Z",
+            text("[safeagents] blocked call to `Bash`"),
+            serde_json::json!({}),
+        );
+        let two = || vec![cand("t1"), cand("t2")];
+        let t1_only = |c: &Cand| (c.terminal == "t1").then(|| notice.clone());
+        // two identical journal lines, one notice
+        let line = jline(1_797_632_625.0, "blocked", "Bash", "a");
+        std::fs::write(&j, format!("{line}{line}")).unwrap();
+        let got = w.tick(&j, 1_000, &two, &t1_only);
+        assert_eq!(got.len(), 1, "one notice, one call");
+        assert_eq!(got[0].who.terminal, "t1");
+        assert_eq!(w.pending.len(), 1, "the other waits");
+        assert!(w.tick(&j, 5_000, &two, &t1_only).is_empty());
+        assert!(w.tick(&j, 62_000, &two, &t1_only).is_empty(), "and expires");
+        assert!(w.pending.is_empty());
+        // two notices place two
+        let both = format!("{notice}{notice}");
+        let t1_twice = |c: &Cand| (c.terminal == "t1").then(|| both.clone());
+        std::fs::write(&j, "").unwrap();
+        let mut w = Watch::at_end(&j);
+        std::fs::write(&j, format!("{line}{line}{line}")).unwrap();
+        let got = w.tick(&j, 1_000, &two, &t1_twice);
+        assert_eq!(got.len(), 2);
+        assert_eq!(w.pending.len(), 1);
         let _ = std::fs::remove_dir_all(d);
     }
 }
