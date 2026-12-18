@@ -928,8 +928,13 @@ mod tests {
         assert_eq!(bash("npx"), ("program", "npx".into()));
         assert_eq!(bash("cargo install --locked ripgrep"), ("package", "ripgrep".into()));
         assert_eq!(bash("gem install rails"), ("package", "rails".into()));
-        // A flag's value is not skipped: the requirements file is named as the package.
-        assert_eq!(bash("pip install -r req.txt"), ("package", "req.txt".into()));
+        // A flag that takes a value is skipped with its value.
+        assert_eq!(bash("pip install -r req.txt"), ("program", "pip".into()));
+        assert_eq!(bash("pip install -r req.txt requests"), ("package", "requests".into()));
+        assert_eq!(bash("pip install --index-url https://x/simple foo"), ("package", "foo".into()));
+        assert_eq!(bash("uv pip install -c c.txt bar"), ("package", "bar".into()));
+        assert_eq!(bash("sudo -u root apt install x"), ("program", "apt".into()));
+        assert_eq!(bash("pip install requests==2.0"), ("package", "requests==2.0".into()));
         // Only the listed verbs count: `python -m pip` stays the program.
         assert_eq!(bash("python -m pip install x"), ("program", "python".into()));
     }
