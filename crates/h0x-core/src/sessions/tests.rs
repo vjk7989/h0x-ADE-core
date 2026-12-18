@@ -1660,3 +1660,47 @@ fn a_claude_session_tail_is_found_by_folder_and_plain_id_only() {
     assert_eq!(claude::session_tail(&root, "/w/small", "s1", 1000).as_deref(), Some("{\"a\":1}\n{\"b\":2}\n"));
     assert_eq!(small.extension().unwrap(), "jsonl");
 }
+
+#[test]
+fn a_claude_session_id_in_unicode_or_traversal_is_never_a_path_and_a_long_or_windows_one_is_found() {
+    let home = Home::new();
+    let root = home.0.join(".claude");
+    let tail = |folder: &str, id: &str| claude::session_tail(&root, folder, id, 1000);
+    let long = "a".repeat(200);
+    home.put(&format!(".claude/projects/-w-p/{long}.jsonl"), b"{\"n\":1}\n", 1);
+    assert_eq!(tail("/w/p", &long).as_deref(), Some("{\"n\":1}\n"), "a 200-character plain id");
+    // these exist as files, but their ids are not plain ASCII
+    for id in ["sessié", "日本", "ａｂｃ", "a\u{200b}b"] {
+        home.put(&format!(".claude/projects/-w-p/{id}.jsonl"), b"{}\n", 1);
+        assert!(tail("/w/p", id).is_none(), "{id:?}");
+    }
+    home.put(".claude/secret.jsonl", b"{\"s\":1}\n", 1);
+    home.put(".claude/projects/secret.jsonl", b"{\"s\":2}\n", 1);
+    let up = format!("{long}/../secret");
+    for id in [
+        "..",
+        ".",
+        "...",
+        "../secret",
+        "../../secret",
+        r"..\secret",
+        r"..\..\secret",
+        "%2e%2e%2fsecret",
+        "~",
+        "C:secret",
+        "/secret",
+        r"\\?\C:\secret",
+        r"\\server\share\secret",
+        "secret\0",
+        "secret\n",
+        up.as_str(),
+    ] {
+        assert!(tail("/w/p", id).is_none(), "{id:?}");
+    }
+    assert!(tail("/w/p", "secret").is_none(), "a file beside the folders is no session of this one");
+    home.put(".claude/projects/C--Users-Me-My-Proj/w1.jsonl", b"{\"w\":1}\n", 1);
+    for folder in [r"C:\Users\Me\My Proj", r"c:\users\me\my proj"] {
+        assert_eq!(tail(folder, "w1").as_deref(), Some("{\"w\":1}\n"), "{folder}");
+    }
+    assert!(tail(r"C:\Users\Me", "w1").is_none(), "a parent folder is another folder");
+}
