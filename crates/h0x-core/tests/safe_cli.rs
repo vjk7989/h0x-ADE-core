@@ -259,6 +259,76 @@ fn a_second_install_is_refused_while_a_live_process_holds_the_lock() {
     assert_eq!(std::fs::read_to_string(&lock).unwrap(), me, "the holder's lock is left alone");
 }
 
+/// A Claude Code session that ran in `cwd`, where Claude keeps it in the isolated home.
+fn claude_session(h: &Home, cwd: &std::path::Path, id: &str) -> PathBuf {
+    let cwd = cwd.to_string_lossy();
+    let folder: String = cwd
+        .chars()
+        .flat_map(|c| (0..c.len_utf16()).map(move |_| if c.is_ascii_alphanumeric() { c } else { '-' }))
+        .collect();
+    let dir = h.root.join("home").join(".claude").join("projects").join(folder);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join(format!("{id}.jsonl"));
+    let line =
+        serde_json::json!({"type": "user", "cwd": cwd, "sessionId": id, "message": {"role": "user", "content": "hi"}});
+    std::fs::write(&file, format!("{line}\n")).unwrap();
+    file
+}
+
+const SESSION: &str = "11111111-2222-3333-4444-555555555555";
+
+#[test]
+fn scrub_errors_are_json_with_or_without_json_and_change_nothing() {
+    let h = Home::new("scrub");
+    let cwd = h.root.join("work proj ü");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let session = claude_session(&h, &cwd, SESSION);
+    let before = std::fs::read(&session).unwrap();
+    let cwd = cwd.to_str().unwrap();
+    for json in [&["--json"][..], &[]] {
+        let args = |id: &'static str| [&["safe", "scrub", "--session", id, "--cwd", cwd][..], json].concat();
+        // Found, but safeagents is not installed.
+        let (code, stderr) = h.fails(&args(SESSION));
+        assert_eq!(code, 5, "{stderr}");
+        assert_eq!(json_error(&stderr)["error"]["kind"], "unavailable", "{json:?}: {stderr}");
+        for id in ["99999999-2222-3333-4444-555555555555", "../x", r"..\x", "", "CON"] {
+            let (code, stderr) = h.fails(&args(id));
+            assert_eq!(code, 3, "{id:?}: {stderr}");
+            assert_eq!(json_error(&stderr)["error"]["kind"], "not_found", "{id:?}: {stderr}");
+        }
+    }
+    assert_eq!(std::fs::read(&session).unwrap(), before, "the session is not changed");
+    assert!(!h.state().join("safeagents-scrubbed").exists());
+}
+
+/// Unix only: a stand-in safeagents needs to be a program named `safeagents`, which a script can be there.
+#[cfg(unix)]
+#[test]
+fn scrub_prints_the_same_path_and_count_with_or_without_json_when_piped() {
+    use std::os::unix::fs::PermissionsExt;
+    let h = Home::new("scrub-ok");
+    let cwd = h.root.join("work proj ü");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let session = claude_session(&h, &cwd, SESSION);
+    let bin = h.state().join("safeagents").join("toolbin").join("safeagents");
+    std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
+    std::fs::write(
+        &bin,
+        "#!/bin/sh\nmkdir -p \"$4\"; cp \"$2\" \"$4\"; echo '3 strings to redact in 1 files'; exit 1\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let cwd = cwd.to_str().unwrap();
+    let asked = h.json(&["safe", "scrub", "--session", SESSION, "--cwd", cwd, "--json"]);
+    let piped = h.json(&["safe", "scrub", "--session", SESSION, "--cwd", cwd]);
+    assert_eq!(asked, piped, "a pipe gets the JSON the app reads");
+    assert_eq!(keys(&asked), ["found", "path"]);
+    assert_eq!(asked["found"], 3);
+    let copy = h.state().join("safeagents-scrubbed").join(SESSION).join(format!("{SESSION}.jsonl"));
+    assert_eq!(asked["path"], copy.display().to_string());
+    assert_eq!(std::fs::read(&copy).unwrap(), std::fs::read(&session).unwrap());
+}
+
 #[test]
 fn the_docs_and_the_short_help_list_safe() {
     let help = include_str!("../src/help.txt");
