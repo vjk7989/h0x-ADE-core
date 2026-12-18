@@ -4,7 +4,7 @@
 //! the finding leave this module: never `task` or the raw `arguments`.
 
 use serde::{Deserialize, Serialize};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{BufRead, Read, Seek, SeekFrom};
 use std::path::Path;
 
 /// The journal tail that is read: older calls are not looked at.
@@ -22,6 +22,23 @@ pub struct Call {
     /// `warn`, `flag` or `block`.
     pub verdict: &'static str,
     pub finding: String,
+    pub subject: Subject,
+}
+
+/// What a call touched, derived from the tool and its arguments only.
+#[derive(Debug, PartialEq, Serialize)]
+pub struct Subject {
+    /// `mcp`, `skill`, `program`, `package`, `host` or `tool`.
+    pub kind: &'static str,
+    pub name: String,
+}
+
+/// Verdict totals over a whole journal.
+#[derive(Debug, Default, PartialEq, Serialize)]
+pub struct Counts {
+    pub block: u64,
+    pub flag: u64,
+    pub warn: u64,
 }
 
 #[derive(Deserialize)]
@@ -73,14 +90,197 @@ fn call(line: &str) -> Option<Call> {
         Some(reason) => reason,
         None => first_signal(l.signals.as_ref()),
     };
+    let tool = l.tool.unwrap_or_default();
+    let args = arguments_object(l.arguments.as_ref());
+    let subject = subject(&tool, &args);
     Some(Call {
         time_ms: (l.time.filter(|t| *t >= 0.0)? * 1000.0) as u64,
         terminal: None,
-        tool: clean(&l.tool.unwrap_or_default()),
+        tool: clean(&tool),
         command: short(&clean(&command(l.arguments))),
         verdict,
         finding: clean(&finding),
+        subject,
     })
+}
+
+/// Verdict totals over the whole file, streamed line by line. Missing file: all 0.
+pub fn count(path: &Path) -> Counts {
+    #[derive(Deserialize)]
+    struct V {
+        verdict: Option<String>,
+    }
+    let mut counts = Counts::default();
+    let Ok(file) = std::fs::File::open(path) else { return counts };
+    let mut reader = std::io::BufReader::new(file);
+    let mut line = Vec::new();
+    while matches!(reader.read_until(b'\n', &mut line), Ok(n) if n > 0) {
+        if let Ok(V { verdict: Some(v) }) = serde_json::from_slice(&line) {
+            match v.as_str() {
+                "blocked" => counts.block += 1,
+                "flagged" => counts.flag += 1,
+                "suspicious" => counts.warn += 1,
+                _ => {}
+            }
+        }
+        line.clear();
+    }
+    counts
+}
+
+const NAME_CHARS: usize = 64;
+
+/// The arguments as a JSON object; a string that is not JSON is `{"command": <it>}`.
+fn arguments_object(arguments: Option<&serde_json::Value>) -> serde_json::Value {
+    use serde_json::Value;
+    match arguments {
+        Some(Value::String(s)) => match serde_json::from_str::<Value>(s) {
+            Ok(v @ Value::Object(_)) => v,
+            _ => serde_json::json!({ "command": s }),
+        },
+        Some(v @ Value::Object(_)) => v.clone(),
+        _ => Value::Null,
+    }
+}
+
+fn subject(tool: &str, args: &serde_json::Value) -> Subject {
+    let text = |k: &str| args.get(k).and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
+    let (kind, name) = if let Some(server) =
+        tool.strip_prefix("mcp__").and_then(|r| r.split("__").next()).filter(|s| !s.is_empty())
+    {
+        ("mcp", server.to_string())
+    } else if let Some(skill) =
+        Some(tool).filter(|t| t.eq_ignore_ascii_case("skill")).and_then(|_| text("skill").or_else(|| text("command")))
+    {
+        ("skill", skill.to_string())
+    } else if let Some((kind, name)) = Some(tool)
+        .filter(|t| t.eq_ignore_ascii_case("bash") || t.eq_ignore_ascii_case("powershell"))
+        .and_then(|_| text("command"))
+        .and_then(shell_subject)
+    {
+        (kind, name)
+    } else if let Some(host) = text("url").and_then(host_of) {
+        ("host", host)
+    } else {
+        ("tool", tool.to_string())
+    };
+    Subject { kind, name: clean(&name).chars().take(NAME_CHARS).collect() }
+}
+
+/// `package` for an installer command, else `program`; None for an empty command.
+fn shell_subject(command: &str) -> Option<(&'static str, String)> {
+    let tokens = shell_tokens(command);
+    let mut tokens = tokens.iter().map(String::as_str);
+    let mut first = None;
+    let (mut wrapper, mut sudo, mut skip_value) = (false, false, false);
+    for t in tokens.by_ref() {
+        let lower = t.to_ascii_lowercase();
+        let is_assign = t.split_once('=').is_some_and(|(k, _)| {
+            !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '$' | ':'))
+        });
+        if t == ";" {
+            (wrapper, sudo, skip_value) = (false, false, false);
+        } else if std::mem::take(&mut skip_value) {
+            // the value of a sudo flag
+        } else if is_assign || matches!(lower.as_str(), "sudo" | "env" | "time") {
+            wrapper = true;
+            sudo |= lower == "sudo";
+        } else if wrapper && t.starts_with('-') {
+            skip_value = sudo && matches!(t, "-u" | "-g" | "-C" | "-h" | "-p" | "-U");
+        } else if first.is_none() && matches!(t, "&" | ".") {
+            // a PowerShell call operator
+        } else {
+            first = Some(t);
+            break;
+        }
+    }
+    let first = first.filter(|t| !t.contains('='))?;
+    let program = base_name(first);
+    let rest: Vec<&str> = tokens.collect();
+    let lower = program.to_ascii_lowercase();
+    let (args, pip): (&[&str], bool) = match (lower.as_str(), rest.as_slice()) {
+        ("npx" | "uvx", r) => (r, false),
+        ("pip" | "pip3", ["install", r @ ..]) => (r, true),
+        ("gem" | "go" | "cargo", ["install", r @ ..]) => (r, false),
+        ("npm" | "pnpm" | "yarn", ["add" | "i" | "install", r @ ..]) => (r, false),
+        ("uv", ["pip", "install", r @ ..]) => (r, true),
+        ("uv", ["add", r @ ..]) => (r, false),
+        _ => return Some(("program", program)),
+    };
+    let mut args = args.iter();
+    while let Some(a) = args.next() {
+        if pip
+            && matches!(
+                *a,
+                "-r" | "--requirement"
+                    | "-c"
+                    | "--constraint"
+                    | "-i"
+                    | "--index-url"
+                    | "--extra-index-url"
+                    | "-f"
+                    | "--find-links"
+            )
+        {
+            args.next();
+        } else if !a.starts_with('-') && !a.is_empty() {
+            return Some(("package", (*a).to_string()));
+        }
+    }
+    Some(("program", program))
+}
+
+/// Split on whitespace outside quotes; a `"…"` or `'…'` span (also inside a token) stays whole and its
+/// quotes go. A `;` outside quotes is a token of its own. At most 64 tokens.
+fn shell_tokens(command: &str) -> Vec<String> {
+    let (mut tokens, mut cur) = (Vec::new(), String::new());
+    let (mut quote, mut open) = (None, false);
+    for c in command.chars() {
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), c) => cur.push(c),
+            (None, '"' | '\'') => (quote, open) = (Some(c), true),
+            (None, c) if c.is_whitespace() || c == ';' => {
+                if open || !cur.is_empty() {
+                    tokens.push(std::mem::take(&mut cur));
+                    open = false;
+                }
+                if c == ';' {
+                    tokens.push(";".into());
+                }
+            }
+            (None, c) => cur.push(c),
+        }
+        if tokens.len() >= 64 {
+            return tokens;
+        }
+    }
+    if open || !cur.is_empty() {
+        tokens.push(cur);
+    }
+    tokens
+}
+
+/// The last path part (either separator) without a `.exe`, case kept.
+fn base_name(path: &str) -> String {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    match name.len().checked_sub(4).filter(|i| name.is_char_boundary(*i)) {
+        Some(i) if name[i..].eq_ignore_ascii_case(".exe") => name[..i].to_string(),
+        _ => name.to_string(),
+    }
+}
+
+/// The host of a URL: no scheme, userinfo, port, path, query or fragment.
+fn host_of(url: &str) -> Option<String> {
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let host = authority.rsplit('@').next()?;
+    let host = if host.starts_with('[') {
+        host.split_once(']').map_or(host, |(h, _)| &host[..=h.len()])
+    } else {
+        host.split(':').next()?
+    };
+    (!host.is_empty()).then(|| host.to_string())
 }
 
 /// `title (severity)` of the first signal, when it is an object with a string title.
@@ -572,5 +772,220 @@ mod tests {
         }
         assert_eq!(read_tail(&p, 1)[0].time_ms, 249_000);
         assert_eq!(read_tail(&p, usize::MAX).last().unwrap().time_ms, 50_000);
+    }
+
+    fn sub(tool: &str, args: &str) -> (&'static str, String) {
+        let s = subject(tool, &arguments_object(Some(&serde_json::Value::String(args.to_string()))));
+        (s.kind, s.name)
+    }
+
+    fn bash(command: &str) -> (&'static str, String) {
+        sub("Bash", &serde_json::json!({ "command": command }).to_string())
+    }
+
+    #[test]
+    fn subjects() {
+        assert_eq!(sub("mcp__github__create_issue", "{}"), ("mcp", "github".into()));
+        assert_eq!(sub("mcp__", "{}"), ("tool", "mcp__".into()));
+        assert_eq!(sub("Skill", r#"{"skill":"pdf"}"#), ("skill", "pdf".into()));
+        assert_eq!(sub("Skill", r#"{"command":"old"}"#), ("skill", "old".into()));
+        assert_eq!(sub("WebFetch", r#"{"url":"https://u:p@Example.com:8080/a?b#c"}"#), ("host", "Example.com".into()));
+        assert_eq!(sub("Read", r#"{"file_path":"/x"}"#), ("tool", "Read".into()));
+        assert_eq!(sub("Bash", ""), ("tool", "Bash".into()));
+        assert_eq!(sub("Bash", "{}"), ("tool", "Bash".into()));
+        assert_eq!(sub("Bash", "ls -la"), ("program", "ls".into()));
+        assert_eq!(bash("FOO=1 time /usr/bin/Git status"), ("program", "Git".into()));
+        assert_eq!(bash("sudo FOO=1 pip install -U x"), ("package", "x".into()));
+        assert_eq!(bash(r"C:\x\npm.exe i left-pad"), ("package", "left-pad".into()));
+        assert_eq!(bash(r"C:\x\Tool.EXE run"), ("program", "Tool".into()));
+        assert_eq!(bash("uv pip install requests"), ("package", "requests".into()));
+        assert_eq!(bash("uv add rich"), ("package", "rich".into()));
+        assert_eq!(bash("uv run x"), ("program", "uv".into()));
+        assert_eq!(bash("npx -y create-app"), ("package", "create-app".into()));
+        assert_eq!(bash("cargo install ripgrep"), ("package", "ripgrep".into()));
+        assert_eq!(bash("cargo build"), ("program", "cargo".into()));
+        assert_eq!(bash("pip install"), ("program", "pip".into()));
+        assert_eq!(bash("   "), ("tool", "Bash".into()));
+        assert_eq!(sub("PowerShell", r#"{"command":"go install x/y@latest"}"#), ("package", "x/y@latest".into()));
+    }
+
+    #[test]
+    fn subject_name_is_masked_and_capped() {
+        let (_, name) = bash(&format!("pip install {}", "a".repeat(100_000)));
+        assert_eq!(name.chars().count(), NAME_CHARS);
+        let (kind, name) = bash("curl https://user:hunter2@evil.example/x");
+        assert_eq!((kind, name.as_str()), ("program", "curl"));
+        let (_, name) = sub("WebFetch", r#"{"url":"https://user:hunter2@evil.example/x"}"#);
+        assert_eq!(name, "evil.example");
+    }
+
+    #[test]
+    fn calls_carry_a_subject() {
+        let p = temp("subject", entry(5.0, "blocked", "{\"command\":\"npm i left-pad\"}").as_bytes());
+        let calls = read_tail(&p, 5);
+        assert_eq!(calls[0].subject, Subject { kind: "package", name: "left-pad".into() });
+    }
+
+    #[test]
+    fn counts_cover_the_whole_file() {
+        assert_eq!(count(Path::new("/no/such/h0x/journal")), Counts::default());
+        assert_eq!(count(&temp("count-empty", b"")), Counts::default());
+        let mut body = String::from("bad json\n\n{\"verdict\":\"weird\"}\n");
+        for v in ["blocked", "blocked", "flagged", "suspicious"] {
+            body.push_str(&entry(1.0, v, "{}"));
+            body.push('\n');
+        }
+        // More than the 1 MB tail of padding after the first entries.
+        body.push_str(&"x".repeat(2 << 20));
+        body.push('\n');
+        body.push_str(&entry(2.0, "blocked", "{}"));
+        assert_eq!(count(&temp("count-big", body.as_bytes())), Counts { block: 3, flag: 1, warn: 1 });
+    }
+
+    #[test]
+    fn subject_names_never_carry_a_url_secret_or_an_env_prefix() {
+        let (kind, name) = bash("curl https://user:pass@host.example/x");
+        assert_eq!((kind, name.as_str()), ("program", "curl"));
+        let token = "sk-proj-AbCdEfGhIjKlMnOpQrSt0123";
+        let (kind, name) =
+            sub("WebFetch", &serde_json::json!({ "url": format!("https://h.example/a?token={token}") }).to_string());
+        assert_eq!((kind, name.as_str()), ("host", "h.example"));
+        let ghp = "ghp_AbCdEfGhIjKlMnOpQrStUvWxYz0123";
+        let (kind, name) = bash(&format!("pip install git+https://{ghp}@github.com/x"));
+        assert_eq!((kind, name.as_str()), ("package", "git+https://github.com/x"));
+        let (kind, name) = bash(&format!("OPENAI_API_KEY={token} python x.py"));
+        assert_eq!((kind, name.as_str()), ("program", "python"));
+        let (kind, name) = bash(&format!("npm i https://u:{token}@registry.example/p.tgz?sig=zzz999"));
+        assert_eq!(kind, "package");
+        assert!(!name.contains(token) && !name.contains("zzz999"), "{name}");
+    }
+
+    #[test]
+    fn a_quoted_env_value_with_a_space_is_not_taken_for_the_program() {
+        // `AUTH="Bearer s3cr3tvalue" curl …`: the shell runs curl; the value's second word must not show.
+        let (kind, name) = bash(r#"AUTH="Bearer s3cr3tvalue" curl https://api.example"#);
+        assert!(!name.contains("s3cr3tvalue"), "secret leaked into the subject: {name}");
+        assert_eq!((kind, name.as_str()), ("program", "curl"));
+    }
+
+    #[test]
+    fn a_powershell_env_assignment_does_not_leak_into_the_subject() {
+        let args = serde_json::json!({ "command": r#"$env:MY_PAT="hunter2hunter2"; python x.py"# }).to_string();
+        let (_, name) = sub("PowerShell", &args);
+        assert!(!name.contains("hunter2hunter2"), "secret leaked into the subject: {name}");
+    }
+
+    #[test]
+    fn unicode_and_very_long_names_are_capped_on_a_char_boundary() {
+        let (kind, name) = bash(&format!("{} --version", "ü".repeat(200)));
+        assert_eq!(kind, "program");
+        assert_eq!(name, "ü".repeat(NAME_CHARS));
+        assert_eq!(bash(&format!("{}.exe", "🦀".repeat(100))), ("program", "🦀".repeat(NAME_CHARS)));
+        assert_eq!(bash("/opt/€€ run"), ("program", "€€".into()));
+        assert_eq!(bash("日本語.exe -h"), ("program", "日本語".into()));
+        assert_eq!(bash(r"C:\x\naïve.EXE"), ("program", "naïve".into()));
+        assert_eq!(bash(".exe"), ("program", "".into()));
+        assert_eq!(sub(&format!("mcp__{}__x", "é".repeat(100)), "{}"), ("mcp", "é".repeat(NAME_CHARS)));
+    }
+
+    #[test]
+    fn quoted_programs_without_a_space_name_the_program() {
+        assert_eq!(bash("'./run.sh' --fast"), ("program", "run.sh".into()));
+        assert_eq!(bash(r#""C:\x\node.exe" app.js"#), ("program", "node".into()));
+        assert_eq!(bash(r#""C:\Py\Scripts\pip.exe" install requests"#), ("package", "requests".into()));
+    }
+
+    #[test]
+    fn a_quoted_program_path_with_a_space_names_the_program() {
+        assert_eq!(bash(r#""C:\Program Files\x\node.exe" app.js"#), ("program", "node".into()));
+    }
+
+    #[test]
+    fn a_powershell_call_operator_names_the_program() {
+        let args = serde_json::json!({ "command": r#"& "C:\x\y.exe" -a"# }).to_string();
+        assert_eq!(sub("PowerShell", &args), ("program", "y".into()));
+    }
+
+    #[test]
+    fn empty_or_wrapper_only_commands_fall_back_to_the_tool() {
+        for command in ["", "\n", "\n\n", " \t\r\n ", "sudo", "env -i FOO=1", "time", "sudo --", "FOO=1 BAR=2"] {
+            assert_eq!(bash(command), ("tool", "Bash".into()), "{command:?}");
+        }
+        assert_eq!(sub("PowerShell", r#"{"command":"  "}"#), ("tool", "PowerShell".into()));
+        assert_eq!(bash("\n  ls -la\n"), ("program", "ls".into()));
+    }
+
+    #[test]
+    fn installer_edges_name_the_package_or_fall_back_to_the_program() {
+        assert_eq!(bash("npx -y @scope/pkg@1.2"), ("package", "@scope/pkg@1.2".into()));
+        // `--from x` names the package to install, so `x` is right here.
+        assert_eq!(bash("uvx --from x y"), ("package", "x".into()));
+        assert_eq!(bash("yarn"), ("program", "yarn".into()));
+        assert_eq!(bash("yarn build"), ("program", "yarn".into()));
+        assert_eq!(bash("yarn add"), ("program", "yarn".into()));
+        assert_eq!(bash("yarn add -D left-pad"), ("package", "left-pad".into()));
+        assert_eq!(bash("pnpm i"), ("program", "pnpm".into()));
+        assert_eq!(bash("npx"), ("program", "npx".into()));
+        assert_eq!(bash("cargo install --locked ripgrep"), ("package", "ripgrep".into()));
+        assert_eq!(bash("gem install rails"), ("package", "rails".into()));
+        // A flag that takes a value is skipped with its value.
+        assert_eq!(bash("pip install -r req.txt"), ("program", "pip".into()));
+        assert_eq!(bash("pip install -r req.txt requests"), ("package", "requests".into()));
+        assert_eq!(bash("pip install --index-url https://x/simple foo"), ("package", "foo".into()));
+        assert_eq!(bash("uv pip install -c c.txt bar"), ("package", "bar".into()));
+        assert_eq!(bash("sudo -u root apt install x"), ("program", "apt".into()));
+        assert_eq!(bash("pip install requests==2.0"), ("package", "requests==2.0".into()));
+        // Only the listed verbs count: `python -m pip` stays the program.
+        assert_eq!(bash("python -m pip install x"), ("program", "python".into()));
+    }
+
+    #[test]
+    fn mcp_skill_and_host_edges() {
+        assert_eq!(sub("mcp__a__b__c", "{}"), ("mcp", "a".into()));
+        assert_eq!(sub("mcp__my_server__do", "{}"), ("mcp", "my_server".into()));
+        assert_eq!(sub("mcp__x", "{}"), ("mcp", "x".into()));
+        assert_eq!(sub("mcp____tool", "{}"), ("tool", "mcp____tool".into()));
+        assert_eq!(sub("MCP__X__Y", "{}"), ("tool", "MCP__X__Y".into()), "the prefix is case-sensitive");
+        assert_eq!(sub("Skill", r#"{"skill":"  ","command":"old"}"#), ("skill", "old".into()));
+        assert_eq!(sub("Skill", "{}"), ("tool", "Skill".into()));
+        assert_eq!(sub("Skill", "pdf"), ("skill", "pdf".into()), "a non-JSON argument is the command");
+        let object = subject("Skill", &arguments_object(Some(&serde_json::json!({ "skill": "pdf" }))));
+        assert_eq!(object, Subject { kind: "skill", name: "pdf".into() });
+        let url = |u: &str| sub("WebFetch", &serde_json::json!({ "url": u }).to_string());
+        assert_eq!(url("https://[::1]:8080/x"), ("host", "[::1]".into()));
+        assert_eq!(url("https://u:p@[2001:db8::1]/x"), ("host", "[2001:db8::1]".into()));
+        assert_eq!(url("http://example.com:8443"), ("host", "example.com".into()));
+        assert_eq!(url("https://münchen.de/x"), ("host", "münchen.de".into()));
+        assert_eq!(url("example.com/path?q=1"), ("host", "example.com".into()));
+        assert_eq!(url("file:///etc/passwd"), ("tool", "WebFetch".into()));
+        assert_eq!(url("https://"), ("tool", "WebFetch".into()));
+        assert_eq!(url("   "), ("tool", "WebFetch".into()));
+    }
+
+    #[test]
+    fn counts_take_crlf_odd_lines_and_a_huge_line() {
+        let mut body = Vec::new();
+        for line in [
+            entry(1.0, "blocked", "{}"),
+            entry(2.0, "flagged", "{}"),
+            r#"{"verdict":"Blocked"}"#.into(),
+            r#"{"verdict":"allowed"}"#.into(),
+            r#"{"verdict":1}"#.into(),
+            r#"{"verdict":null}"#.into(),
+            r#"{"x":{"verdict":"blocked"}}"#.into(),
+            r#"{"verdict":"blocked"}{"verdict":"blocked"}"#.into(),
+            String::new(),
+        ] {
+            body.extend_from_slice(line.as_bytes());
+            body.extend_from_slice(b"\r\n");
+        }
+        body.extend_from_slice(&[0xff, 0xfe, b'\r', b'\n']);
+        // One valid entry of 4 MB, then one with no time and no trailing newline.
+        body.extend_from_slice(entry(3.0, "flagged", &"a".repeat(4 << 20)).as_bytes());
+        body.extend_from_slice(b"\r\n");
+        body.extend_from_slice(br#"{"verdict":"suspicious"}"#);
+        assert_eq!(count(&temp("count-crlf", &body)), Counts { block: 1, flag: 2, warn: 1 });
+        let dir = temp("count-dir", b"");
+        assert_eq!(count(dir.parent().unwrap()), Counts::default(), "a folder");
     }
 }
