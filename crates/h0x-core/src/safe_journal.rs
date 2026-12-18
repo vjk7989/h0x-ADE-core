@@ -104,6 +104,36 @@ fn call(line: &str) -> Option<Call> {
     })
 }
 
+/// One journal line as the attribution reads it: when, which tool, the call's arguments.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Entry {
+    pub time_ms: u64,
+    /// The tool as the agent named it.
+    pub tool: String,
+    /// The tool as `Call::tool` shows it: the key the two are joined on.
+    pub shown: String,
+    pub blocked: bool,
+    pub input: serde_json::Value,
+}
+
+/// A journal line that is a call with a verdict worth showing (the same lines `read_tail` shows).
+pub fn entry(line: &str) -> Option<Entry> {
+    let l: Line = serde_json::from_str(line).ok()?;
+    let blocked = match l.verdict.as_deref()? {
+        "blocked" => true,
+        "flagged" | "suspicious" => false,
+        _ => return None,
+    };
+    let tool = l.tool.unwrap_or_default();
+    Some(Entry {
+        time_ms: (l.time.filter(|t| *t >= 0.0)? * 1000.0) as u64,
+        shown: clean(&tool),
+        input: arguments_object(l.arguments.as_ref()),
+        blocked,
+        tool,
+    })
+}
+
 /// Verdict totals over the whole file, streamed line by line. Missing file: all 0.
 pub fn count(path: &Path) -> Counts {
     #[derive(Deserialize)]

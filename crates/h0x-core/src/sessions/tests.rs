@@ -1637,3 +1637,70 @@ fn trash_edge_an_agent_without_a_trash_rule_is_invalid_params_and_moves_nothing(
     assert_eq!(std::fs::read(&db).unwrap(), db_before);
     assert_eq!(std::fs::read_dir(db.parent().unwrap()).unwrap().count(), 1, "no journal or trash beside it");
 }
+
+#[test]
+fn a_claude_session_tail_is_found_by_folder_and_plain_id_only() {
+    let home = Home::new();
+    let root = home.0.join(".claude");
+    let body: String = (0..5000).map(|i| format!("{{\"n\":{i}}}\n")).collect();
+    home.put(".claude/projects/-w-proj-one/abc-1_2.jsonl", body.as_bytes(), 1);
+    let tail = |root: &Path, folder: &str, id: &str| claude::session_tail(root, folder, id, 1000);
+    let got = tail(&root, "/w/proj one", "abc-1_2").unwrap();
+    assert!(
+        got.len() <= 1000 && got.starts_with("{\"n\":") && got.trim_end().ends_with("4999}"),
+        "whole lines from the end"
+    );
+    assert!(tail(&root, "/w/proj one", "abc-1_2").is_some_and(|t| t.ends_with('\n')));
+    for bad in ["", "../abc-1_2", "a/b", "abc-1_2.jsonl", "a b", "nope", "a\\b"] {
+        assert!(tail(&root, "/w/proj one", bad).is_none(), "{bad:?}");
+    }
+    assert!(tail(&root, "/elsewhere", "abc-1_2").is_none(), "another folder");
+    assert!(tail(&home.0.join("no root"), "/w/proj one", "abc-1_2").is_none());
+    let small = home.put(".claude/projects/-w-small/s1.jsonl", b"{\"a\":1}\n{\"b\":2}\n", 1);
+    assert_eq!(claude::session_tail(&root, "/w/small", "s1", 1000).as_deref(), Some("{\"a\":1}\n{\"b\":2}\n"));
+    assert_eq!(small.extension().unwrap(), "jsonl");
+}
+
+#[test]
+fn a_claude_session_id_in_unicode_or_traversal_is_never_a_path_and_a_long_or_windows_one_is_found() {
+    let home = Home::new();
+    let root = home.0.join(".claude");
+    let tail = |folder: &str, id: &str| claude::session_tail(&root, folder, id, 1000);
+    let long = "a".repeat(200);
+    home.put(&format!(".claude/projects/-w-p/{long}.jsonl"), b"{\"n\":1}\n", 1);
+    assert_eq!(tail("/w/p", &long).as_deref(), Some("{\"n\":1}\n"), "a 200-character plain id");
+    // these exist as files, but their ids are not plain ASCII
+    for id in ["sessié", "日本", "ａｂｃ", "a\u{200b}b"] {
+        home.put(&format!(".claude/projects/-w-p/{id}.jsonl"), b"{}\n", 1);
+        assert!(tail("/w/p", id).is_none(), "{id:?}");
+    }
+    home.put(".claude/secret.jsonl", b"{\"s\":1}\n", 1);
+    home.put(".claude/projects/secret.jsonl", b"{\"s\":2}\n", 1);
+    let up = format!("{long}/../secret");
+    for id in [
+        "..",
+        ".",
+        "...",
+        "../secret",
+        "../../secret",
+        r"..\secret",
+        r"..\..\secret",
+        "%2e%2e%2fsecret",
+        "~",
+        "C:secret",
+        "/secret",
+        r"\\?\C:\secret",
+        r"\\server\share\secret",
+        "secret\0",
+        "secret\n",
+        up.as_str(),
+    ] {
+        assert!(tail("/w/p", id).is_none(), "{id:?}");
+    }
+    assert!(tail("/w/p", "secret").is_none(), "a file beside the folders is no session of this one");
+    home.put(".claude/projects/C--Users-Me-My-Proj/w1.jsonl", b"{\"w\":1}\n", 1);
+    for folder in [r"C:\Users\Me\My Proj", r"c:\users\me\my proj"] {
+        assert_eq!(tail(folder, "w1").as_deref(), Some("{\"w\":1}\n"), "{folder}");
+    }
+    assert!(tail(r"C:\Users\Me", "w1").is_none(), "a parent folder is another folder");
+}

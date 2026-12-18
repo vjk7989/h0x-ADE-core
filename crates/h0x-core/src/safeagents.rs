@@ -805,6 +805,15 @@ fn ensure_now(state: &Path, mode: Mode, upstream: &str, pid: u32, terminal: &str
     Ok(url)
 }
 
+/// The agents the proxies we started serve, with the terminal each runs in: one `(pid, terminal)` per pid.
+pub fn bound_terminals(state: &Path) -> Vec<(u32, String)> {
+    let mut all: std::collections::BTreeMap<u32, String> = Default::default();
+    for o in load(state) {
+        all.extend(o.terminals);
+    }
+    all.into_iter().collect()
+}
+
 /// Forget agents that ended, stop a proxy nobody needs, start a dead one again on its port.
 fn sweep_now(state: &Path) {
     if load(state).is_empty() {
