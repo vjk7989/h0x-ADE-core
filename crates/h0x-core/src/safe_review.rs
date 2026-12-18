@@ -368,15 +368,14 @@ fn run_as(
     {
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
-        // SAFETY: only `nice`, which is async-signal-safe, runs between fork and exec.
-        unsafe {
-            cmd.pre_exec(|| {
-                libc::nice(10);
-                Ok(())
-            });
-        }
     }
     let mut child = cmd.spawn().map_err(|e| failed(format!("cannot run {}: {e}", program.display())))?;
+    // Low priority, set from here: a `pre_exec` hook would make the spawn a bare fork, and a fork of a busy
+    // multi-threaded process can stall in the child before the program starts (seen as hangs on macOS).
+    #[cfg(unix)]
+    unsafe {
+        libc::setpriority(libc::PRIO_PROCESS, child.id() as libc::id_t, 10);
+    }
     let end = Instant::now() + limit;
     let status = loop {
         match child.try_wait() {
@@ -437,7 +436,13 @@ fn kill_tree(child: &mut std::process::Child) {
         unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
     }
     let _ = child.kill();
-    let _ = child.wait();
+    // Never wait for good: a process that cannot be killed is left behind after two seconds.
+    for _ in 0..40 {
+        if !matches!(child.try_wait(), Ok(None)) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 /// What `h0x-core safe review` prints for a person.
@@ -1195,6 +1200,9 @@ time.sleep(60)
 
     // ---- scrub ----
 
+    /// What a stand-in program may take: a stuck one fails its test with a message, never hangs the suite.
+    const FAKE_LIMIT: Duration = Duration::from_secs(20);
+
     /// A stand-in for safeagents: a shell script (unix) or batch file (Windows) with this body.
     fn fake(dir: &Path, unix: &str, windows: &str) -> PathBuf {
         let path = dir.join(if cfg!(windows) { "fake.cmd" } else { "fake.sh" });
@@ -1237,7 +1245,7 @@ time.sleep(60)
         let state = scratch();
         let file = state.join("s.jsonl");
         std::fs::write(&file, MISUSE).unwrap();
-        let err = scrub_file(&state, &state.join("none"), &file, "id", LIMIT).unwrap_err();
+        let err = scrub_file(&state, &state.join("none"), &file, "id", FAKE_LIMIT).unwrap_err();
         assert!(err.message.contains("safeagents is not installed"), "{}", err.message);
         assert!(!state.join("safeagents-scrubbed").exists());
         for id in ["../x", "a/b", r"a\b", "", ".."] {
@@ -1263,7 +1271,7 @@ time.sleep(60)
         std::fs::create_dir_all(&stale).unwrap();
         std::fs::write(stale.join("old.jsonl"), "old").unwrap();
         let before = std::fs::read(&file).unwrap();
-        let json = scrub_file(&state, &bin, &file, "id", LIMIT).unwrap();
+        let json = scrub_file(&state, &bin, &file, "id", FAKE_LIMIT).unwrap();
         assert_eq!(json["found"], 4);
         let copy = PathBuf::from(json["path"].as_str().unwrap());
         assert_eq!(copy, stale.join("my s.jsonl"));
@@ -1280,25 +1288,25 @@ time.sleep(60)
         let file = state.join("s.jsonl");
         std::fs::write(&file, MISUSE).unwrap();
         let odd = fake(&state, "echo hello", "echo hello");
-        let err = scrub_file(&state, &odd, &file, "id", LIMIT).unwrap_err();
+        let err = scrub_file(&state, &odd, &file, "id", FAKE_LIMIT).unwrap_err();
         assert_eq!(err.message, "the scrub gave an unreadable answer");
         let noisy = fake(
             &state,
             "echo 'safeagents: no such file or directory: x' >&2; exit 1",
             "echo safeagents: no such file or directory: x 1>&2\r\nexit /b 1",
         );
-        let err = scrub_file(&state, &noisy, &file, "id", LIMIT).unwrap_err();
+        let err = scrub_file(&state, &noisy, &file, "id", FAKE_LIMIT).unwrap_err();
         assert!(err.message.starts_with("the scrub failed: safeagents: no such file"), "{}", err.message);
         // The answer says copies were made, but there is none.
         let liar = fake(&state, "echo '0 strings to redact in 1 files'", "echo 0 strings to redact in 1 files");
         assert_eq!(
-            scrub_file(&state, &liar, &file, "id", LIMIT).unwrap_err().message,
+            scrub_file(&state, &liar, &file, "id", FAKE_LIMIT).unwrap_err().message,
             "the scrub gave an unreadable answer"
         );
         // Something that is not a folder is in the way and cannot be removed as one.
         std::fs::write(state.join("safeagents-scrubbed").join("blocked"), "x").unwrap();
-        assert!(scrub_file(&state, &liar, &file, "blocked", LIMIT).is_err());
-        let slow = fake(&state, "sleep 30", "ping -n 30 127.0.0.1 >nul");
+        assert!(scrub_file(&state, &liar, &file, "blocked", FAKE_LIMIT).is_err());
+        let slow = fake(&state, "exec sleep 30", "ping -n 30 127.0.0.1 >nul");
         let err = scrub_file(&state, &slow, &file, "id", Duration::from_millis(300)).unwrap_err();
         assert!(err.message.contains("the scrub did not finish"), "{}", err.message);
         assert!(leftovers(&state).is_empty());
@@ -1356,7 +1364,7 @@ time.sleep(60)
                     r"echo safeagents: no such file or directory: C:\Users\bob\{key}\s.jsonl https://bob:hunter2pw@example.com/x?token=t0psecret 1>&2"
                 ) + &format!("\r\nexit /b {code}")),
             );
-            let err = scrub_file(&state, &bin, &file, "id", LIMIT).unwrap_err();
+            let err = scrub_file(&state, &bin, &file, "id", FAKE_LIMIT).unwrap_err();
             assert_eq!(err.kind, "unavailable", "{code}");
             assert!(err.message.starts_with("the scrub failed: safeagents: no such file"), "{}", err.message);
             for secret in ["abcdefghijklmnopqrstuvwxyz0123456789", "hunter2pw", "t0psecret"] {
@@ -1406,7 +1414,7 @@ time.sleep(60)
         let scrubbed = state.join("safeagents-scrubbed");
         for id in ["CON", "NUL", "nul", "COM1", "aux", "LPT1"] {
             let _ = std::fs::remove_file(state.join("ran"));
-            let result = scrub_file(&state, &bin, &file, id, LIMIT);
+            let result = scrub_file(&state, &bin, &file, id, FAKE_LIMIT);
             let ran = state.join("ran").exists();
             match result {
                 Ok(json) => {
@@ -1436,9 +1444,9 @@ time.sleep(60)
         let file = root.join(format!("{id}.jsonl"));
         let bin = fake(&state, COPIER.0, COPIER.1);
         std::fs::write(&file, MISUSE).unwrap();
-        let first = scrub_file(&state, &bin, &file, id, LIMIT).unwrap();
+        let first = scrub_file(&state, &bin, &file, id, FAKE_LIMIT).unwrap();
         std::fs::write(&file, CLEAN).unwrap();
-        let second = scrub_file(&state, &bin, &file, id, LIMIT).unwrap();
+        let second = scrub_file(&state, &bin, &file, id, FAKE_LIMIT).unwrap();
         assert_eq!(first["path"], second["path"]);
         assert_eq!(second["found"], 2);
         let copy = PathBuf::from(second["path"].as_str().unwrap());
@@ -1483,14 +1491,14 @@ time.sleep(60)
         // The out dir itself links to a folder outside the state.
         link_dir(&out, &elsewhere);
         assert!(is_link(&out));
-        let json = scrub_file(&state, &bin, &file, "id", LIMIT).unwrap();
+        let json = scrub_file(&state, &bin, &file, "id", FAKE_LIMIT).unwrap();
         assert_eq!(std::fs::read_to_string(elsewhere.join("keep.txt")).unwrap(), "mine", "nothing outside is deleted");
         assert!(!elsewhere.join("s.jsonl").exists(), "the copy is not written through the old link");
         assert!(out.is_dir() && !is_link(&out), "a real folder now");
         assert_eq!(std::fs::read(json["path"].as_str().unwrap()).unwrap(), CLEAN.as_bytes());
         // A stale copy holding a link to the outside folder: the link goes, the folder and its file stay.
         link_dir(&out.join("inner"), &elsewhere);
-        scrub_file(&state, &bin, &file, "id", LIMIT).unwrap();
+        scrub_file(&state, &bin, &file, "id", FAKE_LIMIT).unwrap();
         assert_eq!(std::fs::read_to_string(elsewhere.join("keep.txt")).unwrap(), "mine", "nothing outside is deleted");
         assert!(std::fs::symlink_metadata(out.join("inner")).is_err(), "the stale link is gone");
         assert!(leftovers(&state).is_empty());
@@ -1511,13 +1519,13 @@ time.sleep(60)
         std::fs::write(out.join("s.jsonl"), "old").unwrap();
         // Open with no sharing at all, as a viewer or a scanner may hold it.
         let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(out.join("s.jsonl")).unwrap();
-        let err = scrub_file(&state, &bin, &file, "id", LIMIT).unwrap_err();
+        let err = scrub_file(&state, &bin, &file, "id", FAKE_LIMIT).unwrap_err();
         assert!(err.message.contains("safeagents-scrubbed"), "{}", err.message);
         assert!(!state.join("ran").exists(), "safeagents did not write over a half-removed copy");
         drop(held);
         assert_eq!(std::fs::read_to_string(out.join("s.jsonl")).unwrap(), "old", "no new copy mixed in");
         // Once it is free, the next scrub replaces it.
-        let json = scrub_file(&state, &bin, &file, "id", LIMIT).unwrap();
+        let json = scrub_file(&state, &bin, &file, "id", FAKE_LIMIT).unwrap();
         assert_eq!(std::fs::read(json["path"].as_str().unwrap()).unwrap(), CLEAN.as_bytes());
         assert!(leftovers(&state).is_empty());
         let _ = std::fs::remove_dir_all(&state);
@@ -1533,7 +1541,7 @@ time.sleep(60)
             "mkdir -p \"$4\"; cp \"$2\" \"$4\"; echo 'warning: slow' >&2; echo '2 strings to redact in 1 files'; exit 1",
             "mkdir \"%~4\" 2>nul\r\ncopy /y \"%~2\" \"%~4\" >nul\r\necho warning: slow 1>&2\r\necho 2 strings to redact in 1 files\r\nexit /b 1",
         );
-        let json = scrub_file(&state, &bin, &file, "id", LIMIT).unwrap();
+        let json = scrub_file(&state, &bin, &file, "id", FAKE_LIMIT).unwrap();
         assert_eq!(json["found"], 2);
         let _ = std::fs::remove_dir_all(&state);
     }
