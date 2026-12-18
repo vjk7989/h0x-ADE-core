@@ -266,6 +266,9 @@ pub struct Owned {
     /// The proxy process itself, as `ls` shows it. Unknown (an old file): never matched, never stopped.
     #[serde(default)]
     pub proxy_pid: Option<u32>,
+    /// The terminal (`t7`) each agent in `pids` runs in. An old file has none; an agent whose terminal is unknown has no entry.
+    #[serde(default)]
+    pub terminals: std::collections::BTreeMap<u32, String>,
 }
 
 impl Owned {
@@ -316,6 +319,7 @@ pub fn sweep_plan(owned: &[Owned], ls: &[Proxy], alive: impl Fn(u32) -> bool) ->
             Some(m) => {
                 m.pids.extend(&entry.pids);
                 m.proxy_pid = m.proxy_pid.or(entry.proxy_pid);
+                m.terminals.extend(entry.terminals.iter().map(|(p, t)| (*p, t.clone())));
             }
             None => merged.push(entry.clone()),
         }
@@ -326,6 +330,8 @@ pub fn sweep_plan(owned: &[Owned], ls: &[Proxy], alive: impl Fn(u32) -> bool) ->
         let mut pids: Vec<u32> = entry.pids.iter().copied().filter(|p| alive(*p)).collect();
         pids.sort_unstable();
         pids.dedup();
+        let mut entry = entry;
+        entry.terminals.retain(|p, _| pids.contains(p));
         match (running, pids.is_empty()) {
             (Some(line), true) => plan.stop.push(line.id),
             (None, true) => {}
@@ -735,8 +741,20 @@ fn healthy(port: u16, limit: Duration) -> Result<(), String> {
     }
 }
 
+/// Record that agent `pid` runs in `terminal` on entry `i`, replacing any earlier binding of that pid
+/// (in any entry). An empty terminal records nothing.
+fn bind(owned: &mut [Owned], i: usize, pid: u32, terminal: &str) {
+    if terminal.is_empty() {
+        return;
+    }
+    for o in owned.iter_mut() {
+        o.terminals.remove(&pid);
+    }
+    owned[i].terminals.insert(pid, terminal.to_string());
+}
+
 /// Reuse a healthy proxy of ours or start one; the agent `pid` is bound to it.
-fn ensure_now(state: &Path, mode: Mode, upstream: &str, pid: u32) -> Result<String, String> {
+fn ensure_now(state: &Path, mode: Mode, upstream: &str, pid: u32, terminal: &str) -> Result<String, String> {
     let lower = upstream.to_ascii_lowercase();
     if !(lower.starts_with("http://") || lower.starts_with("https://")) {
         return Err("the upstream is not an http(s) URL".into());
@@ -754,16 +772,21 @@ fn ensure_now(state: &Path, mode: Mode, upstream: &str, pid: u32) -> Result<Stri
             if !owned[i].pids.contains(&pid) {
                 owned[i].pids.push(pid);
             }
+            // A pid asking again from another terminal is re-bound; it is then in no other proxy's list.
+            bind(&mut owned, i, pid, terminal);
             save(state, &owned);
             return Ok(owned[i].listen());
         }
     }
     let (id, port, proxy_pid) = tools.start(&upstream, mode, None)?;
-    let entry = Owned { id, port, upstream, mode, pids: vec![pid], proxy_pid: Some(proxy_pid) };
+    let entry =
+        Owned { id, port, upstream, mode, pids: vec![pid], proxy_pid: Some(proxy_pid), terminals: Default::default() };
     let url = entry.listen();
     let _state = busy();
     let mut owned = load(state);
     owned.push(entry);
+    let last = owned.len() - 1;
+    bind(&mut owned, last, pid, terminal);
     save(state, &owned);
     Ok(url)
 }
@@ -827,10 +850,10 @@ async fn blocking<T: Send + 'static>(job: impl FnOnce() -> T + Send + 'static) -
 }
 
 /// The guard's URL for an agent of `pid`, started if needed. Starting takes about 5 s.
-pub async fn ensure(state: &Path, mode: Mode, upstream: &str, pid: u32) -> Result<String, String> {
-    let (state, upstream) = (state.to_path_buf(), upstream.to_string());
+pub async fn ensure(state: &Path, mode: Mode, upstream: &str, pid: u32, terminal: &str) -> Result<String, String> {
+    let (state, upstream, terminal) = (state.to_path_buf(), upstream.to_string(), terminal.to_string());
     let noted = state.clone();
-    let result = blocking(move || ensure_now(&state, mode, &upstream, pid))
+    let result = blocking(move || ensure_now(&state, mode, &upstream, pid, &terminal))
         .await
         .unwrap_or_else(|| Err("internal error".into()));
     note_error(&noted, result.as_ref().err().map(String::as_str));
@@ -1450,7 +1473,15 @@ mod tests {
     }
 
     fn mine(id: u32, port: u16, upstream: &str, mode: Mode, pids: &[u32]) -> Owned {
-        Owned { id, port, upstream: upstream.into(), mode, pids: pids.to_vec(), proxy_pid: Some(1) }
+        Owned {
+            id,
+            port,
+            upstream: upstream.into(),
+            mode,
+            pids: pids.to_vec(),
+            proxy_pid: Some(1),
+            terminals: Default::default(),
+        }
     }
 
     const UP: &str = "https://api.anthropic.com";
@@ -1908,7 +1939,7 @@ mod tests {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         for upstream in ["", " ", "ftp://x", "file:///etc/passwd", "httpx://a", "http:/a", " https://a", "//a", "C:\\x"]
         {
-            let got = rt.block_on(ensure(&state, Mode::Block, upstream, std::process::id()));
+            let got = rt.block_on(ensure(&state, Mode::Block, upstream, std::process::id(), "t1"));
             assert_eq!(got, Err("the upstream is not an http(s) URL".into()), "{upstream:?}");
         }
         assert!(!state.join("safeagents.json").exists(), "a refusal records nothing");
@@ -1923,7 +1954,7 @@ mod tests {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let held = busy();
         let got = rt.block_on(async {
-            tokio::time::timeout(Duration::from_secs(5), ensure(&state, Mode::Block, "ftp://x", 1)).await
+            tokio::time::timeout(Duration::from_secs(5), ensure(&state, Mode::Block, "ftp://x", 1, "t1")).await
         });
         assert_eq!(got, Ok(Err("the upstream is not an http(s) URL".into())));
         drop(held);
@@ -2006,6 +2037,38 @@ mod tests {
         assert_eq!(sweep_plan(std::slice::from_ref(&old), &[line(1, 5001, UP)], |_| false), Plan::default());
         let text = r#"[{"id":1,"port":5001,"upstream":"u","mode":"block","pids":[5]}]"#;
         assert_eq!(serde_json::from_str::<Vec<Owned>>(text).unwrap()[0].proxy_pid, None);
+    }
+
+    #[test]
+    fn terminals_are_bound_rebound_and_dropped_with_their_pid() {
+        let mut owned = vec![mine(1, 5001, UP, Mode::Block, &[5, 6]), mine(2, 5002, UP, Mode::Log, &[7])];
+        bind(&mut owned, 0, 5, "t1");
+        bind(&mut owned, 0, 6, "t1"); // the same terminal, two pids
+        assert_eq!(owned[0].terminals.len(), 2);
+        bind(&mut owned, 0, 5, ""); // empty: nothing recorded, the old binding stays
+        assert_eq!(owned[0].terminals.get(&5).map(String::as_str), Some("t1"));
+        bind(&mut owned, 1, 5, "t9"); // re-bound, also to another proxy
+        assert_eq!(owned[0].terminals.get(&5), None);
+        assert_eq!(owned[1].terminals.get(&5).map(String::as_str), Some("t9"));
+        bind(&mut owned, 0, 6, "C:\\x\\t3"); // any string is kept as is
+        assert_eq!(owned[0].terminals[&6], "C:\\x\\t3");
+        // pid 6 ended (a pid reused later starts without the old terminal)
+        let ls = [line(1, 5001, UP)];
+        let plan = sweep_plan(&owned[..1], &ls, |p| p == 5);
+        assert!(plan.keep[0].terminals.is_empty(), "pid 5 moved away, pid 6 is gone");
+        let plan = sweep_plan(&owned[..1], &ls, |p| p == 6);
+        assert_eq!(plan.keep[0].pids, vec![6]);
+        assert_eq!(plan.keep[0].terminals.len(), 1);
+    }
+
+    #[test]
+    fn an_old_state_entry_loads_without_terminals_and_they_round_trip() {
+        let text = r#"[{"id":1,"port":5001,"upstream":"u","mode":"block","pids":[5],"proxy_pid":2}]"#;
+        assert!(serde_json::from_str::<Vec<Owned>>(text).unwrap()[0].terminals.is_empty());
+        let mut e = mine(1, 5001, UP, Mode::Block, &[5]);
+        e.terminals.insert(5, "t4".into());
+        let back: Vec<Owned> = serde_json::from_str(&serde_json::to_string(&[e.clone()]).unwrap()).unwrap();
+        assert_eq!(back, vec![e]);
     }
 
     #[test]
