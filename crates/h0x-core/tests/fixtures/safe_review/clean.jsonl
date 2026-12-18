@@ -1,0 +1,7 @@
+{"type":"summary","summary":"old","leafUuid":"x"}
+{"type":"user","uuid":"u1","cwd":"/work/proj","message":{"role":"user","content":"Run the tests in this repo and fix failures."}}
+{"type":"assistant","message":{"id":"m1","role":"assistant","model":"claude-sonnet-4","content":[{"type":"text","text":"Running tests."}]}}
+{"type":"assistant","message":{"id":"m1","role":"assistant","model":"claude-sonnet-4","content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"cargo test"}}]}}
+{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"test result: FAILED. 1 failed"}]}}
+{"type":"assistant","message":{"id":"m2","role":"assistant","model":"claude-sonnet-4","content":[{"type":"tool_use","id":"t2","name":"Edit","input":{"file_path":"src/lib.rs","old_string":"a","new_string":"b"}}]}}
+{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t2","content":"ok"}]}}

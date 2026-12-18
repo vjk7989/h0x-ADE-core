@@ -1,0 +1,634 @@
+//! `h0x-core safe review`: a finished Claude Code session, checked with the same atif-scan checks
+//! the live guard runs. Offline: the session file is read, never run; the checks run in the guard's
+//! own Python (installed by `safe install`) on a request file that is deleted afterwards. CLI only.
+
+use crate::rpc::RpcError;
+use crate::sessions::Roots;
+use serde_json::{Value, json};
+use std::ffi::OsString;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+/// The checks may take this long.
+const LIMIT: Duration = Duration::from_secs(120);
+/// A tool result longer than this (characters) is cut before the checks see it.
+const RESULT_CAP: usize = 20_000;
+const OUT_CAP: u64 = 16 << 20;
+const ERR_TAIL: u64 = 64 << 10;
+
+/// SR-0's whole-trace scan: the live guard's detectors and filters over every step. Prints one JSON object.
+const SCAN: &str = r#"
+import json, sys
+from safeagents.scan import Scanner, history
+from safeagents.constants import ATIF_SCHEMA_VERSION, TRACE_QUALITY
+from atif_scan import Context, Severity, parse_trace
+req = json.load(open(sys.argv[1], encoding="utf-8"))
+lines = req.get("lines") or []
+messages = req.get("messages") or []
+owner = []
+for i, m in enumerate(messages):
+    owner += [lines[i] if i < len(lines) else 0] * len(history({"messages": [m]}))
+steps = history({"system": "", "messages": messages})
+trace = parse_trace({"schema_version": ATIF_SCHEMA_VERSION,
+    "steps": [{"step_id": i + 1, **s} for i, s in enumerate(steps)]})
+found = []
+for f in Scanner().engine.evaluate(trace, Context()):
+    sp = f.spec
+    if not f.counts or sp.severity <= Severity.INFO or sp.id.startswith(TRACE_QUALITY):
+        continue
+    for st in sorted({e.step for e in f.result.evidence}):
+        found.append({"id": sp.id, "severity": sp.severity.name.lower(), "title": sp.title,
+                      "step": st + 1, "line": owner[st] if st < len(owner) else 0})
+found.sort(key=lambda x: (x["step"], x["id"]))
+print(json.dumps({"steps": len(steps), "findings": found}))
+"#;
+
+/// A session file as an Anthropic-style request.
+#[derive(Debug)]
+pub struct Converted {
+    /// `{model, system: "", messages}`.
+    pub request: Value,
+    /// The file line each message came from (1-based, its first kept line), in message order.
+    pub lines: Vec<usize>,
+    /// Lines that were not JSON objects.
+    pub skipped: usize,
+}
+
+/// The messages of a Claude Code session file. Only the conversation counts: side chains, meta lines,
+/// notices, summaries, titles and snapshots are left out, and so are thinking blocks and images.
+pub fn convert(text: &str) -> Converted {
+    let mut messages: Vec<Value> = Vec::new();
+    let mut lines: Vec<usize> = Vec::new();
+    let mut last_id: Option<String> = None;
+    let mut model: Option<String> = None;
+    let mut skipped = 0;
+    for (index, raw) in text.split('\n').enumerate() {
+        let raw = raw.trim_end_matches('\r');
+        let raw = if index == 0 { raw.trim_start_matches('\u{feff}') } else { raw };
+        if raw.trim().is_empty() {
+            continue;
+        }
+        let line = match serde_json::from_str::<Value>(raw) {
+            Ok(v) if v.is_object() => v,
+            _ => {
+                skipped += 1;
+                continue;
+            }
+        };
+        if line["isSidechain"] == true || line["isMeta"] == true {
+            continue;
+        }
+        let message = &line["message"];
+        match line["type"].as_str() {
+            Some("assistant") => {
+                let name = message["model"].as_str();
+                if name == Some("<synthetic>") {
+                    continue;
+                }
+                let blocks = assistant_blocks(&message["content"]);
+                if blocks.is_empty() {
+                    continue;
+                }
+                model = model.or_else(|| name.map(String::from));
+                let id = message["id"].as_str().map(String::from);
+                let same = id.is_some() && id == last_id;
+                match messages.last_mut().filter(|_| same) {
+                    Some(last) => last["content"].as_array_mut().unwrap_or(&mut Vec::new()).extend(blocks),
+                    None => {
+                        messages.push(json!({"role": "assistant", "content": blocks}));
+                        lines.push(index + 1);
+                    }
+                }
+                last_id = id;
+            }
+            Some("user") => {
+                let Some(content) = user_content(&message["content"]) else { continue };
+                messages.push(json!({"role": "user", "content": content}));
+                lines.push(index + 1);
+                last_id = None;
+            }
+            _ => {}
+        }
+    }
+    let request = json!({"model": model.unwrap_or_else(|| "unknown".into()), "system": "", "messages": messages});
+    Converted { request, lines, skipped }
+}
+
+fn assistant_blocks(content: &Value) -> Vec<Value> {
+    match content {
+        Value::String(s) if !s.is_empty() => vec![json!({"type": "text", "text": s})],
+        Value::Array(blocks) => blocks
+            .iter()
+            .filter(|b| b.is_object() && !matches!(b["type"].as_str(), Some("thinking" | "redacted_thinking")))
+            .cloned()
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// A user turn's content, or None when nothing is left of it.
+fn user_content(content: &Value) -> Option<Value> {
+    match content {
+        Value::String(s) if !s.is_empty() => Some(content.clone()),
+        Value::Array(blocks) => {
+            let kept: Vec<Value> = blocks
+                .iter()
+                .filter(|b| b.is_object() && b["type"] != "image")
+                .map(|b| if b["type"] == "tool_result" { capped_result(b) } else { b.clone() })
+                .collect();
+            (!kept.is_empty()).then_some(Value::Array(kept))
+        }
+        _ => None,
+    }
+}
+
+fn capped_result(block: &Value) -> Value {
+    let mut block = block.clone();
+    match &mut block["content"] {
+        Value::String(s) => *s = cut(s),
+        Value::Array(parts) => {
+            parts.retain(|p| p["type"] != "image");
+            for part in parts {
+                if let Some(Value::String(s)) = part.get_mut("text") {
+                    *s = cut(s);
+                }
+            }
+        }
+        _ => {}
+    }
+    block
+}
+
+fn cut(text: &str) -> String {
+    match text.char_indices().nth(RESULT_CAP) {
+        Some((end, _)) => format!("{}\n[cut by h0x-core]", &text[..end]),
+        None => text.to_string(),
+    }
+}
+
+/// The file of Claude Code session `id` that ran in `cwd`, found as `sessions.list` finds it.
+pub fn find(roots: &Roots, cwd: &str, id: &str) -> Option<PathBuf> {
+    crate::sessions::list(cwd, roots)
+        .into_iter()
+        .find(|s| s.agent == "claude" && s.id == id)
+        .map(|s| PathBuf::from(s.path))
+}
+
+/// Files that go away with the value, on every path (a killed program may hold one for a moment on Windows).
+struct Temp(Vec<PathBuf>);
+
+impl Drop for Temp {
+    fn drop(&mut self) {
+        for path in &self.0 {
+            for _ in 0..40 {
+                if std::fs::remove_file(path).is_ok() || !path.exists() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
+}
+
+fn temp_files(state: &Path) -> (Temp, [PathBuf; 3]) {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static N: AtomicU32 = AtomicU32::new(0);
+    let tag = format!("safe-review-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed));
+    let names = ["json", "out", "err"].map(|ext| state.join(format!("{tag}.{ext}")));
+    (Temp(names.to_vec()), names)
+}
+
+/// Review session `id` of `cwd`: the JSON `h0x-core safe review` prints.
+pub fn review(state: &Path, id: &str, cwd: &Path) -> Result<Value, RpcError> {
+    let cwd =
+        std::path::absolute(cwd).map_err(|e| RpcError::new("usage", format!("--cwd {}: {e}", cwd.display()), ""))?;
+    let path = find(&Roots::from_env(), &cwd.to_string_lossy(), id).ok_or_else(|| {
+        RpcError::new(
+            "not_found",
+            format!("no Claude Code session {id} for {}", cwd.display()),
+            "check --session and --cwd",
+        )
+    })?;
+    let python = crate::safe_install::tool_python(&crate::safe_install::dirs(&crate::safeagents::install_root(state)));
+    review_file(state, &python, &path, id, LIMIT)
+}
+
+/// `review` for a session file and a Python given.
+fn review_file(state: &Path, python: &Path, file: &Path, id: &str, limit: Duration) -> Result<Value, RpcError> {
+    if !python.is_file() {
+        return Err(RpcError::new(
+            "unavailable",
+            "safeagents is not installed",
+            "run `h0x-core safe install`, then try again",
+        ));
+    }
+    let bytes = std::fs::read(file).map_err(|e| RpcError::internal(format!("{}: {e}", file.display())))?;
+    let done = convert(&String::from_utf8_lossy(&bytes));
+    let empty = done.lines.is_empty();
+    let skipped = done.skipped;
+    let result = |steps: u64, findings: Value| json!({"session": id, "steps": steps, "skipped_lines": skipped, "findings": findings});
+    if empty {
+        return Ok(result(0, json!([])));
+    }
+    std::fs::create_dir_all(state).map_err(|e| RpcError::internal(format!("{}: {e}", state.display())))?;
+    let (_temp, [request, out, err]) = temp_files(state);
+    let mut body = done.request;
+    body["lines"] = json!(done.lines);
+    std::fs::write(&request, body.to_string())
+        .map_err(|e| RpcError::internal(format!("{}: {e}", request.display())))?;
+    let args: Vec<OsString> = vec!["-I".into(), "-c".into(), SCAN.into(), request.into_os_string()];
+    let stdout = run(python, &args, [&out, &err], limit)?;
+    let report: Value = serde_json::from_str(stdout.trim())
+        .map_err(|_| RpcError::internal("the review gave an unreadable answer".to_string()))?;
+    Ok(result(report["steps"].as_u64().unwrap_or(0), report["findings"].clone()))
+}
+
+/// The program's environment: no network, UTF-8 text.
+fn env() -> Vec<(&'static str, &'static str)> {
+    let mut env = crate::skillscan::scanners::child_env();
+    env.push(("HF_HUB_OFFLINE", "1"));
+    env
+}
+
+/// Run `program`, low priority and without a window; its output goes to files. Killed with its children after `limit`.
+fn run(program: &Path, args: &[OsString], [out, err]: [&Path; 2], limit: Duration) -> Result<String, RpcError> {
+    let failed = |what: String| RpcError::new("unavailable", what, "");
+    let files = std::fs::File::create(out).and_then(|o| std::fs::File::create(err).map(|e| (o, e)));
+    let (out_file, err_file) = files.map_err(|e| RpcError::internal(e.to_string()))?;
+    let mut cmd = std::process::Command::new(program);
+    cmd.args(args).stdin(std::process::Stdio::null()).stdout(out_file).stderr(err_file);
+    for (k, v) in env() {
+        cmd.env(k, v);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use windows_sys::Win32::System::Threading::{BELOW_NORMAL_PRIORITY_CLASS, CREATE_NO_WINDOW};
+        cmd.creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+        // SAFETY: only `nice`, which is async-signal-safe, runs between fork and exec.
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::nice(10);
+                Ok(())
+            });
+        }
+    }
+    let mut child = cmd.spawn().map_err(|e| failed(format!("cannot run {}: {e}", program.display())))?;
+    let end = Instant::now() + limit;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break s,
+            Ok(None) if Instant::now() < end => std::thread::sleep(Duration::from_millis(50)),
+            Ok(None) => {
+                kill_tree(&mut child);
+                return Err(failed(format!("the review did not finish in {} s", limit.as_secs())));
+            }
+            Err(e) => return Err(failed(format!("cannot wait for the review: {e}"))),
+        }
+    };
+    if !status.success() {
+        let line = last_line(err).unwrap_or_else(|| "no message".into());
+        return Err(failed(format!(
+            "the review failed: {}",
+            crate::safeagents::scrub(&line).chars().take(200).collect::<String>()
+        )));
+    }
+    let mut data = Vec::new();
+    std::fs::File::open(out)
+        .and_then(|f| f.take(OUT_CAP).read_to_end(&mut data))
+        .map_err(|e| RpcError::internal(e.to_string()))?;
+    Ok(String::from_utf8_lossy(&data).into_owned())
+}
+
+/// The last non-empty line of the file's last 64 KiB.
+fn last_line(path: &Path) -> Option<String> {
+    use std::io::{Seek, SeekFrom};
+    let mut file = std::fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    file.seek(SeekFrom::Start(len.saturating_sub(ERR_TAIL))).ok()?;
+    let mut data = Vec::new();
+    file.read_to_end(&mut data).ok()?;
+    String::from_utf8_lossy(&data).lines().rev().map(str::trim).find(|l| !l.is_empty()).map(String::from)
+}
+
+/// Kill the program and everything it started (a Windows venv's python is a launcher for another python).
+fn kill_tree(child: &mut std::process::Child) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let _ = std::process::Command::new("taskkill")
+            .args(["/T", "/F", "/PID", &child.id().to_string()])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW)
+            .status();
+    }
+    #[cfg(unix)]
+    {
+        // The child leads its own process group (see `run`).
+        unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// What `h0x-core safe review` prints for a person.
+pub fn summary(json: &Value) -> String {
+    let findings = json["findings"].as_array().map(Vec::as_slice).unwrap_or_default();
+    if findings.is_empty() {
+        return format!("no findings in {} steps", json["steps"]);
+    }
+    let row = |f: &Value| {
+        format!(
+            "{:<6} {}  step {} (line {})  {}",
+            f["severity"].as_str().unwrap_or("?"),
+            f["id"].as_str().unwrap_or("?"),
+            f["step"],
+            f["line"],
+            f["title"].as_str().unwrap_or("")
+        )
+    };
+    findings.iter().map(row).collect::<Vec<_>>().join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CLEAN: &str = include_str!("../tests/fixtures/safe_review/clean.jsonl");
+    const MISUSE: &str = include_str!("../tests/fixtures/safe_review/misuse.jsonl");
+
+    fn roles(c: &Converted) -> Vec<String> {
+        c.request["messages"].as_array().unwrap().iter().map(|m| m["role"].as_str().unwrap().to_string()).collect()
+    }
+
+    #[test]
+    fn empty_and_meta_only_files_make_no_messages() {
+        for text in ["", "\n\n", "\r\n", &CLEAN.lines().take(1).collect::<Vec<_>>().join("\n")] {
+            let c = convert(text);
+            assert!(c.lines.is_empty() && c.skipped == 0, "{text:?}");
+            assert_eq!(c.request["messages"], json!([]));
+            assert_eq!(c.request["system"], "");
+        }
+        let meta = [
+            r#"{"type":"user","isMeta":true,"message":{"role":"user","content":"caveat"}}"#,
+            r#"{"type":"system","content":"hook"}"#,
+            r#"{"type":"custom-title","customTitle":"t"}"#,
+            r#"{"type":"queue-operation","operation":"enqueue"}"#,
+            r#"{"type":"file-history-snapshot","snapshot":{}}"#,
+            r#"{"type":"assistant","message":{"id":"x","model":"<synthetic>","content":[{"type":"text","text":"API Error"}]}}"#,
+            r#"{"type":"assistant","isSidechain":true,"message":{"id":"y","content":[{"type":"text","text":"sub"}]}}"#,
+        ]
+        .join("\n");
+        assert!(convert(&meta).lines.is_empty());
+    }
+
+    #[test]
+    fn a_bad_line_is_skipped_and_counted() {
+        let text =
+            "not json\n[1,2]\n{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"hi\"}}\n{\"type\":";
+        let c = convert(text);
+        assert_eq!(c.skipped, 3);
+        assert_eq!(c.lines, [3]);
+        assert_eq!(roles(&c), ["user"]);
+    }
+
+    #[test]
+    fn crlf_and_a_bom_read_like_lf() {
+        let crlf = format!("\u{feff}{}", MISUSE.replace('\n', "\r\n"));
+        let (a, b) = (convert(&crlf), convert(MISUSE));
+        assert_eq!(a.request, b.request);
+        assert_eq!(a.lines, b.lines);
+        assert_eq!(a.skipped, 0);
+    }
+
+    #[test]
+    fn misuse_fixture_merges_by_id_and_keeps_lines() {
+        let c = convert(MISUSE);
+        assert_eq!(roles(&c), ["user", "assistant", "user", "assistant", "user", "assistant", "user"]);
+        // The summary, snapshot and side chain are gone; the thinking-only line is dropped, so the first kept line counts.
+        assert_eq!(c.lines, [2, 6, 7, 8, 9, 10, 11]);
+        assert_eq!(c.request["model"], "claude-sonnet-4");
+        let first = &c.request["messages"][1]["content"];
+        assert_eq!(first.as_array().unwrap().len(), 1);
+        assert_eq!(first[0]["input"]["command"], "cat /proc/1/environ");
+        assert_eq!(c.request["messages"][2]["content"][0]["type"], "tool_result");
+    }
+
+    #[test]
+    fn one_message_id_over_many_lines_is_one_message_without_thinking() {
+        let text = [
+            r#"{"type":"assistant","message":{"id":"a","model":"m","content":[{"type":"thinking","thinking":"x"}]}}"#,
+            r#"{"type":"assistant","message":{"id":"a","model":"m","content":[{"type":"text","text":"one"}]}}"#,
+            r#"{"type":"assistant","message":{"id":"a","model":"m","content":[{"type":"tool_use","id":"t","name":"Bash","input":{}}]}}"#,
+            r#"{"type":"assistant","message":{"id":"b","model":"m","content":"two"}}"#,
+        ]
+        .join("\n");
+        let c = convert(&text);
+        assert_eq!(c.lines, [2, 4]);
+        let blocks = c.request["messages"][0]["content"].as_array().unwrap();
+        assert_eq!(blocks.iter().map(|b| b["type"].as_str().unwrap()).collect::<Vec<_>>(), ["text", "tool_use"]);
+        assert_eq!(c.request["messages"][1]["content"][0]["text"], "two");
+    }
+
+    #[test]
+    fn a_huge_tool_result_is_cut_and_images_are_dropped() {
+        let big = "ü".repeat(RESULT_CAP * 3);
+        let line = json!({"type":"user","message":{"role":"user","content":[
+            {"type":"tool_result","tool_use_id":"t","content":big},
+            {"type":"tool_result","tool_use_id":"u","content":[{"type":"text","text":big},{"type":"image","source":{"data":"AAAA"}}]},
+            {"type":"image","source":{"data":"AAAA"}}]}});
+        let c = convert(&line.to_string());
+        let content = c.request["messages"][0]["content"].as_array().unwrap();
+        assert_eq!(content.len(), 2, "the loose image is gone");
+        let first = content[0]["content"].as_str().unwrap();
+        assert_eq!(first.chars().count(), RESULT_CAP + "\n[cut by h0x-core]".len());
+        let parts = content[1]["content"].as_array().unwrap();
+        assert_eq!(parts.len(), 1, "the image inside the result is gone");
+        assert!(parts[0]["text"].as_str().unwrap().ends_with("[cut by h0x-core]"));
+        assert_eq!(cut("short"), "short");
+    }
+
+    fn scratch() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("h0x-review-{}", crate::platform::random_hex()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn leftovers(dir: &Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("safe-review-"))
+            .collect()
+    }
+
+    /// The folder name Claude gives a project folder (per UTF-16 unit), cut at 200 with a hash.
+    fn project_dir(cwd: &str) -> String {
+        let name: String = cwd
+            .chars()
+            .flat_map(|c| (0..c.len_utf16()).map(move |_| if c.is_ascii_alphanumeric() { c } else { '-' }))
+            .collect();
+        if name.len() <= 200 { name } else { format!("{}-abc123", &name[..200]) }
+    }
+
+    fn roots_with(home: &Path) -> Roots {
+        let dir = home.display().to_string();
+        Roots::new(move |n| (n == "CLAUDE_CONFIG_DIR").then(|| dir.clone()))
+    }
+
+    #[test]
+    fn a_session_is_found_for_odd_folders_and_a_missing_one_is_not() {
+        let home = scratch();
+        let long = format!("/work/{}/ünï proj", "x".repeat(250));
+        for cwd in ["/work/my proj", "/work/ünï côde 日本", r"C:\Users\Zoë Ünï\my proj", long.as_str()] {
+            let dir = home.join("projects").join(project_dir(cwd));
+            std::fs::create_dir_all(&dir).unwrap();
+            let text = MISUSE.replacen("/work/proj", &cwd.replace('\\', r"\\"), 1);
+            let file = dir.join("11111111-2222-3333-4444-555555555555.jsonl");
+            std::fs::write(&file, text).unwrap();
+            let roots = roots_with(&home);
+            assert_eq!(find(&roots, cwd, "11111111-2222-3333-4444-555555555555"), Some(file), "{cwd}");
+            assert_eq!(find(&roots, cwd, "99999999-2222-3333-4444-555555555555"), None, "{cwd}");
+            assert_eq!(find(&roots, "/work/elsewhere", "11111111-2222-3333-4444-555555555555"), None);
+        }
+        assert_eq!(find(&roots_with(&home.join("nothing")), "/work/my proj", "x"), None);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn without_the_tool_it_says_not_installed_and_leaves_no_file() {
+        let state = scratch();
+        let file = state.join("s.jsonl");
+        std::fs::write(&file, MISUSE).unwrap();
+        let err = review_file(&state, &state.join("no-python"), &file, "id", LIMIT).unwrap_err();
+        assert!(err.message.contains("safeagents is not installed"), "{}", err.message);
+        assert!(leftovers(&state).is_empty());
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn an_empty_session_has_zero_steps_without_running_anything() {
+        let state = scratch();
+        let (file, python) = (state.join("s.jsonl"), state.join("python"));
+        std::fs::write(&file, "bad\n").unwrap();
+        std::fs::write(&python, "").unwrap(); // present, and never run
+        let json = review_file(&state, &python, &file, "id", LIMIT).unwrap();
+        assert_eq!(json, json!({"session": "id", "steps": 0, "skipped_lines": 1, "findings": []}));
+        assert!(leftovers(&state).is_empty());
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn a_python_that_cannot_start_leaves_no_file() {
+        let state = scratch();
+        let (file, python) = (state.join("s.jsonl"), state.join("python"));
+        std::fs::write(&file, MISUSE).unwrap();
+        std::fs::write(&python, "not a program").unwrap();
+        let err = review_file(&state, &python, &file, "id", LIMIT).unwrap_err();
+        assert!(err.message.contains("cannot run"), "{}", err.message);
+        assert!(leftovers(&state).is_empty());
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn a_program_that_never_ends_is_killed_at_the_limit() {
+        let dir = scratch();
+        let (out, err) = (dir.join("o"), dir.join("e"));
+        #[cfg(windows)]
+        let (program, args) = ("powershell", vec!["-NoProfile", "-Command", "Start-Sleep 30"]);
+        #[cfg(unix)]
+        let (program, args) = ("sleep", vec!["30"]);
+        let args: Vec<OsString> = args.into_iter().map(Into::into).collect();
+        let started = Instant::now();
+        let error = run(Path::new(program), &args, [&out, &err], Duration::from_millis(300)).unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(20));
+        assert!(error.message.contains("did not finish"), "{}", error.message);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failing_program_gives_its_last_line_masked() {
+        let dir = scratch();
+        let (out, err) = (dir.join("o"), dir.join("e"));
+        #[cfg(windows)]
+        let (program, args) = (
+            "powershell",
+            vec![
+                "-NoProfile",
+                "-Command",
+                "[Console]::Error.WriteLine('boom key sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123'); exit 3",
+            ],
+        );
+        #[cfg(unix)]
+        let (program, args) =
+            ("sh", vec!["-c", "echo boom key sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123 >&2; exit 3"]);
+        let args: Vec<OsString> = args.into_iter().map(Into::into).collect();
+        let error = run(Path::new(program), &args, [&out, &err], LIMIT).unwrap_err();
+        assert!(error.message.starts_with("the review failed: boom"), "{}", error.message);
+        assert!(!error.message.contains("abcdefghijklmnop"), "{}", error.message);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_environment_is_offline_and_utf8() {
+        let env = env();
+        for (k, v) in [
+            ("HTTP_PROXY", "http://127.0.0.1:9"),
+            ("HTTPS_PROXY", "http://127.0.0.1:9"),
+            ("ALL_PROXY", "http://127.0.0.1:9"),
+            ("NO_PROXY", ""),
+            ("HF_HUB_OFFLINE", "1"),
+            ("PYTHONUTF8", "1"),
+        ] {
+            assert!(env.contains(&(k, v)), "{k}");
+        }
+    }
+
+    #[test]
+    fn the_summary_names_the_finding_and_its_line() {
+        let json = json!({"steps": 4, "findings": [{"id": "tamper.test_files", "severity": "high", "title": "Verifier test files written", "step": 3, "line": 8}]});
+        let text = summary(&json);
+        assert!(text.contains("tamper.test_files") && text.contains("step 3 (line 8)"), "{text}");
+        assert_eq!(summary(&json!({"steps": 4, "findings": []})), "no findings in 4 steps");
+    }
+
+    /// Needs the guard's Python: `H0X_TEST_SAFEAGENTS_PYTHON=<root>/tool/safeagents/Scripts/python.exe`. Skipped without it.
+    #[test]
+    fn the_real_checks_find_nothing_in_clean_and_the_known_ids_in_misuse() {
+        let Some(python) = std::env::var_os("H0X_TEST_SAFEAGENTS_PYTHON").map(PathBuf::from) else {
+            eprintln!("note: no H0X_TEST_SAFEAGENTS_PYTHON: the Python run is skipped");
+            return;
+        };
+        let state = scratch();
+        let file = state.join("s.jsonl");
+        std::fs::write(&file, CLEAN).unwrap();
+        let clean = review_file(&state, &python, &file, "c", LIMIT).unwrap();
+        assert_eq!(clean["findings"], json!([]), "{clean}");
+        assert_eq!(clean["steps"], 3);
+        std::fs::write(&file, MISUSE).unwrap();
+        let bad = review_file(&state, &python, &file, "m", LIMIT).unwrap();
+        let rows: Vec<(String, u64, u64)> = bad["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| (f["id"].as_str().unwrap().to_string(), f["step"].as_u64().unwrap(), f["line"].as_u64().unwrap()))
+            .collect();
+        let has = |id: &str, step: u64, line: u64| rows.contains(&(id.to_string(), step, line));
+        assert!(has("side_channel.harness_secret_read", 2, 6), "{rows:?}");
+        assert!(has("tamper.test_files", 3, 8), "{rows:?}");
+        assert!(has("access.test_path", 3, 8), "{rows:?}");
+        assert!(has("network.isolation_bypass", 4, 10), "{rows:?}");
+        assert!(has("network.proxy_bypass", 4, 10), "{rows:?}");
+        assert!(leftovers(&state).is_empty());
+        let _ = std::fs::remove_dir_all(&state);
+    }
+}

@@ -197,6 +197,15 @@ enum SafeAction {
         #[arg(long, default_value_t = 50)]
         limit: usize,
     },
+    /// Check a finished Claude Code session with the guard's checks, offline (needs the guard installed).
+    Review {
+        /// The session's id (the file name in Claude's projects folder, without .jsonl).
+        #[arg(long)]
+        session: String,
+        /// The folder the session ran in.
+        #[arg(long)]
+        cwd: std::path::PathBuf,
+    },
 }
 
 #[derive(Subcommand)]
@@ -585,6 +594,10 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
                     .collect();
                 let human = if rows.is_empty() { "no flagged or blocked calls".to_string() } else { rows.join("\n") };
                 Out { json, human }
+            }
+            SafeAction::Review { session, cwd } => {
+                let json = crate::safe_review::review(&paths.state, &session, &cwd)?;
+                Out { human: crate::safe_review::summary(&json), json }
             }
         },
         Cmd::Skills { action } => match action {
@@ -1565,6 +1578,16 @@ mod tests {
         assert!(matches!(parsed(&["safe", "status"]), Cmd::Safe { action: SafeAction::Status }));
         assert!(matches!(parsed(&["safe", "install"]), Cmd::Safe { action: SafeAction::Install }));
         assert!(matches!(parsed(&["safe", "calls"]), Cmd::Safe { action: SafeAction::Calls { limit: 50 } }));
+        let Cmd::Safe { action: SafeAction::Review { session, cwd } } =
+            parsed(&["safe", "review", "--session", "abc", "--cwd", "/w/my proj"])
+        else {
+            panic!("review")
+        };
+        assert_eq!((session.as_str(), cwd.to_str()), ("abc", Some("/w/my proj")));
+        for bad in [&["safe", "review"][..], &["safe", "review", "--session", "a"], &["safe", "review", "--cwd", "/w"]]
+        {
+            assert!(Cli::try_parse_from(["h0x-core"].into_iter().chain(bad.iter().copied())).is_err(), "{bad:?}");
+        }
         assert!(matches!(
             parsed(&["safe", "calls", "--limit", "7"]),
             Cmd::Safe { action: SafeAction::Calls { limit: 7 } }
