@@ -206,6 +206,15 @@ enum SafeAction {
         #[arg(long)]
         cwd: std::path::PathBuf,
     },
+    /// Save a copy of a Claude Code session with keys, emails, home folders and public IPs redacted (the session is not changed).
+    Scrub {
+        /// The session's id (the file name in Claude's projects folder, without .jsonl).
+        #[arg(long)]
+        session: String,
+        /// The folder the session ran in.
+        #[arg(long)]
+        cwd: std::path::PathBuf,
+    },
 }
 
 #[derive(Subcommand)]
@@ -598,6 +607,15 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
             SafeAction::Review { session, cwd } => {
                 let json = crate::safe_review::review(&paths.state, &session, &cwd)?;
                 Out { human: crate::safe_review::summary(&json), json }
+            }
+            SafeAction::Scrub { session, cwd } => {
+                let json = crate::safe_review::scrub(&paths.state, &session, &cwd)?;
+                let human = format!(
+                    "{} strings redacted, copy saved at {}",
+                    json["found"],
+                    json["path"].as_str().unwrap_or_default()
+                );
+                Out { json, human }
             }
         },
         Cmd::Skills { action } => match action {
@@ -1578,6 +1596,13 @@ mod tests {
         assert!(matches!(parsed(&["safe", "status"]), Cmd::Safe { action: SafeAction::Status }));
         assert!(matches!(parsed(&["safe", "install"]), Cmd::Safe { action: SafeAction::Install }));
         assert!(matches!(parsed(&["safe", "calls"]), Cmd::Safe { action: SafeAction::Calls { limit: 50 } }));
+        let Cmd::Safe { action: SafeAction::Scrub { session, cwd } } =
+            parsed(&["safe", "scrub", "--session", "abc", "--cwd", "/w/my proj"])
+        else {
+            panic!("scrub")
+        };
+        assert_eq!((session.as_str(), cwd.to_str()), ("abc", Some("/w/my proj")));
+        assert!(Cli::try_parse_from(["h0x-core", "safe", "scrub", "--session", "a"]).is_err());
         let Cmd::Safe { action: SafeAction::Review { session, cwd } } =
             parsed(&["safe", "review", "--session", "abc", "--cwd", "/w/my proj"])
         else {

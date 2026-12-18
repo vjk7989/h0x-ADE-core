@@ -212,27 +212,80 @@ fn temp_files(state: &Path) -> (Temp, [PathBuf; 3]) {
 
 /// Review session `id` of `cwd`: the JSON `h0x-core safe review` prints.
 pub fn review(state: &Path, id: &str, cwd: &Path) -> Result<Value, RpcError> {
+    let path = session_file(id, cwd)?;
+    let python = crate::safe_install::tool_python(&crate::safe_install::dirs(&crate::safeagents::install_root(state)));
+    review_file(state, &python, &path, id, LIMIT)
+}
+
+/// The session's file, or a not-found error.
+fn session_file(id: &str, cwd: &Path) -> Result<PathBuf, RpcError> {
     let cwd =
         std::path::absolute(cwd).map_err(|e| RpcError::new("usage", format!("--cwd {}: {e}", cwd.display()), ""))?;
-    let path = find(&Roots::from_env(), &cwd.to_string_lossy(), id).ok_or_else(|| {
+    find(&Roots::from_env(), &cwd.to_string_lossy(), id).ok_or_else(|| {
         RpcError::new(
             "not_found",
             format!("no Claude Code session {id} for {}", cwd.display()),
             "check --session and --cwd",
         )
-    })?;
-    let python = crate::safe_install::tool_python(&crate::safe_install::dirs(&crate::safeagents::install_root(state)));
-    review_file(state, &python, &path, id, LIMIT)
+    })
+}
+
+/// `h0x-core safe scrub`: a copy of the session with keys, emails, home folders and public IPs redacted,
+/// saved under `<state>/safeagents-scrubbed/<id>/`. The session itself is never changed.
+pub fn scrub(state: &Path, id: &str, cwd: &Path) -> Result<Value, RpcError> {
+    let path = session_file(id, cwd)?;
+    // The id names a folder below: only what a session's file name can be.
+    if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+        return Err(RpcError::new("not_found", format!("no Claude Code session {id}"), "check --session and --cwd"));
+    }
+    let bin =
+        crate::safe_install::safeagents_binary(&crate::safe_install::dirs(&crate::safeagents::install_root(state)));
+    scrub_file(state, &bin, &path, id, LIMIT)
+}
+
+/// The arguments of the one safeagents command used: never `publish`, never `--reveal`.
+fn scrub_args(file: &Path, out: &Path) -> Vec<OsString> {
+    vec!["scrub".into(), file.as_os_str().to_owned(), "--out".into(), out.as_os_str().to_owned()]
+}
+
+/// The number in safeagents' "N strings to redact in M files" line.
+fn found_count(stdout: &str) -> Option<u64> {
+    stdout.lines().find(|l| l.contains(" to redact in ")).and_then(|l| l.split_whitespace().next()?.parse().ok())
+}
+
+/// `scrub` for a session file and a safeagents program given.
+fn scrub_file(state: &Path, bin: &Path, file: &Path, id: &str, limit: Duration) -> Result<Value, RpcError> {
+    if !bin.is_file() {
+        return Err(not_installed());
+    }
+    let out_dir = state.join("safeagents-scrubbed").join(id);
+    // Stale copies never mix with the new one.
+    match std::fs::remove_dir_all(&out_dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(RpcError::internal(format!("{}: {e}", out_dir.display()))),
+    }
+    std::fs::create_dir_all(state.join("safeagents-scrubbed"))
+        .map_err(|e| RpcError::internal(format!("{}: {e}", state.display())))?;
+    let (_temp, [_, out, err]) = temp_files(state);
+    let stdout = run_as("scrub", true, bin, &scrub_args(file, &out_dir), [&out, &err], limit)?;
+    let unreadable = || RpcError::internal("the scrub gave an unreadable answer".to_string());
+    let found = found_count(&stdout).ok_or_else(unreadable)?;
+    let copy = out_dir.join(file.file_name().ok_or_else(unreadable)?);
+    if !copy.is_file() {
+        return Err(unreadable());
+    }
+    Ok(json!({"path": copy.display().to_string(), "found": found}))
+}
+
+fn not_installed() -> RpcError {
+    RpcError::new("unavailable", "safeagents is not installed", "run `h0x-core safe install`, then try again")
 }
 
 /// `review` for a session file and a Python given.
 fn review_file(state: &Path, python: &Path, file: &Path, id: &str, limit: Duration) -> Result<Value, RpcError> {
     if !python.is_file() {
-        return Err(RpcError::new(
-            "unavailable",
-            "safeagents is not installed",
-            "run `h0x-core safe install`, then try again",
-        ));
+        return Err(not_installed());
     }
     let read_error = |e: std::io::Error| RpcError::internal(format!("{}: {e}", file.display()));
     let mut reader = std::io::BufReader::new(std::fs::File::open(file).map_err(read_error)?);
@@ -275,7 +328,19 @@ fn env() -> Vec<(&'static str, &'static str)> {
 }
 
 /// Run `program`, low priority and without a window; its output goes to files. Killed with its children after `limit`.
-fn run(program: &Path, args: &[OsString], [out, err]: [&Path; 2], limit: Duration) -> Result<String, RpcError> {
+fn run(program: &Path, args: &[OsString], files: [&Path; 2], limit: Duration) -> Result<String, RpcError> {
+    run_as("review", false, program, args, files, limit)
+}
+
+/// `run` for a job called `what`. With `one_is_ok`, exit code 1 without any message on stderr is an answer too.
+fn run_as(
+    what: &str,
+    one_is_ok: bool,
+    program: &Path,
+    args: &[OsString],
+    [out, err]: [&Path; 2],
+    limit: Duration,
+) -> Result<String, RpcError> {
     let failed = |what: String| RpcError::new("unavailable", what, "");
     let files = std::fs::File::create(out).and_then(|o| std::fs::File::create(err).map(|e| (o, e)));
     let (out_file, err_file) = files.map_err(|e| RpcError::internal(e.to_string()))?;
@@ -310,15 +375,16 @@ fn run(program: &Path, args: &[OsString], [out, err]: [&Path; 2], limit: Duratio
             Ok(None) if Instant::now() < end => std::thread::sleep(Duration::from_millis(50)),
             Ok(None) => {
                 kill_tree(&mut child);
-                return Err(failed(format!("the review did not finish in {} s", limit.as_secs())));
+                return Err(failed(format!("the {what} did not finish in {} s", limit.as_secs())));
             }
-            Err(e) => return Err(failed(format!("cannot wait for the review: {e}"))),
+            Err(e) => return Err(failed(format!("cannot wait for the {what}: {e}"))),
         }
     };
-    if !status.success() {
-        let line = last_line(err).unwrap_or_else(|| "no message".into());
+    let message = last_line(err);
+    if !(status.success() || (one_is_ok && status.code() == Some(1) && message.is_none())) {
+        let line = message.unwrap_or_else(|| "no message".into());
         return Err(failed(format!(
-            "the review failed: {}",
+            "the {what} failed: {}",
             crate::safeagents::scrub(&line).chars().take(200).collect::<String>()
         )));
     }
@@ -1114,6 +1180,143 @@ time.sleep(60)
         for (_, step, line) in &rows {
             assert_eq!(Some(*line), [3, 4, 6, 8].get(*step as usize - 1).copied(), "{rows:?}");
         }
+        assert!(leftovers(&state).is_empty());
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    // ---- scrub ----
+
+    /// A stand-in for safeagents: a shell script (unix) or batch file (Windows) with this body.
+    fn fake(dir: &Path, unix: &str, windows: &str) -> PathBuf {
+        let path = dir.join(if cfg!(windows) { "fake.cmd" } else { "fake.sh" });
+        std::fs::write(
+            &path,
+            if cfg!(windows) { format!("@echo off\r\n{windows}\r\n") } else { format!("#!/bin/sh\n{unix}\n") },
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        path
+    }
+
+    #[test]
+    fn scrub_runs_only_scrub_with_out_never_publish_or_reveal() {
+        let args = scrub_args(Path::new("/h/my proj/ü.jsonl"), Path::new("/s/out"));
+        let text: Vec<String> = args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert_eq!(text, ["scrub", "/h/my proj/ü.jsonl", "--out", "/s/out"]);
+        assert!(!text.iter().any(|a| a.contains("publish") || a.contains("reveal")));
+    }
+
+    #[test]
+    fn found_count_reads_the_summary_line_only() {
+        assert_eq!(
+            found_count("a.jsonl  line 2: cwd  home\n9 strings to redact in 1 files\nredacted copies in o"),
+            Some(9)
+        );
+        assert_eq!(found_count("0 strings to redact in 1 files\n"), Some(0));
+        assert_eq!(found_count("1 string to redact in 1 file"), Some(1));
+        for bad in ["", "hello", "many strings to redact in 1 files", "redacted copies in x"] {
+            assert_eq!(found_count(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn scrub_without_the_tool_or_with_a_bad_id_changes_nothing() {
+        let state = scratch();
+        let file = state.join("s.jsonl");
+        std::fs::write(&file, MISUSE).unwrap();
+        let err = scrub_file(&state, &state.join("none"), &file, "id", LIMIT).unwrap_err();
+        assert!(err.message.contains("safeagents is not installed"), "{}", err.message);
+        assert!(!state.join("safeagents-scrubbed").exists());
+        for id in ["../x", "a/b", r"a\b", "", ".."] {
+            let err = scrub(&state, id, &state).unwrap_err();
+            assert_eq!(err.kind, "not_found", "{id:?}");
+        }
+        assert!(!state.join("safeagents-scrubbed").exists());
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn scrub_reports_the_copy_and_the_count_and_replaces_a_stale_copy() {
+        let state = scratch();
+        let file = state.join("my s.jsonl");
+        std::fs::write(&file, MISUSE).unwrap();
+        // exit code 1 with the summary on stdout and nothing on stderr: strings were found.
+        let bin = fake(
+            &state,
+            "mkdir -p \"$4\"; cp \"$2\" \"$4\"; echo '4 strings to redact in 1 files'; exit 1",
+            "mkdir \"%~4\" 2>nul\r\ncopy /y \"%~2\" \"%~4\" >nul\r\necho 4 strings to redact in 1 files\r\nexit /b 1",
+        );
+        let stale = state.join("safeagents-scrubbed").join("id");
+        std::fs::create_dir_all(&stale).unwrap();
+        std::fs::write(stale.join("old.jsonl"), "old").unwrap();
+        let before = std::fs::read(&file).unwrap();
+        let json = scrub_file(&state, &bin, &file, "id", LIMIT).unwrap();
+        assert_eq!(json["found"], 4);
+        let copy = PathBuf::from(json["path"].as_str().unwrap());
+        assert_eq!(copy, stale.join("my s.jsonl"));
+        assert_eq!(std::fs::read(&copy).unwrap(), before);
+        assert!(!stale.join("old.jsonl").exists(), "the stale copy is gone");
+        assert_eq!(std::fs::read(&file).unwrap(), before, "the session is not changed");
+        assert!(leftovers(&state).is_empty());
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn scrub_errors_for_stderr_odd_answers_a_blocked_out_dir_and_the_timeout() {
+        let state = scratch();
+        let file = state.join("s.jsonl");
+        std::fs::write(&file, MISUSE).unwrap();
+        let odd = fake(&state, "echo hello", "echo hello");
+        let err = scrub_file(&state, &odd, &file, "id", LIMIT).unwrap_err();
+        assert_eq!(err.message, "the scrub gave an unreadable answer");
+        let noisy = fake(
+            &state,
+            "echo 'safeagents: no such file or directory: x' >&2; exit 1",
+            "echo safeagents: no such file or directory: x 1>&2\r\nexit /b 1",
+        );
+        let err = scrub_file(&state, &noisy, &file, "id", LIMIT).unwrap_err();
+        assert!(err.message.starts_with("the scrub failed: safeagents: no such file"), "{}", err.message);
+        // The answer says copies were made, but there is none.
+        let liar = fake(&state, "echo '0 strings to redact in 1 files'", "echo 0 strings to redact in 1 files");
+        assert_eq!(
+            scrub_file(&state, &liar, &file, "id", LIMIT).unwrap_err().message,
+            "the scrub gave an unreadable answer"
+        );
+        // Something that is not a folder is in the way and cannot be removed as one.
+        std::fs::write(state.join("safeagents-scrubbed").join("blocked"), "x").unwrap();
+        assert!(scrub_file(&state, &liar, &file, "blocked", LIMIT).is_err());
+        let slow = fake(&state, "sleep 30", "ping -n 30 127.0.0.1 >nul");
+        let err = scrub_file(&state, &slow, &file, "id", Duration::from_millis(300)).unwrap_err();
+        assert!(err.message.contains("the scrub did not finish"), "{}", err.message);
+        assert!(leftovers(&state).is_empty());
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    /// Needs the guard: `H0X_TEST_SAFEAGENTS_PYTHON=<root>/tool/safeagents/Scripts/python.exe`; safeagents sits beside it.
+    #[test]
+    fn the_real_scrub_redacts_a_dirty_session_and_copies_a_clean_one_byte_for_byte() {
+        let Some(python) = std::env::var_os("H0X_TEST_SAFEAGENTS_PYTHON").map(PathBuf::from) else {
+            eprintln!("note: no H0X_TEST_SAFEAGENTS_PYTHON: the real scrub is skipped");
+            return;
+        };
+        let bin = python.with_file_name(if cfg!(windows) { "safeagents.exe" } else { "safeagents" });
+        let state = scratch();
+        let file = state.join("d.jsonl");
+        let dirty = "{\"type\":\"user\",\"cwd\":\"/work\",\"message\":{\"role\":\"user\",\"content\":\"mail me at alice@corp-mail.io key sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789ABCD\"}}\n";
+        std::fs::write(&file, dirty).unwrap();
+        let json = scrub_file(&state, &bin, &file, "d", LIMIT).unwrap();
+        assert!(json["found"].as_u64().unwrap() >= 1, "{json}"); // counted per string
+        let text = std::fs::read_to_string(json["path"].as_str().unwrap()).unwrap();
+        assert!(!text.contains("alice@corp-mail.io") && !text.contains("sk-ant-api03"), "{text}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), dirty, "the session is not changed");
+        std::fs::write(&file, CLEAN).unwrap();
+        let json = scrub_file(&state, &bin, &file, "d", LIMIT).unwrap();
+        assert_eq!(json["found"], 0, "{json}");
+        assert_eq!(std::fs::read(json["path"].as_str().unwrap()).unwrap(), CLEAN.as_bytes());
         assert!(leftovers(&state).is_empty());
         let _ = std::fs::remove_dir_all(&state);
     }
