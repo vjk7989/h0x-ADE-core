@@ -2438,6 +2438,38 @@ mod tests {
     }
 
     #[test]
+    fn calls_keep_their_old_fields_and_counts_ignore_the_limit() {
+        let (state, journal) = calls_dir("sec-subj-shape");
+        let lines = [
+            journal_line(1.0, "blocked", "Bash", "npm i left-pad", "r"),
+            journal_line(2.0, "flagged", "mcp__gh__x", "x", "r2"),
+            journal_line(3.0, "allowed", "Read", "/x", "ok"),
+            r#"{"time":4.0,"verdict":"blocked"}"#.to_string(),
+        ];
+        std::fs::write(&journal, lines.join("\n")).unwrap();
+        let counts = serde_json::json!({"block": 2, "flag": 1, "warn": 0});
+        let one = calls_json(&journal, 1);
+        assert_eq!(one["calls"].as_array().unwrap().len(), 1);
+        assert_eq!(one["counts"], counts, "counts cover the whole file, not the limit");
+        let call = |t: u64, tool: &str, command: &str, verdict: &str, finding: &str, kind: &str, name: &str| {
+            serde_json::json!({
+                "time_ms": t, "terminal": null, "agent": "Claude Code", "tool": tool, "command": command,
+                "verdict": verdict, "finding": finding, "subject": {"kind": kind, "name": name},
+            })
+        };
+        let expected = serde_json::json!({
+            "calls": [
+                call(4000, "", "", "block", "", "tool", ""),
+                call(2000, "mcp__gh__x", "x", "flag", "r2", "mcp", "gh"),
+                call(1000, "Bash", "npm i left-pad", "block", "r", "package", "left-pad"),
+            ],
+            "counts": counts,
+        });
+        assert_eq!(calls_json(&journal, 50), expected);
+        cleanup(&state);
+    }
+
+    #[test]
     fn calls_never_show_the_task_file_contents_or_a_secret() {
         let (state, journal) = calls_dir("sa4c-calls-secret");
         let key = "sk-ant-api03-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789";
