@@ -118,6 +118,11 @@ pub fn safeagents_binary(d: &Dirs) -> PathBuf {
     d.tool_bin.join(if cfg!(windows) { "safeagents.exe" } else { "safeagents" })
 }
 
+/// The guard's own Python (its tool folder is a virtual environment), where atif-scan lives.
+pub fn tool_python(d: &Dirs) -> PathBuf {
+    d.tool.join("safeagents").join(if cfg!(windows) { "Scripts/python.exe" } else { "bin/python" })
+}
+
 #[derive(Debug, PartialEq, Serialize)]
 pub struct Needs {
     pub uv_mb: u32,
@@ -455,6 +460,15 @@ mod tests {
         assert_eq!(*sha256, "fd5de59c5e2bb987ee79ecfc4176973a0ad0befa8a8833e2dbf09a17678a6c21");
         assert!(plan(root, "freebsd", "x86_64").is_err());
         assert!(plan(root, "linux", "riscv64").is_err());
+    }
+
+    #[test]
+    fn the_tool_python_is_in_the_tool_venv() {
+        let d = dirs(Path::new("/r/ünï space/safeagents"));
+        let python = tool_python(&d);
+        assert!(python.starts_with(&d.tool), "{python:?}");
+        let tail = if cfg!(windows) { r"safeagents\Scripts\python.exe" } else { "safeagents/bin/python" };
+        assert!(python.ends_with(tail), "{python:?}");
     }
 
     #[test]
