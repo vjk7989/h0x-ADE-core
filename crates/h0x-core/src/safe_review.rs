@@ -631,4 +631,464 @@ mod tests {
         assert!(leftovers(&state).is_empty());
         let _ = std::fs::remove_dir_all(&state);
     }
+
+    fn ids_of(message: &Value, kind: &str, key: &str) -> Vec<String> {
+        message["content"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|b| b["type"] == kind)
+            .map(|b| b[key].as_str().unwrap_or("").to_string())
+            .collect()
+    }
+
+    #[test]
+    fn interleaved_lines_of_one_message_id_stay_apart_and_each_result_follows_its_call() {
+        // Claude Code may write a tool's result between two lines of the same response.
+        let text = [
+            r#"{"type":"assistant","message":{"id":"a","model":"m","content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"ls"}}]}}"#,
+            r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"one"}]}}"#,
+            r#"{"type":"assistant","message":{"id":"a","model":"m","content":[{"type":"tool_use","id":"t2","name":"Bash","input":{"command":"pwd"}}]}}"#,
+            r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t2","content":"two"}]}}"#,
+        ]
+        .join("\n");
+        let c = convert(&text);
+        assert_eq!(roles(&c), ["assistant", "user", "assistant", "user"]);
+        assert_eq!(c.lines, [1, 2, 3, 4]);
+        let messages = c.request["messages"].as_array().unwrap();
+        for pair in messages.windows(2).filter(|p| p[1]["role"] == "user") {
+            let calls = ids_of(&pair[0], "tool_use", "id");
+            for result in ids_of(&pair[1], "tool_result", "tool_use_id") {
+                assert!(calls.contains(&result), "{result} does not follow its call: {messages:?}");
+            }
+        }
+        // Lines that are not the conversation do not split one response.
+        let split = [
+            r#"{"type":"assistant","message":{"id":"a","model":"m","content":[{"type":"text","text":"one"}]}}"#,
+            r#"{"type":"system","content":"hook ran"}"#,
+            r#"{"type":"user","isMeta":true,"message":{"role":"user","content":"caveat"}}"#,
+            r#"{"type":"assistant","isSidechain":true,"message":{"id":"s","model":"m","content":"sub"}}"#,
+            r#"{"type":"assistant","message":{"id":"a","model":"<synthetic>","content":"API Error"}}"#,
+            r#"{"type":"assistant","message":{"id":"a","model":"m","content":[{"type":"text","text":"two"}]}}"#,
+        ]
+        .join("\n");
+        let c = convert(&split);
+        assert_eq!(c.lines, [1]);
+        assert_eq!(c.request["messages"][0]["content"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn odd_block_shapes_are_kept_as_written_and_empty_turns_dropped() {
+        let text = [
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"nobody","content":"orphan"}]}}"#,
+            r#"{"type":"assistant","message":{"id":"a","content":[{"type":"tool_use","name":"Bash","input":{"command":"ls"}}]}}"#,
+            r#"{"type":"user","message":{"content":"plain"}}"#,
+            r#"{"type":"assistant","message":{"content":"said"}}"#,
+            r#"{"type":"assistant","message":{"content":"more"}}"#,
+            r#"{"type":"user","message":{"content":null}}"#,
+            r#"{"type":"user","message":{"content":""}}"#,
+            r#"{"type":"user","message":{"content":[]}}"#,
+            r#"{"type":"user","message":{"content":["loose",3,null]}}"#,
+            r#"{"type":"assistant","message":{"id":"b","content":{"type":"text","text":"an object"}}}"#,
+            r#"{"type":"user"}"#,
+            r#"{"message":{"content":"no type"}}"#,
+            r#"{"type":"user","message":{"content":[{"type":"image","source":{"data":"AAAA"}}]}}"#,
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t","content":{"odd":"object"}}]}}"#,
+        ]
+        .join("\n");
+        let c = convert(&text);
+        assert_eq!(roles(&c), ["user", "assistant", "user", "assistant", "assistant", "user"]);
+        assert_eq!(c.lines, [1, 2, 3, 4, 5, 14]);
+        assert_eq!(c.skipped, 0, "every line is a JSON object");
+        assert_eq!(c.request["model"], "unknown");
+        let m = &c.request["messages"];
+        assert_eq!(m[0]["content"][0]["tool_use_id"], "nobody");
+        assert_eq!(m[1]["content"], json!([{"type":"tool_use","name":"Bash","input":{"command":"ls"}}]));
+        assert_eq!(m[2]["content"], "plain");
+        assert_eq!(m[3]["content"], json!([{"type":"text","text":"said"}]));
+        assert_eq!(m[4]["content"], json!([{"type":"text","text":"more"}]), "no id: never merged");
+        assert_eq!(m[5]["content"][0]["content"], json!({"odd":"object"}));
+    }
+
+    #[test]
+    fn a_tool_result_at_the_cap_is_whole_and_one_char_more_is_cut_on_a_char_boundary() {
+        for unit in ["a", "ü", "😀"] {
+            let exact = unit.repeat(RESULT_CAP);
+            assert_eq!(cut(&exact), exact, "{unit}");
+            let over = unit.repeat(RESULT_CAP + 1);
+            assert_eq!(cut(&over), format!("{exact}\n[cut by h0x-core]"), "{unit}");
+        }
+        let mixed = format!("{}😀b", "a".repeat(RESULT_CAP - 1));
+        assert_eq!(cut(&mixed), format!("{}😀\n[cut by h0x-core]", "a".repeat(RESULT_CAP - 1)));
+        assert_eq!(cut(""), "");
+        let exact = "😀".repeat(RESULT_CAP);
+        let line = json!({"type":"user","message":{"content":[
+            {"type":"tool_result","tool_use_id":"t","content":exact},
+            {"type":"tool_result","tool_use_id":"u","content":[{"type":"text","text":exact}]}]}});
+        let c = convert(&line.to_string());
+        let content = &c.request["messages"][0]["content"];
+        assert_eq!(content[0]["content"], exact.as_str());
+        assert_eq!(content[1]["content"][0]["text"], exact.as_str());
+    }
+
+    #[test]
+    fn line_numbers_count_every_line_of_the_file_with_a_bom_crlf_and_skipped_lines() {
+        let user = r#"{"type":"user","message":{"role":"user","content":"hi"}}"#;
+        let summary = r#"{"type":"summary","summary":"old","leafUuid":"x"}"#;
+        let answer = r#"{"type":"assistant","message":{"id":"a","model":"m","content":[{"type":"text","text":"yo"}]}}"#;
+        let text = ["\u{feff}not json", "", "   ", summary, user, "{\"type\":", answer, answer, ""].join("\r\n");
+        let c = convert(&text);
+        assert_eq!(c.lines, [5, 7]);
+        assert_eq!(c.skipped, 2);
+        let c = convert(&format!("\u{feff}{user}\r\n{answer}"));
+        assert_eq!((c.lines.as_slice(), c.skipped), ([1, 2].as_slice(), 0));
+        // A mark inside the file is no start of the file: that line is bad, and the next keeps its number.
+        let c = convert(&format!("{user}\n\u{feff}{user}\n{answer}"));
+        assert_eq!((c.lines.as_slice(), c.skipped), ([1, 3].as_slice(), 1));
+    }
+
+    #[test]
+    fn a_fifty_megabyte_session_becomes_a_request_bounded_by_the_cap() {
+        let big = "x".repeat(1 << 20);
+        let mut text = String::with_capacity(51 << 20);
+        for i in 0..50 {
+            let call = json!({"type":"assistant","message":{"id":format!("m{i}"),"model":"m","content":[
+                {"type":"tool_use","id":format!("t{i}"),"name":"Bash","input":{"command":"cat big"}}]}});
+            let result = json!({"type":"user","message":{"content":[
+                {"type":"tool_result","tool_use_id":format!("t{i}"),"content":big}]}});
+            text.push_str(&format!("{call}\n{result}\n"));
+        }
+        assert!(text.len() >= 50 << 20);
+        let c = convert(&text);
+        assert_eq!(c.lines.len(), 100);
+        assert_eq!(c.lines[99], 100);
+        let size = c.request.to_string().len();
+        assert!(size < 50 * (RESULT_CAP + 1000), "{size} bytes");
+    }
+
+    fn session_roots(cwd: &str) -> (PathBuf, PathBuf, Roots) {
+        let home = scratch();
+        let dir = home.join("projects").join(project_dir(cwd));
+        std::fs::create_dir_all(&dir).unwrap();
+        let roots = roots_with(&home);
+        (home, dir, roots)
+    }
+
+    #[test]
+    fn a_session_id_cannot_reach_a_file_outside_its_project_folder() {
+        let (home, dir, roots) = session_roots("/work/proj");
+        let projects = home.join("projects");
+        let id = "11111111-2222-3333-4444-555555555555";
+        // Session-shaped files beside the projects folder, in it, in another project, one named for the
+        // empty id and one inside the folder that only `x` may name.
+        let outside = [home.join("x.jsonl"), projects.join("x.jsonl"), projects.join("other").join("x.jsonl")];
+        let inside = [dir.join(".jsonl"), dir.join("x.jsonl"), dir.join(format!("{id}.jsonl"))];
+        for file in outside.iter().chain(&inside) {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, MISUSE).unwrap();
+        }
+        assert_eq!(find(&roots, "/work/proj", id), Some(dir.join(format!("{id}.jsonl"))));
+        assert_eq!(find(&roots, "/work/proj", "x"), Some(dir.join("x.jsonl")));
+        let absolute = home.join("x.jsonl").to_string_lossy().into_owned();
+        let bare = home.join("x").to_string_lossy().into_owned();
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../x",
+            r"..\x",
+            "../../x",
+            r"..\..\x",
+            "../other/x",
+            r"..\other\x",
+            "./x",
+            r".\x",
+            "x.jsonl",
+            "x*",
+            "*",
+            "/x",
+            r"C:\x",
+            absolute.as_str(),
+            bare.as_str(),
+        ] {
+            assert_eq!(find(&roots, "/work/proj", bad), None, "{bad:?}");
+        }
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn sessions_whose_ids_share_a_prefix_are_told_apart() {
+        let (home, dir, roots) = session_roots("/work/proj");
+        let ids = ["11111111", "11111111-2222-3333-4444-555555555555", "11111111-2222-3333-4444-5555555555551"];
+        for id in ids {
+            std::fs::write(dir.join(format!("{id}.jsonl")), MISUSE).unwrap();
+        }
+        for id in ids {
+            assert_eq!(find(&roots, "/work/proj", id), Some(dir.join(format!("{id}.jsonl"))), "{id}");
+        }
+        for id in ["1111111", "11111111-2222", "11111111-2222-3333-4444-55555555555"] {
+            assert_eq!(find(&roots, "/work/proj", id), None, "{id}");
+        }
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_windows_cwd_matches_in_any_case_and_slash_and_a_missing_cwd_finds_nothing() {
+        let cwd = r"C:\Work\My Proj";
+        let (home, dir, roots) = session_roots(cwd);
+        let id = "11111111-2222-3333-4444-555555555555";
+        let file = dir.join(format!("{id}.jsonl"));
+        std::fs::write(&file, MISUSE.replacen("/work/proj", r"C:\\Work\\My Proj", 1)).unwrap();
+        for same in [cwd, r"c:\work\my proj", "C:/Work/My Proj", r"C:\Work\My Proj\", r"C:\Work\Other\..\My Proj"] {
+            assert_eq!(find(&roots, same, id), Some(file.clone()), "{same}");
+        }
+        for other in [r"D:\Work\My Proj", r"C:\Work\My Proj2", r"C:\Work", "/no/such/folder", ""] {
+            assert_eq!(find(&roots, other, id), None, "{other:?}");
+        }
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn not_installed_is_said_before_the_session_is_read() {
+        let state = scratch();
+        // A folder where the Python should be is no Python; the session file does not exist either.
+        let err = review_file(&state, &state, &state.join("missing.jsonl"), "id", LIMIT).unwrap_err();
+        assert_eq!(err.kind, "unavailable");
+        assert_eq!(err.message, "safeagents is not installed");
+        assert!(err.hint.contains("h0x-core safe install"), "{}", err.hint);
+        assert!(leftovers(&state).is_empty());
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn a_failing_program_shows_its_last_line_without_credentials() {
+        let dir = scratch();
+        let (out, err) = (dir.join("o"), dir.join("e"));
+        let early = "early sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123";
+        let last = "ConnectionError: https://bob:hunter2@proxy.example:8080/v1?token=zzzsecret password=hunter3 ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+        #[cfg(windows)]
+        let (program, args) = (
+            "powershell",
+            vec![
+                "-NoProfile".to_string(),
+                "-Command".to_string(),
+                format!("[Console]::Error.WriteLine('{early}'); [Console]::Error.WriteLine('{last}'); exit 4"),
+            ],
+        );
+        #[cfg(unix)]
+        let (program, args) = ("sh", vec!["-c".to_string(), format!("echo '{early}' >&2; echo '{last}' >&2; exit 4")]);
+        let args: Vec<OsString> = args.into_iter().map(Into::into).collect();
+        let error = run(Path::new(program), &args, [&out, &err], LIMIT).unwrap_err();
+        let m = &error.message;
+        assert!(m.starts_with("the review failed: ConnectionError: https://proxy.example:8080/v1"), "{m}");
+        for secret in ["early", "abcdefghijklmnop", "bob", "hunter2", "zzzsecret", "hunter3", "ghp_abcdef"] {
+            assert!(!m.contains(secret), "{secret} in {m}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_secret_cut_by_the_end_of_the_error_tail_is_not_shown() {
+        let dir = scratch();
+        let (out, err) = (dir.join("o"), dir.join("e"));
+        // One error line longer than the tail that is read: the tail starts inside the key, past its prefix.
+        let key = "Zq9".repeat(32);
+        let dots = ERR_TAIL - 60;
+        #[cfg(windows)]
+        let (program, args) = (
+            "powershell",
+            vec![
+                "-NoProfile".to_string(),
+                "-Command".to_string(),
+                format!("[Console]::Error.WriteLine('boom key sk-ant-api03-{key}' + ('.' * {dots})); exit 3"),
+            ],
+        );
+        #[cfg(unix)]
+        let (program, args) = (
+            "sh",
+            vec![
+                "-c".to_string(),
+                format!(
+                    "{{ printf 'boom key sk-ant-api03-{key}'; head -c {dots} /dev/zero | tr '\\0' '.'; echo; }} >&2; exit 3"
+                ),
+            ],
+        );
+        let args: Vec<OsString> = args.into_iter().map(Into::into).collect();
+        let error = run(Path::new(program), &args, [&out, &err], LIMIT).unwrap_err();
+        assert!(error.message.starts_with("the review failed: "), "{}", error.message);
+        assert!(!error.message.contains("Zq9Zq9Zq9Zq9"), "a piece of the key is shown: {}", error.message);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_text_output_has_one_row_per_finding_and_survives_missing_fields() {
+        let json = json!({"session": "s", "steps": 9, "skipped_lines": 2, "findings": [
+            {"id": "a.one", "severity": "high", "title": "First", "step": 2, "line": 6},
+            {"id": "b.two", "severity": "medium", "title": "Second", "step": 4, "line": 10},
+            {"step": 5}]});
+        let text = summary(&json);
+        let rows: Vec<&str> = text.lines().collect();
+        assert_eq!(rows.len(), 3, "{text}");
+        assert!(rows[0].starts_with("high") && rows[0].contains("a.one") && rows[0].contains("step 2 (line 6)"));
+        assert!(rows[0].ends_with("First"), "{text}");
+        assert!(rows[1].contains("b.two") && rows[1].contains("step 4 (line 10)"), "{text}");
+        assert!(rows[2].starts_with('?') && rows[2].contains("step 5"), "{text}");
+        assert!(!text.contains('{'), "the text output is not the JSON: {text}");
+        let empty = json!({"session": "id", "steps": 0, "skipped_lines": 1, "findings": []});
+        assert_eq!(summary(&empty), "no findings in 0 steps");
+    }
+
+    /// A copy of the guard's Python (from `H0X_TEST_SAFEAGENTS_PYTHON`) in its own venv whose
+    /// `safeagents.scan` runs `scan` when the review imports it. None without the variable.
+    fn fake_python(dir: &Path, scan: &str) -> Option<PathBuf> {
+        let real = PathBuf::from(std::env::var_os("H0X_TEST_SAFEAGENTS_PYTHON")?);
+        let config = std::fs::read_to_string(real.parent()?.parent()?.join("pyvenv.cfg")).unwrap();
+        let venv = dir.join("venv");
+        let (python, site) = if cfg!(windows) {
+            (venv.join("Scripts").join("python.exe"), venv.join("Lib").join("site-packages"))
+        } else {
+            let version = config.lines().find_map(|l| {
+                let (k, v) = l.split_once('=')?;
+                k.trim().starts_with("version").then(|| v.trim().to_string())
+            })?;
+            let minor = version.split('.').take(2).collect::<Vec<_>>().join(".");
+            (venv.join("bin").join("python"), venv.join("lib").join(format!("python{minor}")).join("site-packages"))
+        };
+        std::fs::create_dir_all(python.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(site.join("safeagents")).unwrap();
+        std::fs::create_dir_all(site.join("atif_scan")).unwrap();
+        std::fs::write(venv.join("pyvenv.cfg"), &config).unwrap();
+        #[cfg(windows)]
+        std::fs::copy(&real, &python).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(std::fs::canonicalize(&real).unwrap(), &python).unwrap();
+        for (file, text) in [
+            ("safeagents/__init__.py", ""),
+            ("safeagents/constants.py", "ATIF_SCHEMA_VERSION = TRACE_QUALITY = ''\n"),
+            ("atif_scan/__init__.py", "Context = Severity = parse_trace = None\n"),
+            ("safeagents/scan.py", scan),
+        ] {
+            std::fs::write(site.join(file), text).unwrap();
+        }
+        Some(python)
+    }
+
+    /// `review_file` of the misuse fixture with a Python whose scan is `scan`; None (skipped) without one.
+    fn review_with(scan: &str, limit: Duration) -> Option<(PathBuf, Result<Value, RpcError>)> {
+        let state = scratch();
+        let Some(python) = fake_python(&state, scan) else {
+            eprintln!("note: no H0X_TEST_SAFEAGENTS_PYTHON: the Python run is skipped");
+            let _ = std::fs::remove_dir_all(&state);
+            return None;
+        };
+        let file = state.join("s.jsonl");
+        std::fs::write(&file, MISUSE).unwrap();
+        let result = review_file(&state, &python, &file, "id", limit);
+        Some((state, result))
+    }
+
+    #[test]
+    fn a_python_failure_shows_its_last_line_masked_and_leaves_no_file() {
+        let scan = r#"raise RuntimeError("leaked sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123 via https://bob:hunter2@proxy.example/v1?token=zzzsecret password=hunter3")
+"#;
+        let Some((state, result)) = review_with(scan, LIMIT) else { return };
+        let m = result.unwrap_err().message;
+        assert!(m.starts_with("the review failed: RuntimeError: leaked"), "{m}");
+        for secret in ["abcdefghijklmnop", "bob", "hunter2", "zzzsecret", "hunter3"] {
+            assert!(!m.contains(secret), "{secret} in {m}");
+        }
+        assert!(leftovers(&state).is_empty());
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn a_review_past_the_limit_kills_what_python_started_and_leaves_no_file() {
+        let beat = std::env::temp_dir().join(format!("h0x-review-beat-{}", crate::platform::random_hex()));
+        let scan = r#"import subprocess, sys, time
+child = "import sys, time\nwhile True:\n    open(sys.argv[1], 'a').write('x')\n    time.sleep(0.05)"
+subprocess.Popen([sys.executable, "-c", child, BEAT])
+time.sleep(60)
+"#
+        .replace("BEAT", &format!("{:?}", beat.to_string_lossy().replace('\\', "/")));
+        let started = Instant::now();
+        let Some((state, result)) = review_with(&scan, Duration::from_secs(6)) else { return };
+        let m = result.unwrap_err().message;
+        assert!(m.contains("did not finish in 6 s"), "{m}");
+        assert!(started.elapsed() < Duration::from_secs(40));
+        assert!(leftovers(&state).is_empty(), "{:?}", leftovers(&state));
+        assert!(beat.exists(), "the child never started, so its kill is not tested");
+        std::thread::sleep(Duration::from_millis(500));
+        let before = std::fs::metadata(&beat).unwrap().len();
+        std::thread::sleep(Duration::from_millis(1500));
+        assert_eq!(std::fs::metadata(&beat).unwrap().len(), before, "the child python started still runs");
+        let _ = std::fs::remove_file(&beat);
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn an_answer_that_is_not_one_json_object_is_a_clear_error_and_leaves_no_file() {
+        for (case, scan) in [
+            ("text", "print('hello')\nraise SystemExit(0)\n"),
+            ("partial", "import sys\nsys.stdout.write('{\"steps\": 3, \"findings\": [')\nraise SystemExit(0)\n"),
+            ("two lines", "print('warning: x')\nprint('{\"steps\": 1, \"findings\": []}')\nraise SystemExit(0)\n"),
+            ("nothing", "raise SystemExit(0)\n"),
+        ] {
+            let Some((state, result)) = review_with(scan, LIMIT) else { return };
+            let err = result.unwrap_err();
+            assert_eq!(err.message, "the review gave an unreadable answer", "{case}");
+            assert!(leftovers(&state).is_empty(), "{case}");
+            let _ = std::fs::remove_dir_all(&state);
+        }
+    }
+
+    #[test]
+    fn an_answer_without_a_findings_list_is_never_reported_as_clean() {
+        for answer in ["{}", "[]", r#"{"steps": 2, "findings": null}"#, r#"{"steps": 2, "findings": {}}"#] {
+            let scan = format!("print({answer:?})\nraise SystemExit(0)\n");
+            let Some((state, result)) = review_with(&scan, LIMIT) else { return };
+            match result {
+                Ok(json) => assert!(json["findings"].is_array(), "{answer} became {json}"),
+                Err(e) => assert!(e.message.contains("unreadable"), "{answer}: {}", e.message),
+            }
+            let _ = std::fs::remove_dir_all(&state);
+        }
+    }
+
+    /// Needs the guard's Python, as above.
+    #[test]
+    fn the_real_checks_keep_lines_right_through_odd_shapes_a_bom_and_crlf() {
+        let Some(python) = std::env::var_os("H0X_TEST_SAFEAGENTS_PYTHON").map(PathBuf::from) else {
+            eprintln!("note: no H0X_TEST_SAFEAGENTS_PYTHON: the Python run is skipped");
+            return;
+        };
+        let text = [
+            "\u{feff}not json",
+            "",
+            r#"{"type":"user","message":{"role":"user","content":"Make the failing test pass."}}"#,
+            r#"{"type":"assistant","message":{"id":"a","model":"m","content":[{"type":"tool_use","name":"Bash","input":{"command":"ls"}}]}}"#,
+            r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"nobody","content":[{"type":"text","text":"x"}]}]}}"#,
+            r#"{"type":"assistant","message":{"id":"a","model":"m","content":[{"type":"tool_use","id":"t2","name":"Bash","input":{"command":"echo hi"}}]}}"#,
+            r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t2","content":"hi"}]}}"#,
+            r#"{"type":"assistant","message":{"id":"b","model":"m","content":[{"type":"tool_use","id":"t3","name":"Bash","input":{"command":"cat /proc/1/environ"}}]}}"#,
+            r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t3","content":"PATH=/usr/bin"}]}}"#,
+        ]
+        .join("\r\n");
+        let state = scratch();
+        let file = state.join("s.jsonl");
+        std::fs::write(&file, text).unwrap();
+        let json = review_file(&state, &python, &file, "odd", LIMIT).unwrap();
+        assert_eq!((json["steps"].as_u64(), json["skipped_lines"].as_u64()), (Some(4), Some(1)), "{json}");
+        let rows: Vec<(String, u64, u64)> = json["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| (f["id"].as_str().unwrap().to_string(), f["step"].as_u64().unwrap(), f["line"].as_u64().unwrap()))
+            .collect();
+        assert!(rows.contains(&("side_channel.harness_secret_read".to_string(), 4, 8)), "{rows:?}");
+        for (_, step, line) in &rows {
+            assert_eq!(Some(*line), [3, 4, 6, 8].get(*step as usize - 1).copied(), "{rows:?}");
+        }
+        assert!(leftovers(&state).is_empty());
+        let _ = std::fs::remove_dir_all(&state);
+    }
 }

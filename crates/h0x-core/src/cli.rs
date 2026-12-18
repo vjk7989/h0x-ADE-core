@@ -1601,6 +1601,30 @@ mod tests {
     }
 
     #[test]
+    fn safe_review_takes_json_anywhere_and_a_windows_cwd_as_given() {
+        let cwd = r"C:\Users\Zoë Ünï\my proj";
+        for (args, json) in [
+            (&["safe", "review", "--session", "abc", "--cwd", cwd, "--json"][..], true),
+            (&["--json", "safe", "review", "--cwd", cwd, "--session", "abc"], true),
+            (&["safe", "review", "--session", "abc", "--cwd", cwd], false),
+        ] {
+            let cli = Cli::try_parse_from([&["h0x-core"], args].concat()).unwrap();
+            assert_eq!(cli.json, json, "{args:?}");
+            let Some(Cmd::Safe { action: SafeAction::Review { session, cwd: given } }) = cli.cmd else {
+                panic!("{args:?}")
+            };
+            assert_eq!((session.as_str(), given), ("abc", std::path::PathBuf::from(cwd)), "{args:?}");
+        }
+        // An empty id parses; finding it is what fails.
+        let Cmd::Safe { action: SafeAction::Review { session, .. } } =
+            parsed(&["safe", "review", "--session", "", "--cwd", "."])
+        else {
+            panic!("review")
+        };
+        assert_eq!(session, "");
+    }
+
+    #[test]
     fn update_check_and_signature_need_from_and_check_never_forces() {
         for args in [
             &["update", "--check"][..],
