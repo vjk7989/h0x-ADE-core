@@ -184,8 +184,14 @@ fn journal_lines(n: usize) -> String {
 #[test]
 fn calls_of_a_missing_journal_are_an_empty_list() {
     let h = Home::new("calls-missing");
-    assert_eq!(h.json(&["safe", "calls", "--json"]), serde_json::json!({"calls": []}));
-    assert_eq!(h.json(&["safe", "calls", "--json", "--limit", "200"]), serde_json::json!({"calls": []}));
+    assert_eq!(
+        h.json(&["safe", "calls", "--json"]),
+        serde_json::json!({"calls": [], "counts": {"block": 0, "flag": 0, "warn": 0}})
+    );
+    assert_eq!(
+        h.json(&["safe", "calls", "--json", "--limit", "200"]),
+        serde_json::json!({"calls": [], "counts": {"block": 0, "flag": 0, "warn": 0}})
+    );
 }
 
 #[test]
@@ -194,7 +200,7 @@ fn calls_limit_defaults_to_50_and_is_clamped_to_1_through_200() {
     std::fs::write(h.journal(), journal_lines(250)).unwrap();
     let n = |extra: &[&str]| {
         let v = h.json(&[&["safe", "calls", "--json"][..], extra].concat());
-        assert_eq!(keys(&v), ["calls"]);
+        assert_eq!(keys(&v), ["calls", "counts"]);
         v["calls"].as_array().unwrap().len()
     };
     assert_eq!(n(&[]), 50);
@@ -206,7 +212,7 @@ fn calls_limit_defaults_to_50_and_is_clamped_to_1_through_200() {
     assert_eq!(n(&["--limit=7"]), 7);
     let v = h.json(&["safe", "calls", "--json", "--limit", "1"]);
     let c = &v["calls"][0];
-    assert_eq!(keys(c), ["agent", "command", "finding", "terminal", "time_ms", "tool", "verdict"]);
+    assert_eq!(keys(c), ["agent", "command", "finding", "subject", "terminal", "time_ms", "tool", "verdict"]);
     assert_eq!((c["time_ms"].as_u64(), c["command"].as_str()), (Some(1_249_000), Some("echo 249")), "newest first");
     assert!(c["terminal"].is_null());
     assert_eq!(c["agent"], "Claude Code");
