@@ -1686,14 +1686,18 @@ time.sleep(60)
     }
 
     #[test]
-    fn a_bom_with_nothing_after_it_is_junk_not_a_blank_session() {
-        // U+FEFF is not whitespace: such a file is not found, as a non-JSON one is not.
+    fn a_bom_with_only_whitespace_after_it_is_a_blank_session() {
+        // Spec change (sec-fu): review strips a leading BOM and trims, so such a file is a blank session.
         let cwd = "/work/my proj";
-        for body in [&b"\xef\xbb\xbf"[..], b"\xef\xbb\xbf\r\n", b"\r\n\xef\xbb\xbf\n"] {
-            let (home, _) = home_with(cwd, "bom", body);
-            assert_eq!(find(&roots_with(&home), cwd, "bom"), None, "{body:?}");
+        for body in [&b"\xef\xbb\xbf"[..], b"\xef\xbb\xbf\r\n", b"\xef\xbb\xbf\x0b\n", b"\x0b", b" \x0b\x0c\n"] {
+            let (home, file) = home_with(cwd, "bom", body);
+            assert_eq!(find(&roots_with(&home), cwd, "bom"), Some(file), "{body:?}");
             let _ = std::fs::remove_dir_all(&home);
         }
+        // A BOM not at the start is a character, so the file is junk.
+        let (home, _) = home_with(cwd, "bom", b"\r\n\xef\xbb\xbf\n");
+        assert_eq!(find(&roots_with(&home), cwd, "bom"), None);
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
