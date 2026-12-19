@@ -180,6 +180,11 @@ pub fn list(folder: &str, roots: &Roots) -> Vec<SessionInfo> {
     all
 }
 
+/// Claude session `id` of `folder` when its file exists but is blank (empty or whitespace only), which `list` skips.
+pub fn blank_claude_session(folder: &str, id: &str, roots: &Roots) -> Option<PathBuf> {
+    claude::blank_session(roots.claude.as_ref()?, &normal(folder), id)
+}
+
 /// The newest session of `name` in `folder` used at or after `since_ms`, that `taken` does not refuse.
 pub(crate) fn newest_since(name: &str, folder: &str, since_ms: u64, taken: &dyn Fn(&str) -> bool) -> Option<String> {
     let found = agent(name)?;

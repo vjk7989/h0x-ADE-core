@@ -178,12 +178,14 @@ fn cut(text: &str) -> String {
     }
 }
 
-/// The file of Claude Code session `id` that ran in `cwd`, found as `sessions.list` finds it.
+/// The file of Claude Code session `id` that ran in `cwd`, found as `sessions.list` finds it, or an empty
+/// one (which `list` skips, and which is a session with no steps, not a missing one).
 pub fn find(roots: &Roots, cwd: &str, id: &str) -> Option<PathBuf> {
     crate::sessions::list(cwd, roots)
         .into_iter()
         .find(|s| s.agent == "claude" && s.id == id)
         .map(|s| PathBuf::from(s.path))
+        .or_else(|| crate::sessions::blank_claude_session(cwd, id, roots))
 }
 
 /// Files that go away with the value, on every path (a killed program may hold one for a moment on Windows).
@@ -258,6 +260,14 @@ fn found_count(stdout: &str) -> Option<u64> {
     })
 }
 
+/// What safeagents writes in place of an email.
+const EMAIL_MARK: &str = "<email>";
+
+/// How many times `needle` is in the file.
+fn count_in(path: &Path, needle: &str) -> std::io::Result<u64> {
+    Ok(String::from_utf8_lossy(&std::fs::read(path)?).matches(needle).count() as u64)
+}
+
 /// `scrub` for a session file and a safeagents program given.
 fn scrub_file(state: &Path, bin: &Path, file: &Path, id: &str, limit: Duration) -> Result<Value, RpcError> {
     if !bin.is_file() {
@@ -284,6 +294,12 @@ fn scrub_file(state: &Path, bin: &Path, file: &Path, id: &str, limit: Duration) 
     if !copy.is_file() {
         return Err(unreadable());
     }
+    // The summary counts keys, not emails. Emails are counted as the `<email>` marks the copy has beyond the
+    // session's own text: a session cannot raise the count, only the tool's replacements do.
+    let emails = count_in(&copy, EMAIL_MARK)
+        .map_err(|_| unreadable())?
+        .saturating_sub(count_in(file, EMAIL_MARK).map_err(|_| unreadable())?);
+    let found = found.saturating_add(emails);
     Ok(json!({"path": copy.display().to_string(), "found": found}))
 }
 
@@ -1544,5 +1560,86 @@ time.sleep(60)
         let json = scrub_file(&state, &bin, &file, "id", FAKE_LIMIT).unwrap();
         assert_eq!(json["found"], 2);
         let _ = std::fs::remove_dir_all(&state);
+    }
+
+    // ---- empty sessions and the scrub count (sec-fu) ----
+
+    #[test]
+    fn an_empty_or_blank_session_is_found_and_an_unknown_one_is_not() {
+        let home = scratch();
+        let cwd = "/work/my proj";
+        let dir = home.join("projects").join(project_dir(cwd));
+        std::fs::create_dir_all(&dir).unwrap();
+        let roots = roots_with(&home);
+        for (id, body) in [("empty", ""), ("blank", " \n\r\n\t\n")] {
+            let file = dir.join(format!("{id}.jsonl"));
+            std::fs::write(&file, body).unwrap();
+            assert_eq!(find(&roots, cwd, id), Some(file), "{id}");
+            assert!(crate::sessions::list(cwd, &roots).iter().all(|s| s.id != id), "{id}: list still skips it");
+        }
+        std::fs::write(dir.join("junk.jsonl"), "not json\n").unwrap();
+        for id in ["junk", "nothing", "", "../empty", "a/b"] {
+            assert_eq!(find(&roots, cwd, id), None, "{id:?}");
+        }
+        assert_eq!(find(&roots, "/work/elsewhere", "empty"), None);
+        assert_eq!(find(&roots_with(&home.join("nothing")), cwd, "empty"), None);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// Scrub `before` with a stand-in that reports `summary` strings and writes `after` as the copy.
+    fn scrub_counting(before: &str, after: &str, summary: u64) -> (Value, Vec<u8>) {
+        let state = scratch();
+        let file = state.join("s.jsonl");
+        std::fs::write(&file, before).unwrap();
+        let prepared = state.join("prepared");
+        std::fs::create_dir_all(&prepared).unwrap();
+        std::fs::write(prepared.join("s.jsonl"), after).unwrap();
+        let from = prepared.join("s.jsonl").display().to_string();
+        let bin = fake(
+            &state,
+            &format!(
+                "mkdir -p \"$4\"; cp '{from}' \"$4/s.jsonl\"; echo '{summary} strings to redact in 1 files'; exit 1"
+            ),
+            &format!(
+                "mkdir \"%~4\" 2>nul\r\ncopy /y \"{from}\" \"%~4\" >nul\r\necho {summary} strings to redact in 1 files\r\nexit /b 1"
+            ),
+        );
+        let json = scrub_file(&state, &bin, &file, "id", FAKE_LIMIT).unwrap();
+        let copy = std::fs::read(json["path"].as_str().unwrap()).unwrap();
+        let _ = std::fs::remove_dir_all(&state);
+        (json, copy)
+    }
+
+    fn found(before: &str, after: &str, summary: u64) -> Value {
+        scrub_counting(before, after, summary).0["found"].clone()
+    }
+
+    #[test]
+    fn found_counts_keys_and_emails_replaced_in_the_copy() {
+        let keys = "key sk-1 and GH=ghp_2";
+        let masked = "key *** and GH=***";
+        assert_eq!(found(keys, masked, 2), 2, "only keys");
+        let email = "mail a@b.io";
+        assert_eq!(found(email, "mail <email>", 0), 1, "only an email");
+        assert_eq!(found(&format!("{keys} {email}"), &format!("{masked} mail <email>"), 2), 3);
+        assert_eq!(found(&format!("{email} {email}"), "mail <email> mail <email>", 0), 2);
+        assert_eq!(found("nothing here", "nothing here", 0), 0, "neither");
+    }
+
+    #[test]
+    fn found_is_not_raised_by_marks_already_in_the_session() {
+        // The session already says <email> twice: only the one replacement the tool made counts.
+        let before = "<email> <email> mail a@b.io";
+        assert_eq!(found(before, "<email> <email> mail <email>", 0), 1);
+        assert_eq!(found("<email> <email>", "<email> <email>", 0), 0);
+        // A copy with fewer marks than the session never goes below the tool's own count.
+        assert_eq!(found("<email> <email>", "", 3), 3);
+    }
+
+    #[test]
+    fn scrubbing_an_empty_session_gives_found_zero_and_an_empty_copy() {
+        let (json, copy) = scrub_counting("", "", 0);
+        assert_eq!(json["found"], 0);
+        assert!(copy.is_empty());
     }
 }

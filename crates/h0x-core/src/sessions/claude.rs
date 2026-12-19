@@ -58,17 +58,30 @@ fn named(dir: &str, name: &str, windows: bool) -> bool {
     dir.as_bytes().get(MAX_NAME) == Some(&b'-') && dir.get(..MAX_NAME).is_some_and(|cut| same(cut, &name[..MAX_NAME]))
 }
 
-/// The last `max` bytes (whole lines) of session `id` of the folder `want`, if it exists. An id that is not
-/// plain letters, digits, `-` and `_` is none: it never reaches a path.
-pub(super) fn session_tail(root: &Path, want: &str, id: &str, max: u64) -> Option<String> {
+/// The file of session `id` of the folder `want`, if it exists. An id that is not plain letters, digits,
+/// `-` and `_` is none: it never reaches a path.
+fn session_path(root: &Path, want: &str, id: &str) -> Option<PathBuf> {
     if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
         return None;
     }
     let (name, windows) = (encode(want), windows(want));
-    let path = dirs(&root.join("projects"))
+    dirs(&root.join("projects"))
         .filter(|dir| dir.file_name().and_then(|n| n.to_str()).is_some_and(|n| named(n, &name, windows)))
         .map(|dir| dir.join(format!("{id}.jsonl")))
-        .find(|p| p.is_file())?;
+        .find(|p| p.is_file())
+}
+
+/// The file of session `id` of the folder `want` when it holds nothing but whitespace: `list` skips such a
+/// file, so it is none there.
+pub(super) fn blank_session(root: &Path, want: &str, id: &str) -> Option<PathBuf> {
+    let path = session_path(root, want, id)?;
+    let (mut file, meta) = open(&path)?;
+    (meta.len() <= ENDS && head(&path, &mut file, ENDS)?.iter().all(u8::is_ascii_whitespace)).then_some(path)
+}
+
+/// The last `max` bytes (whole lines) of session `id` of the folder `want`, if it exists.
+pub(super) fn session_tail(root: &Path, want: &str, id: &str, max: u64) -> Option<String> {
+    let path = session_path(root, want, id)?;
     let (mut file, meta) = open(&path)?;
     Some(String::from_utf8_lossy(&tail(&path, &mut file, meta.len(), max)?).into_owned())
 }
