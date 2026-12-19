@@ -178,12 +178,14 @@ fn cut(text: &str) -> String {
     }
 }
 
-/// The file of Claude Code session `id` that ran in `cwd`, found as `sessions.list` finds it.
+/// The file of Claude Code session `id` that ran in `cwd`, found as `sessions.list` finds it, or an empty
+/// one (which `list` skips, and which is a session with no steps, not a missing one).
 pub fn find(roots: &Roots, cwd: &str, id: &str) -> Option<PathBuf> {
     crate::sessions::list(cwd, roots)
         .into_iter()
         .find(|s| s.agent == "claude" && s.id == id)
         .map(|s| PathBuf::from(s.path))
+        .or_else(|| crate::sessions::blank_claude_session(cwd, id, roots))
 }
 
 /// Files that go away with the value, on every path (a killed program may hold one for a moment on Windows).
@@ -279,6 +281,7 @@ fn scrub_file(state: &Path, bin: &Path, file: &Path, id: &str, limit: Duration) 
     let (_temp, [_, out, err]) = temp_files(state);
     let stdout = run_as("scrub", true, bin, &scrub_args(file, &out_dir), [&out, &err], limit)?;
     let unreadable = || RpcError::internal("the scrub gave an unreadable answer".to_string());
+    // The tool's number of redacted text strings; one string can hold several values.
     let found = found_count(&stdout).ok_or_else(unreadable)?;
     let copy = out_dir.join(file.file_name().ok_or_else(unreadable)?);
     if !copy.is_file() {
@@ -1543,6 +1546,259 @@ time.sleep(60)
         );
         let json = scrub_file(&state, &bin, &file, "id", FAKE_LIMIT).unwrap();
         assert_eq!(json["found"], 2);
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    // ---- empty sessions and the scrub count (sec-fu) ----
+
+    #[test]
+    fn an_empty_or_blank_session_is_found_and_an_unknown_one_is_not() {
+        let home = scratch();
+        let cwd = "/work/my proj";
+        let dir = home.join("projects").join(project_dir(cwd));
+        std::fs::create_dir_all(&dir).unwrap();
+        let roots = roots_with(&home);
+        for (id, body) in [("empty", ""), ("blank", " \n\r\n\t\n")] {
+            let file = dir.join(format!("{id}.jsonl"));
+            std::fs::write(&file, body).unwrap();
+            assert_eq!(find(&roots, cwd, id), Some(file), "{id}");
+            assert!(crate::sessions::list(cwd, &roots).iter().all(|s| s.id != id), "{id}: list still skips it");
+        }
+        std::fs::write(dir.join("junk.jsonl"), "not json\n").unwrap();
+        for id in ["junk", "nothing", "", "../empty", "a/b"] {
+            assert_eq!(find(&roots, cwd, id), None, "{id:?}");
+        }
+        assert_eq!(find(&roots, "/work/elsewhere", "empty"), None);
+        assert_eq!(find(&roots_with(&home.join("nothing")), cwd, "empty"), None);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// Scrub `before` with a stand-in that reports `summary` strings and writes `after` as the copy.
+    fn scrub_counting(before: &str, after: &str, summary: u64) -> (Value, Vec<u8>) {
+        let state = scratch();
+        let file = state.join("s.jsonl");
+        std::fs::write(&file, before).unwrap();
+        let prepared = state.join("prepared");
+        std::fs::create_dir_all(&prepared).unwrap();
+        std::fs::write(prepared.join("s.jsonl"), after).unwrap();
+        let from = prepared.join("s.jsonl").display().to_string();
+        let bin = fake(
+            &state,
+            &format!(
+                "mkdir -p \"$4\"; cp '{from}' \"$4/s.jsonl\"; echo '{summary} strings to redact in 1 files'; exit 1"
+            ),
+            &format!(
+                "mkdir \"%~4\" 2>nul\r\ncopy /y \"{from}\" \"%~4\" >nul\r\necho {summary} strings to redact in 1 files\r\nexit /b 1"
+            ),
+        );
+        let json = scrub_file(&state, &bin, &file, "id", FAKE_LIMIT).unwrap();
+        let copy = std::fs::read(json["path"].as_str().unwrap()).unwrap();
+        let _ = std::fs::remove_dir_all(&state);
+        (json, copy)
+    }
+
+    #[test]
+    fn scrubbing_an_empty_session_gives_found_zero_and_an_empty_copy() {
+        let (json, copy) = scrub_counting("", "", 0);
+        assert_eq!(json["found"], 0);
+        assert!(copy.is_empty());
+    }
+
+    // ---- blank sessions and the scrub count: edge cases (sec-fu) ----
+
+    /// How much of a file the blank check reads (`ENDS` in `sessions::claude`).
+    const BLANK_LIMIT: usize = 64 * 1024;
+
+    /// A Claude home holding only session `id` of `cwd`, written as `body`: (home, the session's file).
+    fn home_with(cwd: &str, id: &str, body: &[u8]) -> (PathBuf, PathBuf) {
+        let home = scratch();
+        let dir = home.join("projects").join(project_dir(cwd));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(format!("{id}.jsonl"));
+        std::fs::write(&file, body).unwrap();
+        (home, file)
+    }
+
+    /// The review of `file`, with a Python that is present and never run.
+    fn review_blank(file: &Path, id: &str) -> Value {
+        let state = scratch();
+        let python = state.join("python");
+        std::fs::write(&python, "").unwrap();
+        let json = review_file(&state, &python, file, id, LIMIT).unwrap();
+        let _ = std::fs::remove_dir_all(&state);
+        json
+    }
+
+    #[test]
+    fn a_session_of_crlf_only_lines_is_found_and_reviewed_as_zero_steps_and_zero_skipped() {
+        let cwd = "/work/my proj";
+        for body in ["\r\n", "\r\n\r\n\r\n", " \r\n\t\r\n\x0c\r\n", "\r"] {
+            let (home, file) = home_with(cwd, "crlf", body.as_bytes());
+            let roots = roots_with(&home);
+            assert_eq!(find(&roots, cwd, "crlf"), Some(file.clone()), "{body:?}");
+            assert!(crate::sessions::list(cwd, &roots).is_empty(), "{body:?}: list still skips it");
+            assert_eq!(
+                review_blank(&file, "crlf"),
+                json!({"session": "crlf", "steps": 0, "skipped_lines": 0, "findings": []}),
+                "{body:?}"
+            );
+            let _ = std::fs::remove_dir_all(&home);
+        }
+    }
+
+    #[test]
+    fn a_bom_with_only_whitespace_after_it_is_a_blank_session() {
+        // Spec change (sec-fu): review strips a leading BOM and trims, so such a file is a blank session.
+        let cwd = "/work/my proj";
+        for body in [&b"\xef\xbb\xbf"[..], b"\xef\xbb\xbf\r\n", b"\xef\xbb\xbf\x0b\n", b"\x0b", b" \x0b\x0c\n"] {
+            let (home, file) = home_with(cwd, "bom", body);
+            assert_eq!(find(&roots_with(&home), cwd, "bom"), Some(file), "{body:?}");
+            let _ = std::fs::remove_dir_all(&home);
+        }
+        // A BOM not at the start is a character, so the file is junk.
+        let (home, _) = home_with(cwd, "bom", b"\r\n\xef\xbb\xbf\n");
+        assert_eq!(find(&roots_with(&home), cwd, "bom"), None);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_blank_session_of_exactly_64_kib_is_found_and_one_byte_of_junk_after_it_is_not() {
+        let cwd = "/work/my proj";
+        let (home, file) = home_with(cwd, "big", " \n".repeat(BLANK_LIMIT / 2).as_bytes());
+        assert_eq!(std::fs::metadata(&file).unwrap().len(), BLANK_LIMIT as u64);
+        assert_eq!(find(&roots_with(&home), cwd, "big"), Some(file.clone()));
+        assert_eq!(
+            review_blank(&file, "big"),
+            json!({"session": "big", "steps": 0, "skipped_lines": 0, "findings": []})
+        );
+        // The same blank 64 KiB, then one byte that is not whitespace: junk, so not found.
+        std::fs::write(&file, format!("{}x", " \n".repeat(BLANK_LIMIT / 2))).unwrap();
+        assert_eq!(find(&roots_with(&home), cwd, "big"), None);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_blank_session_just_over_64_kib_is_still_found() {
+        // The AC: a file that exists and is empty or whitespace only is found, whatever its size.
+        let cwd = "/work/my proj";
+        let (home, file) = home_with(cwd, "big", format!("{}\n", " \n".repeat(BLANK_LIMIT / 2)).as_bytes());
+        assert_eq!(std::fs::metadata(&file).unwrap().len(), BLANK_LIMIT as u64 + 1);
+        assert!(crate::sessions::list(cwd, &roots_with(&home)).is_empty(), "list skips it");
+        assert_eq!(find(&roots_with(&home), cwd, "big"), Some(file.clone()), "a blank file over 64 KiB is not found");
+        assert_eq!(
+            review_blank(&file, "big"),
+            json!({"session": "big", "steps": 0, "skipped_lines": 0, "findings": []})
+        );
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_blank_session_beside_a_real_one_or_in_another_folder_never_swaps_with_it() {
+        let home = scratch();
+        let roots = roots_with(&home);
+        let folder = |cwd: &str| {
+            let dir = home.join("projects").join(project_dir(cwd));
+            std::fs::create_dir_all(&dir).unwrap();
+            dir
+        };
+        let real = |cwd: &str| MISUSE.replace("/work/proj", cwd);
+        let (here, there) = ("/work/here", "/work/there");
+        let (h, t) = (folder(here), folder(there));
+        std::fs::write(h.join("blank.jsonl"), "\n").unwrap();
+        std::fs::write(h.join("real.jsonl"), real(here)).unwrap();
+        // The same ids the other way round in the other folder.
+        std::fs::write(t.join("blank.jsonl"), real(there)).unwrap();
+        std::fs::write(t.join("real.jsonl"), "").unwrap();
+        std::fs::write(t.join("only-there.jsonl"), "").unwrap();
+        assert_eq!(find(&roots, here, "blank"), Some(h.join("blank.jsonl")));
+        assert_eq!(find(&roots, here, "real"), Some(h.join("real.jsonl")));
+        assert_eq!(find(&roots, there, "blank"), Some(t.join("blank.jsonl")));
+        assert_eq!(find(&roots, there, "real"), Some(t.join("real.jsonl")));
+        assert_eq!(find(&roots, here, "only-there"), None, "a blank id of another folder");
+        let ids: Vec<String> = crate::sessions::list(here, &roots).into_iter().map(|s| s.id).collect();
+        assert_eq!(ids, ["real"], "list shows only the real session");
+        // `/work/a b` and `/work/a-b` share a project dir: a real session of one is still not found for the
+        // other, while a blank file there (no cwd to tell) is found for both.
+        let shared = folder("/work/a-b");
+        std::fs::write(shared.join("theirs.jsonl"), real("/work/a-b")).unwrap();
+        std::fs::write(shared.join("empty.jsonl"), "").unwrap();
+        assert_eq!(find(&roots, "/work/a-b", "theirs"), Some(shared.join("theirs.jsonl")));
+        assert_eq!(find(&roots, "/work/a b", "theirs"), None, "a real session of the other folder");
+        assert_eq!(find(&roots, "/work/a b", "empty"), Some(shared.join("empty.jsonl")));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_blank_side_chain_file_is_not_a_session() {
+        // `list` never shows an `agent-*` file (an older subagent's side chain): a blank one is not found either.
+        let cwd = "/work/my proj";
+        let (home, _) = home_with(cwd, "agent-1234", b"");
+        assert_eq!(find(&roots_with(&home), cwd, "agent-1234"), None);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_blank_session_is_found_for_a_windows_folder_with_spaces_in_any_spelling() {
+        let cwd = "C:\\Users\\Jo Smith\\my proj";
+        let (home, file) = home_with(cwd, "blank", b"\r\n");
+        let roots = roots_with(&home);
+        for spelling in [
+            cwd,
+            "c:\\users\\jo smith\\MY PROJ",
+            "C:/Users/Jo Smith/my proj",
+            "C:\\Users\\Jo Smith\\my proj\\",
+            "\\\\?\\C:\\Users\\Jo Smith\\my proj",
+            "C:\\Users\\Jo Smith\\.\\my proj",
+        ] {
+            assert_eq!(find(&roots, spelling, "blank"), Some(file.clone()), "{spelling}");
+        }
+        for other in ["C:\\Users\\Jo Smith\\my proj2", "C:\\Users\\Jo Smith", "D:\\Users\\Jo Smith\\my proj"] {
+            assert_eq!(find(&roots, other, "blank"), None, "{other}");
+        }
+        assert_eq!(find(&roots, cwd, "Blank2"), None, "an unknown id");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_blank_session_is_not_found() {
+        use std::os::unix::fs::PermissionsExt;
+        let cwd = "/work/my proj";
+        let (home, file) = home_with(cwd, "shut", b"");
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let found = find(&roots_with(&home), cwd, "shut");
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(found, None);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_blank_session_is_not_followed() {
+        // `list` never follows a linked session file; the blank lookup does not either.
+        let cwd = "/work/my proj";
+        let (home, file) = home_with(cwd, "real", b"");
+        let elsewhere = scratch();
+        std::fs::write(elsewhere.join("target.jsonl"), "").unwrap();
+        std::os::unix::fs::symlink(elsewhere.join("target.jsonl"), file.with_file_name("linked.jsonl")).unwrap();
+        assert_eq!(find(&roots_with(&home), cwd, "linked"), None);
+        let _ = std::fs::remove_dir_all(&home);
+        let _ = std::fs::remove_dir_all(&elsewhere);
+    }
+
+    #[test]
+    fn a_copy_that_is_a_folder_is_an_error_not_the_summary_alone() {
+        let state = scratch();
+        let file = state.join("s.jsonl");
+        let folder = fake(
+            &state,
+            "mkdir -p \"$4/s.jsonl\"; echo '2 strings to redact in 1 files'; exit 1",
+            "mkdir \"%~4\\s.jsonl\" 2>nul\r\necho 2 strings to redact in 1 files\r\nexit /b 1",
+        );
+        std::fs::write(&file, "mail a@b.io").unwrap();
+        let err = scrub_file(&state, &folder, &file, "id", FAKE_LIMIT).unwrap_err();
+        assert_eq!(err.message, "the scrub gave an unreadable answer", "a folder in place of the copy");
+        assert!(leftovers(&state).is_empty());
         let _ = std::fs::remove_dir_all(&state);
     }
 }

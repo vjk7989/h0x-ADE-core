@@ -58,17 +58,61 @@ fn named(dir: &str, name: &str, windows: bool) -> bool {
     dir.as_bytes().get(MAX_NAME) == Some(&b'-') && dir.get(..MAX_NAME).is_some_and(|cut| same(cut, &name[..MAX_NAME]))
 }
 
-/// The last `max` bytes (whole lines) of session `id` of the folder `want`, if it exists. An id that is not
-/// plain letters, digits, `-` and `_` is none: it never reaches a path.
-pub(super) fn session_tail(root: &Path, want: &str, id: &str, max: u64) -> Option<String> {
-    if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+/// The file of session `id` of the folder `want`, if it exists as a plain file (a link is not one, as in
+/// `list`). An id that is not plain letters, digits, `-` and `_`, or that is an older subagent's side chain
+/// (`agent-*`), is none: it never reaches a path.
+fn session_path(root: &Path, want: &str, id: &str) -> Option<PathBuf> {
+    if id.is_empty()
+        || id.starts_with("agent-")
+        || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
         return None;
     }
     let (name, windows) = (encode(want), windows(want));
-    let path = dirs(&root.join("projects"))
+    dirs(&root.join("projects"))
         .filter(|dir| dir.file_name().and_then(|n| n.to_str()).is_some_and(|n| named(n, &name, windows)))
         .map(|dir| dir.join(format!("{id}.jsonl")))
-        .find(|p| p.is_file())?;
+        .find(|p| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_file()))
+}
+
+/// The file of session `id` of the folder `want` when it holds nothing but whitespace (after a BOM, as the
+/// review reads it): `list` skips such a file, so it is none there. Read in small chunks, up to the first
+/// character that is not whitespace. Known limit: `/w/a b` and `/w/a-b` share a project folder, and a blank
+/// file has no `cwd` to tell them apart, so it is found from both.
+pub(super) fn blank_session(root: &Path, want: &str, id: &str) -> Option<PathBuf> {
+    let path = session_path(root, want, id)?;
+    let (mut file, _) = open(&path)?;
+    let mut buf = [0u8; 8192];
+    let (mut held, mut start) = (0, true);
+    loop {
+        let n = file.read(&mut buf[held..]).ok()?;
+        let end = held + n;
+        let (valid, rest) = match std::str::from_utf8(&buf[..end]) {
+            Ok(text) => (text, 0),
+            // A character cut by the end of the chunk waits for the next one; any other bad byte is not text.
+            Err(e) if e.error_len().is_none() && n > 0 => {
+                (std::str::from_utf8(&buf[..e.valid_up_to()]).ok()?, end - e.valid_up_to())
+            }
+            Err(_) => return None,
+        };
+        let seen = !valid.is_empty();
+        let valid = if start { valid.strip_prefix('\u{feff}').unwrap_or(valid) } else { valid };
+        if !valid.trim().is_empty() {
+            return None;
+        }
+        start &= !seen;
+        if n == 0 {
+            return Some(path);
+        }
+        let from = end - rest;
+        buf.copy_within(from..end, 0);
+        held = rest;
+    }
+}
+
+/// The last `max` bytes (whole lines) of session `id` of the folder `want`, if it exists.
+pub(super) fn session_tail(root: &Path, want: &str, id: &str, max: u64) -> Option<String> {
+    let path = session_path(root, want, id)?;
     let (mut file, meta) = open(&path)?;
     Some(String::from_utf8_lossy(&tail(&path, &mut file, meta.len(), max)?).into_owned())
 }
