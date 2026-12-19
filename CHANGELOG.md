@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+## [0.1.29] - 2026-12-19
+
+Agent security for everyone: see what the guard blocked and which agent tried it, and check or clean a finished session.
+
+### Added
+- `safe calls --json` names what each guarded call touched as `subject {kind, name}` (an MCP server, skill, program, package, website or tool), masked like the other fields, and adds `counts {block, flag, warn}` over the whole journal. The name is a best guess from the tool and its arguments; secrets in command lines never become the name.
+- h0x-core tells which terminal a guarded call came from. It remembers which terminal each guarded agent runs in and, when several run, matches the call against that agent's Claude Code session. Calls it cannot tell apart stay unknown rather than guessed. A blocked call raises the terminal label `h0x.guard` (the number of blocked calls), so HyperOx can show it on the agent; flagged calls never do.
+- `safe review --session <id> --cwd <dir>`: checks a finished Claude Code session with the same atif-scan detectors the live guard uses, offline, at low priority, and lists what it found by step and line. Nothing from the session is run.
+- `safe scrub --session <id> --cwd <dir>`: saves a copy of a Claude Code session with keys, emails and home paths masked, under h0x-core's state folder. The original is never changed and nothing is uploaded.
+
 ## [0.1.28] - 2026-12-17
 
 Restart an agent and keep its conversation, and see what agents cost.
