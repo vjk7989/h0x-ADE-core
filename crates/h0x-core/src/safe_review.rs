@@ -260,14 +260,6 @@ fn found_count(stdout: &str) -> Option<u64> {
     })
 }
 
-/// What safeagents writes in place of an email.
-const EMAIL_MARK: &str = "<email>";
-
-/// How many times `needle` is in the file.
-fn count_in(path: &Path, needle: &str) -> std::io::Result<u64> {
-    Ok(String::from_utf8_lossy(&std::fs::read(path)?).matches(needle).count() as u64)
-}
-
 /// `scrub` for a session file and a safeagents program given.
 fn scrub_file(state: &Path, bin: &Path, file: &Path, id: &str, limit: Duration) -> Result<Value, RpcError> {
     if !bin.is_file() {
@@ -289,17 +281,12 @@ fn scrub_file(state: &Path, bin: &Path, file: &Path, id: &str, limit: Duration) 
     let (_temp, [_, out, err]) = temp_files(state);
     let stdout = run_as("scrub", true, bin, &scrub_args(file, &out_dir), [&out, &err], limit)?;
     let unreadable = || RpcError::internal("the scrub gave an unreadable answer".to_string());
+    // The tool's number of redacted text strings; one string can hold several values.
     let found = found_count(&stdout).ok_or_else(unreadable)?;
     let copy = out_dir.join(file.file_name().ok_or_else(unreadable)?);
     if !copy.is_file() {
         return Err(unreadable());
     }
-    // The summary counts keys, not emails. Emails are counted as the `<email>` marks the copy has beyond the
-    // session's own text: a session cannot raise the count, only the tool's replacements do.
-    let emails = count_in(&copy, EMAIL_MARK)
-        .map_err(|_| unreadable())?
-        .saturating_sub(count_in(file, EMAIL_MARK).map_err(|_| unreadable())?);
-    let found = found.saturating_add(emails);
     Ok(json!({"path": copy.display().to_string(), "found": found}))
 }
 
@@ -1610,32 +1597,6 @@ time.sleep(60)
         (json, copy)
     }
 
-    fn found(before: &str, after: &str, summary: u64) -> Value {
-        scrub_counting(before, after, summary).0["found"].clone()
-    }
-
-    #[test]
-    fn found_counts_keys_and_emails_replaced_in_the_copy() {
-        let keys = "key sk-1 and GH=ghp_2";
-        let masked = "key *** and GH=***";
-        assert_eq!(found(keys, masked, 2), 2, "only keys");
-        let email = "mail a@b.io";
-        assert_eq!(found(email, "mail <email>", 0), 1, "only an email");
-        assert_eq!(found(&format!("{keys} {email}"), &format!("{masked} mail <email>"), 2), 3);
-        assert_eq!(found(&format!("{email} {email}"), "mail <email> mail <email>", 0), 2);
-        assert_eq!(found("nothing here", "nothing here", 0), 0, "neither");
-    }
-
-    #[test]
-    fn found_is_not_raised_by_marks_already_in_the_session() {
-        // The session already says <email> twice: only the one replacement the tool made counts.
-        let before = "<email> <email> mail a@b.io";
-        assert_eq!(found(before, "<email> <email> mail <email>", 0), 1);
-        assert_eq!(found("<email> <email>", "<email> <email>", 0), 0);
-        // A copy with fewer marks than the session never goes below the tool's own count.
-        assert_eq!(found("<email> <email>", "", 3), 3);
-    }
-
     #[test]
     fn scrubbing_an_empty_session_gives_found_zero_and_an_empty_copy() {
         let (json, copy) = scrub_counting("", "", 0);
@@ -1826,43 +1787,7 @@ time.sleep(60)
     }
 
     #[test]
-    fn email_marks_inside_a_url_or_a_json_key_of_the_copy_are_counted() {
-        let before = r#"{"bob@ex.io": "https://bob@ex.io/x?to=amy@ex.io", "k": "sk-live-bob@ex.io-zz"}"#;
-        let after = r#"{"<email>": "https://<email>/x?to=<email>", "k": "sk-live-<email>-zz"}"#;
-        assert_eq!(found(before, after, 0), 4);
-        assert_eq!(found(before, after, 1), 5, "with one key from the summary");
-    }
-
-    #[test]
-    fn a_session_full_of_email_marks_cannot_raise_the_count() {
-        let marks = "<email> ".repeat(10_000);
-        assert_eq!(found(&marks, &marks, 0), 0);
-        assert_eq!(found(&marks, &marks, 4), 4);
-        assert_eq!(found(&format!("{marks}a@b.io"), &format!("{marks}<email>"), 0), 1);
-        let lines = "<email>\r\n".repeat(5_000);
-        assert_eq!(found(&lines, &lines, 0), 0, "CRLF lines of marks");
-        // Near misses are not the tool's mark.
-        assert_eq!(found("x", "<EMAIL> <email <email > < email>", 0), 0);
-    }
-
-    #[test]
-    fn marks_inside_values_the_scrub_removes_never_hide_a_real_email() {
-        // Two keys hide a mark each; the scrub removes both keys (the summary's 2) and replaces one real email:
-        // three values were replaced in the copy.
-        let before = "k1=sk-<email>-aaaa k2=sk-<email>-bbbb mail a@b.io";
-        let after = "k1=*** k2=*** mail <email>";
-        assert_eq!(found(before, after, 2), 3, "the session's marks lowered the count");
-    }
-
-    #[test]
-    fn a_huge_summary_count_plus_emails_saturates_and_never_wraps() {
-        assert_eq!(found("a@b.io", "<email>", u64::MAX), u64::MAX);
-        assert_eq!(found("a@b.io", "<email>", u64::MAX - 1), u64::MAX);
-        assert_eq!(found("a@b.io c@d.io", "<email> <email>", u64::MAX - 1), u64::MAX);
-    }
-
-    #[test]
-    fn a_copy_that_is_a_folder_or_a_session_gone_after_the_scrub_is_an_error_not_the_summary_alone() {
+    fn a_copy_that_is_a_folder_is_an_error_not_the_summary_alone() {
         let state = scratch();
         let file = state.join("s.jsonl");
         let folder = fake(
@@ -1873,30 +1798,7 @@ time.sleep(60)
         std::fs::write(&file, "mail a@b.io").unwrap();
         let err = scrub_file(&state, &folder, &file, "id", FAKE_LIMIT).unwrap_err();
         assert_eq!(err.message, "the scrub gave an unreadable answer", "a folder in place of the copy");
-        let remover = fake(
-            &state,
-            "mkdir -p \"$4\"; cp \"$2\" \"$4\"; rm -f \"$2\"; echo '2 strings to redact in 1 files'; exit 1",
-            "mkdir \"%~4\" 2>nul\r\ncopy /y \"%~2\" \"%~4\" >nul\r\ndel /q \"%~2\"\r\necho 2 strings to redact in 1 files\r\nexit /b 1",
-        );
-        let err = scrub_file(&state, &remover, &file, "id", FAKE_LIMIT).unwrap_err();
-        assert_eq!(err.message, "the scrub gave an unreadable answer", "the session gone after the scrub");
         assert!(leftovers(&state).is_empty());
-        let _ = std::fs::remove_dir_all(&state);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_copy_left_unreadable_is_an_error_not_the_summary_alone() {
-        let state = scratch();
-        let file = state.join("s.jsonl");
-        std::fs::write(&file, "mail a@b.io").unwrap();
-        let bin = fake(
-            &state,
-            "mkdir -p \"$4\"; cp \"$2\" \"$4\"; chmod 000 \"$4/s.jsonl\"; echo '2 strings to redact in 1 files'; exit 1",
-            "",
-        );
-        let err = scrub_file(&state, &bin, &file, "id", FAKE_LIMIT).unwrap_err();
-        assert_eq!(err.message, "the scrub gave an unreadable answer");
         let _ = std::fs::remove_dir_all(&state);
     }
 }
