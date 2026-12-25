@@ -43,6 +43,9 @@ pub struct Config {
     /// Agent usage telemetry to HyperOx's own receiver: only a real `true` turns it on. Any other value or type is off.
     #[serde(default, deserialize_with = "raw_bool")]
     pub telemetry: Option<bool>,
+    /// The action checker (`h0x-core guard claude`): "on", "watch" or "off". Missing is off; any
+    /// other value, of any type, is on.
+    pub guard: Option<toml::Value>,
     /// Remote control limits (`h0x-core bridge`).
     #[serde(default)]
     pub bridge: BridgeConfig,

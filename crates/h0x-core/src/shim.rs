@@ -3,10 +3,11 @@
 //! program and puts it first on PATH for its own terminals only. Started under one of them, the
 //! program finds the real one further down PATH and runs it, adding HyperOx's `--settings` to
 //! Claude, or a `notify` program to Codex, when the core vouches for the terminal and the person
-//! gave none. Anywhere else it runs the agent unchanged.
+//! gave none. With the `guard` setting on or watch, Claude's `--settings` (theirs too) also gets the
+//! security guard's hook. Anywhere else it runs the agent unchanged.
 
 use crate::paths::Paths;
-use serde_json::json;
+use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::io;
@@ -145,6 +146,7 @@ pub fn run(name: &str, mut args: Vec<OsString>) -> i32 {
                 let token_saver = std::env::var_os("H0X_TOKEN_SAVER").is_none_or(|v| v != "0");
                 args.splice(0..0, [OsString::from("--settings"), claude_settings(token_saver).into()]);
             }
+            add_guard_hook(&mut args, &real, depth);
             guard = guard_for_claude();
         } else if name == "codex" {
             let home = crate::sessions::Roots::from_env().codex;
@@ -162,6 +164,261 @@ pub fn run(name: &str, mut args: Vec<OsString>) -> i32 {
         Guard::Off => {}
     }
     launch(name, &real, cmd)
+}
+
+/// The oldest Claude Code that gets the guard's hook, and the oldest that knows `PreSkillShellCommand`.
+const HOOK_SINCE: [u32; 3] = [2, 1, 295];
+const SKILL_SHELL_SINCE: [u32; 3] = [2, 1, 332];
+/// How long `claude --version` may take.
+const VERSION_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
+/// More than this is no version answer.
+const VERSION_BYTES: u64 = 4096;
+/// A larger file of remembered versions is not ours: read as empty.
+const VERSIONS_BYTES: u64 = 64 * 1024;
+const UNREADABLE: &str = "your --settings could not be read";
+const UNWRITTEN: &str = "the HyperOx settings file could not be written";
+/// A merged settings file is removed this long after its last launch. Claude reads `--settings` once,
+/// at start (its reload covers user, project, local and managed settings only), so a running session
+/// needs it no more; a week leaves every launch far more than the time it takes to start.
+const SETTINGS_KEPT: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 60 * 60);
+
+/// Add the hook `h0x-core guard claude` to this launch when the `guard` setting is on or watch. A
+/// launch that can't have it is left as it is; only `on` says so.
+fn add_guard_hook(args: &mut [OsString], real: &Path, depth: u32) {
+    use crate::guard_hook::{Mode, mode};
+    let Ok(paths) = Paths::from_env() else { return };
+    let mode = mode(&paths.config);
+    if mode == Mode::Off {
+        return;
+    }
+    if let Err(reason) = hook_settings(args, real, &paths.state, depth)
+        && mode == Mode::On
+    {
+        eprintln!("HyperOx: this Claude Code session is NOT checked ({reason}).");
+    }
+}
+
+/// Rewrite the last `--settings` before `--` (the one Claude reads) with the guard's hook added.
+/// Inline JSON stays inline. A file of the person's is only read, and may hold keys, so the merged
+/// JSON goes to a private file of ours, never onto the command line. Err says why, and `args` are
+/// untouched.
+fn hook_settings(args: &mut [OsString], real: &Path, state: &Path, depth: u32) -> Result<(), &'static str> {
+    let end = args.iter().position(|a| a == "--").unwrap_or(args.len());
+    for (flag, reason) in [("--bare", "it was started with --bare"), ("--safe-mode", "it was started with --safe-mode")]
+    {
+        if args[..end].iter().any(|a| a == flag) {
+            return Err(reason);
+        }
+    }
+    if let Some(reason) = hookless(|name| std::env::var(name).ok()) {
+        return Err(reason);
+    }
+    let in_env_block = |s: &Map<String, Value>| {
+        hookless(|name| s.get("env")?.get(name).map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_owned)))
+    };
+    let off = |s: &Map<String, Value>| s.get("disableAllHooks") == Some(&Value::Bool(true));
+    let switched_off = "hooks are switched off in your Claude settings";
+    let user = crate::sessions::Roots::from_env().claude.and_then(|dir| settings_file(&dir.join("settings.json")));
+    if let Some(user) = user {
+        if off(&user) {
+            return Err(switched_off);
+        }
+        if let Some(reason) = in_env_block(&user) {
+            return Err(reason);
+        }
+    }
+    // Where the value of the last `--settings` is, and what stands before it in that argument.
+    let mut last = None;
+    let mut i = 0;
+    while i < end {
+        if args[i] == "--settings" {
+            i += 1;
+            last = Some((i, ""));
+        } else if args[i].as_encoded_bytes().starts_with(b"--settings=") {
+            last = Some((i, "--settings="));
+        }
+        i += 1;
+    }
+    let (at, prefix) = last.filter(|(at, _)| *at < end).ok_or(UNREADABLE)?;
+    let value = args[at].to_str().and_then(|a| a.strip_prefix(prefix)).ok_or(UNREADABLE)?.trim();
+    // As Claude takes it: braces are inline JSON, anything else a file.
+    let inline = value.starts_with('{') && value.ends_with('}');
+    let mut settings =
+        if inline { serde_json::from_str(value).ok() } else { settings_file(Path::new(value)) }.ok_or(UNREADABLE)?;
+    if off(&settings) {
+        return Err(switched_off);
+    }
+    if let Some(reason) = in_env_block(&settings) {
+        return Err(reason);
+    }
+    if !inline && settings.values().any(anchored_at_the_file) {
+        return Err("your --settings file has permission rules relative to its folder");
+    }
+    let core = std::env::var_os("H0X_CORE_EXE").map(PathBuf::from).filter(|p| p.is_absolute() && p.is_file());
+    let core = core.as_deref().and_then(Path::to_str).ok_or("the HyperOx checker program was not found")?;
+    let version = claude_version(real, state, depth).ok_or("the Claude Code version could not be read")?;
+    if version < HOOK_SINCE {
+        return Err("Claude Code is older than 2.1.295, please update");
+    }
+    let entry = json!({"matcher": "*", "hooks": [
+        {"type": "command", "command": core, "args": ["guard", "claude"], "timeout": 10, "onFailure": "block"}
+    ]});
+    let hooks = settings.entry("hooks").or_insert_with(|| json!({})).as_object_mut().ok_or(UNREADABLE)?;
+    let events: &[&str] =
+        if version < SKILL_SHELL_SINCE { &["PreToolUse"] } else { &["PreToolUse", "PreSkillShellCommand"] };
+    for event in events {
+        let list = hooks.entry(*event).or_insert_with(|| json!([])).as_array_mut().ok_or(UNREADABLE)?;
+        list.push(entry.clone());
+    }
+    // A project's `disableAllHooks` must not switch the guard off.
+    settings.insert("disableAllHooks".into(), false.into());
+    let merged = Value::Object(settings).to_string();
+    if !inline {
+        let file = private_file(&state.join("claude-settings"), merged.as_bytes()).map_err(|_| UNWRITTEN)?;
+        let mut arg = OsString::from(prefix);
+        arg.push(file);
+        args[at] = arg;
+        return Ok(());
+    }
+    // Windows limits the command line (cmd, for a .cmd Claude, to 8,191); quoting adds to it.
+    let length = merged.encode_utf16().count() + merged.matches(['"', '\\']).count();
+    let batch = real.extension().is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"));
+    if length > if batch { 8_000 } else { 30_000 } {
+        return Err("your settings are too long for the command line");
+    }
+    args[at] = format!("{prefix}{merged}").into();
+    Ok(())
+}
+
+/// Claude runs no hooks in its simple and safe modes, which these variables switch on too.
+fn hookless(value: impl Fn(&str) -> Option<String>) -> Option<&'static str> {
+    [("CLAUDE_CODE_SIMPLE", "CLAUDE_CODE_SIMPLE is set"), ("CLAUDE_CODE_SAFE_MODE", "CLAUDE_CODE_SAFE_MODE is set")]
+        .into_iter()
+        .find(|(name, _)| {
+            value(name).is_some_and(|v| ["1", "true", "yes", "on"].iter().any(|t| v.eq_ignore_ascii_case(t)))
+        })
+        .map(|(_, reason)| reason)
+}
+
+/// The JSON object in a regular file (never a pipe: reading would take it away from Claude).
+fn settings_file(path: &Path) -> Option<Map<String, Value>> {
+    if !std::fs::metadata(path).is_ok_and(|m| m.is_file()) {
+        return None;
+    }
+    serde_json::from_str(std::fs::read_to_string(path).ok()?.trim_start_matches('\u{feff}')).ok()
+}
+
+/// A rule such as `Read(/secrets/**)`, which Claude resolves against the folder of the `--settings`
+/// file that holds it: in a file of ours it would name another place. `//` and `~/` rules don't move,
+/// and Bash and PowerShell rules are commands.
+fn anchored_at_the_file(value: &Value) -> bool {
+    match value {
+        Value::String(s) => s.split_once("(/").is_some_and(|(tool, rest)| {
+            !tool.is_empty()
+                && tool.bytes().all(|b| b.is_ascii_alphanumeric())
+                && !matches!(tool, "Bash" | "PowerShell")
+                && !rest.starts_with('/')
+        }),
+        Value::Array(list) => list.iter().any(anchored_at_the_file),
+        Value::Object(map) => map.values().any(anchored_at_the_file),
+        _ => false,
+    }
+}
+
+/// `content` in `dir` (only this user's), named by its SHA-256. A file already there is used only
+/// when it is a regular file holding exactly that. Files of `dir` older than `SETTINGS_KEPT` go.
+fn private_file(dir: &Path, content: &[u8]) -> io::Result<PathBuf> {
+    use sha2::{Digest, Sha256};
+    crate::platform::private_dir(dir)?;
+    let name: String = Sha256::digest(content).iter().map(|b| format!("{b:02x}")).collect();
+    let file = dir.join(format!("{name}.json"));
+    let ready = std::fs::symlink_metadata(&file).is_ok_and(|m| m.is_file())
+        && std::fs::read(&file).is_ok_and(|held| held == content);
+    if ready {
+        // Its age counts from this launch: no other one may remove it before Claude has read it.
+        let _ =
+            std::fs::File::options().write(true).open(&file).and_then(|f| f.set_modified(std::time::SystemTime::now()));
+    } else {
+        let tmp = dir.join(format!("{name}.{}.tmp", crate::platform::random_hex()));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        // Windows: the state folder's inherited rights are this user's.
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let written = options
+            .open(&tmp)
+            .and_then(|mut f| io::Write::write_all(&mut f, content).and_then(|()| f.sync_all()))
+            .and_then(|()| std::fs::rename(&tmp, &file));
+        if written.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        written?;
+    }
+    for old in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let age = old.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
+        if old.path() != file && age.is_some_and(|age| age > SETTINGS_KEPT) {
+            let _ = std::fs::remove_file(old.path());
+        }
+    }
+    Ok(file)
+}
+
+/// The version of the Claude Code at `real`, asked once per installed file (path, size, modified
+/// time) and remembered in the core's state folder. Only an answer new enough for the hook is kept:
+/// a wrapper (mise, volta) stays the same file while the Claude behind it is updated. A cache that
+/// can't be read or written is ignored.
+fn claude_version(real: &Path, state: &Path, depth: u32) -> Option<[u32; 3]> {
+    let meta = std::fs::metadata(real).ok()?;
+    let modified = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
+    let (key, stamp) = (real.to_string_lossy().into_owned(), format!("{} {modified}", meta.len()));
+    let file = state.join("claude-versions.json");
+    let small = std::fs::metadata(&file).is_ok_and(|m| m.is_file() && m.len() <= VERSIONS_BYTES);
+    let mut cache: BTreeMap<String, (String, [u32; 3])> = small
+        .then(|| std::fs::read(&file).ok())
+        .flatten()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    if let Some((_, version)) = cache.get(&key).filter(|c| c.0 == stamp) {
+        return Some(*version);
+    }
+    let version = parse_version(&ask_version(real, depth)?)?;
+    if version >= HOOK_SINCE {
+        cache.insert(key, (stamp, version));
+        let _ = crate::paths::write_atomic_unique(&file, json!(cache).to_string().as_bytes());
+    }
+    Some(version)
+}
+
+/// What `real --version` prints within `VERSION_LIMIT`, if no more than `VERSION_BYTES`.
+fn ask_version(real: &Path, depth: u32) -> Option<String> {
+    use std::process::Stdio;
+    let mut child = std::process::Command::new(real)
+        .arg("--version")
+        .env(DEPTH_VAR, depth.to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let pipe = child.stdout.take()?;
+    let (send, receive) = std::sync::mpsc::channel();
+    // A thread: a program left behind by a `.cmd` may hold the pipe open for good.
+    std::thread::spawn(move || {
+        let mut text = Vec::new();
+        let _ = io::Read::read_to_end(&mut io::Read::take(pipe, VERSION_BYTES + 1), &mut text);
+        let _ = send.send(text);
+    });
+    let text = receive.recv_timeout(VERSION_LIMIT).ok();
+    let _ = child.kill();
+    let _ = child.wait();
+    String::from_utf8(text.filter(|t| t.len() as u64 <= VERSION_BYTES)?).ok()
+}
+
+/// `2.1.358 (Claude Code)`: the first word, three numbers.
+fn parse_version(text: &str) -> Option<[u32; 3]> {
+    let mut parts = text.split_whitespace().next()?.split('.').map(|p| p.parse::<u32>().ok());
+    let version = [parts.next()??, parts.next()??, parts.next()??];
+    parts.next().is_none().then_some(version)
 }
 
 /// What the agent security guard does for this launch of Claude Code.

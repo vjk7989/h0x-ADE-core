@@ -312,6 +312,7 @@ pub fn main() -> i32 {
         [Some("route")] => return crate::route::run(),
         [Some("handoff")] => return crate::handoff::run(),
         [Some("hook"), Some("session"), rest @ ..] => return crate::session_hook::run(rest),
+        [Some("guard"), Some("claude")] => return crate::guard_hook::run(),
         [Some("--skill")] => {
             print!("{SKILL}");
             return 0;

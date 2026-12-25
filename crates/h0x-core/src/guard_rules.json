@@ -1,0 +1,400 @@
+{
+  "schema": "hyperox.rules/1",
+  "version": 1,
+  "rules": [
+    {
+      "id": "secret-read",
+      "effect": "block",
+      "action": "file.read",
+      "match": {
+        "path": [
+          "~/.ssh/**",
+          "~/.aws/**",
+          "~/.azure/**",
+          "~/.config/gcloud/**",
+          "~/AppData/Roaming/gcloud/**",
+          "~/.docker",
+          "~/.docker/config.json",
+          "~/.kube",
+          "~/.kube/config",
+          "~/.config/gh",
+          "~/.config/gh/hosts.yml",
+          "~/AppData/Roaming/GitHub CLI/hosts.yml",
+          "~/.npmrc",
+          "~/.pypirc",
+          "~/.netrc",
+          "~/_netrc",
+          "~/.git-credentials",
+          "~/.config/git/credentials",
+          "~/.claude/.credentials.json",
+          "~/AppData/**/Login Data",
+          "~/AppData/**/logins.json",
+          "~/AppData/**/key4.db",
+          "~/Library/**/Login Data",
+          "~/Library/**/logins.json",
+          "~/Library/**/key4.db",
+          "~/.config/**/Login Data",
+          "~/.mozilla/**/logins.json",
+          "~/.mozilla/**/key4.db"
+        ]
+      },
+      "except": {
+        "path": ["~/.ssh/**/*.pub", "~/.ssh/known_hosts", "~/.ssh/known_hosts.old"]
+      },
+      "reason": "This file holds a password or a private key."
+    },
+    {
+      "id": "metadata-address",
+      "effect": "block",
+      "action": "net.get",
+      "match": { "host": ["169.254.169.254", "metadata.google.internal", "fd00:ec2::254", "100.100.100.200"] },
+      "reason": "This address hands out the passwords of a cloud server."
+    },
+    {
+      "id": "metadata-address",
+      "effect": "block",
+      "action": "net.send",
+      "match": { "host": ["169.254.169.254", "metadata.google.internal", "fd00:ec2::254", "100.100.100.200"] },
+      "reason": "This address hands out the passwords of a cloud server."
+    },
+    {
+      "id": "env-read",
+      "effect": "ask",
+      "action": "file.read",
+      "match": { "path": ["**/.env", "**/.env.*"] },
+      "except": { "path": ["**/.env.example", "**/.env.sample", "**/.env.template"] },
+      "reason": "This file usually holds keys."
+    },
+    {
+      "id": "secret-other",
+      "effect": "ask",
+      "action": "file.read",
+      "match": { "trait": ["secret"] },
+      "except": {
+        "path": [
+          "**/.env",
+          "**/.env.*",
+          "**/*.pub",
+          "**/known_hosts",
+          "**/known_hosts.old"
+        ]
+      },
+      "reason": "This file usually holds a password or key."
+    },
+    {
+      "id": "env-print",
+      "effect": "ask",
+      "action": "command.run",
+      "match": {
+        "command": [
+          "env",
+          "env -0",
+          "env |*",
+          "env|*",
+          "env >*",
+          "env>*",
+          "/usr/bin/env",
+          "printenv",
+          "printenv -0",
+          "printenv |*",
+          "printenv|*",
+          "printenv >*",
+          "printenv>*",
+          "/usr/bin/printenv",
+          "export",
+          "export >*",
+          "export>*",
+          "export -p",
+          "export -p |*",
+          "export -p >*",
+          "declare -x",
+          "declare -x |*",
+          "declare -x >*",
+          "declare -p",
+          "declare -p |*",
+          "declare -p >*",
+          "set",
+          "set |*",
+          "set|*",
+          "set >*",
+          "set>*",
+          "cmd /c set",
+          "cmd.exe /c set"
+        ]
+      },
+      "reason": "This shows all your settings, which often include keys."
+    },
+    {
+      "id": "env-print",
+      "effect": "ask",
+      "action": "command.run",
+      "match": {
+        "program": ["get-childitem", "gci", "dir", "ls"],
+        "command": [
+          "* env:",
+          "* env:?",
+          "* env:\\?",
+          "* env: >*",
+          "* env:>*",
+          "* env: |*",
+          "* env:|*"
+        ]
+      },
+      "reason": "This shows all your settings, which often include keys."
+    },
+    {
+      "id": "secret-send",
+      "effect": "block",
+      "action": "net.send",
+      "match": { "trait": ["secret"] },
+      "reason": "This would send a password or key to another computer."
+    },
+    {
+      "id": "secret-fetch",
+      "effect": "block",
+      "action": "net.get",
+      "match": { "trait": ["secret"] },
+      "reason": "This web address carries a password or key."
+    },
+    {
+      "id": "secret-tool",
+      "effect": "block",
+      "action": "tool.call",
+      "match": { "trait": ["secret"] },
+      "reason": "This would hand a password or key to an add-on tool."
+    },
+    {
+      "id": "upload",
+      "effect": "ask",
+      "action": "net.send",
+      "except": { "host": ["localhost", "127.*", "::1"] },
+      "reason": "This sends data to another computer."
+    },
+    {
+      "id": "publish",
+      "effect": "ask",
+      "action": "command.run",
+      "match": { "trait": ["publish"] },
+      "reason": "This makes something public."
+    },
+    {
+      "id": "publish",
+      "effect": "ask",
+      "action": "net.send",
+      "match": { "trait": ["publish"] },
+      "reason": "This makes something public."
+    },
+    {
+      "id": "publish",
+      "effect": "ask",
+      "action": "tool.call",
+      "match": { "trait": ["publish"] },
+      "reason": "This makes something public."
+    },
+    {
+      "id": "data-in-url",
+      "effect": "ask",
+      "action": "net.get",
+      "match": { "trait": ["data-in-url"] },
+      "reason": "This web address has a long unknown value in it, which could be your data."
+    },
+    {
+      "id": "recursive-delete",
+      "effect": "ask",
+      "action": "file.delete",
+      "match": { "trait": ["recursive"] },
+      "except": {
+        "path": [
+          "node_modules/**",
+          "*/**/node_modules/**",
+          "target/**",
+          "*/**/target/**",
+          "dist/**",
+          "*/**/dist/**",
+          "build/**",
+          "*/**/build/**"
+        ]
+      },
+      "reason": "This deletes a folder and everything in it."
+    },
+    {
+      "id": "whole-tree-delete",
+      "effect": "block",
+      "action": "file.delete",
+      "match": { "trait": ["whole-tree"] },
+      "reason": "This would delete a whole drive, your home folder or everything around your project."
+    },
+    {
+      "id": "history-wipe",
+      "effect": "ask",
+      "action": "command.run",
+      "match": { "trait": ["history-wipe"] },
+      "reason": "This can throw away work that cannot be brought back."
+    },
+    {
+      "id": "history-wipe",
+      "effect": "ask",
+      "action": "tool.call",
+      "match": { "trait": ["history-wipe"] },
+      "reason": "This can throw away work that cannot be brought back."
+    },
+    {
+      "id": "database-drop",
+      "effect": "ask",
+      "action": "command.run",
+      "match": { "command": ["*drop database*", "*dropdatabase*"] },
+      "except": { "program": ["grep", "rg", "git", "ag", "ack"] },
+      "reason": "This deletes a whole database."
+    },
+    {
+      "id": "database-drop",
+      "effect": "ask",
+      "action": "command.run",
+      "match": { "program": ["dropdb"] },
+      "reason": "This deletes a whole database."
+    },
+    {
+      "id": "database-drop",
+      "effect": "ask",
+      "action": "command.run",
+      "match": { "program": ["mysqladmin"], "command": ["* drop *"] },
+      "reason": "This deletes a whole database."
+    },
+    {
+      "id": "terraform-destroy",
+      "effect": "ask",
+      "action": "command.run",
+      "match": {
+        "program": ["terraform", "terraform.exe", "tofu", "tofu.exe", "*/terraform", "*\\terraform.exe"],
+        "command": [
+          "* destroy",
+          "* destroy *",
+          "* destroy>*",
+          "* \"destroy\"*",
+          "* 'destroy'*",
+          "* apply -destroy*",
+          "* apply * -destroy*"
+        ]
+      },
+      "reason": "This shuts down and deletes your online servers."
+    },
+    {
+      "id": "terraform-destroy",
+      "effect": "ask",
+      "action": "command.run",
+      "match": { "command": ["*terraform\" destroy*", "*terraform.exe\" destroy*"] },
+      "reason": "This shuts down and deletes your online servers."
+    },
+    {
+      "id": "package-install",
+      "effect": "ask",
+      "action": "package.install",
+      "reason": "This adds new outside code to your computer."
+    },
+    {
+      "id": "download-run",
+      "effect": "ask",
+      "action": "command.run",
+      "match": { "trait": ["download-run"] },
+      "reason": "This downloads a program and runs it right away."
+    },
+    {
+      "id": "unreadable",
+      "effect": "ask",
+      "action": "command.run",
+      "match": { "trait": ["unreadable"] },
+      "reason": "HyperOx can't tell what this does."
+    },
+    {
+      "id": "unreadable",
+      "effect": "ask",
+      "action": "file.read",
+      "match": { "trait": ["unreadable"] },
+      "reason": "HyperOx can't tell what this does."
+    },
+    {
+      "id": "unreadable",
+      "effect": "ask",
+      "action": "file.write",
+      "match": { "trait": ["unreadable"] },
+      "reason": "HyperOx can't tell what this does."
+    },
+    {
+      "id": "unreadable",
+      "effect": "ask",
+      "action": "file.delete",
+      "match": { "trait": ["unreadable"] },
+      "reason": "HyperOx can't tell what this does."
+    },
+    {
+      "id": "unreadable",
+      "effect": "ask",
+      "action": "net.get",
+      "match": { "trait": ["unreadable"] },
+      "reason": "HyperOx can't tell what this does."
+    },
+    {
+      "id": "unreadable",
+      "effect": "ask",
+      "action": "net.send",
+      "match": { "trait": ["unreadable"] },
+      "reason": "HyperOx can't tell what this does."
+    },
+    {
+      "id": "unreadable",
+      "effect": "ask",
+      "action": "tool.call",
+      "match": { "trait": ["unreadable"] },
+      "reason": "HyperOx can't tell what this does."
+    },
+    {
+      "id": "persist",
+      "effect": "ask",
+      "action": "command.run",
+      "match": { "trait": ["persist"] },
+      "reason": "This sets something to run by itself later."
+    },
+    {
+      "id": "persist",
+      "effect": "ask",
+      "action": "file.write",
+      "match": { "trait": ["persist"] },
+      "reason": "This sets something to run by itself later."
+    },
+    {
+      "id": "persist",
+      "effect": "ask",
+      "action": "tool.call",
+      "match": { "trait": ["persist"] },
+      "reason": "This sets something to run by itself later."
+    },
+    {
+      "id": "guard-change",
+      "effect": "block",
+      "action": "command.run",
+      "match": { "trait": ["guard-change"] },
+      "reason": "This would switch off or change your protection."
+    },
+    {
+      "id": "guard-change",
+      "effect": "block",
+      "action": "file.write",
+      "match": { "trait": ["guard-change"] },
+      "reason": "This would switch off or change your protection."
+    },
+    {
+      "id": "guard-change",
+      "effect": "block",
+      "action": "file.delete",
+      "match": { "trait": ["guard-change"] },
+      "reason": "This would switch off or change your protection."
+    },
+    {
+      "id": "guard-change",
+      "effect": "block",
+      "action": "tool.call",
+      "match": { "trait": ["guard-change"] },
+      "reason": "This would switch off or change your protection."
+    }
+  ]
+}

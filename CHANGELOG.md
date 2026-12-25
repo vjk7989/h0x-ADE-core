@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Added
+- Action checks for Claude Code, off by default: with `guard = "on"` in config.toml, h0x-core checks each action of a Claude Code session started from its terminals before it runs, with fixed rules on this computer, and answers ask or block for reading keys, sending data out, destructive commands, installs, download-and-run, and changes to the guard itself. Needs Claude Code 2.1.295 or later. It helps protect against common dangers and does not catch everything: see `docs/security.md`.
+
 ## [0.1.29] - 2026-12-19
 
 Agent security for everyone: see what the guard blocked and which agent tried it, and check or clean a finished session.
