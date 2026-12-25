@@ -123,3 +123,29 @@ They are saved in `agent-usage.json` in the state directory, at most 1000 rows.
 It never stores email, account or organization ids, prompts or responses.
 Nothing leaves your machine.
 Read the counts with the `telemetry.stats` RPC.
+
+## Action checks for Claude Code
+
+Off by default. Set `guard = "on"` in `config.toml` to turn it on for the next
+Claude Code session started from an h0x-core terminal. `"off"` or no setting
+turns it off. If the value can't be read, the checks are on.
+
+- Claude Code asks h0x-core before each action. Fixed rules on
+  this computer decide: allow, ask you, or block. No AI decides, and nothing is
+  sent anywhere.
+- It asks or blocks for reading keys and logins, sending data out, publishing,
+  destructive commands, installing packages, running downloaded scripts,
+  setting something to run later, and changing the guard or Claude's hooks.
+- If the check crashes, is missing or takes too long, Claude Code blocks the
+  action. In a `claude -p` run nobody can answer, so an ask is a refusal.
+- Your own rules go in `guard-rules.json` beside `config.toml`.
+- A session that can't be checked still starts and prints a line that starts
+  with "HyperOx: this Claude Code session is NOT checked", with the reason. It
+  needs Claude Code 2.1.295 or later.
+
+**It does not catch everything.** It reads the action, not what a program does
+once it runs. In our last test with new, unseen attacks it caught about 6 in 10.
+Known gaps include packages added to a manifest and then installed, installers
+in a downloaded archive or cloned repository, `make` and `npm run` scripts,
+commands run on another machine over `ssh`, and disguised commands. Commands
+you type yourself with `!` are not checked. Use it as a helper, not as a wall.

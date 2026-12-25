@@ -29,6 +29,22 @@ fn check(ok: BOOL) -> io::Result<()> {
     if ok == 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
 }
 
+/// A job holding `child` and whatever it starts from here on, for `end_job`.
+pub fn job_of(child: &std::process::Child) -> io::Result<OwnedHandle> {
+    let job = unsafe { CreateJobObjectW(null(), null()) };
+    if job.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    let job = unsafe { OwnedHandle::from_raw_handle(job as RawHandle) };
+    check(unsafe { AssignProcessToJobObject(job.as_raw_handle() as HANDLE, child.as_raw_handle() as HANDLE) })?;
+    Ok(job)
+}
+
+/// End every process of a job from `job_of`.
+pub fn end_job(job: &OwnedHandle) {
+    unsafe { TerminateJobObject(job.as_raw_handle() as HANDLE, 1) };
+}
+
 fn event() -> io::Result<OwnedHandle> {
     let handle = unsafe { CreateEventW(null(), 1, 0, null()) };
     if handle.is_null() { Err(io::Error::last_os_error()) } else { Ok(unsafe { OwnedHandle::from_raw_handle(handle) }) }
