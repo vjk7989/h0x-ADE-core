@@ -574,7 +574,8 @@ fn walk(dir: &Path) -> BTreeMap<PathBuf, (u64, std::time::SystemTime)> {
     let mut found = BTreeMap::new();
     for entry in std::fs::read_dir(dir).unwrap() {
         let entry = entry.unwrap();
-        let meta = entry.metadata().unwrap();
+        // From the file itself: Windows may answer `entry.metadata()` from the folder's list, which can be late.
+        let meta = std::fs::symlink_metadata(entry.path()).unwrap();
         if meta.is_dir() {
             found.extend(walk(&entry.path()));
         } else if meta.is_file() {

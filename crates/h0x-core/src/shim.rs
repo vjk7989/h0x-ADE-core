@@ -176,6 +176,7 @@ const VERSION_BYTES: u64 = 4096;
 /// A larger file of remembered versions is not ours: read as empty.
 const VERSIONS_BYTES: u64 = 64 * 1024;
 const UNREADABLE: &str = "your --settings could not be read";
+const TOO_LONG: &str = "the command line would be too long";
 const UNWRITTEN: &str = "the HyperOx settings file could not be written";
 /// A merged settings file is removed this long after its last launch. Claude reads `--settings` once,
 /// at start (its reload covers user, project, local and managed settings only), so a running session
@@ -199,9 +200,9 @@ fn add_guard_hook(args: &mut [OsString], real: &Path, depth: u32) {
 }
 
 /// Rewrite the last `--settings` before `--` (the one Claude reads) with the guard's hook added.
-/// Inline JSON stays inline. A file of the person's is only read, and may hold keys, so the merged
-/// JSON goes to a private file of ours, never onto the command line. Err says why, and `args` are
-/// untouched.
+/// Inline JSON stays inline, unless Windows would refuse the command line. A file of the person's is
+/// only read, and may hold keys, so the merged JSON goes to a private file of ours, never onto the
+/// command line. Err says why, and `args` are untouched.
 fn hook_settings(args: &mut [OsString], real: &Path, state: &Path, depth: u32) -> Result<(), &'static str> {
     let end = args.iter().position(|a| a == "--").unwrap_or(args.len());
     for (flag, reason) in [("--bare", "it was started with --bare"), ("--safe-mode", "it was started with --safe-mode")]
@@ -273,21 +274,77 @@ fn hook_settings(args: &mut [OsString], real: &Path, state: &Path, depth: u32) -
     // A project's `disableAllHooks` must not switch the guard off.
     settings.insert("disableAllHooks".into(), false.into());
     let merged = Value::Object(settings).to_string();
-    if !inline {
-        let file = private_file(&state.join("claude-settings"), merged.as_bytes()).map_err(|_| UNWRITTEN)?;
-        let mut arg = OsString::from(prefix);
-        arg.push(file);
-        args[at] = arg;
-        return Ok(());
+    let theirs = args[at].clone();
+    if inline {
+        args[at] = format!("{prefix}{merged}").into();
+        // Unix limits one argument, not the whole line.
+        let short = if cfg!(windows) {
+            fits_command_line(real, args)
+        } else {
+            merged.encode_utf16().count() + merged.matches(['"', '\\']).count() <= 30_000
+        };
+        if short {
+            return Ok(());
+        }
+        args[at] = theirs.clone();
+        if !cfg!(windows) {
+            return Err("your settings are too long for the command line");
+        }
+        // In a file of ours a rule anchored at the settings' own folder would name another place.
+        if serde_json::from_str::<Value>(&merged).is_ok_and(|s| anchored_at_the_file(&s)) {
+            return Err(TOO_LONG);
+        }
     }
-    // Windows limits the command line (cmd, for a .cmd Claude, to 8,191); quoting adds to it.
-    let length = merged.encode_utf16().count() + merged.matches(['"', '\\']).count();
-    let batch = real.extension().is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"));
-    if length > if batch { 8_000 } else { 30_000 } {
-        return Err("your settings are too long for the command line");
+    let file = private_file(&state.join("claude-settings"), merged.as_bytes()).map_err(|_| UNWRITTEN)?;
+    let mut arg = OsString::from(prefix);
+    arg.push(file);
+    args[at] = arg;
+    // Even a path can be one word too many behind a long prompt.
+    if cfg!(windows) && !fits_command_line(real, args) {
+        args[at] = theirs;
+        return Err(TOO_LONG);
     }
-    args[at] = format!("{prefix}{merged}").into();
     Ok(())
+}
+
+/// The most UTF-16 units Windows takes on a command line: CreateProcess, and cmd for a `.cmd`.
+const EXE_LINE: usize = 32_767;
+const CMD_LINE: usize = 8_191;
+/// Kept free: the closing NUL, and what a `.cmd` puts before the words it hands on (npm's: two paths).
+const EXE_SPARE: usize = 256;
+const CMD_SPARE: usize = 512;
+
+/// Whether Windows will start `program` with `args`.
+fn fits_command_line(program: &Path, args: &[OsString]) -> bool {
+    let batch = program.extension().is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"));
+    let limit = if batch { CMD_LINE - CMD_SPARE } else { EXE_LINE - EXE_SPARE };
+    command_line_length(program.as_os_str(), args, batch) <= limit
+}
+
+/// An upper bound of the line Rust's `Command` builds on Windows, in UTF-16 units: every word quoted,
+/// a `"` and the backslashes before it or at the end doubled, and for a `.cmd` each `%` written as
+/// `%%cd:~,%`.
+fn command_line_length(program: &OsStr, args: &[OsString], batch: bool) -> usize {
+    let word = |word: &OsStr| {
+        // The space before it and its two quotes.
+        let (mut length, mut backslashes) = (3, 0);
+        for c in word.to_string_lossy().chars() {
+            length += c.len_utf16();
+            match c {
+                '\\' => backslashes += 1,
+                '"' => length += backslashes + 1,
+                '%' if batch => length += 7,
+                _ => {}
+            }
+            if c != '\\' {
+                backslashes = 0;
+            }
+        }
+        length + backslashes
+    };
+    // `cmd.exe /e:ON /v:OFF /d /c "` and the closing quote.
+    let shell = if batch { 30 } else { 0 };
+    shell + word(program) + args.iter().map(|a| word(a)).sum::<usize>()
 }
 
 /// Claude runs no hooks in its simple and safe modes, which these variables switch on too.
@@ -400,6 +457,9 @@ fn ask_version(real: &Path, depth: u32) -> Option<String> {
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
+    // cmd, for a `.cmd`, leaves what it started running when only it is ended.
+    #[cfg(windows)]
+    let job = crate::platform::job_of(&child).ok();
     let pipe = child.stdout.take()?;
     let (send, receive) = std::sync::mpsc::channel();
     // A thread: a program left behind by a `.cmd` may hold the pipe open for good.
@@ -408,10 +468,14 @@ fn ask_version(real: &Path, depth: u32) -> Option<String> {
         let _ = io::Read::read_to_end(&mut io::Read::take(pipe, VERSION_BYTES + 1), &mut text);
         let _ = send.send(text);
     });
-    let text = receive.recv_timeout(VERSION_LIMIT).ok();
+    let text = receive.recv_timeout(VERSION_LIMIT).ok().filter(|t| t.len() as u64 <= VERSION_BYTES);
+    #[cfg(windows)]
+    if let (None, Some(job)) = (&text, &job) {
+        crate::platform::end_job(job);
+    }
     let _ = child.kill();
     let _ = child.wait();
-    String::from_utf8(text.filter(|t| t.len() as u64 <= VERSION_BYTES)?).ok()
+    String::from_utf8(text?).ok()
 }
 
 /// `2.1.358 (Claude Code)`: the first word, three numbers.
@@ -651,6 +715,37 @@ mod tests {
 
     fn link(bin: &Path, exe: &Path) -> io::Result<()> {
         super::link(bin, exe, "claude")
+    }
+
+    #[test]
+    fn the_command_line_is_counted_as_windows_quotes_it() {
+        let length = |args: &[&str], batch| command_line_length(OsStr::new("p"), &os(args), batch);
+        // ` "p"`, and 30 more for cmd.
+        assert_eq!((length(&[], false), length(&[], true)), (4, 34));
+        for (word, exe, cmd) in [
+            ("", 3, 3),
+            ("ab", 5, 5),
+            ("50%", 6, 13),
+            ("a\"b", 7, 7),
+            ("a\\b", 6, 6),
+            ("a\\\"b", 9, 9),
+            ("a\\", 6, 6),
+            ("a\\\\", 8, 8),
+            ("\u{eb}\u{65e5}", 5, 5),
+            ("\u{1f469}", 5, 5),
+        ] {
+            assert_eq!((length(&[word], false) - 4, length(&[word], true) - 34), (exe, cmd), "{word:?}");
+        }
+        assert_eq!(length(&["a", "b"], false), 12);
+    }
+
+    #[test]
+    fn a_line_fits_up_to_the_exact_limit() {
+        for (program, limit, batch) in [("c.exe", 32_511, false), ("c.cmd", 7_679, true), ("c.BAT", 7_679, true)] {
+            let room = limit - command_line_length(OsStr::new(program), &os(&[""]), batch);
+            let fits = |count: usize| fits_command_line(Path::new(program), &[OsString::from("x".repeat(count))]);
+            assert!(fits(room) && !fits(room + 1), "{program}");
+        }
     }
 
     #[test]
