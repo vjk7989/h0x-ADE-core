@@ -458,11 +458,11 @@ impl Walk<'_> {
                     self.install(cmd, manager, std::slice::from_ref(name));
                 }
             }
-            (_, "pkg") => {
-                if rest.iter().any(|a| a.text.starts_with("scripts.") || a.text.starts_with("scripts[")) {
-                    self.mark(cmd.at, Trait::Persist);
-                }
+            (_, "pkg") if rest.iter().any(|a| a.text.starts_with("scripts.") || a.text.starts_with("scripts[")) => {
+                self.mark(cmd.at, Trait::Persist);
             }
+            // Any other `pkg` runs nothing, also with bun.
+            (_, "pkg") => {}
             ("pnpm" | "yarn", "dlx") | ("npm", "exec" | "x") | ("bun", "x") => {
                 self.fetch_and_run(cmd, manager, rest, COMMON);
             }
