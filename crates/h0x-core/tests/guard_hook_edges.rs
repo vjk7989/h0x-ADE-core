@@ -713,7 +713,8 @@ fn very_deep_or_wide_add_on_input_gets_an_answer_in_time() {
 fn listing(dir: &Path, into: &mut Vec<String>) {
     for entry in std::fs::read_dir(dir).unwrap() {
         let entry = entry.unwrap();
-        let meta = entry.metadata().unwrap();
+        // Not `entry.metadata()`: Windows answers that from the parent's list, where a folder's time comes late.
+        let meta = std::fs::symlink_metadata(entry.path()).unwrap();
         into.push(format!("{:?} {} {:?}", entry.path(), meta.len(), meta.modified().unwrap()));
         if meta.is_dir() {
             listing(&entry.path(), into);
