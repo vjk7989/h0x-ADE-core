@@ -111,10 +111,16 @@ fn a_core_with_other_state_leaves_a_running_core_and_its_programs_alone() {
 
 #[test]
 fn a_socket_nobody_answers_on_any_more_does_not_stop_a_new_core() {
+    use std::time::{Duration, Instant};
     let s = Session::new();
     // A core that crashed left its socket file behind: it exists but nobody listens.
     std::fs::create_dir_all(s.socket().parent().unwrap()).unwrap();
     drop(std::os::unix::net::UnixListener::bind(s.socket()).unwrap());
+    // A program another test is starting holds a copy of the listener until it runs.
+    let start = Instant::now();
+    while s.connect_ok() && start.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
     assert!(s.socket().exists() && !s.connect_ok());
     let first = s.json(&["server", "start"])["pid"].clone();
     assert!(s.connect_ok());
