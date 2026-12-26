@@ -1594,7 +1594,8 @@ fn a_hello_alone_does_not_extend_the_auth_deadline_and_nothing_is_said_in_the_cl
         .collect();
     let replies: Vec<&str> = said.iter().map(String::as_str).filter(|name| *name != "heartbeat").collect();
     assert_eq!(replies, ["pong"], "only the reply and sealed heartbeats: {said:?}");
-    assert!(took >= AUTH && took < AUTH + Duration::from_secs(1), "the auth deadline, exactly: {took:?}");
+    // The idle paused clock may jump over the server's linger before the client sees the close.
+    assert!(took >= AUTH && took <= AUTH + LINGER, "the auth deadline, not a later one: {took:?}");
 }
 
 #[test]
