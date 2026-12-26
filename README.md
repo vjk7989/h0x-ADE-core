@@ -12,7 +12,7 @@ HyperOx is in Beta: expect rough edges and breaking changes between releases.
 ### Linux and macOS
 
 ```sh
-curl -fsSL https://github.com/vjk7989/h0x-ADE-core/releases/latest/download/install.sh | sh
+curl -fsSL https://github.com/hyper-0x/h0x-ADE-Core-Releases/releases/latest/download/install.sh | sh
 ```
 
 This installs `h0x-core` into `~/.local/bin`; make sure that is on your PATH.
@@ -20,14 +20,14 @@ This installs `h0x-core` into `~/.local/bin`; make sure that is on your PATH.
 ### Windows (PowerShell)
 
 ```powershell
-irm https://github.com/vjk7989/h0x-ADE-core/releases/latest/download/install.ps1 | iex
+irm https://github.com/hyper-0x/h0x-ADE-Core-Releases/releases/latest/download/install.ps1 | iex
 ```
 
 This installs into `%LOCALAPPDATA%\Programs\h0x-core` and adds it to your PATH. No admin needed; open a new terminal afterwards. Templates and quoted shell commands need `sh` on PATH, such as Git for Windows provides.
 
 ### Manual download
 
-Pick the file for your platform from the [latest release](https://github.com/vjk7989/h0x-ADE-core/releases/latest), unpack it and put `h0x-core` on your PATH:
+Pick the file for your platform from the [latest release](https://github.com/hyper-0x/h0x-ADE-Core-Releases/releases/latest), unpack it and put `h0x-core` on your PATH:
 
 | Platform | Asset |
 |---|---|
@@ -46,7 +46,7 @@ RWTEdqtOBn6VKQ/x9x3qWk/gIWUb/I1OlZXsTlHyrkp9Yq30qBki+tdt
 ```
 
 ```sh
-base=https://github.com/vjk7989/h0x-ADE-core/releases/latest/download
+base=https://github.com/hyper-0x/h0x-ADE-Core-Releases/releases/latest/download
 curl -fsSLO $base/h0x-core-linux-x86_64.tar.gz
 curl -fsSLO $base/h0x-core-linux-x86_64.tar.gz.minisig
 minisign -Vm h0x-core-linux-x86_64.tar.gz -P RWTEdqtOBn6VKQ/x9x3qWk/gIWUb/I1OlZXsTlHyrkp9Yq30qBki+tdt

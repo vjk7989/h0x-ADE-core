@@ -1,7 +1,7 @@
 #!/bin/sh
 # Installs h0x-core, or updates it:
 #
-#   curl -fsSL https://github.com/vjk7989/h0x-ADE-core/releases/latest/download/install.sh | sh
+#   curl -fsSL https://github.com/hyper-0x/h0x-ADE-Core-Releases/releases/latest/download/install.sh | sh
 #
 # Into ~/.local/bin/h0x-core. An h0x-core that is already there is swapped
 # the planned way (h0x-core update --from): running terminals keep running.
@@ -11,7 +11,7 @@
 # elsewhere (tests); H0X_CORE_INSTALL_DIR installs elsewhere.
 set -eu
 
-releases=${H0X_CORE_RELEASES_URL:-https://github.com/vjk7989/h0x-ADE-core/releases}
+releases=${H0X_CORE_RELEASES_URL:-https://github.com/hyper-0x/h0x-ADE-Core-Releases/releases}
 bin=${H0X_CORE_INSTALL_DIR:-$HOME/.local/bin}
 
 say() { printf '%s\n' "$*"; }

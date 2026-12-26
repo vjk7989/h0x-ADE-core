@@ -202,7 +202,7 @@ jobs:
           merge-multiple: true
       - name: Manifest
         env:
-          H0X_CORE_RELEASES_URL: https://github.com/vjk7989/h0x-ADE-core/releases
+          H0X_CORE_RELEASES_URL: https://github.com/hyper-0x/h0x-ADE-Core-Releases/releases
         run: |
           version=${GITHUB_REF_NAME#v}
           export NOTES="$(awk -v heading="## [$version] - " 'index($0, heading) == 1 { found = 1; next } found && /^## / { exit } found && /^- / { sub(/^- /, ""); print; exit }' CHANGELOG.md)"

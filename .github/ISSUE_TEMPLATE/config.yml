@@ -1,5 +1,5 @@
 blank_issues_enabled: false
 contact_links:
   - name: Security bug
-    url: https://github.com/vjk7989/h0x-ADE-core/security/advisories/new
+    url: https://github.com/hyper-0x/h0x-ADE-Core-Releases/security/advisories/new
     about: Report vulnerabilities privately.

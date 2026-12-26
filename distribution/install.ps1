@@ -1,6 +1,6 @@
 # Installs h0x-core on Windows, or updates it:
 #
-#   powershell -c "irm https://github.com/vjk7989/h0x-ADE-core/releases/latest/download/install.ps1 | iex"
+#   powershell -c "irm https://github.com/hyper-0x/h0x-ADE-Core-Releases/releases/latest/download/install.ps1 | iex"
 #
 # Into %LOCALAPPDATA%\Programs\h0x-core (h0x-core.exe, Microsoft's ConPTY
 # beside it), added to your PATH. An h0x-core that is already there is
@@ -34,7 +34,7 @@ function Check($url) {
     }
 }
 
-$releases = if ($env:H0X_CORE_RELEASES_URL) { $env:H0X_CORE_RELEASES_URL.TrimEnd("/") } else { "https://github.com/vjk7989/h0x-ADE-core/releases" }
+$releases = if ($env:H0X_CORE_RELEASES_URL) { $env:H0X_CORE_RELEASES_URL.TrimEnd("/") } else { "https://github.com/hyper-0x/h0x-ADE-Core-Releases/releases" }
 $dir = if ($env:H0X_CORE_INSTALL_DIR) { $env:H0X_CORE_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA "Programs\h0x-core" }
 $arch = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
 if ($arch -ne "AMD64") { Fail "no build for $arch Windows yet (x64 only)" }
