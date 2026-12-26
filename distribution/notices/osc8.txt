@@ -1,4 +1,4 @@
-osc8 (a dependency of HyperOx Worktrees, h0x-wt)
+osc8 (a dependency of Hyper-0x Worktrees, h0x-wt)
 
 Copyright (c) the osc8 authors, see https://codeberg.org/binarycat/osc8 (MIT License)
 

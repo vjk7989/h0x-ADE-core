@@ -23,10 +23,13 @@ Rules, in script order: (1) manifest and toolchain as above, `worktrunk::` -> `h
 `~/.config/h0x-wt/` (user, system, docs); (3b) two test expectations in `config/user/tests.rs`; plugin file names
 `worktrunk.ts` -> `h0x-wt.ts`; (4) env prefix `WORKTRUNK_` -> `H0X_WT_` (incl. `H0X_WT__A__B` overrides); (5) git
 config keys `worktrunk.{default*,history*,state,hints}` -> `h0x-wt.*`; (6) `.git/wt/` -> `.git/h0x-wt/`;
-(7) `wt.toml` -> `h0x-wt.toml`; (9) `max-sixty/worktrunk` -> `vjk7989/h0x-ADE-core`; (10) version text
-`h0x-wt 0.81.0 (HyperOx Worktrees, from worktrunk 0.81.0)` (git describe of OUR repo is no longer used), backticked
+(7) `wt.toml` -> `h0x-wt.toml`; (9) `max-sixty/worktrunk` -> `vjk7989/h0x-ADE-core`, then the links a person sees
+(`GitHub:`, README, issue, new-issue and feedback links) -> `github.com/hyper-0x/h0x-ADE-Core-Releases`, an upstream
+issue number in such a link dropped (code comments, test data and the plugin marketplace source keep
+`vjk7989/h0x-ADE-core`); (10) version text
+`h0x-wt 0.81.0 (Hyper-0x Worktrees, from worktrunk 0.81.0)` (git describe of OUR repo is no longer used), backticked
 `wt ` and `$ wt ` and line-start `wt <verb>` in `src/cli/**` and `src/md_help.rs` -> `h0x-wt`; one insta filter in
-`output/shell_integration.rs`; styled hint names `<underline>wt` etc. -> `h0x-wt`. 17 rule lines in all (about 40
+`output/shell_integration.rs`; styled hint names `<underline>wt` etc. -> `h0x-wt`. 18 rule lines in all (about 43
 substitutions).
 Also copied: `.cargo/config.toml` (COLUMNS=80 for the unit tests).
 Snapshot regeneration (no cargo-insta here): `INSTA_UPDATE=always cargo test --lib` rewrote the file snapshots; the four
@@ -36,7 +39,7 @@ Known bin-test failure: `commands::configure_shell::tests::test_aur_pkgbuild_shi
 upstream's `.github/aur/PKGBUILD`, which is not copied. GATE-WT runs `--lib` only.
 
 ## Disabled global installers (WT-V3)
-Each exits 1 with "`<command>` is not available in HyperOx Worktrees" and touches nothing:
+Each exits 1 with "`<command>` is not available in Hyper-0x Worktrees" and touches nothing:
 - `src/main.rs`: `config shell install|uninstall`; `config plugins claude|codex|omp|opencode|pi install|uninstall`
   and `claude install-statusline` (new `unavailable()`; the handlers stay in `src/commands/` unreferenced).
 - `src/commands/config/show.rs`: `render_version_check` no longer calls GitHub (`config show --full` was the only

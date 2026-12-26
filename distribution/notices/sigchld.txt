@@ -1,4 +1,4 @@
-sigchld (a dependency of HyperOx Worktrees, h0x-wt)
+sigchld (a dependency of Hyper-0x Worktrees, h0x-wt)
 
 Copyright (c) Jack O'Connor, see https://github.com/oconnor663/sigchld.rs (MIT License)
 

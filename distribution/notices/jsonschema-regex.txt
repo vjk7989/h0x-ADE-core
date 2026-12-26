@@ -1,4 +1,4 @@
-jsonschema-regex (a dependency of HyperOx Worktrees, h0x-wt)
+jsonschema-regex (a dependency of Hyper-0x Worktrees, h0x-wt)
 
 Copyright (c) Dmitry Dygalo, see https://github.com/Stranger6667/jsonschema (MIT License)
 

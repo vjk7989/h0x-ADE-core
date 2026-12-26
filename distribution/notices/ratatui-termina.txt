@@ -1,4 +1,4 @@
-ratatui-termina (a dependency of HyperOx Worktrees, h0x-wt)
+ratatui-termina (a dependency of Hyper-0x Worktrees, h0x-wt)
 
 Copyright (c) Florian Dehau, The Ratatui Developers, see https://github.com/ratatui/ratatui (MIT
 License)

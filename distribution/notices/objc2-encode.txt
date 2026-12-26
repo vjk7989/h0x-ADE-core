@@ -1,4 +1,4 @@
-objc2-encode (a dependency of HyperOx Worktrees, h0x-wt)
+objc2-encode (a dependency of Hyper-0x Worktrees, h0x-wt)
 
 Copyright (c) Mads Marquart, see https://github.com/madsmtm/objc2 (MIT License)
 

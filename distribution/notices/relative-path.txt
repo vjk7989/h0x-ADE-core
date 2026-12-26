@@ -1,4 +1,4 @@
-relative-path (a dependency of HyperOx Worktrees, h0x-wt)
+relative-path (a dependency of Hyper-0x Worktrees, h0x-wt)
 
 Copyright (c) John-John Tedro, see https://github.com/udoprog/relative-path (MIT License, chosen
 from "MIT OR Apache-2.0")

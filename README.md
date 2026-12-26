@@ -151,12 +151,12 @@ See [Remote control (bridge)](docs/bridge.md).
 
 ## Info
 
-HyperOx by Buckleson Group: https://github.com/buckleson
+Hyper-0x by Buckleson: https://github.com/hyper-0x
 
 ## Part of Hyper-0x
 
-The Hyper-0x desktop app, [`h0x-ade`](https://github.com/vjk7989/h0x-ADE-app),
-and the Hyper-0x terminal runtime, [`h0x`](https://github.com/vjk7989/h0x-ADE-Runtime),
+The Hyper-0x desktop app, [`h0x-ade`](https://github.com/hyper-0x/h0x-ADE-Releases),
+and the Hyper-0x terminal runtime, [`h0x`](https://github.com/hyper-0x/h0x-ADE-Runtime-Releases),
 both run on this core.
 
 ## Docs
@@ -187,5 +187,5 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for contributor setup and checks.
 
 [Apache-2.0](LICENSE); see [NOTICE](NOTICE) for attribution.
 `h0x-core --licenses` prints the included third-party licenses.
-HyperOx Worktrees is a modified copy of [worktrunk](https://github.com/max-sixty/worktrunk)
+Hyper-0x Worktrees is a modified copy of [worktrunk](https://github.com/max-sixty/worktrunk)
 by Maximilian Roos (MIT OR Apache-2.0); see [NOTICE](NOTICE).

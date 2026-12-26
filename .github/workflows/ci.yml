@@ -72,7 +72,7 @@ jobs:
           # Type-checking only: SQLite's C source is not compiled for Windows here.
           LIBSQLITE3_SYS_USE_PKG_CONFIG: "1"
 
-  # HyperOx Worktrees (h0x-wt, a modified worktrunk copy in h0x-wt/): its own workspace and
+  # Hyper-0x Worktrees (h0x-wt, a modified worktrunk copy in h0x-wt/): its own workspace and
   # toolchain. Builds and tests it, checks its licenses and sources, and hands the built binary
   # to the test job, whose end-to-end test (tests/worktree.rs) runs it behind a real core.
   wt:

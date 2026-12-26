@@ -7,7 +7,7 @@ use super::StatuslineFormat;
 pub enum ListSubcommand {
     /// Single-line status for the current worktree
     #[command(
-        after_long_help = r#"The line carries the same cells as the worktree's row in `h0x-wt list`. A stale CI status cache makes it reach the network for a second or two, so it fits a statusline the host renders in the background — Claude Code's, a `tmux` status bar — better than a prompt the shell blocks on. Want it fast enough for a synchronous prompt? Open an issue at https://github.com/vjk7989/h0x-ADE-core.
+        after_long_help = r#"The line carries the same cells as the worktree's row in `h0x-wt list`. A stale CI status cache makes it reach the network for a second or two, so it fits a statusline the host renders in the background — Claude Code's, a `tmux` status bar — better than a prompt the shell blocks on. Want it fast enough for a synchronous prompt? Open an issue at https://github.com/hyper-0x/h0x-ADE-Core-Releases.
 
 ## Output formats
 

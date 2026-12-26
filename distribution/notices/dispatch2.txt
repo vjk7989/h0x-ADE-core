@@ -1,4 +1,4 @@
-dispatch2 (a dependency of HyperOx Worktrees, h0x-wt)
+dispatch2 (a dependency of Hyper-0x Worktrees, h0x-wt)
 
 Copyright (c) Mads Marquart, Mary, see https://github.com/madsmtm/objc2 (MIT License, chosen from
 "Zlib OR Apache-2.0 OR MIT")

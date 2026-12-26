@@ -1,6 +1,6 @@
 # Contributing
 
-Report bugs and request features in [issues](https://github.com/vjk7989/h0x-ADE-core/issues). Discuss bigger changes there before writing a PR. Keep PRs small and add tests for behavior changes.
+Report bugs and request features in [issues](https://github.com/hyper-0x/h0x-ADE-Core-Releases/issues). Discuss bigger changes there before writing a PR. Keep PRs small and add tests for behavior changes.
 
 Hyper-0x ADE core is an agent-neutral terminal runtime, not a multiplexer. We don't add per-agent integrations or hooks. Agent status comes only from OSC 7501; see [core's status docs](schema/README.md#status). Agent-specific status support belongs in the program or its integration, not core.
 

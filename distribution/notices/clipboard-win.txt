@@ -1,4 +1,4 @@
-clipboard-win (a dependency of HyperOx Worktrees, h0x-wt)
+clipboard-win (a dependency of Hyper-0x Worktrees, h0x-wt)
 
 Copyright (c) Douman, see https://github.com/DoumanAsh/clipboard-win (Boost Software License 1.0)
 

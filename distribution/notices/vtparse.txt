@@ -1,4 +1,4 @@
-vtparse (a dependency of HyperOx Worktrees, h0x-wt)
+vtparse (a dependency of Hyper-0x Worktrees, h0x-wt)
 
 Copyright (c) Wez Furlong, see https://github.com/wez/wezterm (MIT License)
 

@@ -1,4 +1,4 @@
-wasip2 (a dependency of HyperOx Worktrees, h0x-wt)
+wasip2 (a dependency of Hyper-0x Worktrees, h0x-wt)
 
 Copyright (c) the wasip2 authors, see https://github.com/bytecodealliance/wasi-rs (MIT License,
 chosen from "Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT")

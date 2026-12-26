@@ -64,10 +64,17 @@ apply() {
 
   # 9 links
   perl -pi -e 's{max-sixty/worktrunk}{vjk7989/h0x-ADE-core}g' "${ALL[@]}"
+  # links a person sees go to the public releases repo (ours becomes private); code comments, test data and the
+  # plugin marketplace source keep the line above
+  perl -pi -e '
+    s{(GitHub: |issue at |\[README\]\()https://github\.com/vjk7989/h0x-ADE-core(?!/)}{${1}https://github.com/hyper-0x/h0x-ADE-Core-Releases}g;
+    s{(\[[Oo]pen an issue\]\(|feedback welcome at )https://github\.com/vjk7989/h0x-ADE-core/issues(?:/\d+)?}{${1}https://github.com/hyper-0x/h0x-ADE-Core-Releases/issues}g;
+    s{https://github\.com/vjk7989/h0x-ADE-core/issues/new}{https://github.com/hyper-0x/h0x-ADE-Core-Releases/issues/new}g;
+  ' "${ALL[@]}"
 
   # 10 version text, help examples
   perl -pi -e 's/<(underline|bold|dim|cyan|green|red)>wt\b/<$1>h0x-wt/g' "${ALL[@]}"
-  perl -0777 -pi -e 's/(VERSION\.get_or_init\(\|\| \{.*?)resolve_version\(\s*option_env!\("VERGEN_GIT_DESCRIBE"\),\s*env!\("CARGO_PKG_VERSION"\),?\s*\)/$1format!(\n            "{} (HyperOx Worktrees, from worktrunk 0.81.0)",\n            resolve_version(None, env!("CARGO_PKG_VERSION"))\n        )/s' src/cli/mod.rs
+  perl -0777 -pi -e 's/(VERSION\.get_or_init\(\|\| \{.*?)resolve_version\(\s*option_env!\("VERGEN_GIT_DESCRIBE"\),\s*env!\("CARGO_PKG_VERSION"\),?\s*\)/$1format!(\n            "{} (Hyper-0x Worktrees, from worktrunk 0.81.0)",\n            resolve_version(None, env!("CARGO_PKG_VERSION"))\n        )/s' src/cli/mod.rs
   perl -pi -e 's/`wt( |`)/`h0x-wt$1/g; s/\$ wt /\$ h0x-wt /g; s/^(\s*)wt (?=[a-z-])/$1h0x-wt /' "${CLI[@]}"
   perl -pi -e 's/`wt( |`)/`h0x-wt$1/g; s/\$ wt /\$ h0x-wt /g' src/md_help.rs
 }

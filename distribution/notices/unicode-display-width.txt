@@ -1,4 +1,4 @@
-unicode-display-width (a dependency of HyperOx Worktrees, h0x-wt)
+unicode-display-width (a dependency of Hyper-0x Worktrees, h0x-wt)
 
 Copyright (c) James Lanska, see https://github.com/jameslanska/unicode-display-width/ (MIT License)
 

@@ -1,4 +1,4 @@
-worktrunk 0.81.0 (https://github.com/max-sixty/worktrunk), the source of HyperOx Worktrees (h0x-wt); used under the MIT option
+worktrunk 0.81.0 (https://github.com/max-sixty/worktrunk), the source of Hyper-0x Worktrees (h0x-wt); used under the MIT option
 
 This project is dual-licensed under MIT and Apache-2.0.
 You may choose either license at your option.
