@@ -17,6 +17,14 @@ fn cmd_switches(text: &str) -> bool {
     })
 }
 
+/// `sed`'s `--in-place[=..]`, or an `i` among its short options before one that takes the rest.
+fn edits_in_place(word: &str) -> bool {
+    if word.starts_with("--") {
+        return word == "--in-place" || word.starts_with("--in-place=");
+    }
+    word.strip_prefix('-').is_some_and(|flags| flags.chars().take_while(|c| !"efl".contains(*c)).any(|c| c == 'i'))
+}
+
 /// A symbolic link's relative target, which starts from the folder the link is in.
 fn beside(file: &Arg, link: &str, into: bool) -> Arg {
     let value = file.value();
@@ -434,7 +442,8 @@ impl Walk<'_> {
         {
             self.spill(cmd.at, folder);
         }
-        let in_place = program == "sed" && cmd.args.iter().any(|a| a.text.starts_with("-i") || a.text == "--in-place");
+        let in_place =
+            program == "sed" && cmd.args.iter().take_while(|a| a.text != "--").any(|a| edits_in_place(&a.text));
         let shows = matches!(program, "cat" | "type" | "get-content" | "gc");
         let mut content = String::new();
         let mut known = shows;
