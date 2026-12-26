@@ -155,8 +155,8 @@ HyperOx by Buckleson Group: https://github.com/buckleson
 
 ## Part of HyperOx
 
-The HyperOx desktop app, [`h0x-ade`](https://github.com/vjk7989/h0x-ADE-app),
-and the HyperOx terminal runtime, [`h0x`](https://github.com/vjk7989/h0x-ADE-Runtime),
+The HyperOx desktop app, [`h0x-ade`](https://github.com/hyper-0x/h0x-ADE-Releases),
+and the HyperOx terminal runtime, [`h0x`](https://github.com/hyper-0x/h0x-ADE-Runtime-Releases),
 both run on this core.
 
 ## Docs

@@ -593,11 +593,11 @@ fn post_process_for_html(text: &str) -> String {
         .replace("`#` gray", "<span style='color:#888'>#</span> gray")
         .replace("[experimental]", BADGE_EXPERIMENTAL_HTML)
         // Convert plain URL references to markdown links for web docs
-        // CLI shows: "Open an issue at https://github.com/vjk7989/h0x-ADE-core."
-        // Web shows: "[Open an issue](https://github.com/vjk7989/h0x-ADE-core/issues)."
+        // CLI shows: "Open an issue at https://github.com/hyper-0x/h0x-ADE-Core-Releases."
+        // Web shows: "[Open an issue](https://github.com/hyper-0x/h0x-ADE-Core-Releases/issues)."
         .replace(
-            "Open an issue at https://github.com/vjk7989/h0x-ADE-core.",
-            "[Open an issue](https://github.com/vjk7989/h0x-ADE-core/issues).",
+            "Open an issue at https://github.com/hyper-0x/h0x-ADE-Core-Releases.",
+            "[Open an issue](https://github.com/hyper-0x/h0x-ADE-Core-Releases/issues).",
         )
 }
 

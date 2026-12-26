@@ -1634,7 +1634,7 @@ fn render_shell_status(out: &mut String) -> anyhow::Result<()> {
             unmatched_summary.join("\n")
         );
         let issue_url = format!(
-            "https://github.com/vjk7989/h0x-ADE-core/issues/new?title={}&body={}",
+            "https://github.com/hyper-0x/h0x-ADE-Core-Releases/issues/new?title={}&body={}",
             urlencoding::encode("Shell integration detection false negative"),
             urlencoding::encode(&body)
         );

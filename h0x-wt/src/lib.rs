@@ -1,10 +1,10 @@
 //! Git worktree management for parallel workflows.
 //!
 //! Worktrunk is a CLI tool — see <https://worktrunk.dev> for documentation
-//! and the [README](https://github.com/vjk7989/h0x-ADE-core) for an overview.
+//! and the [README](https://github.com/hyper-0x/h0x-ADE-Core-Releases) for an overview.
 //!
 //! The library API is not stable. If you're building tooling that integrates
-//! with worktrunk, please [open an issue](https://github.com/vjk7989/h0x-ADE-core/issues)
+//! with worktrunk, please [open an issue](https://github.com/hyper-0x/h0x-ADE-Core-Releases/issues)
 //! to discuss your use case.
 
 pub mod cache;

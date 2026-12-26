@@ -250,7 +250,7 @@ Run `h0x-wt config shell install` to set up directory switching.
 Run `h0x-wt config create` to customize worktree locations.
 
 Docs: https://worktrunk.dev
-GitHub: https://github.com/vjk7989/h0x-ADE-core")]
+GitHub: https://github.com/hyper-0x/h0x-ADE-Core-Releases")]
 pub(crate) struct Cli {
     /// Working directory for this command
     #[arg(
@@ -1296,7 +1296,7 @@ The original bare-array format — one object per row, no envelope — selected 
 
 The envelope's `repo.default_branch` and `collected` have no schema-1 equivalent, and schema 2 separates "nothing to report" from "not determined" — see [How "no value" reads](#schema-2).
 
-Missing a field that would be generally useful? Open an issue at https://github.com/vjk7989/h0x-ADE-core.
+Missing a field that would be generally useful? Open an issue at https://github.com/hyper-0x/h0x-ADE-Core-Releases.
 
 ## See also
 

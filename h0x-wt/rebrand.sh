@@ -64,6 +64,13 @@ apply() {
 
   # 9 links
   perl -pi -e 's{max-sixty/worktrunk}{vjk7989/h0x-ADE-core}g' "${ALL[@]}"
+  # links a person sees go to the public releases repo (ours becomes private); code comments, test data and the
+  # plugin marketplace source keep the line above
+  perl -pi -e '
+    s{(GitHub: |issue at |\[README\]\()https://github\.com/vjk7989/h0x-ADE-core(?!/)}{${1}https://github.com/hyper-0x/h0x-ADE-Core-Releases}g;
+    s{(\[[Oo]pen an issue\]\(|feedback welcome at )https://github\.com/vjk7989/h0x-ADE-core/issues(?:/\d+)?}{${1}https://github.com/hyper-0x/h0x-ADE-Core-Releases/issues}g;
+    s{https://github\.com/vjk7989/h0x-ADE-core/issues/new}{https://github.com/hyper-0x/h0x-ADE-Core-Releases/issues/new}g;
+  ' "${ALL[@]}"
 
   # 10 version text, help examples
   perl -pi -e 's/<(underline|bold|dim|cyan|green|red)>wt\b/<$1>h0x-wt/g' "${ALL[@]}"
