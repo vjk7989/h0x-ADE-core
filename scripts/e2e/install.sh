@@ -9,9 +9,9 @@ set -euo pipefail
 
 root=${E2E_ROOT:?E2E_ROOT is not set}
 KEY='RWTEdqtOBn6VKQ/x9x3qWk/gIWUb/I1OlZXsTlHyrkp9Yq30qBki+tdt'
-core_rel=https://github.com/vjk7989/h0x-ADE-core/releases/latest/download
-app_rel=https://github.com/vjk7989/h0x-ADE-app/releases/latest/download
-rt_rel=https://github.com/vjk7989/h0x-ADE-Runtime/releases/latest/download
+core_rel=https://github.com/hyper-0x/h0x-ADE-Core-Releases/releases/latest/download
+app_rel=https://github.com/hyper-0x/h0x-ADE-Releases/releases/latest/download
+rt_rel=https://github.com/hyper-0x/h0x-ADE-Runtime-Releases/releases/latest/download
 
 case "$(uname -s)" in
   Linux) os=linux ;;

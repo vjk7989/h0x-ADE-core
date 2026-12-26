@@ -22,10 +22,8 @@ pub struct Target {
     pub sha256: String,
 }
 
-/// Release sites in the order they are tried: the releases repo first, the
-/// core repo's own releases as the fallback.
-const SITES: [&str; 2] =
-    ["https://github.com/buckleson/h0x-ADE-Core-Releases/releases", "https://github.com/vjk7989/h0x-ADE-core/releases"];
+/// The public release site.
+const SITE: &str = "https://github.com/hyper-0x/h0x-ADE-Core-Releases/releases";
 
 /// The public half of the key CI signs every release asset with (key id 29957E064EAB76C4).
 const PUBLIC_KEY: &str = "RWTEdqtOBn6VKQ/x9x3qWk/gIWUb/I1OlZXsTlHyrkp9Yq30qBki+tdt";
@@ -45,9 +43,9 @@ fn overridden() -> Option<String> {
     None
 }
 
-/// The sites to read the release list from: only the test site when one is set.
-fn bases() -> Vec<String> {
-    overridden().map_or_else(|| SITES.iter().map(|s| (*s).into()).collect(), |o| vec![o])
+/// The site to read the release list from: the test site when one is set.
+fn base() -> String {
+    overridden().unwrap_or_else(|| SITE.into())
 }
 
 /// Refuses a download link that is not https on GitHub.
@@ -67,7 +65,7 @@ fn unavailable(why: String) -> RpcError {
     RpcError::new(
         "unavailable",
         why,
-        "check your connection; the releases are at github.com/vjk7989/h0x-ADE-core/releases",
+        "check your connection; the releases are at github.com/hyper-0x/h0x-ADE-Core-Releases/releases",
     )
 }
 
@@ -209,35 +207,24 @@ pub fn from_file(from: &Path, sig: Option<&Path>, scratch: &Path) -> Result<Path
 
 /// The latest release's list, or one version's.
 pub fn manifest(version: Option<&str>, scratch: &Path) -> Result<Manifest, RpcError> {
-    manifest_from(&bases(), version, |url| {
+    manifest_from(&base(), version, |url| {
         let file = scratch.join("manifest.json");
         curl_signed(url, &file)?;
         std::fs::read(&file).map_err(|e| unavailable(e.to_string()))
     })
 }
 
-/// Tries each site in order with `get` (download, verify, read) and parses its
-/// list; the first site that gives a good list wins, and if every site fails
-/// the first site's error is returned.
+/// Gets `base`'s list with `get` (download, verify, read) and parses it.
 fn manifest_from(
-    bases: &[String],
+    base: &str,
     version: Option<&str>,
-    mut get: impl FnMut(&str) -> Result<Vec<u8>, RpcError>,
+    get: impl FnOnce(&str) -> Result<Vec<u8>, RpcError>,
 ) -> Result<Manifest, RpcError> {
-    let mut first_err = None;
-    for base in bases {
-        let url = match version {
-            Some(v) => format!("{base}/download/v{v}/manifest.json"),
-            None => format!("{base}/latest/download/latest.json"),
-        };
-        match get(&url).and_then(|bytes| parse(&bytes, version, &url)) {
-            Ok(m) => return Ok(m),
-            Err(e) => {
-                first_err.get_or_insert(e);
-            }
-        }
-    }
-    Err(first_err.unwrap_or_else(|| unavailable("no release site to read".into())))
+    let url = match version {
+        Some(v) => format!("{base}/download/v{v}/manifest.json"),
+        None => format!("{base}/latest/download/latest.json"),
+    };
+    parse(&get(&url)?, version, &url)
 }
 
 /// Reads the list from `url`; one asked for by `version` must be that
@@ -365,81 +352,106 @@ pub fn this_target() -> String {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn the_release_sites_are_the_override_alone_or_the_releases_repo_then_the_core_repo() {
+    fn the_release_site_is_the_override_or_the_public_releases_repo() {
         // Only this test reads H0X_CORE_RELEASES_URL inside the unit-test binary.
-        let defaults = vec![
-            "https://github.com/buckleson/h0x-ADE-Core-Releases/releases".to_string(),
-            "https://github.com/vjk7989/h0x-ADE-core/releases".to_string(),
-        ];
+        let default = "https://github.com/hyper-0x/h0x-ADE-Core-Releases/releases";
         unsafe { std::env::set_var("H0X_CORE_RELEASES_URL", "https://mirror.example/releases/") };
-        assert_eq!(super::bases(), vec!["https://mirror.example/releases".to_string()], "override only, no fallback");
-        unsafe { std::env::set_var("H0X_CORE_RELEASES_URL", " ") };
-        assert_eq!(super::bases(), defaults, "empty counts as unset");
+        assert_eq!(super::base(), "https://mirror.example/releases", "the override alone");
+        unsafe { std::env::set_var("H0X_CORE_RELEASES_URL", "http://127.0.0.1:8000//") };
+        assert_eq!(super::base(), "http://127.0.0.1:8000", "every trailing slash goes");
+        for empty in ["", " "] {
+            unsafe { std::env::set_var("H0X_CORE_RELEASES_URL", empty) };
+            assert_eq!(super::base(), default, "empty counts as unset: {empty:?}");
+        }
         unsafe { std::env::remove_var("H0X_CORE_RELEASES_URL") };
-        assert_eq!(super::bases(), defaults);
+        assert_eq!(super::base(), default);
+    }
+
+    #[test]
+    fn the_installers_the_release_files_and_the_code_name_the_same_public_site() {
+        let site = super::SITE;
+        let code = include_str!("releases.rs").split("#[cfg(test)]").next().unwrap();
+        // Each file with the text that sets or shows its default site.
+        for (name, text, default) in [
+            ("releases.rs", code, format!("const SITE: &str = \"{site}\";")),
+            ("releases.rs hint", code, format!("the releases are at {}\"", site.trim_start_matches("https://"))),
+            ("update.rs", include_str!("cli/update.rs"), format!("GitHub release: {site}\"")),
+            (
+                "install.sh",
+                include_str!("../../../distribution/install.sh"),
+                format!("releases=${{H0X_CORE_RELEASES_URL:-{site}}}"),
+            ),
+            ("install.ps1", include_str!("../../../distribution/install.ps1"), format!("else {{ \"{site}\" }}")),
+            (
+                "manifest",
+                include_str!("../../../scripts/manifest"),
+                format!("os.environ.get(\"H0X_CORE_RELEASES_URL\", \"{site}\")"),
+            ),
+            (
+                "release.yml",
+                include_str!("../../../.github/workflows/release.yml"),
+                format!("H0X_CORE_RELEASES_URL: {site}"),
+            ),
+            (
+                "README.md",
+                include_str!("../../../README.md"),
+                format!("curl -fsSL {site}/latest/download/install.sh | sh"),
+            ),
+            ("README.md", include_str!("../../../README.md"), format!("irm {site}/latest/download/install.ps1 | iex")),
+        ] {
+            assert!(text.lines().any(|l| l.contains(&default)), "{name} lacks {default}");
+            let text = text.to_ascii_lowercase();
+            for old in ["vjk7989/h0x-ade-core/releases", "buckleson/"] {
+                assert!(!text.contains(old), "{name} still names {old}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_default_sites_lists_pass_the_download_check() {
+        for version in [None, Some("0.2.0")] {
+            let m = super::manifest_from(super::SITE, version, |url| {
+                super::check_url(url)?;
+                Ok(list("0.2.0"))
+            });
+            assert_eq!(m.unwrap().version, "0.2.0", "{version:?}");
+        }
     }
 
     fn list(version: &str) -> Vec<u8> {
         format!(r#"{{"version":"{version}","generation":1,"targets":{{}}}}"#).into_bytes()
     }
 
-    fn sites() -> Vec<String> {
-        vec!["https://a.example/r".into(), "https://b.example/r".into()]
-    }
+    const SITE_A: &str = "https://a.example/r";
 
     #[test]
-    fn the_first_site_that_gives_a_list_wins_and_the_second_is_not_asked() {
-        let mut asked = vec![];
-        let m = super::manifest_from(&sites(), None, |url| {
-            asked.push(url.to_string());
-            Ok(list("0.2.0"))
-        })
-        .unwrap();
-        assert_eq!(m.version, "0.2.0");
-        assert_eq!(asked, ["https://a.example/r/latest/download/latest.json"]);
-    }
-
-    #[test]
-    fn a_failed_download_or_a_bad_list_falls_back_to_the_next_site() {
-        let mut asked = vec![];
-        let m = super::manifest_from(&sites(), Some("0.2.0"), |url| {
-            asked.push(url.to_string());
-            if url.starts_with("https://a.") { Err(super::unavailable("down".into())) } else { Ok(list("0.2.0")) }
-        })
-        .unwrap();
-        assert_eq!(m.version, "0.2.0");
-        assert_eq!(asked.len(), 2);
-        assert_eq!(asked[1], "https://b.example/r/download/v0.2.0/manifest.json");
-        // A list that is not a list, or is for another version, also falls back.
-        for bad in [b"junk".to_vec(), list("0.1.0")] {
-            let m = super::manifest_from(&sites(), Some("0.2.0"), |url| {
-                Ok(if url.starts_with("https://a.") { bad.clone() } else { list("0.2.0") })
+    fn the_list_is_read_from_the_latest_or_the_version_path() {
+        for (version, url) in [
+            (None, "https://a.example/r/latest/download/latest.json"),
+            (Some("0.2.0"), "https://a.example/r/download/v0.2.0/manifest.json"),
+        ] {
+            let mut asked = vec![];
+            let m = super::manifest_from(SITE_A, version, |url| {
+                asked.push(url.to_string());
+                Ok(list("0.2.0"))
             })
             .unwrap();
             assert_eq!(m.version, "0.2.0");
+            assert_eq!(asked, [url]);
         }
     }
 
     #[test]
-    fn when_every_site_fails_the_first_error_is_returned() {
+    fn a_failed_download_or_a_bad_list_is_an_error() {
         let err =
-            super::manifest_from(&sites(), None, |url| Err(super::unavailable(format!("failed {url}")))).err().unwrap();
+            super::manifest_from(SITE_A, None, |url| Err(super::unavailable(format!("failed {url}")))).err().unwrap();
         assert_eq!(err.message, "failed https://a.example/r/latest/download/latest.json");
-        let err = super::manifest_from(&[], None, |_| Ok(list("0.2.0"))).err().unwrap();
         assert_eq!(err.kind, "unavailable");
-    }
-
-    #[test]
-    fn a_single_site_is_asked_once() {
-        let mut n = 0;
-        let one = vec!["https://mirror.example/releases".to_string()];
-        let err = super::manifest_from(&one, None, |_| {
-            n += 1;
-            Err(super::unavailable("down".into()))
-        })
-        .err()
-        .unwrap();
-        assert_eq!((n, err.kind.as_str()), (1, "unavailable"));
+        // A list that is not a list, or is for another version.
+        for (bad, kind) in [(b"junk".to_vec(), "unavailable"), (list("0.1.0"), "refused")] {
+            let err = super::manifest_from(SITE_A, Some("0.2.0"), |_| Ok(bad)).err().unwrap();
+            assert_eq!(err.kind, kind);
+        }
     }
 
     #[test]

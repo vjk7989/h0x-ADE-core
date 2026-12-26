@@ -85,7 +85,7 @@ fn an_install_in_a_read_only_folder_explains_how_to_update_it() {
     assert_eq!(error["error"]["message"], format!("{} isn't writable by you", dir.canonicalize().unwrap().display()));
     assert_eq!(
         error["error"]["hint"],
-        "reinstall h0x-core from the GitHub release: https://github.com/vjk7989/h0x-ADE-core/releases"
+        "reinstall h0x-core from the GitHub release: https://github.com/hyper-0x/h0x-ADE-Core-Releases/releases"
     );
 }
 
@@ -161,7 +161,8 @@ fn update_from_a_file_swaps_hc_and_keeps_everything_running() {
 
 #[test]
 fn a_package_manager_install_is_sent_to_the_github_release_except_nix() {
-    let github = "reinstall h0x-core from the GitHub release: https://github.com/vjk7989/h0x-ADE-core/releases";
+    let github =
+        "reinstall h0x-core from the GitHub release: https://github.com/hyper-0x/h0x-ADE-Core-Releases/releases";
     for (folder, manager, hint) in [
         ("Cellar/h0x-core/0.2.0/bin", "homebrew", github),
         ("mise/installs/h0x-core/0.2.0", "mise", github),

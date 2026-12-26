@@ -96,7 +96,7 @@ Updates restart the core while holders keep the terminals running.
 An update may also restart an older running core when the installed binary is already current.
 
 Release installers and updates download a manifest and check the archive's SHA-256 against it.
-The default release service is HTTPS at github.com/vjk7989/h0x-ADE-core/releases.
+The default release service is HTTPS at github.com/hyper-0x/h0x-ADE-Core-Releases/releases.
 Releases are also signed with a minisign key, and h0x-core embeds the public key.
 Updates download the manifest and the archive with their `.minisig` files and check both against that key.
 If a signature is missing, bad or made for another file, the update fails and nothing is installed.
