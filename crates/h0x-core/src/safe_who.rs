@@ -3,11 +3,14 @@
 //! the only one, or whose Claude session shows the same call. No match is "unknown", never a guess.
 //!
 //! The answers are kept in `<state>/safeagents-who.jsonl`; `h0x-core safe calls` joins them on time and tool.
+//!
+//! The journal holds the arguments in plain text: once read, its lines have their secrets
+//! overwritten in place (`mask`).
 
 use crate::safe_journal::Entry;
 use crate::terminals::Terminal;
 use serde::{Deserialize, Serialize};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{BufRead, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -17,7 +20,7 @@ const WHO_FILE: &str = "safeagents-who.jsonl";
 const KEEP_BYTES: u64 = 2 << 20;
 /// How much of the end of a session file is looked at.
 const SESSION_TAIL: u64 = 256 << 10;
-/// The most journal bytes taken in one go; a line longer than this is skipped.
+/// The most journal bytes taken in one go; a line longer than this is skipped, and not masked.
 const CHUNK: usize = 4 << 20;
 /// A call nobody could be named for is tried again for this long.
 const RETRY_MS: u64 = 60_000;
@@ -82,8 +85,77 @@ impl Follow {
     }
 }
 
+/// Overwrite the secrets in the journal's complete lines from `from`, a line start, up to `to`, and
+/// return where the next pass starts. The file keeps its length and only changed bytes are written,
+/// so the guard may append all the while. `Err` is that place when the file could not be read or
+/// written: nothing from there on is done, try again. Never a word about it.
+///
+/// Not masked: a line of `CHUNK` bytes or more, and a journal that is a link or not a plain file.
+/// A key block without its END line masks the rest of the string it is in.
+fn mask(journal: &Path, from: u64, to: u64) -> Result<u64, u64> {
+    // A shorter file starts again from 0.
+    let mut done = if to < from { 0 } else { from };
+    if !std::fs::symlink_metadata(journal).is_ok_and(|m| m.is_file()) {
+        return Ok(done);
+    }
+    let mut file = std::fs::File::open(journal).map_err(|_| done)?;
+    // Not after a line break: the file was replaced, so from the start again.
+    if done > 0 {
+        let mut before = [0u8];
+        if file.seek(SeekFrom::Start(done - 1)).is_err() || file.read_exact(&mut before).is_err() || before != *b"\n" {
+            done = 0;
+        }
+    }
+    file.seek(SeekFrom::Start(done)).map_err(|_| done)?;
+    let mut reader = std::io::BufReader::new(file);
+    let mut writer = None;
+    let (mut at, mut line, mut huge) = (done, Vec::new(), false);
+    loop {
+        line.clear();
+        let most = to.saturating_sub(at).min(CHUNK as u64);
+        let n = (&mut reader).take(most).read_until(b'\n', &mut line).map_err(|_| done)?;
+        let start = at;
+        at += n as u64;
+        if !line.ends_with(b"\n") {
+            if n < CHUNK {
+                break; // the end, or a half line: it waits
+            }
+            huge = true;
+            continue;
+        }
+        if !std::mem::take(&mut huge) {
+            let new = crate::safe_journal::mask_line(&line);
+            let mut i = 0;
+            while i < line.len() {
+                let run = line[i..].iter().zip(&new[i..]).take_while(|(a, b)| a != b).count();
+                if run > 0 {
+                    if writer.is_none() {
+                        writer = std::fs::OpenOptions::new().write(true).open(journal).ok();
+                    }
+                    let w = writer.as_mut().ok_or(start)?;
+                    // Cut down since it was read: writing here would grow it again.
+                    if !w.metadata().is_ok_and(|m| m.len() < at) {
+                        w.seek(SeekFrom::Start(start + i as u64))
+                            .and_then(|_| w.write_all(&new[i..i + run]))
+                            .map_err(|_| start)?;
+                    }
+                }
+                i += run.max(1);
+            }
+        }
+        done = at;
+    }
+    Ok(done)
+}
+
 pub struct Watch {
     follow: Follow,
+    /// The journal is masked up to this line start.
+    masked: u64,
+    /// How far `follow` had read at the last mask: nothing new, no pass.
+    mask_seen: u64,
+    /// The last pass could not read or write: it runs again once the file opens for writing.
+    mask_failed: bool,
     /// Calls not placed yet, with when they were first seen.
     pending: Vec<(Entry, u64)>,
     /// Calls placed through a session's notices, to place no more than the session shows.
@@ -100,9 +172,13 @@ struct Placed {
 
 impl Watch {
     /// Starts at the end of the journal: calls from before are nobody's to name now.
+    /// The first `tick` masks those earlier lines.
     pub fn at_end(journal: &Path) -> Watch {
         Watch {
             follow: Follow { offset: std::fs::metadata(journal).map_or(0, |m| m.len()) },
+            masked: 0,
+            mask_seen: 0,
+            mask_failed: false,
             pending: Vec::new(),
             placed: Vec::new(),
         }
@@ -119,6 +195,15 @@ impl Watch {
         if self.follow.changed(journal) {
             let seen = self.follow.read_new(journal);
             self.pending.extend(seen.into_iter().map(|e| (e, now_ms)));
+        }
+        // After the read: the calls in `pending` still hold what the session shows.
+        // After a failure, the open alone tells whether to try again: nothing is read while it fails.
+        let writable = || std::fs::OpenOptions::new().write(true).open(journal).is_ok();
+        if self.follow.offset != self.mask_seen || (self.mask_failed && writable()) {
+            self.mask_seen = self.follow.offset;
+            let pass = mask(journal, self.masked, self.mask_seen);
+            self.mask_failed = pass.is_err();
+            self.masked = pass.unwrap_or_else(|kept| kept);
         }
         if self.pending.is_empty() {
             return Vec::new();
@@ -379,7 +464,8 @@ fn flag_blocks(core: &crate::runtime::Core, found: &[Found]) -> bool {
     any
 }
 
-/// Every 5 s: place the calls the guard wrote since the last look. Costs a file size check when nothing happened.
+/// Every 5 s: place the calls the guard wrote since the last look, and mask the lines read.
+/// Costs a file size check when nothing happened.
 pub async fn watch(core: Arc<crate::runtime::Core>) {
     let Some(journal) = crate::safeagents::journal_path() else { return };
     let state = core.paths.state.clone();
@@ -1180,6 +1266,251 @@ mod tests {
         let got = w.tick(&j, 1_000, &two, &t1_twice);
         assert_eq!(got.len(), 2);
         assert_eq!(w.pending.len(), 1);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// A fake key, built here so that no scanner takes it for a real one.
+    fn secret() -> String {
+        format!("sk-{}", "Zq9".repeat(8))
+    }
+
+    /// A call whose command holds the secret, and the same line as it should be once masked.
+    fn secret_line(t: f64) -> (String, String) {
+        let line = jline(t, "blocked", "Bash", &format!("echo {} | wc", secret()));
+        let masked = line.replace(&secret(), &"*".repeat(secret().len()));
+        (line, masked)
+    }
+
+    /// One look with a single terminal to choose: the times of the calls placed.
+    fn look(w: &mut Watch, journal: &Path) -> Vec<u64> {
+        w.tick(journal, 0, &|| vec![cand("t1")], &|_| None).iter().map(|f| f.who.time_ms).collect()
+    }
+
+    #[test]
+    fn lines_from_before_the_start_are_masked_once_and_then_only_new_ones() {
+        let d = dir("mask-start");
+        let j = d.join("j.jsonl");
+        let (old, old_masked) = secret_line(1.0);
+        std::fs::write(&j, format!("{old}{old}")).unwrap();
+        let mut w = Watch::at_end(&j);
+        assert!(look(&mut w, &j).is_empty(), "nobody's calls");
+        assert_eq!(std::fs::read_to_string(&j).unwrap(), format!("{old_masked}{old_masked}"));
+        // Put the secret back without a change of length: a line that was done is not looked at again.
+        std::fs::write(&j, format!("{old}{old}")).unwrap();
+        let (new, new_masked) = secret_line(2.0);
+        append(&j, new.as_bytes());
+        assert_eq!(look(&mut w, &j), [2000]);
+        assert_eq!(std::fs::read_to_string(&j).unwrap(), format!("{old}{old}{new_masked}"));
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn half_a_line_at_the_start_waits_and_is_masked_when_it_is_whole() {
+        let d = dir("mask-half");
+        let j = d.join("j.jsonl");
+        let (line, masked) = secret_line(1.0);
+        // Cut inside the secret, so the half already holds a part of it.
+        let cut = line.find("sk-").unwrap() + 22;
+        std::fs::write(&j, format!("{line}{}", &line[..cut])).unwrap();
+        let mut w = Watch::at_end(&j);
+        look(&mut w, &j);
+        assert_eq!(std::fs::read_to_string(&j).unwrap(), format!("{masked}{}", &line[..cut]));
+        append(&j, &line.as_bytes()[cut..line.len() - 1]);
+        look(&mut w, &j);
+        let whole = line.trim_end();
+        assert_eq!(std::fs::read_to_string(&j).unwrap(), format!("{masked}{whole}"), "no line break yet");
+        append(&j, b"\n");
+        look(&mut w, &j);
+        assert_eq!(std::fs::read_to_string(&j).unwrap(), format!("{masked}{masked}"));
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn a_journal_with_nothing_to_mask_is_not_written() {
+        let d = dir("mask-none");
+        let j = d.join("j.jsonl");
+        let old = std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+        let age = || std::fs::OpenOptions::new().write(true).open(&j).unwrap().set_modified(old).unwrap();
+        let modified = || std::fs::metadata(&j).unwrap().modified().unwrap();
+        let plain = format!("\n\r\ngarbage\n{}", jline(1.0, "blocked", "Bash", r"type C:\Users\me\key.txt"));
+        std::fs::write(&j, &plain).unwrap();
+        age();
+        let mut w = Watch::at_end(&j);
+        look(&mut w, &j);
+        assert_eq!(modified(), old, "the lines from before");
+        append(&j, plain.as_bytes());
+        age();
+        assert_eq!(look(&mut w, &j), [1000]);
+        assert_eq!((modified(), std::fs::read_to_string(&j).unwrap()), (old, format!("{plain}{plain}")));
+        // Masked already, by an earlier run of the core: not written again.
+        let (line, masked) = secret_line(2.0);
+        append(&j, line.as_bytes());
+        look(&mut w, &j);
+        age();
+        look(&mut Watch::at_end(&j), &j);
+        assert_eq!((modified(), std::fs::read_to_string(&j).unwrap()), (old, format!("{plain}{plain}{masked}")));
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn lines_appended_while_masking_are_never_damaged_or_missed() {
+        const LINES: u32 = 300;
+        let d = dir("mask-race");
+        let j = d.join("j.jsonl");
+        std::fs::write(&j, "").unwrap();
+        let mut w = Watch::at_end(&j);
+        let line = |n: u32| match n % 3 {
+            0 => (jline(f64::from(n), "blocked", "Bash", "ls -la"), jline(f64::from(n), "blocked", "Bash", "ls -la")),
+            _ => secret_line(f64::from(n)),
+        };
+        let mut seen = Vec::new();
+        std::thread::scope(|s| {
+            let guard = s.spawn(|| {
+                for n in 0..LINES {
+                    let (text, _) = line(n);
+                    // Now and then a line comes in two writes.
+                    let (a, b) = text.as_bytes().split_at(if n % 7 == 0 { 60 } else { text.len() });
+                    append(&j, a);
+                    if !b.is_empty() {
+                        append(&j, b);
+                    }
+                }
+            });
+            while !guard.is_finished() {
+                seen.extend(look(&mut w, &j));
+            }
+        });
+        seen.extend(look(&mut w, &j));
+        let want: String = (0..LINES).map(|n| line(n).1).collect();
+        let got = std::fs::read_to_string(&j).unwrap();
+        assert_eq!(got.len(), want.len());
+        for (n, (got, want)) in got.lines().zip(want.lines()).enumerate() {
+            assert_eq!(got, want, "line {n}");
+        }
+        assert_eq!(seen, (0..LINES).map(|n| u64::from(n) * 1000).collect::<Vec<_>>(), "each call once, in order");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn a_line_over_the_read_limit_is_left_alone_and_the_next_is_masked() {
+        let d = dir("mask-huge");
+        let j = d.join("j.jsonl");
+        let (line, masked) = secret_line(1.0);
+        let huge = format!("{{\"pad\":\"{} {}\"}}\n", secret(), "x".repeat(CHUNK));
+        std::fs::write(&j, "").unwrap();
+        // There at the start, and then again as new lines.
+        let mut w = Watch::at_end(&j);
+        for round in 0..2 {
+            append(&j, format!("{line}{huge}{line}").as_bytes());
+            if round == 0 {
+                w = Watch::at_end(&j);
+            }
+            for _ in 0..4 {
+                look(&mut w, &j);
+            }
+            let text = std::fs::read_to_string(&j).unwrap();
+            let want = format!("{masked}{huge}{masked}").repeat(round + 1);
+            assert!(text == want, "round {round}: {} bytes, {} wanted", text.len(), want.len());
+        }
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn a_journal_that_is_missing_emptied_shortened_or_replaced_is_masked_again_from_its_start() {
+        let d = dir("mask-replaced");
+        let j = d.join("j.jsonl");
+        let (line, masked) = secret_line(1.0);
+        let read = || std::fs::read_to_string(&j).unwrap();
+        let mut w = Watch::at_end(&j);
+        assert!(look(&mut w, &j).is_empty(), "missing");
+        std::fs::write(&j, line.repeat(3)).unwrap();
+        assert_eq!(look(&mut w, &j), [1000; 3]);
+        assert_eq!(read(), masked.repeat(3), "created");
+        std::fs::write(&j, &line).unwrap();
+        assert_eq!(look(&mut w, &j), [1000]);
+        assert_eq!(read(), masked, "shortened");
+        std::fs::write(&j, "").unwrap();
+        assert!(look(&mut w, &j).is_empty());
+        assert_eq!(read(), "", "emptied");
+        append(&j, line.as_bytes());
+        assert_eq!(look(&mut w, &j), [1000]);
+        assert_eq!(read(), masked, "after it was empty");
+        std::fs::remove_file(&j).unwrap();
+        assert!(look(&mut w, &j).is_empty(), "gone");
+        // Another file, longer than the old one, and no line starts where the old one ended.
+        let first = jline(1.0, "blocked", "Bash", &format!("echo {} {}", secret(), "x".repeat(2 * line.len())));
+        std::fs::write(&j, format!("{first}{line}")).unwrap();
+        assert_eq!(look(&mut w, &j), [1000]);
+        assert_eq!(read(), format!("{first}{line}").replace(&secret(), &"*".repeat(secret().len())), "replaced");
+        assert_eq!(crate::safe_journal::count(&j).block, 2);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn a_read_only_journal_still_places_calls_and_is_masked_once_it_is_writable() {
+        let d = dir("mask-read-only");
+        let j = d.join("j.jsonl");
+        let (line, masked) = secret_line(1.0);
+        std::fs::write(&j, "").unwrap();
+        let mut w = Watch::at_end(&j);
+        append(&j, line.as_bytes());
+        let before = std::fs::metadata(&j).unwrap().permissions();
+        let mut read_only = before.clone();
+        read_only.set_readonly(true);
+        std::fs::set_permissions(&j, read_only).unwrap();
+        // Root writes to a read-only file all the same: then there is no failure to look at.
+        let refused = std::fs::OpenOptions::new().write(true).open(&j).is_err();
+        assert_eq!(look(&mut w, &j), [1000]);
+        assert!(look(&mut w, &j).is_empty(), "placed once");
+        if refused {
+            assert_eq!(std::fs::read_to_string(&j).unwrap(), line);
+        }
+        std::fs::set_permissions(&j, before).unwrap();
+        assert!(look(&mut w, &j).is_empty(), "nothing new, but the old line is due");
+        assert_eq!(std::fs::read_to_string(&j).unwrap(), masked);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn a_call_masked_in_the_file_is_still_placed_by_the_secret_its_session_shows() {
+        let d = dir("mask-place");
+        let j = d.join("j.jsonl");
+        std::fs::write(&j, "").unwrap();
+        let mut w = Watch::at_end(&j);
+        let command = format!("echo {}", secret());
+        append(&j, jline(1_797_632_625.0, "flagged", "Bash", &command).as_bytes());
+        let two = || vec![cand("t1"), cand("t2")];
+        assert!(w.tick(&j, 1_000, &two, &|_| None).is_empty(), "no session shows it yet");
+        assert!(!std::fs::read_to_string(&j).unwrap().contains(&secret()));
+        let shown = session_line("2026-12-18T22:23:45.500Z", tool_use("Bash", &command), serde_json::json!({}));
+        let got = w.tick(&j, 6_000, &two, &|c| (c.terminal == "t2").then(|| shown.clone()));
+        assert_eq!((got.len(), got[0].who.terminal.as_str()), (1, "t2"));
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn a_journal_that_is_a_link_or_a_folder_is_not_written() {
+        let d = dir("mask-link");
+        let folder = d.join("folder");
+        std::fs::create_dir(&folder).unwrap();
+        let mut w = Watch::at_end(&folder);
+        assert!(look(&mut w, &folder).is_empty());
+        assert_eq!(mask(&folder, 0, 100), Ok(0));
+        let (line, _) = secret_line(1.0);
+        let (target, link) = (d.join("target.jsonl"), d.join("j.jsonl"));
+        std::fs::write(&target, "").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        // Windows allows links only to some users.
+        #[cfg(windows)]
+        if std::os::windows::fs::symlink_file(&target, &link).is_err() {
+            let _ = std::fs::remove_dir_all(d);
+            return;
+        }
+        let mut w = Watch::at_end(&link);
+        append(&link, line.as_bytes());
+        assert_eq!(look(&mut w, &link), [1000], "read all the same");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), line);
         let _ = std::fs::remove_dir_all(d);
     }
 }

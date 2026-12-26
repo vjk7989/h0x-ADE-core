@@ -18,6 +18,7 @@ pub mod web;
 pub use command::{Command, Key, Reply, Sender, Session};
 pub use login::{LoginSetup, LoginStatus};
 pub use notice::{Kind, Notice, Notices, watch};
+pub(crate) use redact::cuts;
 pub use redact::{RedactParams, RedactResult, redact, redact_rpc};
 
 use crate::config::BridgeConfig;
