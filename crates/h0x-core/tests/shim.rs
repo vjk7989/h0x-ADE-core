@@ -1213,7 +1213,10 @@ fn the_guard_hook_joins_the_persons_own_settings_and_their_file_stays() {
         assert_eq!(settings["model"], "m");
         assert_eq!(settings["hooks"]["PreToolUse"][0]["matcher"], "Bash");
         assert_eq!(settings["hooks"]["PreToolUse"].as_array().unwrap().len(), 2);
-        assert!(settings["hooks"].get("SessionStart").is_none(), "none of our other hooks");
+        let mine: serde_json::Value = serde_json::from_str(&claude_settings(true)).unwrap();
+        for event in ["SessionStart", "PostToolUse"] {
+            assert_eq!(settings["hooks"][event], mine["hooks"][event], "our other hooks, once");
+        }
     };
     // Inline stays inline; a file becomes a file of ours.
     for (value, inline) in [(theirs, true), (file, false)] {
@@ -1291,7 +1294,8 @@ fn with_guard_off_or_unset_the_launch_is_as_before_and_the_version_is_not_asked(
         let (got, err) = h.run("2.1.358", &["--bare"]);
         assert_eq!(got, ["[--settings]".to_owned(), format!("[{}]", claude_settings(true)), "[--bare]".into()]);
         assert_eq!(err, "");
-        assert_eq!(h.run("2.1.358", &["--settings", "{}"]).0, ["[--settings]", "[{}]"]);
+        let merged = format!("[{}]", claude_settings(true));
+        assert_eq!(h.run("2.1.358", &["--settings", "{}"]).0, ["[--settings]".to_owned(), merged]);
         assert_eq!(h.asked(), 0, "{mode:?}");
     }
 }
@@ -1401,6 +1405,14 @@ fn assert_unchecked((got, err): (Vec<String>, String), args: &[&str]) {
     assert!(err.starts_with(NOTE) && err.ends_with(").") && err.lines().count() == 1, "{err}");
 }
 
+/// The launch of `--settings {}` went on with our own hooks only, and one plain line says it is not
+/// checked.
+#[cfg(unix)]
+fn assert_ours_only((got, err): (Vec<String>, String)) {
+    assert_eq!(got, ["[--settings]".to_owned(), format!("[{}]", claude_settings(true))], "{err}");
+    assert!(err.starts_with(NOTE) && err.ends_with(").") && err.lines().count() == 1, "{err}");
+}
+
 #[cfg(unix)]
 #[test]
 fn only_words_before_the_double_dash_are_settings_or_flags() {
@@ -1449,6 +1461,9 @@ fn all_of_the_persons_settings_file_is_kept_and_none_of_it_is_shown() {
     assert_guarded(&merged, &BOTH);
     for event in BOTH {
         merged["hooks"][event].as_array_mut().unwrap().pop();
+    }
+    for event in ["SessionStart", "PostToolUse"] {
+        assert!(merged["hooks"].as_object_mut().unwrap().remove(event).is_some(), "{event}");
     }
     assert_eq!(merged, theirs);
     assert_eq!(std::fs::read_to_string(&file).unwrap(), bytes);
@@ -1510,7 +1525,7 @@ fn the_version_decides_at_its_exact_limits() {
         let _ = std::fs::remove_file(h.state().join("claude-versions.json"));
         let run = h.run_with(&["--settings", "{}"], &[]);
         match events {
-            None => assert_unchecked(run, &["--settings", "{}"]),
+            None => assert_ours_only(run),
             Some(events) => {
                 assert_eq!(run.1, "", "{version}");
                 assert_guarded(&json_word(&run.0[1], ""), events);
@@ -1524,7 +1539,7 @@ fn the_version_decides_at_its_exact_limits() {
 fn an_updated_claude_is_asked_again_and_a_broken_note_of_versions_is_ignored() {
     let h = Hooked::new("edge-updated", Some("on"));
     h.fake_that_says("echo 2.1.294");
-    assert_unchecked(h.run_with(&["--settings", "{}"], &[]), &["--settings", "{}"]);
+    assert_ours_only(h.run_with(&["--settings", "{}"], &[]));
     h.fake_that_says("echo '2.1.358 (Claude Code)'");
     for broken in ["{", "[]", "{\"x\":1}", ""] {
         assert_guarded(&json_word(&h.run_with(&["--settings", "{}"], &[]).0[1], ""), &BOTH);
@@ -1543,7 +1558,7 @@ fn a_version_question_that_hangs_ends_and_claude_starts() {
         let start = std::time::Instant::now();
         let (got, err) = h.run_with(&["--settings", "{}"], &[]);
         assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
-        assert_eq!(got, ["[--settings]", "[{}]"]);
+        assert_eq!(got, ["[--settings]".to_owned(), format!("[{}]", claude_settings(true))]);
         assert_eq!((err.starts_with(NOTE), err.is_empty()), (note, !note), "{err}");
     };
     // Side by side: each waits for the limit.
@@ -1562,7 +1577,7 @@ fn a_version_answer_that_goes_on_and_on_is_not_believed_or_kept() {
     let run = h.run_with(&["--settings", "{}"], &[]);
     let kept = std::fs::metadata(h.state().join("claude-versions.json")).map_or(0, |m| m.len());
     assert!(kept < 100_000, "the state folder now holds {kept} bytes of it");
-    assert_unchecked(run, &["--settings", "{}"]);
+    assert_ours_only(run);
 }
 
 #[cfg(unix)]
@@ -1573,7 +1588,7 @@ fn without_the_checker_program_claude_starts_with_one_line() {
         let folder = h.rig.root.to_str().unwrap();
         for exe in ["", "/no/such/h0x-core", "h0x-core", "./h0x-core", folder] {
             let (got, err) = h.run_with(&["--settings", "{}"], &[("H0X_CORE_EXE", exe)]);
-            assert_eq!(got, ["[--settings]", "[{}]"], "{exe:?}");
+            assert_eq!(got, ["[--settings]".to_owned(), format!("[{}]", claude_settings(true))], "{exe:?}");
             assert_eq!((err.starts_with(NOTE), err.is_empty()), (note, !note), "{exe:?}: {err}");
         }
     }
@@ -1625,10 +1640,21 @@ fn links_and_folders_planted_in_the_settings_folder_are_not_followed_blindly() {
     }
     assert_eq!(std::fs::read_to_string(&victim).unwrap(), "precious");
     assert!(!h.rig.root.join("not there").exists());
-    // A folder in its place.
+    // A folder in its place: the guard's hook joins alone, in a file with another name.
     std::fs::remove_file(&made).unwrap();
     std::fs::create_dir(&made).unwrap();
+    let (got, err) = h.run_with(&args, &[]);
+    assert_eq!((got[0].as_str(), err.as_str()), ("[--settings]", ""));
+    let alone = ours(&h, &got[1], "");
+    let settings = json_file(&h, &got[1], "");
+    assert_guarded(&settings, &BOTH);
+    assert_eq!((settings["model"].as_str(), settings["hooks"].get("SessionStart")), (Some("m"), None));
+    assert!(alone != made && std::fs::read_dir(&made).unwrap().count() == 0);
+    // A folder in that one's place too: nothing joins, and that is said.
+    std::fs::remove_file(&alone).unwrap();
+    std::fs::create_dir(&alone).unwrap();
     assert_unchecked(h.run_with(&args, &[]), &args);
+    std::fs::remove_dir(&alone).unwrap();
     // The folder itself, open to all, is closed again.
     let dir = made.parent().unwrap();
     std::fs::remove_dir(&made).unwrap();
@@ -1994,7 +2020,7 @@ fn the_persons_settings_are_merged_and_a_files_contents_stay_off_the_command_lin
         assert_guarded(&settings, &BOTH);
         assert_eq!((settings["model"].as_str(), got[2].as_str()), (Some("m"), "x y"));
         assert_eq!(settings["env"]["WHO"], "Zo\u{eb} & \"co\" 50% C:\\x");
-        assert!(settings["hooks"].get("SessionStart").is_none(), "none of our other hooks");
+        assert!(settings["hooks"]["SessionStart"].is_array(), "our other hooks too");
 
         // A full path (`C:\...`) with a space, and a byte order mark in the file.
         let file = h.rig.root.join("my settings.json");
@@ -2058,7 +2084,11 @@ fn a_claude_that_cannot_have_the_hook_still_starts_with_one_line() {
             (bare, "FAKE_VERSION", "2.1.358", "it was started with --bare"),
         ] {
             let (got, err) = h.run(args, &[(name, value)]);
-            assert_eq!(got, args, "batch: {batch}, {reason}");
+            // Only the guard's own needs are unmet: our other hooks still join theirs.
+            let ours = claude_settings(true);
+            let merged = ["--settings", &ours, "x y"];
+            let want: &[&str] = if name == "FAKE_VERSION" && args == plain { &merged } else { args };
+            assert_eq!(got, want, "batch: {batch}, {reason}");
             assert_eq!(err, format!("{NOTE}{reason})."), "batch: {batch}");
         }
         assert_eq!(h.asked(), 2, "batch: {batch}");
@@ -2073,13 +2103,479 @@ fn without_the_guard_setting_a_claude_gets_the_words_of_before() {
             let (got, err) = h.run(&["a b", "50% & \"c\""], &[]);
             assert_eq!(got, ["--settings", &claude_settings(true), "a b", "50% & \"c\""], "{mode:?}");
             assert_eq!(err, "");
-            for args in [["--settings", "{}", "a b"], ["--settings", "gone.json", "--bare"]] {
-                assert_eq!(h.run(&args, &[]), (args.map(str::to_owned).to_vec(), String::new()), "{mode:?}");
-            }
+            let (got, err) = h.run(&["--settings", "{}", "a b"], &[]);
+            assert_eq!(got, ["--settings", &claude_settings(true), "a b"], "{mode:?}");
+            assert_eq!(err, "");
+            let args = ["--settings", "gone.json", "--bare"];
+            assert_eq!(h.run(&args, &[]), (args.map(str::to_owned).to_vec(), String::new()), "{mode:?}");
             assert_eq!(h.asked(), 0, "{mode:?}");
             for made in ["claude-settings", "claude-versions.json"] {
                 assert!(!h.state().join(made).exists(), "{mode:?}: {made}");
             }
         }
     }
+}
+
+// ---- RA-C2: our hooks join the person's own `--settings`, at the edges ----
+
+#[test]
+fn ours_join_once_after_theirs_on_the_same_events_and_only_with_token_saver_the_gate() {
+    let theirs = serde_json::json!({
+        "model": "Zo\u{eb} \u{65e5}\u{672c} \u{1f469}",
+        "env": {"TOKEN": "hunter2-secret", "DIR": "C:\\my dir\\"},
+        "hooks": {
+            "SessionStart": [
+                {"matcher": "startup", "hooks": [{"type": "command", "command": "first \"q\""}]},
+                {"hooks": [{"type": "command", "command": "second"}]}
+            ],
+            "PostToolUse": [{"matcher": "Write", "hooks": [{"type": "command", "command": "third"}]}],
+            "Stop": [{"hooks": []}]
+        }
+    });
+    let text = theirs.to_string();
+    for &batch in installs() {
+        let h = Native::new("merge-off", None, batch);
+        let folder = h.rig.root.join("Zo\u{eb} \u{65e5}\u{672c} dir");
+        std::fs::create_dir(&folder).unwrap();
+        let file = folder.join("my settings.json");
+        std::fs::write(&file, &text).unwrap();
+        for (value, inline) in [(text.as_str(), true), (file.to_str().unwrap(), false)] {
+            for (joined, saver) in [(false, "1"), (true, "0")] {
+                let one = format!("--settings={value}");
+                let (args, at, prefix) = if joined {
+                    (vec![&*one, "x y"], 0, "--settings=")
+                } else {
+                    (vec!["--settings", value, "x y"], 1, "")
+                };
+                let env = [("H0X_TOKEN_SAVER", saver)];
+                let (got, err) = h.run(&args, &env);
+                assert_eq!((got.len(), got.last().unwrap().as_str(), err.as_str()), (args.len(), "x y", ""));
+                let word = got[at].strip_prefix(prefix).unwrap();
+                let settings = if inline {
+                    serde_json::from_str(word).unwrap()
+                } else {
+                    assert!(!got.concat().contains("hunter2"), "{got:?}");
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        assert_eq!(std::fs::metadata(word).unwrap().permissions().mode() & 0o777, 0o600);
+                    }
+                    h.private(word)
+                };
+                // Nothing else changes: no `disableAllHooks` either.
+                let mut want = theirs.clone();
+                let mine: serde_json::Value = serde_json::from_str(&claude_settings(saver == "1")).unwrap();
+                for (event, entries) in mine["hooks"].as_object().unwrap() {
+                    let list = want["hooks"][event].as_array_mut().unwrap();
+                    list.extend(entries.as_array().unwrap().iter().cloned());
+                }
+                assert_eq!(settings, want, "batch: {batch}, inline: {inline}, token saver: {saver}");
+                // A nested launch hands these words on: they carry ours already.
+                let again: Vec<&str> = got.iter().map(String::as_str).collect();
+                assert_eq!(h.run(&again, &env), (got.clone(), String::new()), "batch: {batch}");
+            }
+        }
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+        assert_eq!(h.asked(), 0, "batch: {batch}");
+    }
+}
+
+#[test]
+fn empty_partial_and_odd_hooks_of_theirs_keep_what_they_hold() {
+    let h = Native::new("merge-odd", None, false);
+    let mine: serde_json::Value = serde_json::from_str(&claude_settings(true)).unwrap();
+    let (start, gate) = (&mine["hooks"]["SessionStart"], &mine["hooks"]["PostToolUse"]);
+    let partial = serde_json::json!({"hooks": {"SessionStart": [start[1]]}}).to_string();
+    for (theirs, want) in [
+        (r#"{"hooks":{}}"#, mine.clone()),
+        (r#" {"hooks": {"SessionStart": []}} "#, mine.clone()),
+        (r#"{"disableAllHooks":false}"#, serde_json::json!({"disableAllHooks": false, "hooks": mine["hooks"]})),
+        // A value that is no list is theirs to keep.
+        (r#"{"hooks":{"SessionStart":"x"}}"#, serde_json::json!({"hooks": {"SessionStart": "x", "PostToolUse": gate}})),
+        // One of ours is there: only the other one is added.
+        (&*partial, serde_json::json!({"hooks": {"SessionStart": [start[1], start[0]], "PostToolUse": gate}})),
+    ] {
+        let (got, err) = h.run(&["--settings", theirs], &[]);
+        assert_eq!((got.len(), err.as_str()), (2, ""), "{theirs}");
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&got[1]).unwrap(), want, "{theirs}");
+    }
+    // Nothing to add: not even the spaces change.
+    let complete = claude_settings(true).replacen('{', "{ ", 1);
+    for theirs in [r#"{ "hooks": {"SessionStart": null, "PostToolUse": {"a": 1}} }"#, &complete] {
+        assert_eq!(h.run(&["--settings", theirs], &[]), (vec!["--settings".into(), theirs.to_owned()], String::new()));
+    }
+    // Only the last one before `--` is Claude's.
+    let args = ["--settings", "gone.json", "--settings={}", "--", "--settings", "{}"];
+    let mut want = args.map(str::to_owned).to_vec();
+    want[2] = format!("--settings={}", claude_settings(true));
+    assert_eq!(h.run(&args, &[]), (want, String::new()));
+    assert!(!h.state().join("claude-settings").exists(), "inline stays inline");
+}
+
+#[test]
+fn settings_that_cannot_take_our_hooks_stay_as_given_and_only_the_guard_says_so() {
+    let h = Native::new("merge-refused", None, false);
+    let config = h.s.root.join("config").join("h0x-core");
+    let user = h.s.root.join("claude-home");
+    std::fs::create_dir_all(&user).unwrap();
+    let anchored = r#"{"env":{"TOKEN":"hunter2-secret"},"permissions":{"deny":["Read(/secrets/**)"]}}"#;
+    let off = r#"{"env":{"TOKEN":"hunter2-secret"},"disableAllHooks":true}"#;
+    for (name, text) in [("anchored.json", anchored), ("off.json", off), ("broken.json", "{\"a\":"), ("empty.json", "")]
+    {
+        std::fs::write(h.rig.root.join(name), text).unwrap();
+    }
+    let rows: [&[&str]; 14] = [
+        &["--settings"],
+        &["--settings", "", "x"],
+        &["--settings", "C:\\no such dir\\mine.json"],
+        &["--settings=.", "x"],
+        &["--settings", "[1]"],
+        &["--settings", "{not json}"],
+        &["--settings", r#"{"hooks":null}"#],
+        &["--settings", off],
+        &["--settings=off.json"],
+        &["--settings", "anchored.json"],
+        &["--settings", "broken.json"],
+        &["--settings", "empty.json"],
+        &["--settings", "{}", "--bare"],
+        &["--safe-mode", "--settings={}"],
+    ];
+    for guard in ["off", "on"] {
+        write_config(&config, Some(&format!("guard = \"{guard}\"\n")));
+        let unchanged = |args: &[&str]| {
+            let (got, err) = h.run(args, &[]);
+            assert_eq!(got, args, "guard {guard}: {err}");
+            if guard == "off" {
+                assert_eq!(err, "", "{args:?}");
+            } else {
+                assert!(err.starts_with(NOTE) && err.lines().count() == 1, "{args:?}: {err}");
+                assert!(!err.contains("hunter2"), "{err}");
+            }
+        };
+        for args in rows {
+            unchanged(args);
+        }
+        std::fs::write(user.join("settings.json"), r#"{"disableAllHooks":true}"#).unwrap();
+        unchanged(&["--settings", "{}", "x"]);
+        std::fs::remove_file(user.join("settings.json")).unwrap();
+        // The place of our folder is taken: a merged file has nowhere to go.
+        std::fs::write(h.rig.root.join("good.json"), "{}").unwrap();
+        std::fs::create_dir_all(h.state()).unwrap();
+        std::fs::write(h.state().join("claude-settings"), "").unwrap();
+        unchanged(&["--settings", "good.json"]);
+        std::fs::remove_file(h.state().join("claude-settings")).unwrap();
+        if guard == "off" {
+            assert_eq!(h.asked(), 0);
+        }
+    }
+    // The guard's own event holds no list: it can't join, and nothing of ours does.
+    let odd = ["--settings", r#"{"hooks":{"PreToolUse":"x"}}"#];
+    let (got, err) = h.run(&odd, &[]);
+    assert_eq!(got, odd);
+    assert_eq!(err, format!("{NOTE}your --settings could not be read)."));
+}
+
+#[test]
+fn a_nested_launch_that_carries_our_hooks_gains_only_the_guard_and_then_nothing() {
+    let mine: serde_json::Value = serde_json::from_str(&claude_settings(true)).unwrap();
+    for &batch in installs() {
+        let h = Native::new("merge-nested", None, batch);
+        std::fs::write(h.rig.root.join("mine.json"), r#"{"model":"m"}"#).unwrap();
+        let config = h.s.root.join("config").join("h0x-core");
+        let firsts = [(r#"{"model":"m"}"#, true), ("mine.json", false)].map(|(value, inline)| {
+            let (first, err) = h.run(&["--settings", value, "x"], &[]);
+            assert_eq!(err, "");
+            (first, inline)
+        });
+        write_config(&config, Some("guard = \"on\"\n"));
+        for (first, inline) in firsts {
+            let words: Vec<&str> = first.iter().map(String::as_str).collect();
+            let (second, err) = h.run(&words, &[]);
+            assert_eq!((second.len(), err.as_str()), (3, ""), "{second:?}");
+            let settings = if inline { serde_json::from_str(&second[1]).unwrap() } else { h.private(&second[1]) };
+            assert_guarded(&settings, &BOTH);
+            assert_eq!(settings["model"], "m");
+            for event in ["SessionStart", "PostToolUse"] {
+                assert_eq!(settings["hooks"][event], mine["hooks"][event], "batch: {batch}, once");
+            }
+            let words: Vec<&str> = second.iter().map(String::as_str).collect();
+            assert_eq!(h.run(&words, &[]), (second.clone(), String::new()), "batch: {batch}");
+        }
+        assert_eq!(h.asked(), 1, "batch: {batch}");
+    }
+}
+
+/// How many plain characters more leave room on the command line for `--settings <short>`, but not
+/// for `--settings <long>`: the limit falls half way between them.
+fn between(h: &Native, batch: bool, short: &serde_json::Value, long: &serde_json::Value) -> usize {
+    let cost = |settings: &serde_json::Value| {
+        let text = settings.to_string();
+        text.encode_utf16().count() + text.matches(['"', '\\']).count()
+    };
+    let program = h.rig.real.join("claude.exe").to_str().unwrap().encode_utf16().count();
+    let limit = match (cfg!(windows), batch) {
+        (false, _) => 30_000,
+        // Before the settings: the program, `--settings`, the quotes and spaces, and cmd's own words.
+        (true, false) => 32_767 - 256 - program - 19,
+        (true, true) => 8_191 - 512 - program - 49,
+    };
+    assert!(cost(long) > cost(short) + 200, "far enough apart to hit");
+    limit - (cost(short) + cost(long)) / 2
+}
+
+/// `settings` without our SessionStart and PostToolUse hooks.
+fn without_ours(settings: &serde_json::Value) -> serde_json::Value {
+    let mut rest = settings.clone();
+    for event in ["SessionStart", "PostToolUse"] {
+        assert!(rest["hooks"].as_object_mut().unwrap().remove(event).is_some(), "{event}");
+    }
+    rest
+}
+
+#[test]
+fn the_guard_keeps_its_place_when_ours_do_not_fit_beside_it() {
+    // The rule keeps these settings out of a file of ours, so on Windows too they must fit the line.
+    let theirs = |count: usize| {
+        serde_json::json!({"a": "x".repeat(count), "permissions": {"deny": ["Read(/secrets/**)"]}}).to_string()
+    };
+    for &batch in installs() {
+        let h = Native::new("merge-long", None, batch);
+        let config = h.s.root.join("config").join("h0x-core");
+        let merged = |guard: &str| -> serde_json::Value {
+            write_config(&config, Some(&format!("guard = \"{guard}\"\n")));
+            let (got, err) = h.run(&["--settings", &theirs(0)], &[]);
+            assert_eq!(err, "", "batch: {batch}");
+            serde_json::from_str(&got[1]).unwrap()
+        };
+        // Without the guard: no room for ours, so theirs stay as they are, silently.
+        let both = merged("off");
+        let long = theirs(between(&h, batch, &serde_json::from_str(&theirs(0)).unwrap(), &both));
+        let words = ["--settings", long.as_str()];
+        assert_eq!(h.run(&words, &[]), (words.map(str::to_owned).to_vec(), String::new()), "batch: {batch}");
+        assert_eq!(h.asked(), 0);
+        let both = merged("on");
+        let mut want = without_ours(&both);
+        let count = between(&h, batch, &want, &both);
+        want["a"] = "x".repeat(count).into();
+        for guard in ["on", "watch"] {
+            write_config(&config, Some(&format!("guard = \"{guard}\"\n")));
+            let (got, err) = h.run(&["--settings", &theirs(count)], &[]);
+            assert_eq!(err, "", "batch: {batch}, guard {guard}");
+            let settings: serde_json::Value = serde_json::from_str(&got[1]).unwrap();
+            assert_guarded(&settings, &BOTH);
+            assert!(settings == want, "batch: {batch}, guard {guard}: only the guard's hook joined");
+        }
+        // One step further there is no room for the guard either, and that is said.
+        let long = theirs(count + 1_000);
+        write_config(&config, Some("guard = \"on\"\n"));
+        let (got, err) = h.run(&["--settings", &long], &[]);
+        assert_eq!(got, ["--settings", &long]);
+        assert!(err.starts_with(NOTE) && err.contains("too long"), "batch: {batch}: {err}");
+    }
+}
+
+/// Windows moves settings too long for the line to a file of ours. Where that file cannot be written,
+/// the guard's hook alone may still fit on the line.
+#[cfg(windows)]
+#[test]
+fn on_windows_the_guard_stays_on_the_line_when_the_file_for_ours_cannot_be_written() {
+    let theirs = |count: usize| serde_json::json!({"a": "x".repeat(count)}).to_string();
+    for &batch in installs() {
+        let h = Native::new("merge-long-shut", Some("on"), batch);
+        let (got, err) = h.run(&["--settings", &theirs(0)], &[]);
+        assert_eq!(err, "");
+        let both: serde_json::Value = serde_json::from_str(&got[1]).unwrap();
+        let count = between(&h, batch, &without_ours(&both), &both);
+        // With the file, everything joins.
+        let (got, err) = h.run(&["--settings", &theirs(count)], &[]);
+        assert_eq!(err, "");
+        let settings = h.private(&got[1]);
+        assert_guarded(&settings, &BOTH);
+        assert!(settings["hooks"]["SessionStart"].is_array());
+        let folder = h.state().join("claude-settings");
+        std::fs::remove_dir_all(&folder).unwrap();
+        std::fs::write(&folder, "").unwrap();
+        let (got, err) = h.run(&["--settings", &theirs(count)], &[]);
+        assert_eq!(err, "", "batch: {batch}");
+        assert_guarded(&serde_json::from_str(&got[1]).unwrap(), &BOTH);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_codex_with_a_settings_word_is_no_claude() {
+    let mut h = Hooked::new("merge-codex", Some("on"));
+    h.rig.shim = h.rig.with_codex();
+    write_fake(&h.rig.real.join("codex"), "#!/bin/sh\nfor a; do printf '[%s]\\n' \"$a\"; done\n");
+    let home = h.rig.root.join("codex-home");
+    // `-c notify=[]`: their own notify, so nothing of ours is due.
+    let (got, err) = h.run_with(&["-c", "notify=[]", "--settings", "{}"], &[("CODEX_HOME", home.to_str().unwrap())]);
+    assert_eq!((got, err.as_str()), (["[-c]", "[notify=[]]", "[--settings]", "[{}]"].map(str::to_owned).to_vec(), ""));
+    assert_eq!(h.asked(), 0);
+}
+
+// ---- RA-C3: the guard was switched off since the last Claude ----
+
+const SWITCHED_OFF: &str = "HyperOx: the action guard was switched off since your last session. If that wasn't you, turn it on again in Settings.";
+
+#[test]
+fn a_guard_that_was_switched_off_is_told_once_however_it_went_off() {
+    let h = Native::new("switch-told", None, false);
+    let config = h.s.root.join("config").join("h0x-core");
+    let seen = h.state().join("guard-seen");
+    let start = |args: &[&str]| {
+        let (got, err) = h.run(args, &[]);
+        assert_eq!(got.last().unwrap(), args.last().unwrap());
+        err
+    };
+    let ours = claude_settings(true);
+    let unguarded = |want: &str| {
+        // The words are those of any launch without the guard.
+        assert_eq!(
+            h.run(&["a b", "-p"], &[]),
+            (["--settings", &ours, "a b", "-p"].map(str::to_owned).to_vec(), want.into())
+        );
+        assert!(!seen.exists());
+    };
+    // A first run, or the first one after an update, with the guard off.
+    unguarded("");
+    write_config(&config, Some("guard = \"off\"\n"));
+    unguarded("");
+    for guard in ["on", "watch"] {
+        for off in [Some("guard = \"off\"\n"), Some("skill_scan = false\n"), None] {
+            write_config(&config, Some(&format!("guard = \"{guard}\"\n")));
+            assert_eq!(start(&["x"]), "", "{guard}");
+            assert_eq!(start(&["x"]), "", "{guard}, still");
+            assert_eq!(std::fs::metadata(&seen).unwrap().len(), 0);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(std::fs::metadata(&seen).unwrap().permissions().mode() & 0o777, 0o600);
+            }
+            match off {
+                Some(text) => write_config(&config, Some(text)),
+                None => std::fs::remove_file(config.join("config.toml")).unwrap(),
+            }
+            unguarded(SWITCHED_OFF);
+            unguarded("");
+        }
+    }
+    // A launch that could not be checked had the guard on all the same.
+    write_config(&config, Some("guard = \"watch\"\n"));
+    assert_eq!(start(&["--bare"]), "");
+    write_config(&config, Some("guard = \"off\"\n"));
+    // Told even when the person's settings leave nothing for us to add.
+    let own = ["--settings", "gone.json"];
+    assert_eq!(h.run(&own, &[]), (own.map(str::to_owned).to_vec(), SWITCHED_OFF.into()));
+    assert_eq!(h.run(&own, &[]), (own.map(str::to_owned).to_vec(), String::new()));
+}
+
+#[test]
+fn a_folder_in_the_markers_place_is_left_there_and_claude_starts_silently() {
+    let h = Native::new("switch-folder", Some("on"), false);
+    let config = h.s.root.join("config").join("h0x-core");
+    let seen = h.state().join("guard-seen");
+    std::fs::create_dir_all(&seen).unwrap();
+    let (got, err) = h.run(&["x"], &[]);
+    assert_eq!(err, "");
+    assert_guarded(&serde_json::from_str(&got[1]).unwrap(), &BOTH);
+    write_config(&config, Some("guard = \"off\"\n"));
+    let want = ["--settings", &claude_settings(true), "x"].map(str::to_owned).to_vec();
+    for _ in 0..2 {
+        assert_eq!(h.run(&["x"], &[]), (want.clone(), String::new()));
+    }
+    assert!(seen.is_dir());
+}
+
+#[test]
+fn a_claude_outside_a_vouched_terminal_neither_makes_nor_takes_the_marker() {
+    let h = Native::new("switch-outside", Some("on"), false);
+    let config = h.s.root.join("config").join("h0x-core");
+    let seen = h.state().join("guard-seen");
+    std::fs::create_dir_all(h.state()).unwrap();
+    let start = |terminal: Option<&str>| {
+        let mut cmd = Command::new(&h.rig.shim);
+        cmd.envs(h.home()).env("H0X_CORE_SESSION", h.state().file_name().unwrap()).current_dir(&h.rig.root);
+        cmd.env("PATH", h.rig.path()).env("FAKE_VERSION", "2.1.358").args(["a b", "-p"]);
+        for name in ["H0X_TERMINAL_ID", "H0X_SCOPE", "H0X_TERMINAL_SOCKET"] {
+            cmd.env_remove(name);
+        }
+        if let Some(id) = terminal {
+            cmd.env("H0X_TERMINAL_ID", id).env("H0X_SCOPE", id);
+        }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success() && out.stderr.is_empty(), "{terminal:?}: {out:?}");
+        assert_eq!(std::fs::read_to_string(h.rig.real.join("got")).unwrap(), "a b\0-p");
+    };
+    for terminal in [None, Some("made-up")] {
+        write_config(&config, Some("guard = \"on\"\n"));
+        start(terminal);
+        assert!(!seen.exists(), "{terminal:?}: not made");
+        std::fs::write(&seen, "").unwrap();
+        write_config(&config, Some("guard = \"off\"\n"));
+        start(terminal);
+        assert!(seen.is_file(), "{terminal:?}: not taken");
+        std::fs::remove_file(&seen).unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_codex_leaves_the_marker_for_the_next_claude_whose_exit_code_stays() {
+    let h = Hooked::new("switch-codex", Some("on"));
+    let codex = h.rig.with_codex();
+    let echo = "#!/bin/sh\nfor a; do printf '[%s]\\n' \"$a\"; done\nexit 3\n";
+    write_fake(&h.rig.real.join("codex"), echo);
+    let config = h.s.root.join("config/h0x-core");
+    let seen = h.state().join("guard-seen");
+    let home = h.rig.root.join("codex-home");
+    let home = [("CODEX_HOME", home.to_str().unwrap())];
+    // `-c notify=[]`: their own notify, so nothing of ours is due.
+    let run_codex = || {
+        let out = in_session(&h.rig, &h.s, &codex, &["-c", "notify=[]", "a b"], &home);
+        assert_eq!((out.status.code(), stderr_of(&out)), (Some(3), String::new()));
+        assert_eq!(lines(&out), ["[-c]", "[notify=[]]", "[a b]"]);
+    };
+    run_codex();
+    assert!(!seen.exists(), "a codex says nothing about the guard");
+    h.run_with(&["x"], &[]);
+    write_config(&config, Some("guard = \"off\"\n"));
+    run_codex();
+    assert!(seen.is_file());
+    write_fake(&h.rig.real.join("claude"), echo);
+    for err in [SWITCHED_OFF, ""] {
+        let out = in_session(&h.rig, &h.s, &h.rig.shim, &["a b"], &[]);
+        assert_eq!((out.status.code(), stderr_of(&out).as_str()), (Some(3), err));
+        assert_eq!(lines(&out), ["[--settings]".to_owned(), format!("[{}]", claude_settings(true)), "[a b]".into()]);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_state_folder_that_cannot_be_written_says_nothing_of_a_switch() {
+    use std::os::unix::fs::PermissionsExt;
+    let h = Hooked::new("switch-closed", Some("on"));
+    let state = h.rig.root.join("closed");
+    let folder = state.join("h0x-core/test");
+    std::fs::create_dir_all(&folder).unwrap();
+    let rights = |mode: u32| std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(mode)).unwrap();
+    rights(0o500);
+    if std::fs::write(folder.join("x"), "").is_ok() {
+        return; // root writes everywhere
+    }
+    let env = [("XDG_STATE_HOME", state.to_str().unwrap())];
+    let (got, err) = h.run_with(&["x"], &env);
+    assert_eq!(err, "");
+    assert_guarded(&json_word(&got[1], ""), &BOTH);
+    assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0);
+    // A marker that is there and can't be removed would be told at every launch.
+    rights(0o700);
+    std::fs::write(folder.join("guard-seen"), "").unwrap();
+    rights(0o500);
+    write_config(&h.s.root.join("config/h0x-core"), Some("guard = \"off\"\n"));
+    let want = ["[--settings]".to_owned(), format!("[{}]", claude_settings(true)), "[x]".into()].to_vec();
+    for _ in 0..2 {
+        assert_eq!(h.run_with(&["x"], &env), (want.clone(), String::new()));
+    }
+    rights(0o700); // or the rig can't be cleared
 }

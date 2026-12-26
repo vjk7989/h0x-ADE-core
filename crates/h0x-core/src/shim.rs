@@ -1,13 +1,15 @@
 //! `claude` and `codex` typed by hand inside a HyperOx terminal (ADR-129). Each core keeps a
 //! private folder (`Paths::bin_dir`, marked by `.h0x-shim`) with both names pointing at this
 //! program and puts it first on PATH for its own terminals only. Started under one of them, the
-//! program finds the real one further down PATH and runs it, adding HyperOx's `--settings` to
-//! Claude, or a `notify` program to Codex, when the core vouches for the terminal and the person
-//! gave none. With the `guard` setting on or watch, Claude's `--settings` (theirs too) also gets the
-//! security guard's hook. Anywhere else it runs the agent unchanged.
+//! program finds the real one further down PATH and runs it. When the core vouches for the terminal,
+//! Claude gets HyperOx's hooks as `--settings`, merged into the person's own when they gave one, and
+//! Codex a `notify` program unless they have their own. With the `guard` setting on or watch,
+//! Claude's `--settings` also gets the security guard's hook; the first Claude launch after that
+//! setting was switched off says so once. Anywhere else it runs the agent unchanged.
 
 use crate::paths::Paths;
 use serde_json::{Map, Value, json};
+use std::cell::OnceCell;
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::io;
@@ -21,6 +23,11 @@ pub const MARKER: &str = ".h0x-shim";
 /// Always the SessionStart hooks (the session id changes on `/clear` and resume); with
 /// `token_saver`, also the PostToolUse hook.
 pub fn claude_settings(token_saver: bool) -> String {
+    json!({ "hooks": session_hooks(token_saver) }).to_string()
+}
+
+/// The `hooks` object of `claude_settings`.
+fn session_hooks(token_saver: bool) -> Value {
     let mut hooks = json!({"SessionStart": [
         {"matcher": "clear", "hooks": [{"type": "command", "command": "\"$H0X_CORE_EXE\" handoff"}]},
         {"hooks": [{"type": "command", "command": "\"$H0X_CORE_EXE\" hook session --agent claude", "timeout": 10}]}
@@ -28,10 +35,10 @@ pub fn claude_settings(token_saver: bool) -> String {
     if token_saver {
         hooks["PostToolUse"] = json!([{"matcher": "^(Bash|Read|Grep)$", "hooks": [{"type": "command", "command": "\"$H0X_CORE_EXE\" gate", "timeout": 20}]}]);
     }
-    json!({ "hooks": hooks }).to_string()
+    hooks
 }
 
-/// Whether the person already gave `--settings` (before any `--`): theirs wins.
+/// Whether the person already gave `--settings` (before any `--`): ours are then merged into theirs.
 pub fn has_settings<S: AsRef<OsStr>>(args: &[S]) -> bool {
     args.iter()
         .map(|a| a.as_ref().as_encoded_bytes())
@@ -142,11 +149,12 @@ pub fn run(name: &str, mut args: Vec<OsString>) -> i32 {
     if crate::client::vouched() {
         fire_skill_scan();
         if name == "claude" {
-            if !has_settings(&args) {
-                let token_saver = std::env::var_os("H0X_TOKEN_SAVER").is_none_or(|v| v != "0");
+            let token_saver = std::env::var_os("H0X_TOKEN_SAVER").is_none_or(|v| v != "0");
+            let theirs = has_settings(&args);
+            if !theirs {
                 args.splice(0..0, [OsString::from("--settings"), claude_settings(token_saver).into()]);
             }
-            add_guard_hook(&mut args, &real, depth);
+            add_hooks(&mut args, &real, theirs.then_some(token_saver), depth);
             guard = guard_for_claude();
         } else if name == "codex" {
             let home = crate::sessions::Roots::from_env().codex;
@@ -177,33 +185,68 @@ const VERSION_BYTES: u64 = 4096;
 const VERSIONS_BYTES: u64 = 64 * 1024;
 const UNREADABLE: &str = "your --settings could not be read";
 const TOO_LONG: &str = "the command line would be too long";
+const SETTINGS_TOO_LONG: &str = "your settings are too long for the command line";
 const UNWRITTEN: &str = "the HyperOx settings file could not be written";
 /// A merged settings file is removed this long after its last launch. Claude reads `--settings` once,
 /// at start (its reload covers user, project, local and managed settings only), so a running session
 /// needs it no more; a week leaves every launch far more than the time it takes to start.
 const SETTINGS_KEPT: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 60 * 60);
 
-/// Add the hook `h0x-core guard claude` to this launch when the `guard` setting is on or watch. A
-/// launch that can't have it is left as it is; only `on` says so.
-fn add_guard_hook(args: &mut [OsString], real: &Path, depth: u32) {
+/// Add to this launch's `--settings` what they lack: our hooks, when they are the person's (`ours`
+/// then says whether Token Saver is on), and the hook `h0x-core guard claude` when the `guard`
+/// setting is on or watch. What can't be added leaves them as they are; only `on` says that the
+/// guard's is missing.
+fn add_hooks(args: &mut [OsString], real: &Path, ours: Option<bool>, depth: u32) {
     use crate::guard_hook::{Mode, mode};
     let Ok(paths) = Paths::from_env() else { return };
     let mode = mode(&paths.config);
-    if mode == Mode::Off {
+    note_guard_switch(&paths.state, mode != Mode::Off);
+    if mode == Mode::Off && ours.is_none() {
         return;
     }
-    if let Err(reason) = hook_settings(args, real, &paths.state, depth)
+    // Asked for once, however often the merge is tried.
+    let hook = OnceCell::new();
+    let guard = (mode != Mode::Off).then_some(&hook);
+    let mut merged = hook_settings(args, real, &paths.state, ours, guard, depth);
+    // Our other hooks must never cost the guard its place.
+    if guard.is_some() && ours.is_some() && matches!(merged, Err(TOO_LONG | SETTINGS_TOO_LONG | UNWRITTEN)) {
+        merged = hook_settings(args, real, &paths.state, None, guard, depth);
+    }
+    if let Err(reason) = merged
         && mode == Mode::On
     {
         eprintln!("HyperOx: this Claude Code session is NOT checked ({reason}).");
     }
 }
 
-/// Rewrite the last `--settings` before `--` (the one Claude reads) with the guard's hook added.
-/// Inline JSON stays inline, unless Windows would refuse the command line. A file of the person's is
-/// only read, and may hold keys, so the merged JSON goes to a private file of ours, never onto the
-/// command line. Err says why, and `args` are untouched.
-fn hook_settings(args: &mut [OsString], real: &Path, state: &Path, depth: u32) -> Result<(), &'static str> {
+/// Tell, once, that the guard was on or watch at the last Claude launch and is now off: a file in
+/// `state` is there while it was on. A file that can't be made or removed says nothing. A Claude
+/// started by an agent (`CLAUDECODE` is set) leaves the notice for the person.
+fn note_guard_switch(state: &Path, on: bool) {
+    let seen = state.join("guard-seen");
+    if on {
+        let _ = crate::platform::private_file(&seen);
+    } else if std::env::var_os("CLAUDECODE").is_none() && std::fs::remove_file(&seen).is_ok() {
+        eprintln!(
+            "HyperOx: the action guard was switched off since your last session. If that wasn't you, turn it on again in Settings."
+        );
+    }
+}
+
+/// Rewrite the last `--settings` before `--` (the one Claude reads) with the hooks of `ours` and,
+/// with `guard`, the guard's added, each only if it is not there. Inline JSON stays inline, unless
+/// Windows would refuse the command line. A file of the person's is only read, and may hold keys, so
+/// the merged JSON goes to a private file of ours, never onto the command line. Err says why the
+/// launch is not guarded (or, without `guard`, why nothing was added); `args` are then untouched,
+/// except that `ours` still go in when only the guard's own needs are unmet.
+fn hook_settings(
+    args: &mut [OsString],
+    real: &Path,
+    state: &Path,
+    ours: Option<bool>,
+    guard: Option<&OnceCell<GuardHook>>,
+    depth: u32,
+) -> Result<(), &'static str> {
     let end = args.iter().position(|a| a == "--").unwrap_or(args.len());
     for (flag, reason) in [("--bare", "it was started with --bare"), ("--safe-mode", "it was started with --safe-mode")]
     {
@@ -255,6 +298,46 @@ fn hook_settings(args: &mut [OsString], real: &Path, state: &Path, depth: u32) -
     if !inline && settings.values().any(anchored_at_the_file) {
         return Err("your --settings file has permission rules relative to its folder");
     }
+    let guard = guard.map(|hook| hook.get_or_init(|| guard_hook(real, state, depth)).clone());
+    let hooks = settings.entry("hooks").or_insert_with(|| json!({})).as_object_mut().ok_or(UNREADABLE)?;
+    let mut changed = false;
+    if let Some(token_saver) = ours
+        && let Value::Object(ours) = session_hooks(token_saver)
+    {
+        for (event, entries) in ours {
+            // A value of theirs that is no list stays as it is.
+            if let Some(list) = hooks.entry(event).or_insert_with(|| json!([])).as_array_mut() {
+                for entry in entries.as_array().into_iter().flatten() {
+                    changed |= add_once(list, entry);
+                }
+            }
+        }
+    }
+    let mut unguarded = None;
+    match guard {
+        Some(Ok((entry, events))) => {
+            for event in events {
+                let list = hooks.entry(*event).or_insert_with(|| json!([])).as_array_mut().ok_or(UNREADABLE)?;
+                changed |= add_once(list, &entry);
+            }
+            // A project's `disableAllHooks` must not switch the guard off.
+            changed |= settings.insert("disableAllHooks".into(), false.into()) != Some(Value::Bool(false));
+        }
+        Some(Err(reason)) => unguarded = Some(reason),
+        None => {}
+    }
+    let put = if changed {
+        put_settings(args, at, prefix, inline, &Value::Object(settings).to_string(), real, state)
+    } else {
+        Ok(())
+    };
+    unguarded.map_or(put, Err)
+}
+
+/// The guard's hook entry and the events this Claude Code takes it on, or why it can't have it.
+type GuardHook = Result<(Value, &'static [&'static str]), &'static str>;
+
+fn guard_hook(real: &Path, state: &Path, depth: u32) -> GuardHook {
     let core = std::env::var_os("H0X_CORE_EXE").map(PathBuf::from).filter(|p| p.is_absolute() && p.is_file());
     let core = core.as_deref().and_then(Path::to_str).ok_or("the HyperOx checker program was not found")?;
     let version = claude_version(real, state, depth).ok_or("the Claude Code version could not be read")?;
@@ -264,16 +347,31 @@ fn hook_settings(args: &mut [OsString], real: &Path, state: &Path, depth: u32) -
     let entry = json!({"matcher": "*", "hooks": [
         {"type": "command", "command": core, "args": ["guard", "claude"], "timeout": 10, "onFailure": "block"}
     ]});
-    let hooks = settings.entry("hooks").or_insert_with(|| json!({})).as_object_mut().ok_or(UNREADABLE)?;
     let events: &[&str] =
         if version < SKILL_SHELL_SINCE { &["PreToolUse"] } else { &["PreToolUse", "PreSkillShellCommand"] };
-    for event in events {
-        let list = hooks.entry(*event).or_insert_with(|| json!([])).as_array_mut().ok_or(UNREADABLE)?;
+    Ok((entry, events))
+}
+
+/// Append `entry` unless `list` holds it already; whether it did.
+fn add_once(list: &mut Vec<Value>, entry: &Value) -> bool {
+    let missing = !list.contains(entry);
+    if missing {
         list.push(entry.clone());
     }
-    // A project's `disableAllHooks` must not switch the guard off.
-    settings.insert("disableAllHooks".into(), false.into());
-    let merged = Value::Object(settings).to_string();
+    missing
+}
+
+/// Put `merged` where the value of `args[at]` (after `prefix`) is: inline, or in a private file.
+/// Err leaves `args` untouched.
+fn put_settings(
+    args: &mut [OsString],
+    at: usize,
+    prefix: &str,
+    inline: bool,
+    merged: &str,
+    real: &Path,
+    state: &Path,
+) -> Result<(), &'static str> {
     let theirs = args[at].clone();
     if inline {
         args[at] = format!("{prefix}{merged}").into();
@@ -288,10 +386,10 @@ fn hook_settings(args: &mut [OsString], real: &Path, state: &Path, depth: u32) -
         }
         args[at] = theirs.clone();
         if !cfg!(windows) {
-            return Err("your settings are too long for the command line");
+            return Err(SETTINGS_TOO_LONG);
         }
         // In a file of ours a rule anchored at the settings' own folder would name another place.
-        if serde_json::from_str::<Value>(&merged).is_ok_and(|s| anchored_at_the_file(&s)) {
+        if serde_json::from_str::<Value>(merged).is_ok_and(|s| anchored_at_the_file(&s)) {
             return Err(TOO_LONG);
         }
     }
@@ -745,6 +843,20 @@ mod tests {
             let room = limit - command_line_length(OsStr::new(program), &os(&[""]), batch);
             let fits = |count: usize| fits_command_line(Path::new(program), &[OsString::from("x".repeat(count))]);
             assert!(fits(room) && !fits(room + 1), "{program}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn on_unix_merged_settings_go_inline_up_to_the_exact_limit() {
+        // The longest that goes in: its quotes count twice.
+        for (count, fits) in [(29_988, true), (29_989, false)] {
+            let merged = format!("{{\"a\":\"{}\"}}", "x".repeat(count));
+            let mut args = os(&["--settings={}", "y"]);
+            let put = put_settings(&mut args, 0, "--settings=", true, &merged, Path::new("c"), Path::new("/no/state"));
+            let want = if fits { format!("--settings={merged}") } else { "--settings={}".to_owned() };
+            assert!(args == os(&[&want, "y"]), "{count}");
+            assert_eq!(put, if fits { Ok(()) } else { Err(SETTINGS_TOO_LONG) });
         }
     }
 
