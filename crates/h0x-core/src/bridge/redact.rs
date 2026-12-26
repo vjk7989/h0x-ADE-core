@@ -49,25 +49,40 @@ pub fn redact_rpc(params: &RedactParams) -> Result<RedactResult, RpcError> {
 
 /// `text` with API keys, tokens, private keys and `password=...` values replaced.
 pub fn redact(text: &str) -> String {
-    let b = text.as_bytes();
     let mut out = String::with_capacity(text.len());
-    let (mut i, mut at) = (0, 0);
+    let mut at = 0;
+    for (start, end) in cuts(text) {
+        out.push_str(&text[at..start]);
+        out.push_str(MARK);
+        at = end;
+    }
+    out.push_str(&text[at..]);
+    out
+}
+
+/// The byte ranges `redact` cuts out of `text`: in order, apart, on character boundaries.
+pub(crate) fn cuts(text: &str) -> Vec<(usize, usize)> {
+    let b = text.as_bytes();
+    let mut cuts = Vec::new();
+    let mut i = 0;
     while i < b.len() {
         let word_start = i == 0 || !is_word(b[i - 1]);
         let cut = (if word_start { prefixed(b, i).map(|end| (i, end)).or_else(|| bearer(text, i)) } else { None })
             .or_else(|| if matches!(b[i], b'=' | b':') { assigned(b, i) } else { None })
             .or_else(|| pem(b, i));
         match cut {
-            Some((start, end)) => {
-                out.push_str(&text[at..start]);
-                out.push_str(MARK);
-                (at, i) = (end, end);
+            Some((start, mut end)) => {
+                // A key block's header search stops after so many bytes, maybe inside a character.
+                while !text.is_char_boundary(end) {
+                    end += 1;
+                }
+                cuts.push((start, end));
+                i = end;
             }
             None => i += 1,
         }
     }
-    out.push_str(&text[at..]);
-    out
+    cuts
 }
 
 fn is_word(c: u8) -> bool {
@@ -415,5 +430,42 @@ mod tests {
             assert_eq!(redact(&text), format!("Authorization: Bearer{gap}[redacted]"), "{gap:?}");
         }
         assert_eq!(redact("Bearer\u{a0}abc"), "Bearer\u{a0}abc", "short tokens stay");
+    }
+
+    #[test]
+    fn a_key_block_searched_up_to_the_inside_of_a_character_is_cut_after_it() {
+        // Nothing ends the END line: 80 bytes on, the cut may land in the middle of a character.
+        for wide in ["é", "✓", "🎉"] {
+            for pad in 0..4 {
+                let tail = format!("{}{}", "x".repeat(pad), wide.repeat(60));
+                let text = format!("a\n-----BEGIN PRIVATE KEY-----\nMIIE\n-----END {tail}");
+                let stop = (80..).find(|n| tail.is_char_boundary(*n)).unwrap();
+                assert_eq!(redact(&text), format!("a\n[redacted]{}", &tail[stop..]), "{pad} {wide}");
+                // The same inside the BEGIN line: no header, so nothing is cut.
+                let text = format!("-----BEGIN {tail}");
+                assert_eq!(redact(&text), text, "{pad} {wide}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_cuts_are_in_order_apart_and_on_character_boundaries() {
+        let sk = format!("sk-{}", "Zq9".repeat(8));
+        let texts = [
+            String::new(),
+            "é".into(),
+            sk.clone(),
+            format!("é{sk}é token={sk}; password=\"é\" ✓"),
+            format!("{sk}\n{sk} {sk}"),
+            format!("key=é🎉 -----BEGIN PRIVATE KEY-----\né-----END {}", "🎉".repeat(40)),
+        ];
+        for text in texts {
+            let mut last = 0;
+            for (start, end) in super::cuts(&text) {
+                assert!(last <= start && start < end && end <= text.len(), "{start}..{end} after {last}: {text}");
+                assert!(text.is_char_boundary(start) && text.is_char_boundary(end), "{start}..{end}: {text}");
+                last = end;
+            }
+        }
     }
 }
