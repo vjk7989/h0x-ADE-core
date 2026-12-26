@@ -24,7 +24,7 @@ const MAX_LINKS: usize = 40;
 /// The most texts of one add-on call that are looked up on disk; the rest are judged as text.
 const MAX_LOOKUPS: usize = 256;
 
-const FAILED: &str = "HyperOx couldn't check this action, so it was blocked. You can turn the checker off in \
+const FAILED: &str = "Hyper-0x couldn't check this action, so it was blocked. You can turn the checker off in \
                       Settings, or with guard = \"off\" in config.toml.";
 /// Claude's own tools that change nothing outside the session.
 const QUIET: &[&str] = &[
@@ -722,7 +722,7 @@ fn decide(actions: &[Action], keys: &[String], place: &Place, config: &Path) -> 
     if !ignored.is_empty() {
         reasons.push(format!("Some of your own rules are not in force: {}.", ignored.join(", ")));
     }
-    Some((decision, format!("HyperOx: {}", reasons.join(" "))))
+    Some((decision, format!("Hyper-0x: {}", reasons.join(" "))))
 }
 
 /// The rules of `guard-rules.json` beside the config; None without the file.

@@ -315,7 +315,7 @@ test('notices toast; browser notifications wait for the button and permission', 
 
   const away = await connected({ permission: 'granted', hidden: true });
   await away.ws().msg('notice', { terminal: 't2', agent: 'claude', kind: 'error', excerpt: null });
-  assert.deepEqual(away.notes, [{ title: 'HyperOx: claude hit an error', opts: { body: '', tag: 't2' } }]);
+  assert.deepEqual(away.notes, [{ title: 'Hyper-0x: claude hit an error', opts: { body: '', tag: 't2' } }]);
   const looking = await connected({ permission: 'granted', hidden: false });
   await looking.ws().msg('notice', { terminal: 't2', kind: 'done' });
   assert.deepEqual(looking.notes, [], 'no notification while the page is in view');
@@ -966,7 +966,7 @@ test('a login with a pinned computer checks the pinned fingerprint', async () =>
 
 test('each login error has its own text, and the fields are cleared after the reply', async () => {
   for (const [code, text] of [
-    ['login_off', 'Browser login is off on this computer. Use the pairing link from HyperOx (Settings → Remote).'],
+    ['login_off', 'Browser login is off on this computer. Use the pairing link from Hyper-0x (Settings → Remote).'],
     ['login_insecure', 'Sign-in only works over a secure link (https) or your local network.'],
     ['login_failed', 'Wrong username, password or code.'],
     ['login_locked', 'Too many tries. Try again in 15 minutes.'],

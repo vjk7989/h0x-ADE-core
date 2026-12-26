@@ -140,7 +140,7 @@ turns it off. If the value can't be read, the checks are on.
   action. In a `claude -p` run nobody can answer, so an ask is a refusal.
 - Your own rules go in `guard-rules.json` beside `config.toml`.
 - A session that can't be checked still starts and prints a line that starts
-  with "HyperOx: this Claude Code session is NOT checked", with the reason. It
+  with "Hyper-0x: this Claude Code session is NOT checked", with the reason. It
   needs Claude Code 2.1.295 or later.
 
 **It does not catch everything.** It reads the action, not what a program does

@@ -600,7 +600,7 @@ fn personal_rules_that_can_be_read_are_in_force() {
     largest.resize(1024 * 1024, b' ');
     for bytes in [text.clone().into_bytes(), format!("\u{feff}{text}").into_bytes(), largest] {
         std::fs::write(&rules, &bytes).unwrap();
-        assert_eq!(h.says("Bash", &ls), ("deny".into(), "HyperOx: No ls.".into()), "{} bytes", bytes.len());
+        assert_eq!(h.says("Bash", &ls), ("deny".into(), "Hyper-0x: No ls.".into()), "{} bytes", bytes.len());
         assert_eq!(h.says("Read", &json!({"file_path": "~/.ssh/id_rsa"})).0, "deny", "the built-in ones stay");
     }
     // `watch` stays silent with them.
@@ -658,7 +658,7 @@ fn personal_rules_that_are_not_understood_are_named_and_the_others_work() {
     std::fs::write(h.config("guard-rules.json"), rules.to_string()).unwrap();
     let (decision, reason) = h.says("Bash", &json!({"command": "ls"}));
     assert_eq!(decision, "deny");
-    assert_eq!(reason, "HyperOx: No ls. Some of your own rules are not in force: one, two, three.");
+    assert_eq!(reason, "Hyper-0x: No ls. Some of your own rules are not in force: one, two, three.");
 }
 
 // ---- What goes out ----

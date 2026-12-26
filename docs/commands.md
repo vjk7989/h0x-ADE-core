@@ -58,7 +58,7 @@ More
                               remote control from paired chat accounts: full
                               control of this machine (docs/bridge.md)
   safe status|install|calls   agent security guard for Claude Code: set safe_agents = "log" or
-                              "block" in config.toml; install puts it in HyperOx's own folder
+                              "block" in config.toml; install puts it in Hyper-0x's own folder
   skills scan|report|quarantine|install   check skills and MCP configs an agent can use
                               (SkillSpector + own checks, offline); quarantine moves a skill aside
   connect                     the API over stdin/stdout (ssh box h0x-core connect)
@@ -837,7 +837,7 @@ Usage: h0x-core safe [OPTIONS] <COMMAND>
 
 Commands:
   status   Whether the guard is installed, what an install needs, and the guards running now
-  install  Download and install the guard (uv and safeagents, pinned and checked) into HyperOx's own folder
+  install  Download and install the guard (uv and safeagents, pinned and checked) into Hyper-0x's own folder
   calls    The guard's newest calls that were flagged or blocked, newest first
   review   Check a finished Claude Code session with the guard's checks, offline (needs the guard installed)
   scrub    Save a copy of a Claude Code session with keys, emails, home folders and public IPs redacted (the session is not changed)
@@ -864,7 +864,7 @@ Options:
 ## h0x-core safe install
 
 ```text
-Download and install the guard (uv and safeagents, pinned and checked) into HyperOx's own folder
+Download and install the guard (uv and safeagents, pinned and checked) into Hyper-0x's own folder
 
 Usage: h0x-core safe install [OPTIONS]
 
@@ -1085,7 +1085,7 @@ Commands:
   scan        Check every skill and MCP config now (own checks plus SkillSpector when installed) and save the report
   report      Print the last saved report, without scanning again
   quarantine  Move a skill the last report lists to `skills-quarantine` beside its skills folder (nothing is deleted)
-  install     Download and install the skill scanner (SkillSpector, pinned and offline) into HyperOx's own folder
+  install     Download and install the skill scanner (SkillSpector, pinned and offline) into Hyper-0x's own folder
   help        Print this message or the help of the given subcommand(s)
 
 Options:
@@ -1096,7 +1096,7 @@ Options:
 ## h0x-core skills install
 
 ```text
-Download and install the skill scanner (SkillSpector, pinned and offline) into HyperOx's own folder
+Download and install the skill scanner (SkillSpector, pinned and offline) into Hyper-0x's own folder
 
 Usage: h0x-core skills install [OPTIONS]
 

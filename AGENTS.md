@@ -1,8 +1,8 @@
-# HyperOx core (h0x-core)
+# Hyper-0x ADE core (h0x-core)
 
 If AGENTS.local.md exists, read it too: the maintainer's local rules.
 
-`h0x-core` is HyperOx core, a terminal runtime for coding agents: it runs
+`h0x-core` is Hyper-0x core, a terminal runtime for coding agents: it runs
 programs in terminals, keeps them alive, relays raw bytes to any viewer,
 reads status from OSC 7501, and lets agents start, talk to, read, wait on and
 get notified by other agents. It draws nothing.
@@ -11,7 +11,7 @@ Read the code. This file only holds what reading won't tell you: the rules,
 the traps, and the handful of decisions that look arbitrary until you know
 why.
 
-The HyperOx maintainers own it. The code is authoritative; ask them about
+The Hyper-0x maintainers own it. The code is authoritative; ask them about
 conflicting requirements.
 
 `h0x-core --skill` prints the manual in `crates/h0x-core/src/SKILL.md`. The
@@ -47,7 +47,7 @@ layout or a workspace to return to, it does not belong here.
 - TDD. A test first for every required documented behavior. One good test per
   behavior, not five checking the same thing. A few end-to-end tests with real
   PTYs beat many mocks. The suite runs in seconds; keep it that way.
-- Do not change documented behavior silently. Behavior changes need the HyperOx
+- Do not change documented behavior silently. Behavior changes need the Hyper-0x
   maintainers' agreement.
 - Aim for source files under ~32 KB, hard cap 48 KB because read tools stop
   near 50. Split along a real seam when you next touch one that's over.
@@ -55,7 +55,7 @@ layout or a workspace to return to, it does not belong here.
 ## Traps
 
 - Tests and smokes run in isolated sessions (`H0X_CORE_SESSION`) with scratch XDG
-  paths under `/var/tmp`. Never touch the machine's real core, HyperOx, or its
+  paths under `/var/tmp`. Never touch the machine's real core, Hyper-0x, or its
   running agents. Clean up scratch data.
 - `just install` replaces the installed binary and restarts core. Running
   terminals are kept.
@@ -70,8 +70,8 @@ layout or a workspace to return to, it does not belong here.
 ## Contributing
 
 Work on a branch and open a pull request to `main`. CI must pass and the
-HyperOx maintainers approve; merges are squashed. Commit messages: lowercase
-conventional commits, single line, no AI co-author lines. Only the HyperOx
+Hyper-0x maintainers approve; merges are squashed. Commit messages: lowercase
+conventional commits, single line, no AI co-author lines. Only the Hyper-0x
 maintainers release (a `v*` tag).
 CHANGELOG.md: every release gets a `## [x.y.z] - YYYY-MM-DD` section
 (`### New` / `### Fixed`), written at release time from the commits since the

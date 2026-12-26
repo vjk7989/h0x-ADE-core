@@ -2,7 +2,7 @@
 
 Report bugs and request features in [issues](https://github.com/vjk7989/h0x-ADE-core/issues). Discuss bigger changes there before writing a PR. Keep PRs small and add tests for behavior changes.
 
-HyperOx core is an agent-neutral terminal runtime, not a multiplexer. We don't add per-agent integrations or hooks. Agent status comes only from OSC 7501; see [core's status docs](schema/README.md#status). Agent-specific status support belongs in the program or its integration, not core.
+Hyper-0x ADE core is an agent-neutral terminal runtime, not a multiplexer. We don't add per-agent integrations or hooks. Agent status comes only from OSC 7501; see [core's status docs](schema/README.md#status). Agent-specific status support belongs in the program or its integration, not core.
 
 ## Setup
 
@@ -34,5 +34,5 @@ Keep OS-specific code behind `platform/` and its shared interface, without `cfg`
 
 After changing dependencies, run `just notices` (Unix; needs `jq`) and review the generated licenses. Keep the [non-Cargo notices](distribution/notices/README.md) current too. `h0x-core --licenses` and every release archive carry these texts.
 
-PRs target `main`. Only the HyperOx maintainers publish releases.
+PRs target `main`. Only the Hyper-0x maintainers publish releases.
 At release time, write what users will notice in CHANGELOG.md under the version being released.

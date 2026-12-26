@@ -218,7 +218,7 @@ impl Bridge {
         });
         self.save(&st)?;
         let otpauth = format!(
-            "otpauth://totp/HyperOx:{user}?secret={seed}&issuer=HyperOx&algorithm=SHA1&digits=6&period={STEP_S}"
+            "otpauth://totp/Hyper-0x:{user}?secret={seed}&issuer=Hyper-0x&algorithm=SHA1&digits=6&period={STEP_S}"
         );
         Ok(LoginSetup { user: user.into(), password: generated, otpauth, recovery, revoked })
     }
@@ -412,7 +412,7 @@ mod tests {
         let seed = base32(&seed_of(&b));
         assert_eq!(
             s.otpauth,
-            format!("otpauth://totp/HyperOx:ana?secret={seed}&issuer=HyperOx&algorithm=SHA1&digits=6&period=30")
+            format!("otpauth://totp/Hyper-0x:ana?secret={seed}&issuer=Hyper-0x&algorithm=SHA1&digits=6&period=30")
         );
         let st = b.login_status().unwrap();
         assert_eq!(

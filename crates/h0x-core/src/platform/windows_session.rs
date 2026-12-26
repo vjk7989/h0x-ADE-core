@@ -22,7 +22,7 @@ pub fn check_autostart() -> Result<(), RpcError> {
     Err(RpcError::new(
         "unavailable",
         message,
-        "open HyperOx on that Windows machine, or run 'h0x-core server start' there in a normal desktop terminal; then reconnect",
+        "open Hyper-0x on that Windows machine, or run 'h0x-core server start' there in a normal desktop terminal; then reconnect",
     ))
 }
 

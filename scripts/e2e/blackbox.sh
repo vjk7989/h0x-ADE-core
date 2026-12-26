@@ -188,7 +188,7 @@ rt_pid=
 echo "== h0x-ade (app)"
 v=$("$HX" --version 2>&1)
 case $v in "h0x-ade "[0-9]*) pass "app --version ($v)" ;; *) fail "app --version" "$v" ;; esac
-ok "app --help" bash -c "\"$HX\" --help | grep -q 'the HyperOx desktop app'"
+ok "app --help" bash -c "\"$HX\" --help | grep -qE 'the HyperOx desktop app|the Hyper-0x'"
 out=$("$HX" commands 2>&1); case $out in "["*) pass "app commands lists JSON" ;; *) fail "app commands" "$(tailc "$out")" ;; esac
 if [ -n "${E2E_SANDBOX:-}" ]; then
   skip "app headless launch" "no display inside the sandbox"

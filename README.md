@@ -1,4 +1,4 @@
-# HyperOx core (h0x-core)
+# Hyper-0x ADE core (h0x-core)
 
 `h0x-core` is a headless terminal runtime for coding agents. It runs programs
 and agents in terminals that stay alive after you leave; agents can start other
@@ -7,7 +7,7 @@ take over. It draws nothing: use it from your shell, an agent, or your own app.
 
 ## Install
 
-HyperOx is in Beta: expect rough edges and breaking changes between releases.
+Hyper-0x is in Beta: expect rough edges and breaking changes between releases.
 
 ### Linux and macOS
 
@@ -153,10 +153,10 @@ See [Remote control (bridge)](docs/bridge.md).
 
 HyperOx by Buckleson Group: https://github.com/buckleson
 
-## Part of HyperOx
+## Part of Hyper-0x
 
-The HyperOx desktop app, [`h0x-ade`](https://github.com/vjk7989/h0x-ADE-app),
-and the HyperOx terminal runtime, [`h0x`](https://github.com/vjk7989/h0x-ADE-Runtime),
+The Hyper-0x desktop app, [`h0x-ade`](https://github.com/vjk7989/h0x-ADE-app),
+and the Hyper-0x terminal runtime, [`h0x`](https://github.com/vjk7989/h0x-ADE-Runtime),
 both run on this core.
 
 ## Docs

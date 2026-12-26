@@ -189,7 +189,7 @@ fn a_big_bash_output_is_replaced_on_stdout() {
     let u = &v["hookSpecificOutput"]["updatedToolOutput"];
     assert_eq!(u["interrupted"], false);
     let text = u["stdout"].as_str().unwrap();
-    assert!(text.starts_with("[HyperOx Token Saver: output "), "{text}");
+    assert!(text.starts_with("[Hyper-0x Token Saver: output "), "{text}");
     assert!(text.ends_with("\nline 0 copied ok  [x2000 alike]"), "{text}");
 }
 
@@ -660,7 +660,7 @@ fn outside(name: &str, args: &[&str], input: &[u8], env: &[(&str, &str)]) -> (Ou
 fn map_refused(out: &Output, what: &str) {
     assert_eq!(out.status.code(), Some(2), "{what}: {}", String::from_utf8_lossy(&out.stderr));
     assert!(out.stdout.is_empty(), "{what}: {}", String::from_utf8_lossy(&out.stdout));
-    assert_eq!(String::from_utf8_lossy(&out.stderr).trim_end(), "map works inside HyperOx terminals", "{what}");
+    assert_eq!(String::from_utf8_lossy(&out.stderr).trim_end(), "map works inside Hyper-0x terminals", "{what}");
 }
 
 #[test]
@@ -671,7 +671,7 @@ fn inside_a_terminal_a_stdin_over_two_megabytes_is_read_whole_and_replaced() {
     quiet(&out, "huge");
     let v: Value = serde_json::from_slice(&out.stdout).expect("one JSON object on stdout");
     let text = v["hookSpecificOutput"]["updatedToolOutput"]["stdout"].as_str().unwrap();
-    assert!(text.starts_with("[HyperOx Token Saver: output "), "{text}");
+    assert!(text.starts_with("[Hyper-0x Token Saver: output "), "{text}");
     assert_eq!(stats(name)["outputs"], 1, "the huge output is counted");
 }
 

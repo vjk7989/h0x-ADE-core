@@ -592,7 +592,7 @@ fn a_nested_launch_runs_and_a_runaway_chain_is_refused() {
     }
     let refused = at("8");
     assert_eq!(refused.status.code(), Some(127));
-    assert!(String::from_utf8_lossy(&refused.stderr).contains("resolves back to HyperOx"));
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("resolves back to Hyper-0x"));
 }
 
 /// The shim as the terminal's very first program asks the core before the program's pid may be
@@ -877,13 +877,13 @@ fn a_guard_that_cannot_start_or_is_skipped_says_so_and_claude_runs_unchanged() {
     let out = in_session(&rig, &s, &rig.shim, &["x"], &[("ANTHROPIC_BASE_URL", "http://127.0.0.1:9/fail")]);
     assert_eq!(
         stderr_of(&out),
-        "HyperOx Safe agents: the guard could not start (safeagents: boom). This Claude Code session is NOT checked."
+        "Hyper-0x Safe agents: the guard could not start (safeagents: boom). This Claude Code session is NOT checked."
     );
     assert_eq!(base_of(&out), "http://127.0.0.1:9/fail", "the person's own address is untouched");
     assert_eq!(lines(&out)[0], "[--settings]");
     // skipped: a cloud provider
     let out = in_session(&rig, &s, &rig.shim, &["x"], &[("CLAUDE_CODE_USE_BEDROCK", "1")]);
-    assert_eq!(stderr_of(&out), "HyperOx Safe agents: not checking this session (CLAUDE_CODE_USE_BEDROCK is set).");
+    assert_eq!(stderr_of(&out), "Hyper-0x Safe agents: not checking this session (CLAUDE_CODE_USE_BEDROCK is set).");
     assert_eq!(base_of(&out), "unset");
     // skipped: Claude's own settings set the address
     let claude_dir = s.root.join(".claude");
@@ -892,7 +892,7 @@ fn a_guard_that_cannot_start_or_is_skipped_says_so_and_claude_runs_unchanged() {
     let out = in_session(&rig, &s, &rig.shim, &["x"], &[]);
     let line = stderr_of(&out);
     assert!(
-        line.starts_with("HyperOx Safe agents: not checking this session (")
+        line.starts_with("Hyper-0x Safe agents: not checking this session (")
             && line.ends_with("settings.json sets ANTHROPIC_BASE_URL)."),
         "{line}"
     );
@@ -1242,7 +1242,7 @@ fn the_guard_hook_joins_the_persons_own_settings_and_their_file_stays() {
 #[cfg(unix)]
 #[test]
 fn a_session_that_cannot_be_checked_says_why_only_in_mode_on_and_runs_as_before() {
-    let note = |reason: &str| format!("HyperOx: this Claude Code session is NOT checked ({reason}).");
+    let note = |reason: &str| format!("Hyper-0x: this Claude Code session is NOT checked ({reason}).");
     for mode in ["on", "watch"] {
         let h = Hooked::new("hook-notes", Some(mode));
         let want = |reason: &str| if mode == "on" { note(reason) } else { String::new() };
@@ -1279,7 +1279,7 @@ fn an_unreadable_version_says_so_and_an_older_skill_shell_has_one_event() {
     let h = Hooked::new("hook-version", Some("on"));
     let (got, err) = h.run("junk", &["x"]);
     assert_eq!(got[1], format!("[{}]", claude_settings(true)));
-    assert_eq!(err, "HyperOx: this Claude Code session is NOT checked (the Claude Code version could not be read).");
+    assert_eq!(err, "Hyper-0x: this Claude Code session is NOT checked (the Claude Code version could not be read).");
     let (got, err) = h.run("2.1.331", &["x"]);
     assert_eq!(err, "");
     assert_guarded(&json_word(&got[1], ""), &["PreToolUse"]);
@@ -1351,7 +1351,7 @@ fn a_settings_file_that_cannot_be_moved_or_written_is_left_alone_with_a_note() {
     let kept = |reason: &str| {
         let (got, err) = h.run("2.1.358", &["--settings", path]);
         assert_eq!(got, ["[--settings]".to_owned(), format!("[{path}]")]);
-        assert_eq!(err, format!("HyperOx: this Claude Code session is NOT checked ({reason})."));
+        assert_eq!(err, format!("Hyper-0x: this Claude Code session is NOT checked ({reason})."));
     };
     // `/x` is anchored at the file's own folder; `//x`, `~/x` and commands are not.
     std::fs::write(&file, r#"{"permissions":{"deny":["Read(/secrets/**)"]}}"#).unwrap();
@@ -1362,12 +1362,12 @@ fn a_settings_file_that_cannot_be_moved_or_written_is_left_alone_with_a_note() {
     let dir = h.s.root.join("state/h0x-core/test/claude-settings");
     std::fs::remove_dir_all(&dir).unwrap();
     std::fs::write(&dir, "").unwrap();
-    kept("the HyperOx settings file could not be written");
+    kept("the Hyper-0x settings file could not be written");
 }
 
 // ---- GB-4 at its edges, Unix ----
 
-const NOTE: &str = "HyperOx: this Claude Code session is NOT checked (";
+const NOTE: &str = "Hyper-0x: this Claude Code session is NOT checked (";
 
 #[cfg(unix)]
 impl Hooked {
@@ -2416,7 +2416,7 @@ fn a_codex_with_a_settings_word_is_no_claude() {
 
 // ---- RA-C3: the guard was switched off since the last Claude ----
 
-const SWITCHED_OFF: &str = "HyperOx: the action guard was switched off since your last session. If that wasn't you, turn it on again in Settings.";
+const SWITCHED_OFF: &str = "Hyper-0x: the action guard was switched off since your last session. If that wasn't you, turn it on again in Settings.";
 
 #[test]
 fn a_guard_that_was_switched_off_is_told_once_however_it_went_off() {

@@ -138,7 +138,7 @@ fn find_real(path: &OsStr, name: &str) -> Option<PathBuf> {
 /// Shim mode: run the real `name` (`claude` or `codex`) with `args`; returns the exit code (unix: only on failure).
 pub fn run(name: &str, mut args: Vec<OsString>) -> i32 {
     let Some(depth) = next_depth(std::env::var_os(DEPTH_VAR).as_deref()) else {
-        eprintln!("{name} resolves back to HyperOx");
+        eprintln!("{name} resolves back to Hyper-0x");
         return 127;
     };
     let Some(real) = find_real(&std::env::var_os("PATH").unwrap_or_default(), name) else {
@@ -186,7 +186,7 @@ const VERSIONS_BYTES: u64 = 64 * 1024;
 const UNREADABLE: &str = "your --settings could not be read";
 const TOO_LONG: &str = "the command line would be too long";
 const SETTINGS_TOO_LONG: &str = "your settings are too long for the command line";
-const UNWRITTEN: &str = "the HyperOx settings file could not be written";
+const UNWRITTEN: &str = "the Hyper-0x settings file could not be written";
 /// A merged settings file is removed this long after its last launch. Claude reads `--settings` once,
 /// at start (its reload covers user, project, local and managed settings only), so a running session
 /// needs it no more; a week leaves every launch far more than the time it takes to start.
@@ -215,7 +215,7 @@ fn add_hooks(args: &mut [OsString], real: &Path, ours: Option<bool>, depth: u32)
     if let Err(reason) = merged
         && mode == Mode::On
     {
-        eprintln!("HyperOx: this Claude Code session is NOT checked ({reason}).");
+        eprintln!("Hyper-0x: this Claude Code session is NOT checked ({reason}).");
     }
 }
 
@@ -228,7 +228,7 @@ fn note_guard_switch(state: &Path, on: bool) {
         let _ = crate::platform::private_file(&seen);
     } else if std::env::var_os("CLAUDECODE").is_none() && std::fs::remove_file(&seen).is_ok() {
         eprintln!(
-            "HyperOx: the action guard was switched off since your last session. If that wasn't you, turn it on again in Settings."
+            "Hyper-0x: the action guard was switched off since your last session. If that wasn't you, turn it on again in Settings."
         );
     }
 }
@@ -339,7 +339,7 @@ type GuardHook = Result<(Value, &'static [&'static str]), &'static str>;
 
 fn guard_hook(real: &Path, state: &Path, depth: u32) -> GuardHook {
     let core = std::env::var_os("H0X_CORE_EXE").map(PathBuf::from).filter(|p| p.is_absolute() && p.is_file());
-    let core = core.as_deref().and_then(Path::to_str).ok_or("the HyperOx checker program was not found")?;
+    let core = core.as_deref().and_then(Path::to_str).ok_or("the Hyper-0x checker program was not found")?;
     let version = claude_version(real, state, depth).ok_or("the Claude Code version could not be read")?;
     if version < HOOK_SINCE {
         return Err("Claude Code is older than 2.1.295, please update");
@@ -613,12 +613,12 @@ fn is_local_guard_url(url: &str) -> bool {
 }
 
 fn skip_note(reason: &str) -> String {
-    format!("HyperOx Safe agents: not checking this session ({}).", without_controls(reason))
+    format!("Hyper-0x Safe agents: not checking this session ({}).", without_controls(reason))
 }
 
 fn error_note(reason: &str) -> String {
     format!(
-        "HyperOx Safe agents: the guard could not start ({}). This Claude Code session is NOT checked.",
+        "Hyper-0x Safe agents: the guard could not start ({}). This Claude Code session is NOT checked.",
         without_controls(reason)
     )
 }
@@ -1766,7 +1766,7 @@ mod tests {
         assert_eq!(
             from_reply(Ok(json!({"error": "safeagents: boom"}))),
             Guard::Note(
-                "HyperOx Safe agents: the guard could not start (safeagents: boom). This Claude Code session is NOT checked."
+                "Hyper-0x Safe agents: the guard could not start (safeagents: boom). This Claude Code session is NOT checked."
                     .into()
             )
         );
@@ -1781,19 +1781,19 @@ mod tests {
     fn notes_are_one_line_without_control_characters() {
         assert_eq!(
             skip_note("CLAUDE_CODE_USE_BEDROCK is set"),
-            "HyperOx Safe agents: not checking this session (CLAUDE_CODE_USE_BEDROCK is set)."
+            "Hyper-0x Safe agents: not checking this session (CLAUDE_CODE_USE_BEDROCK is set)."
         );
         let note = error_note("a\r\nb\x1b[31mred\x07");
         assert_eq!(
             note,
-            "HyperOx Safe agents: the guard could not start (ab[31mred). This Claude Code session is NOT checked."
+            "Hyper-0x Safe agents: the guard could not start (ab[31mred). This Claude Code session is NOT checked."
         );
         assert!(without_controls(&"x".repeat(500)).len() <= 200);
     }
 
     // ---- SA-3 edges: what a core answer may put in Claude's environment, and the notes ----
 
-    const CANNOT: &str = "HyperOx Safe agents: the guard could not start (";
+    const CANNOT: &str = "Hyper-0x Safe agents: the guard could not start (";
     const NOT_CHECKED: &str = "). This Claude Code session is NOT checked.";
 
     /// Where a URL makes Node (WHATWG URL) connect: only `127.0.0.1` on a real port counts as our
@@ -1925,7 +1925,7 @@ mod tests {
         // the same for the skip note
         let skip = skip_note(&error);
         assert!(!skip.chars().any(char::is_control) && skip.ends_with(")."), "{skip:?}");
-        let reason = skip.strip_prefix("HyperOx Safe agents: not checking this session (").unwrap();
+        let reason = skip.strip_prefix("Hyper-0x Safe agents: not checking this session (").unwrap();
         assert_eq!(reason.strip_suffix(").").unwrap().chars().count(), 200);
     }
 
@@ -1946,7 +1946,7 @@ mod tests {
     #[test]
     fn a_skip_note_keeps_a_windows_path_with_spaces_as_it_is() {
         let reason = r"C:\Users\A B\.claude\settings.json sets ANTHROPIC_BASE_URL";
-        assert_eq!(skip_note(reason), format!("HyperOx Safe agents: not checking this session ({reason})."));
+        assert_eq!(skip_note(reason), format!("Hyper-0x Safe agents: not checking this session ({reason})."));
     }
 
     #[test]
@@ -1982,7 +1982,7 @@ mod tests {
         let note = error_note("cannot reach https://user:pass@gw.example/v1?key=abc#frag now");
         assert_eq!(reason_of(&note), "cannot reach https://gw.example/v1 now");
         let note = skip_note("see http://a:b@h:1/x?token=1");
-        assert_eq!(note, "HyperOx Safe agents: not checking this session (see http://h:1/x).");
+        assert_eq!(note, "Hyper-0x Safe agents: not checking this session (see http://h:1/x).");
         assert!(!error_note("password=hunter2 failed").contains("hunter2"));
     }
 
