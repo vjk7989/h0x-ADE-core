@@ -37,7 +37,7 @@ def answer(root, mode, path):
     body = file.read_bytes()
     if mode == 1 and name == "latest.json":
         # One byte, inside a string, so it stays valid JSON and only the signature can tell.
-        changed = body.replace(b"HyperOx ", b"HyperOy ", 1)
+        changed = body.replace(b"https://github.com/", b"https://github.con/", 1)
         if changed == body:
             return 599, b"", False
         body = changed
