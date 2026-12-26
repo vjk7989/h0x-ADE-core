@@ -228,6 +228,7 @@ mod tests {
     #[tokio::test]
     async fn repeated_failures_back_off_and_a_recovered_write_clears_the_error() {
         let (started, attempts) = mpsc::channel();
+        let (release, blocked) = mpsc::channel();
         let mut left = 4;
         let writer = RegistryWriter::start(move |bytes| {
             started.send((std::time::Instant::now(), bytes.to_vec())).unwrap();
@@ -235,12 +236,15 @@ mod tests {
                 left -= 1;
                 return Err(io::Error::other(format!("disk full, {left} more")));
             }
+            blocked.recv_timeout(Duration::from_secs(10)).unwrap();
             Ok(())
         })
         .unwrap();
         writer.save(vec![7]);
         let first = writer.flush().await.unwrap_err().to_string();
         assert!(first.starts_with("disk full"), "{first}");
+        // Only now may a write succeed, so a late first flush could not miss the failure.
+        release.send(()).unwrap();
         // Every retry writes the same snapshot without a new save, each later than the last.
         let mut times = Vec::new();
         for _ in 0..5 {
@@ -249,15 +253,21 @@ mod tests {
             times.push(at);
         }
         let gaps: Vec<Duration> = times.windows(2).map(|w| w[1] - w[0]).collect();
-        assert!(gaps[0] >= FIRST_RETRY - Duration::from_millis(5), "first retry waited {:?}", gaps[0]);
-        for pair in gaps.windows(2) {
-            assert!(pair[1] > pair[0], "the retry backs off: {gaps:?}");
-        }
+        // A stalled machine stretches any gap, so gaps are held to their own delay, not to each other.
+        let least = |n: u32| FIRST_RETRY * 2u32.pow(n) - Duration::from_millis(5);
+        assert!((0..).zip(&gaps).all(|(n, gap)| *gap >= least(n)), "the retry backs off: {gaps:?}");
+        // One delay long enough for the last gap would show in every gap.
+        assert!(gaps.iter().any(|gap| *gap < least(3)), "the retry starts short: {gaps:?}");
         assert!(gaps.iter().all(|gap| *gap <= MAX_RETRY + Duration::from_secs(1)), "{gaps:?}");
+        // An attempt is reported when it starts; until its success is recorded, flush has the old error.
+        let mut completed = writer.completed.clone();
+        let saved = completed.wait_for(|done| done.saved == 1);
+        tokio::time::timeout(Duration::from_secs(10), saved).await.unwrap().unwrap();
         writer.flush().await.unwrap();
         writer.flush().await.unwrap();
-        assert!(attempts.try_recv().is_err(), "a recovered writer stops retrying");
+        // Closing writes whatever is still queued and joins the worker.
         drop(writer);
+        assert!(attempts.try_recv().is_err(), "a recovered writer stops retrying");
     }
 
     #[tokio::test]
