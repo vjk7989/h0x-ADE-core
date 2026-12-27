@@ -471,10 +471,12 @@ fn lose_holder_with_codex(label_off: bool, exits_first: bool) -> Vec<String> {
 }
 
 /// What the fake codex logs for a resume: the shim's own `-c notify=<json>` pair (the core's program,
-/// `hook session --agent codex`; a vouched terminal gets it when the person has no `notify`), then exactly the resume words.
+/// `hook session --agent codex`; a vouched terminal gets it when the person has no `notify`) and the sessions hint (a
+/// terminal without a parent, and no `developer_instructions` of the person's), then exactly the resume words.
 fn shimmed_resume() -> String {
     let notify = serde_json::json!([BIN, "hook", "session", "--agent", "codex"]);
-    format!("-c notify={notify} resume {SESSION}")
+    let hint = serde_json::json!(h0x_core::session_hook::SESSIONS_HINT);
+    format!("-c notify={notify} -c developer_instructions={hint} resume {SESSION}")
 }
 
 #[test]

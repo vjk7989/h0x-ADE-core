@@ -385,3 +385,55 @@ pub fn wait_until_for(what: &str, timeout: Duration, mut ok: impl FnMut() -> boo
 pub fn pid_alive(pid: i64) -> bool {
     unsafe { libc::kill(pid as i32, 0) == 0 }
 }
+
+/// A stand-in for a terminal's core at `socket`: `answer(method)` gives the raw reply and how long it
+/// takes; None: the caller waits for ever. Returns the environment of a terminal there.
+pub fn fake_core(
+    socket: &std::path::Path,
+    answer: impl Fn(&str) -> Option<(u64, String)> + Clone + Send + 'static,
+) -> [(&'static str, String); 3] {
+    let listener = std::os::unix::net::UnixListener::bind(socket).unwrap();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let answer = answer.clone();
+            std::thread::spawn(move || {
+                let mut line = String::new();
+                BufReader::new(&stream).read_line(&mut line).unwrap();
+                let request: Value = serde_json::from_str(&line).unwrap();
+                match answer(request["method"].as_str().unwrap()) {
+                    Some((ms, reply)) => {
+                        std::thread::sleep(Duration::from_millis(ms));
+                        let _ = (&stream).write_all(reply.as_bytes());
+                    }
+                    None => std::thread::sleep(Duration::from_secs(600)),
+                }
+            });
+        }
+    });
+    [
+        ("H0X_TERMINAL_ID", "t1".into()),
+        ("H0X_SCOPE", "secret".into()),
+        ("H0X_TERMINAL_SOCKET", socket.display().to_string()),
+    ]
+}
+
+/// Answers of a core that say nothing certain about a parent: late, never, broken, or an error.
+pub fn no_answers() -> Vec<(&'static str, Option<(u64, String)>)> {
+    let now = |text: &str| Some((0, text.to_owned()));
+    vec![
+        ("after the limit", Some((600, format!("{TOP_LEVEL}\n")))),
+        ("never", None),
+        ("closed without a word", now("")),
+        ("no JSON", now("not json\n")),
+        ("cut off", now(&TOP_LEVEL[..TOP_LEVEL.len() - 3])),
+        ("no parent field", now("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"address\":\"t1\"}}\n")),
+        ("an empty parent", now("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"parent\":\"\"}}\n")),
+        ("no result", now("{\"jsonrpc\":\"2.0\",\"id\":1}\n")),
+        ("a list", now("[]\n")),
+        ("an error", now("{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32000,\"message\":\"no\"}}\n")),
+    ]
+}
+
+/// The core's answer for a terminal without a parent.
+pub const TOP_LEVEL: &str = r#"{"jsonrpc":"2.0","id":1,"result":{"address":"t1","parent":null}}"#;
+pub const VOUCHED: &str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":true}}\n";

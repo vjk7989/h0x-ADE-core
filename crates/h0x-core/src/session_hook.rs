@@ -1,11 +1,13 @@
 //! `h0x-core hook session [--agent <name>]`: a SessionStart hook that records the agent's exact
 //! session id on the HyperOx terminal it runs in (private label `h0x.session=<agent>:<id>`).
-//! Only a vouched terminal gets the label. It never fails and never prints: any problem is exit 0.
+//! Only a vouched terminal gets the label. It never fails: any problem is exit 0. It prints one thing
+//! only: to Claude in a vouched terminal without a parent, how to open more sessions, as the hook's
+//! extra context (`SESSIONS_HINT`, at every start, resume, clear and compact).
 //! Codex has no SessionStart hook: its `notify` program is given one JSON event as its last
 //! argument (`--agent codex '<json>'`), whose `thread-id` is the session id.
 
 use serde_json::{Value, json};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::time::Duration;
 
 /// The most hook input read; larger is bad input.
@@ -13,6 +15,21 @@ const MAX_INPUT: u64 = 4 * 1024 * 1024;
 /// The most the label update may delay the hook's exit.
 const LABEL_WAIT: Duration = Duration::from_millis(500);
 const LABEL: &str = "h0x.session";
+/// What a session is told about opening others (ADR-196). One line without `"`, `<`, `>`, `&`, `|`,
+/// `^`, `%` or `!`: Codex takes it as a command line word, on Windows through a `.cmd`.
+pub const SESSIONS_HINT: &str = "Hyper-0x: only when the user asks for another session, another agent or parallel \
+work, start it with `h0x-core run --bg --name NAME AGENT 'TASK'` (AGENT: claude or codex; TASK: no quotes inside) \
+instead of a built-in sub-agent tool: the user sees these sessions beside this one. If it will change files in a git project, first run \
+`h0x-core worktree create BRANCH` and put `--cwd 'PATH'`, with the path it returns, before AGENT. Never use plain \
+`git worktree` or another `wt`; if create fails, say so and give the sessions different files. Run \
+`h0x-core worktree merge 'PATH'` only when the user says so. Full manual: `h0x-core --skill`.";
+
+/// The hint for the session in the terminal `record` describes (the core's answer to `terminal.get`
+/// or `terminal.label`): None for a child, which starts no sessions on its own, and for an answer
+/// that does not say. The one place to switch the hint off.
+pub fn sessions_hint(record: &Value) -> Option<&'static str> {
+    record.get("parent").is_some_and(Value::is_null).then_some(SESSIONS_HINT)
+}
 
 pub fn run(args: &[Option<&str>]) -> i32 {
     let notify = notify_event(args);
@@ -40,7 +57,14 @@ pub fn run(args: &[Option<&str>]) -> i32 {
         if let Some(value) = agent.and_then(label)
             && crate::client::vouched()
         {
-            record(value);
+            let terminal = record(value);
+            // Only Claude reads what a SessionStart hook prints.
+            if agent == Some("claude")
+                && let Some(hint) = terminal.as_ref().and_then(sessions_hint)
+            {
+                let out = json!({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": hint}});
+                let _ = writeln!(std::io::stdout(), "{out}");
+            }
         }
     });
     0
@@ -97,21 +121,21 @@ fn canonical_uuid(id: &str) -> bool {
         })
 }
 
-/// Sets the label through the terminal's own socket, without holding the hook up for long.
-fn record(value: String) {
+/// Sets the label through the terminal's own socket, without holding the hook up for long; gives the
+/// terminal's record back, or None when the core did not answer in time.
+fn record(value: String) -> Option<Value> {
     let (Ok(terminal), Some(socket)) = (std::env::var("H0X_TERMINAL_ID"), std::env::var_os("H0X_TERMINAL_SOCKET"))
     else {
-        return;
+        return None;
     };
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let stream = crate::platform::connect(std::path::Path::new(&socket)).ok();
         let labels = json!({(LABEL): value});
-        let _ =
-            stream.map(|s| crate::client::call(&s, "terminal.label", json!({"terminal": terminal, "labels": labels})));
-        let _ = tx.send(());
+        let params = json!({"terminal": terminal, "labels": labels});
+        let _ = tx.send(stream.and_then(|s| crate::client::call(&s, "terminal.label", params).ok()));
     });
-    let _ = rx.recv_timeout(LABEL_WAIT);
+    rx.recv_timeout(LABEL_WAIT).ok().flatten()
 }
 
 #[cfg(test)]
@@ -334,5 +358,33 @@ mod tests {
     #[test]
     fn the_label_value_is_agent_colon_id() {
         assert_eq!(value("gemini-cli", &event("")).as_deref(), Some(format!("gemini-cli:{ID}").as_str()));
+    }
+
+    #[test]
+    fn only_a_record_that_says_no_parent_gets_the_hint() {
+        assert_eq!(sessions_hint(&json!({"address": "t1", "parent": null})), Some(SESSIONS_HINT));
+        for other in [
+            json!({"parent": "t1"}),
+            json!({"parent": "vps/t3"}),
+            json!({"parent": ""}),
+            json!({"parent": false}),
+            json!({"parent": {}}),
+            json!({"address": "t1"}),
+            json!({}),
+            json!([]),
+            json!("parent"),
+            Value::Null,
+        ] {
+            assert_eq!(sessions_hint(&other), None, "{other}");
+        }
+    }
+
+    /// It is passed as one word through cmd, and in the TOML string `json!` writes.
+    #[test]
+    fn the_hint_is_one_line_that_no_shell_or_quoting_changes() {
+        assert!(SESSIONS_HINT.bytes().all(|b| (b' '..=b'~').contains(&b)), "one line of plain ASCII");
+        assert!(!SESSIONS_HINT.contains(['"', '\\', '<', '>', '&', '|', '^', '%', '!']));
+        assert!(!SESSIONS_HINT.contains("  ") && SESSIONS_HINT.trim() == SESSIONS_HINT);
+        assert_eq!(json!(SESSIONS_HINT).to_string(), format!("\"{SESSIONS_HINT}\""));
     }
 }

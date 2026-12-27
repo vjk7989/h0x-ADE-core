@@ -54,6 +54,38 @@ inspection, even after the core restarts. To recover: `h0x-core read <t>`; resol
 `h0x-core keys <t> down enter`), then send the task. Do not blindly resend after a
 failed send: it may still have arrived; read first.
 
+## Worktrees: own files for each session
+
+A session that will change files in a git repository gets its own folder and
+branch, so two sessions never write the same files. One that only reads or
+checks uses the main folder. Use these commands, never plain `git worktree` or
+a `wt` of your own.
+
+```sh
+h0x-core worktree create fix-tests        # from the repository; prints the new folder's `path`
+h0x-core run --bg --name fix --cwd '<path>' claude "Fix the failing test in x.rs. Commit your work."
+h0x-core worktree list                    # every worktree; `dirty` = unsaved work, `ahead` = its own commits
+h0x-core worktree merge '<path>'          # only when your user says so
+h0x-core worktree remove '<path>'         # throw the folder away without merging
+```
+
+- `create` makes a new branch from the default branch (`--base` for another), or
+  checks out an existing one. It fails if that branch already has a worktree.
+  The folder is `~/.h0x/worktrees/<repo>/<branch>`.
+- `merge` also commits whatever the folder has not committed, untracked files
+  included, joins the branch into one commit on the default branch (`--target`,
+  `--no-squash` change that), then removes the folder and the branch. Stop the
+  session working there first.
+- A conflict fails with `conflict` and names the files; the target branch is not
+  changed. Show your user; rebase and resolve in the folder, then merge again.
+- Merge also fails, leaving the target alone, when the main folder has uncommitted
+  changes to the same files.
+- `remove` refuses a folder with uncommitted or untracked files (`dirty`), and
+  submodule commits that no remote has (`unpushed`). `--force` discards them:
+  only when your user says so. An unmerged branch is kept.
+- Outside a git repository, or with `missing_tool`, say so and give each session
+  different files.
+
 ## Talk, wait, and collect results
 
 ```sh
@@ -285,5 +317,7 @@ paths start at your current folder. Prefer explicit paths for remote work.
   every terminal. Tests need their own `H0X_CORE_SESSION` and scratch XDG paths.
 - Errors are `{error: {kind, message, hint}}` on stderr. Exit codes include
   3 not_found, 7 needs_target, 9 blocked, 10 status_mismatch, 11 finished.
-- Codex must run with `--no-daemon` (including templates), or its commands
-  execute outside h0x-core.
+- A Codex whose `codex --help` lists `--no-daemon` shares one background server:
+  start it with that option (also in templates), or its commands execute outside
+  h0x-core. Older versions (0.147.0 and before) refuse the option: start them
+  without it.

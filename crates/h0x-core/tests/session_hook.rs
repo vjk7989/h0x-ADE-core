@@ -24,6 +24,13 @@ fn hook(s: &Session, env: &[(&str, String)], input: &str) -> std::process::Outpu
     child.wait_with_output().unwrap()
 }
 
+/// What a vouched Claude without a parent is told: the one line its session hook prints.
+fn hint_line() -> String {
+    let hint = h0x_core::session_hook::SESSIONS_HINT;
+    let out = serde_json::json!({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": hint}});
+    format!("{out}\n")
+}
+
 fn silent_success(out: &std::process::Output) {
     assert_eq!(out.status.code(), Some(0));
     assert!(out.stdout.is_empty() && out.stderr.is_empty(), "{out:?}");
@@ -44,7 +51,7 @@ fn only_a_hook_inside_the_terminal_records_the_session() {
     wait_until("the hook inside the terminal", || s.root.join("done").exists());
     let read = |name: &str| std::fs::read_to_string(s.root.join(name)).unwrap();
     assert_eq!(read("hook.code").trim(), "0");
-    assert_eq!(read("hook.out"), "", "a hook prints nothing");
+    assert_eq!(read("hook.out"), hint_line(), "a top-level Claude is told about sessions, nothing else");
     assert_eq!(get(&s, &t)["labels"]["h0x.session"], format!("claude:{INSIDE}"), "vouched: the label is set");
 
     // Outside the terminal, with its secret copied: the secret alone is not enough.
@@ -220,7 +227,7 @@ fn inside_the_terminal_only_well_formed_input_records_the_session() {
     wait_until("the compact start", || s.root.join("done").exists());
     assert_eq!(label(), Some(format!("codex:{c}").into()), "any source, compact too; the agent is named");
 
-    assert_eq!(read("hook.out"), "", "a hook prints nothing");
+    assert_eq!(read("hook.out"), hint_line(), "only the good Claude start prints, and only the hint");
     let codes = read("codes");
     assert_eq!(codes.lines().count(), 14, "{codes}");
     assert!(codes.lines().all(|c| c == "0"), "{codes}");
@@ -307,4 +314,107 @@ fn notify_edge_inside_the_terminal_only_a_finished_turn_with_a_uuid_records() {
     let codes = read("codes");
     assert_eq!(codes.lines().count(), 12, "{codes}");
     assert!(codes.lines().all(|c| c == "0"), "{codes}");
+}
+
+// --- the sessions hint (TEAM-2 test writer) --------------------------------------------------
+
+#[test]
+fn start_resume_clear_and_compact_each_print_one_object_and_record_the_session() {
+    let s = Session::new();
+    let root = s.root.display();
+    let sources = ["startup", "resume", "clear", "compact"];
+    let id = |n: usize| format!("0b1c2d3e-4f50-4a6b-8c7d-9e0f1a2b3c4{n}");
+    for (n, source) in sources.iter().enumerate() {
+        let event = format!(r#"{{"session_id":"{}","hook_event_name":"SessionStart","source":"{source}"}}"#, id(n));
+        std::fs::write(s.root.join(format!("{source}.json")), event).unwrap();
+    }
+    // Each waits for its turn, so the label can be read in between.
+    let body = script(
+        &s,
+        &format!(
+            "for i in {}; do w go-$i; {BIN} hook session --agent claude < {root}/$i.json > {root}/$i.out 2> {root}/$i.err; \
+             echo $? > {root}/$i.code; : > {root}/$i.done; done; sleep 100",
+            sources.join(" ")
+        ),
+    );
+    let t = run(&s, &["sh", "-c", &body]);
+    for (n, source) in sources.iter().enumerate() {
+        touch(&s, &format!("go-{source}"));
+        wait_until(source, || s.root.join(format!("{source}.done")).exists());
+        let read = |what: &str| std::fs::read_to_string(s.root.join(format!("{source}.{what}"))).unwrap();
+        assert_eq!((read("code").trim(), read("err").as_str()), ("0", ""), "{source}");
+        assert_eq!(read("out"), hint_line(), "{source}");
+        assert_eq!(get(&s, &t)["labels"]["h0x.session"], format!("claude:{}", id(n)), "{source}");
+    }
+}
+
+/// Children are recorded like any session but told nothing, also when their parent is gone.
+#[test]
+fn a_child_claude_is_recorded_and_told_nothing_even_after_its_parent_ended() {
+    let s = Session::new();
+    let root = s.root.display();
+    std::fs::write(s.root.join("event.json"), event(INSIDE)).unwrap();
+    let parent = run(&s, &["sleep", "100"]);
+    let body = script(
+        &s,
+        &format!(
+            "for i in 1 2; do w go-$i; {BIN} hook session < {root}/event.json > {root}/out-$i 2>&1; \
+             echo $? >> {root}/codes; : > {root}/done-$i; done; sleep 100"
+        ),
+    );
+    let child = run(&s, &["--parent", &parent, "--outlive-parent", "sh", "-c", &body]);
+    let out = |n: &str| {
+        touch(&s, &format!("go-{n}"));
+        wait_until("the child's hook", || s.root.join(format!("done-{n}")).exists());
+        std::fs::read_to_string(s.root.join(format!("out-{n}"))).unwrap()
+    };
+    assert_eq!(out("1"), "", "a child starts no sessions on its own");
+    assert_eq!(get(&s, &child)["labels"]["h0x.session"], format!("claude:{INSIDE}"));
+    s.json(&["kill", &parent]);
+    s.json(&["rm", &parent]);
+    assert_eq!(out("2"), "", "still a child without its parent");
+    assert_eq!(std::fs::read_to_string(s.root.join("codes")).unwrap(), "0\n0\n");
+}
+
+#[test]
+fn a_core_that_is_late_broken_or_gone_costs_the_hook_no_error_and_little_time() {
+    let s = Session::new();
+    let start = event(INSIDE);
+    let limit = std::time::Duration::from_secs(3);
+    let answers = |name: &str, label: Option<(u64, String)>, vouch: Option<(u64, String)>| {
+        let env = fake_core(&s.root.join(name), move |method| match method {
+            "terminal.vouch" => vouch.clone(),
+            "terminal.label" => label.clone(),
+            other => panic!("asked {other}"),
+        });
+        let begun = std::time::Instant::now();
+        let out = hook(&s, &env, &start);
+        assert!(begun.elapsed() < limit, "{name}: {:?}", begun.elapsed());
+        out
+    };
+    let vouched = || Some((0, VOUCHED.to_owned()));
+
+    // The stand-in is good enough to get the hint, also shortly before the limit.
+    for ms in [0, 200] {
+        let out = answers(&format!("good-{ms}"), Some((ms, format!("{TOP_LEVEL}\n"))), vouched());
+        assert_eq!((out.status.code(), String::from_utf8(out.stdout).unwrap()), (Some(0), hint_line()), "{ms} ms");
+    }
+    for (n, (what, label)) in no_answers().into_iter().enumerate() {
+        let out = answers(&format!("bad-{n}"), label, vouched());
+        assert!(out.status.success() && out.stdout.is_empty() && out.stderr.is_empty(), "{what}: {out:?}");
+    }
+    // It does not even say whether this is its terminal, or says no.
+    let refused = Some((0, VOUCHED.replace("true", "false")));
+    for (name, vouch) in [("mute", None), ("refused", refused), ("empty", Some((0, String::new())))] {
+        silent_success(&answers(name, Some((0, format!("{TOP_LEVEL}\n"))), vouch));
+    }
+    // Stopped: its socket is gone, or is left behind with nobody listening.
+    drop(std::os::unix::net::UnixListener::bind(s.root.join("left")).unwrap());
+    for name in ["gone", "left"] {
+        let socket = s.root.join(name).display().to_string();
+        let env = [("H0X_TERMINAL_ID", "t1".into()), ("H0X_SCOPE", "secret".into()), ("H0X_TERMINAL_SOCKET", socket)];
+        let begun = std::time::Instant::now();
+        silent_success(&hook(&s, &env, &start));
+        assert!(begun.elapsed() < limit, "{name}");
+    }
 }
