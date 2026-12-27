@@ -742,7 +742,7 @@ fn every_text_field_of_a_session_is_redacted_like_list() {
     let data = sessions_reply(json!([{
         "address": "t1 sk-proj-abcdefghijklmnop1234",
         "name": "deploy ghp_ABCDEFGHIJKLMNOPQRSTuvwx",
-        "argv": ["/usr/bin/run"],
+        "argv": ["/usr/bin/claude"],
         "cwd": "/home/x/OPENAI_API_KEY=abcd1234efgh5678",
         "state": "live",
         "status": {"state": "blocked", "app": "PASSWORD='hunter22hunter'", "kind": "client_secret: c2VjcmV0c2VjcmV0",
