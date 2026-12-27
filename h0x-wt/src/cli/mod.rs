@@ -174,17 +174,9 @@ fn apply_help_template_recursive(mut cmd: Command, path: &str) -> Command {
 }
 
 /// Get the version string for display.
-///
-/// Returns the git describe version if available (e.g., "v0.8.5-3-gabcdef"),
-/// otherwise falls back to the cargo package version (e.g., "0.8.5").
 pub(crate) fn version_str() -> &'static str {
     static VERSION: OnceLock<String> = OnceLock::new();
     VERSION.get_or_init(|| {
-        // `option_env!`, not `env!`: when building from the crates.io package
-        // archive there is no git worktree, so the build script can't set
-        // `VERGEN_GIT_DESCRIBE` and the variable is undefined at compile time.
-        // `env!` fails to compile in that case (see #3123); `option_env!`
-        // yields `None` and we fall back to the cargo package version.
         format!(
             "{} (Hyper-0x Worktrees, from worktrunk 0.81.0)",
             resolve_version(None, env!("CARGO_PKG_VERSION"))

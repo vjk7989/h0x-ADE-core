@@ -5,7 +5,6 @@ name = "h0x-wt"
 version = "0.81.0"
 edition = "2024"
 rust-version = "1.96"
-build = "build.rs"
 repository = "https://github.com/max-sixty/worktrunk"
 homepage = "https://worktrunk.dev"
 description = "A CLI for Git worktree management, designed for parallel AI agent workflows"
@@ -27,9 +26,8 @@ normal = ["which", "petname-macros"]
 [features]
 # Disabled: Enable testing for shells that require extra installation steps (nushell, powershell, elvish, xonsh, oil)
 # tier-2-integration-tests = []
-# Enable syntax highlighting for bash commands in output (requires tree-sitter)
-# This is optional to avoid C compilation issues on some platforms
-default = ["cli", "syntax-highlighting"]
+# `syntax-highlighting` (tree-sitter, C code) colours bash in output; off in our builds.
+default = ["cli"]
 # Enables the `wt` binary and everything specific to the CLI: argument parsing,
 # interactive picker, rich terminal rendering, and the markdown help pager.
 # Library consumers (e.g. `worktrunk-sync`) should depend on worktrunk with
@@ -157,7 +155,6 @@ urlencoding = "2.1"
 gix-url = "0.40"
 regex = "1.12.3"
 ignore = "0.4"
-reflink-copy = "0.1"
 # Atomic, no-overwrite rename (renameat2 / renamex_np / MoveFileExW) for
 # `--clobber` backups — closes the check-then-rename TOCTOU. Keeps the FFI
 # (and its `unsafe`) out of this crate.
@@ -248,13 +245,12 @@ signal-hook = "0.4.1"
 # Safe FIONREAD snapshots bound cancellation drains even with continuous writers;
 # directory-relative `*at` calls let tree removal never follow a symlink.
 rustix = { version = "1.1.4", features = ["fs"] }
+# Copy-on-write copies (APFS, btrfs, XFS); Windows copies in full.
+reflink-copy = "0.1"
 
 [target.'cfg(windows)'.dependencies]
 # The localized Documents folder that holds PowerShell profiles.
 dirs = "7.0"
-
-[build-dependencies]
-vergen-gitcl = { version = "10.0.0", features = ["build"] }
 
 [dev-dependencies]
 insta = { version = "1.47.2", features = ["yaml", "redactions", "filters"] }

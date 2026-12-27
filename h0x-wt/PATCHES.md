@@ -53,3 +53,8 @@ Each exits 1 with "`<command>` is not available in Hyper-0x Worktrees" and touch
 - A conflicting merge leaves a rebase half done in the worktree; core aborts it (`git rebase --abort`) and reports the files.
 - `H0X_WT__WORKTREE_PATH` overrides `worktree-path`; core sets it for `switch --create` only.
 - Squash commits need a git identity (user.name/user.email), as any commit does.
+
+## Fewer dependencies (DEPS-1a)
+- `build.rs` and `vergen-gitcl` removed (git describe was already unused, rule 10).
+- `syntax-highlighting` (tree-sitter) is no longer a default feature.
+- `reflink-copy` is a Unix dependency; on Windows `src/copy.rs` copies in full with `std::fs::copy`.
