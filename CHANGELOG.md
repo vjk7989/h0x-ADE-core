@@ -2,8 +2,25 @@
 
 ## [Unreleased]
 
+## [0.1.30] - 2026-12-27
+
+Checks for what Claude Code does, before it does it, and the new name: Hyper-0x ADE.
+
 ### Added
 - Action checks for Claude Code, off by default: with `guard = "on"` in config.toml, h0x-core checks each action of a Claude Code session started from its terminals before it runs, with fixed rules on this computer, and answers ask or block for reading keys, sending data out, destructive commands, installs, download-and-run, and changes to the guard itself. Needs Claude Code 2.1.295 or later. It helps protect against common dangers and does not catch everything: see `docs/security.md`.
+- When the guard was switched off since your last session, the next Claude Code session says so once.
+
+### Changed
+- The product is now called Hyper-0x ADE in help, messages, the web panel and the documents. Commands, folders, file names and settings keep their names, so nothing needs to be set up again.
+- Updates come only from the public repository, https://github.com/hyper-0x/h0x-ADE-Core-Releases. Help and issue links in `h0x-wt` point to it too.
+
+### Fixed
+- Starting Claude Code with your own `--settings` keeps h0x-core's session hooks and the guard; before, the session hooks were left out.
+- `safe review` reads a session with nothing in it as zero steps, and skips side conversations and linked files.
+- `safe scrub` reports every value it masked.
+
+### Security
+- Keys and tokens are masked in new lines of the guard's call journal, also inside nested and escaped JSON. Lines written before this version are not changed.
 
 ## [0.1.29] - 2026-12-19
 
