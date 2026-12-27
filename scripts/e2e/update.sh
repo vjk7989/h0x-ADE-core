@@ -132,7 +132,8 @@ restore() {
   if [ -n "$trusted" ]; then
     case $os in
       linux) as_root rm -f /usr/local/share/ca-certificates/h0x-e2e.crt; as_root update-ca-certificates --fresh >/dev/null ;;
-      macos) as_root security remove-trusted-cert -d "$root/srv/ca.crt"; as_root security delete-certificate -c "h0x e2e CA" /Library/Keychains/System.keychain ;;
+      # `security` waits for a password here, for ever: the runner is thrown away with the certificate.
+      macos) ;;
       windows) certutil -delstore Root "h0x e2e CA" >/dev/null ;;
     esac
     trusted=
