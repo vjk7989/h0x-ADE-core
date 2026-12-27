@@ -1007,6 +1007,11 @@ fn on_a_paused_clock(f: &Fixture, listener: std::net::TcpListener, sent: &[u8], 
             }
         };
         let mut heard = Vec::new();
+        // A whole head is answered at once: the clock is held until then, or an idle jump
+        // before the server has read it would move the server's own start.
+        if sent.ends_with(b"\r\n\r\n") {
+            heard.push(spinning(rd.read_u8()).await.unwrap());
+        }
         let ((), _) = tokio::join!(talk, rd.read_to_end(&mut heard));
         let took = start.elapsed();
         served.await.unwrap();
