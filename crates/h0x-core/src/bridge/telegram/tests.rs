@@ -49,7 +49,7 @@ fn fake_core(method: &str, params: &Value) -> Result<Value, RpcError> {
         let status = state.map_or(Value::Null, |s| json!({"state": s, "kind": "permission", "app": "claude-code"}));
         // Started as a shell; a reporting terminal runs an agent now.
         let front = if state.is_some() { "claude" } else { "bash" };
-        json!({"address": t, "state": "live", "argv": ["/bin/sh"], "cwd": "/work", "foreground": {"name": front},
+        json!({"address": t, "state": "live", "argv": ["/bin/sh"], "cwd": "/work", "foreground": {"name": front, "argv": [front]},
                "reported": state.is_some(), "status": status})
     };
     Ok(match (method, t) {
@@ -238,7 +238,7 @@ fn destructive_commands_ask_with_buttons_and_a_tap_confirms() {
     let mut f = fixture();
     let out = f.handle(said(ME, "/kill t1"));
     let [Out::Send { html, buttons, .. }] = out.as_slice() else { panic!("{out:?}") };
-    assert_eq!(html, "Confirm: kill t1 (sh in /work)?");
+    assert_eq!(html, "Confirm: kill t1 (bash in /work)?");
     let data = &buttons[0][0].1;
     assert!(data.starts_with("c:") && buttons[0][1] == ("Cancel".into(), "x:".into()));
     assert!(f.acted().is_empty(), "nothing yet");
@@ -246,7 +246,7 @@ fn destructive_commands_ask_with_buttons_and_a_tap_confirms() {
     assert!(f.handle(tapped(7, data)).is_empty(), "a stranger can't confirm");
     let out = f.handle(tapped(ME, data));
     assert_eq!(out[0], Out::Answer { callback: "q1".into() });
-    assert_eq!(out[1], Out::Edit { chat: ME, message: 77, html: "done: kill t1 (sh in /work)".into() });
+    assert_eq!(out[1], Out::Edit { chat: ME, message: 77, html: "done: kill t1 (bash in /work)".into() });
     assert_eq!(f.acted(), [("terminal.kill".to_string(), json!({"terminal": "t1"}))]);
     let again = f.handle(tapped(ME, data));
     assert!(matches!(&again[1], Out::Edit { html, .. } if html.starts_with("Failed: no such confirmation")));
@@ -647,7 +647,7 @@ fn a_confirmation_tapped_by_another_paired_account_does_nothing() {
     );
     assert!(f.acted().is_empty(), "nothing killed");
     let out = f.handle(tapped(ME, &data));
-    assert_eq!(out[1], Out::Edit { chat: ME, message: 77, html: "done: kill t1 (sh in /work)".into() });
+    assert_eq!(out[1], Out::Edit { chat: ME, message: 77, html: "done: kill t1 (bash in /work)".into() });
     assert_eq!(f.acted(), [("terminal.kill".to_string(), json!({"terminal": "t1"}))], "still the asker's");
 }
 

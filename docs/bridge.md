@@ -306,9 +306,12 @@ These commands need a confirmation:
 
 - kill;
 - run (start an agent or command);
-- text, keys, approve or deny sent to a program that doesn't report its status over OSC 7501, such as a plain shell, where typed text runs as a command.
+- text, keys, approve or deny, unless an agent Hyper-0x knows is running in front and reports its status over OSC 7501. In a plain shell, for one, typed text runs as a command.
 
-Text and answers sent to an agent that reports its status run at once.
+Text and answers sent to such an agent run at once, with one tap. The agents Hyper-0x knows are the ones it can resume.
+A program over ssh, in WSL, in tmux, or one it doesn't know asks again, even if it reports a status.
+The question shows the keys, the terminal, the program in front and its folder, such as `approve in t3 (ssh in /work): press enter`.
+If the prompt or the program changed since an approve or deny was asked about, confirming it presses nothing.
 Interrupt never needs a confirmation, even into a plain shell: it only presses the stop key (esc for a program that reports its status, else ctrl+c), and a stop that has to wait two minutes is no stop.
 
 A waiting confirmation is void once the account is unpaired or paired again, and after any lock, whether it was locked from a chat or with `h0x-core bridge lock` here. Unlocking doesn't bring it back; ask again.
@@ -320,8 +323,8 @@ Only a `permission` request is answered from a chat, the web panel or a phone.
 A program blocked on a `question` or `auth` (a sign-in) is never answered from here, with or without a confirmation: the reply says to answer it in the terminal.
 A blocked report with no kind, or a kind the bridge doesn't know, counts the same as a question.
 The kind is read again when the command runs, and again when a confirmation is used, so an answer never lands on a prompt that changed in between.
-For any other program, approve types `y` and enter, and deny types `n` and enter, after a confirmation.
-The bridge has no list of agents and reads no screens. It goes only by what the program reports, like the rest of core.
+For a program that doesn't report its status, and for a plain shell, approve types `y` and enter, and deny types `n` and enter, after a confirmation.
+The bridge reads no screens. Which keys it presses goes by what the program reports; whether it asks first also goes by which program is in front.
 
 ## Lock
 
