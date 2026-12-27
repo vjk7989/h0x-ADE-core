@@ -64,6 +64,13 @@ fn root_agent_keeps_status_when_a_foreground_tool_returns() {
     assert_eq!(get(&s, &t)["status"]["state"], "working");
 }
 
+/// The agent reports a moment after it is in front; later looks at the foreground leave it.
+fn keeps_working(s: &Session, t: &str) {
+    wait_until("the agent's report", || get(s, t)["status"]["state"] == "working");
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert_eq!(get(s, t)["status"]["state"], "working");
+}
+
 #[test]
 fn a_shell_that_execs_an_agent_keeps_its_status() {
     let mut s = Session::new();
@@ -73,7 +80,7 @@ fn a_shell_that_execs_an_agent_keeps_its_status() {
     wait_until("agent is the root program", || {
         get(&s, &t)["foreground"]["argv"].as_array().is_some_and(|argv| argv.contains(&json!(agent)))
     });
-    assert_eq!(get(&s, &t)["status"]["state"], "working");
+    keeps_working(&s, &t);
 }
 
 #[test]
@@ -113,7 +120,7 @@ fn a_shell_script_root_keeps_its_agents_status() {
     let wrapper = executable(&s, &format!("#!/bin/bash\n{agent}\n"));
     let t = run(&s, &["bash", &wrapper]);
     wait_until("script root is foreground", || get(&s, &t)["foreground"]["pid"] == get(&s, &t)["pid"]);
-    assert_eq!(get(&s, &t)["status"]["state"], "working");
+    keeps_working(&s, &t);
 }
 
 #[test]

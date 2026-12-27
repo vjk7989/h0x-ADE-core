@@ -1100,16 +1100,28 @@ fn on_a_paused_clock_secure(
         let mut chan = pending.finish(&hello, &f.web.key.fp()).unwrap();
         let sealed = chan.seal(first.to_string().as_bytes()).unwrap();
         wr.write_all(&http::client_frame(2, &sealed)).await.unwrap();
-        let answer = spinning(read_frame(&mut rd)).await;
+        // Up to the answer to `first`: the heartbeat due at once can come before it, and an idle
+        // jump then would move the moment the server reads `first`.
+        let mut frames = Vec::new();
+        loop {
+            let (op, payload) = spinning(read_frame(&mut rd)).await;
+            let payload = if op == 2 { chan.open(&payload).unwrap() } else { payload };
+            let beat = op == 2 && serde_json::from_slice::<Value>(&payload).unwrap()["name"] == "heartbeat";
+            frames.push((op, payload));
+            if !beat {
+                break;
+            }
+        }
         let mut heard = Vec::new();
         rd.read_to_end(&mut heard).await.unwrap();
         let took = start.elapsed();
         served.await.unwrap();
         drop(wr);
-        let frames = std::iter::once(answer)
-            .chain(frames_from(&heard))
-            .map(|(op, payload)| if op == 2 { (op, chan.open(&payload).unwrap()) } else { (op, payload) })
-            .collect();
+        frames.extend(
+            frames_from(&heard)
+                .into_iter()
+                .map(|(op, payload)| if op == 2 { (op, chan.open(&payload).unwrap()) } else { (op, payload) }),
+        );
         (frames, took)
     })
 }
