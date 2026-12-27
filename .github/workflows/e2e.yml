@@ -3,6 +3,8 @@ name: e2e
 # End-to-end tests of the LATEST RELEASED trio (h0x-core, h0x-ade, h0x), installed the
 # way a user installs it, in an isolated home. Nothing here builds from source.
 #   e2e      Linux, Windows, macOS: install + black-box checks (scripts/e2e/).
+#   update   Linux, Windows, macOS: an older released app updates itself and refuses
+#            tampered updates (scripts/e2e/update.sh).
 #   sandbox  Linux only: the same checks inside an NVIDIA OpenShell sandbox whose
 #            policy allows GitHub only and writes only in the workspace.
 # Run it by hand (workflow_dispatch), nightly, when a release is published, and on a
@@ -36,7 +38,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: [ubuntu-latest, windows-latest, macos-15]
     defaults:
       run:
         shell: bash
@@ -70,6 +72,49 @@ jobs:
             echo "### e2e (${{ matrix.os }})"
             echo '```'
             grep -E '^(trio:|PASS|FAIL|WARN|SKIP|SUMMARY)' "$RUNNER_TEMP/e2e.log" || echo "no results"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  update:
+    name: update from ${{ matrix.from }} (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-15]
+        from: ["0.1.40", "0.1.50"]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install test tools (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          # What the app needs to open a window under xvfb.
+          sudo apt-get install -y --no-install-recommends xvfb libvulkan1 mesa-vulkan-drivers \
+            libxkbcommon0 libxkbcommon-x11-0 libwayland-client0 libfontconfig1 libx11-xcb1 libxcb-xkb1 libegl1 libgl1
+
+      - name: Update the released app, then offer it tampered updates
+        env:
+          FROM: ${{ matrix.from }}
+        run: |
+          if [ "$RUNNER_OS" = Windows ]; then root=$(cygpath -u "$RUNNER_TEMP")/up; else root=$RUNNER_TEMP/up; fi
+          E2E_ROOT=$root bash scripts/e2e/update.sh 2>&1 | tee "$RUNNER_TEMP/update.log"
+          exit "${PIPESTATUS[0]}"
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "### update from ${{ matrix.from }} (${{ matrix.os }})"
+            echo '```'
+            grep -E '^(latest:|PASS|FAIL|WARN|SKIP|SUMMARY)' "$RUNNER_TEMP/update.log" || echo "no results"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
