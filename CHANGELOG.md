@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+## [0.1.31] - 2026-12-28
+
+Clearer questions before a remote answer is sent.
+
+### Changed
+- Remote control: approve, deny, text and keys go through with one tap only when an agent that Hyper-0x knows runs in front in that terminal. For any other program, also over ssh, in WSL or in tmux, you are asked first, and the question shows the keys, the terminal, the program and its folder.
+- Remote views and notices show the name of the program that runs in a terminal, unless it is an agent that Hyper-0x knows.
+- If the prompt or the program changed since you were asked, nothing is pressed.
+
 ## [0.1.30] - 2026-12-27
 
 Checks for what Claude Code does, before it does it, and the new name: Hyper-0x ADE.

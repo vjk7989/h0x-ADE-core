@@ -3,8 +3,9 @@
 //! per terminal per quiet period (default 10 s); a newer one replaces a
 //! waiting one, and going back to work drops it.
 
+use super::command::label;
 use super::redact;
-use crate::cli::output::{agent, cwd, status};
+use crate::cli::output::{cwd, status};
 use crate::paths::Paths;
 use crate::rpc::RpcError;
 use serde_json::{Value, json};
@@ -106,6 +107,10 @@ impl Notices {
                 record["title"] = data["title"].clone();
                 return None;
             }
+            "foreground" => {
+                record["foreground"] = data.clone();
+                return None;
+            }
             "status" => {
                 let was = record["status"]["state"].clone();
                 record["status"] = data["status"].clone();
@@ -141,8 +146,8 @@ impl Notices {
         };
         Some(Notice {
             terminal: address,
-            agent: agent(record),
-            folder: cwd(record).unwrap_or_default().into(),
+            agent: redact(&label(record)),
+            folder: redact(cwd(record).unwrap_or_default()),
             kind,
             excerpt,
         })
@@ -318,7 +323,7 @@ mod tests {
             ("zsh", "/tmp", "make test")
         );
         let stranger = n.line(&event("status", "t6", status("blocked", "")), 0);
-        assert_eq!((stranger[0].agent.as_str(), stranger[0].folder.as_str()), ("claude-code", ""));
+        assert_eq!((stranger[0].agent.as_str(), stranger[0].folder.as_str()), ("", ""));
         for odd in [
             Value::Null,
             json!({"method": "event"}),
@@ -331,5 +336,44 @@ mod tests {
         assert_eq!(n.line(&event("status", "t7", status("error", "")), 0)[0].folder, "/y");
         let long = "x".repeat(500);
         assert_eq!(n.line(&event("status", "t5", status("blocked", &long)), 0)[0].excerpt.len(), 200);
+    }
+
+    #[test]
+    fn a_notice_names_the_program_in_front_when_it_happened() {
+        let mut n = Notices::new(0, &snapshot());
+        let front = |name: &str, cwd: &str| json!({"pid": 7, "name": name, "argv": [name], "cwd": cwd});
+        // The snapshot has no foreground; events set it, switch it and clear it, here and on a machine.
+        for (address, foreground, agent, folder) in [
+            ("t1", None, "claude-code", r"C:\work\app"),
+            ("t1", Some(front("claude.exe", r"C:\work\web")), "claude-code", r"C:\work\web"),
+            ("t1", Some(front("ssh.exe", r"C:\Users\me")), "ssh", r"C:\Users\me"),
+            ("t1", Some(json!({"name": "claude", "cwd": "/srv"})), "claude", "/srv"),
+            // Cleared: back to what the terminal was started with.
+            ("t1", Some(Value::Null), "claude-code", r"C:\work\app"),
+            ("m/t2", Some(front("tmux", "/srv/api")), "tmux", "/srv/api"),
+            // Unheard of before: known by its foreground only.
+            ("t9", Some(front("wsl.exe", "/x")), "wsl", "/x"),
+            ("t9", Some(Value::Null), "", ""),
+        ] {
+            let case = format!("{address} {foreground:?}");
+            if let Some(data) = foreground {
+                assert!(n.line(&event("foreground", address, data), 0).is_empty(), "{case}: no notice by itself");
+            }
+            n.line(&event("status", address, status("working", "")), 0);
+            let said = n.line(&event("status", address, status("blocked", "?")), 0);
+            assert_eq!(said.len(), 1, "{case}");
+            assert_eq!((said[0].agent.as_str(), said[0].folder.as_str()), (agent, folder), "{case}");
+        }
+    }
+
+    #[test]
+    fn a_foreground_from_the_snapshot_names_the_program_too() {
+        let ssh = json!({"name": "ssh", "argv": ["ssh", "build"], "cwd": "/srv"});
+        let mut n = Notices::new(
+            0,
+            &json!([{"address": "t1", "argv": ["claude"], "cwd": "/work", "state": "live", "foreground": ssh}]),
+        );
+        let said = n.line(&event("status", "t1", status("blocked", "")), 0);
+        assert_eq!((said[0].agent.as_str(), said[0].folder.as_str()), ("ssh", "/srv"));
     }
 }
