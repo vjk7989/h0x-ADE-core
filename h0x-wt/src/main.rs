@@ -578,9 +578,9 @@ fn handle_state_command(action: StateCommand, yes: bool) -> anyhow::Result<()> {
     }
 }
 
-/// HyperOx Worktrees refuses the global installers: they write outside HyperOx's scope (PATCHES.md).
+/// Hyper-0x Worktrees refuses the global installers: they write outside HyperOx's scope (PATCHES.md).
 fn unavailable(what: &str) -> anyhow::Result<()> {
-    anyhow::bail!("`{what}` is not available in HyperOx Worktrees")
+    anyhow::bail!("`{what}` is not available in Hyper-0x Worktrees")
 }
 
 fn handle_config_shell_command(action: ConfigShellCommand, _yes: bool) -> anyhow::Result<()> {
@@ -1397,14 +1397,14 @@ mod tests {
         assert_eq!(err.display_message(), "git fetch failed");
     }
 
-    /// HyperOx Worktrees refuses the global installers (PATCHES.md): each one fails with the
+    /// Hyper-0x Worktrees refuses the global installers (PATCHES.md): each one fails with the
     /// message before it reads or writes anything.
     #[test]
     fn global_installers_are_refused() {
         let refused = |r: anyhow::Result<()>, what: &str| {
             let message = r.expect_err(what).to_string();
             assert!(
-                message.contains("not available in HyperOx Worktrees"),
+                message.contains("not available in Hyper-0x Worktrees"),
                 "{what}: {message}"
             );
             assert!(message.contains(what), "{what}: {message}");

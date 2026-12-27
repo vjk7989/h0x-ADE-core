@@ -10,7 +10,7 @@ cargo metadata --format-version 1 --locked >"$work/metadata"
 cargo metadata --format-version 1 --locked --manifest-path h0x-wt/Cargo.toml >"$work/metadata-wt"
 jq -r '.packages[] | select(.source != null) | "\(.name) \(.version)\t\(.license)\t\(.manifest_path)"' "$work/metadata" "$work/metadata-wt" | sort -u -t"$(printf '	')" -k1,1 >"$work/crates"
 {
-    echo "h0x-core (HyperOx) is Apache-2.0. It includes the software below."
+    echo "h0x-core (Hyper-0x ADE) is Apache-2.0. It includes the software below."
     echo "Not all components are used on every platform. See distribution/notices/README.md in the source."
     for part in ghostty:"Ghostty's libghostty-vt (MIT)" simdutf:"simdutf, in libghostty-vt (MIT, or Apache-2.0)" \
         highway:"Highway, in libghostty-vt (BSD-3-Clause, or Apache-2.0)" wuffs:"Wuffs, in libghostty-vt (MIT, or Apache-2.0)" \
@@ -19,7 +19,7 @@ jq -r '.packages[] | select(.source != null) | "\(.name) \(.version)\t\(.license
         musl:"musl 1.2.5, statically linked on Linux (MIT and BSD)" rust:"Rust 1.95.0 standard library and compiler runtime" \
         sqlite:"SQLite, in libsqlite3-sys (public domain)" \
         noble:"noble crypto libraries, in the web panel script noble.js (MIT)" \
-        worktrunk:"HyperOx Worktrees, from worktrunk (MIT OR Apache-2.0)"; do
+        worktrunk:"Hyper-0x Worktrees, from worktrunk (MIT OR Apache-2.0)"; do
         printf '\n==== %s\n\n' "${part#*:}"
         cat "distribution/notices/${part%%:*}.txt"
     done

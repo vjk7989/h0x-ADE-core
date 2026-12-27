@@ -1,9 +1,9 @@
-# HyperOx core manual (h0x-core)
+# Hyper-0x ADE core manual (h0x-core)
 
-The current manual for HyperOx core's CLI, `h0x-core`. It is not `h0x`, the
-HyperOx terminal runtime.
+The current manual for Hyper-0x core's CLI, `h0x-core`. It is not `h0x`, the
+Hyper-0x terminal runtime.
 
-# HyperOx core: programs and agents that stay alive
+# Hyper-0x core: programs and agents that stay alive
 
 `h0x-core` runs programs in persistent terminals. People can attach and take over.
 It does not arrange windows; use `h0x-ade --skill` for that.
@@ -181,7 +181,7 @@ A machine whose SSH login fails shows `needs_login` and retries slowly (up to
 every 10 minutes); `h0x-core machine login <name>` in a terminal reconnects now.
 
 On Windows, `h0x-core server status` never starts a core. If elevated SSH startup
-would block the same user's desktop session, open HyperOx on that Windows
+would block the same user's desktop session, open Hyper-0x on that Windows
 machine or run `h0x-core server start` in a normal desktop terminal, then reconnect.
 Headless Windows machines can still start their core over SSH.
 New Windows terminals refresh user/system environment settings, including PATH.
@@ -226,7 +226,7 @@ paths start at your current folder. Prefer explicit paths for remote work.
   seconds and a combined 1 MiB output limit; remaining profile jobs are ended after
   capture. A failed or blocked profile falls back to the incoming environment and records
   the shell and reason in `core.log`. To refresh an existing remote core, run
-  `h0x-core server stop`, then start it again from a normal SSH login outside HyperOx.
+  `h0x-core server stop`, then start it again from a normal SSH login outside Hyper-0x.
 - `h0x-core run` without a command starts this machine's own shell. On macOS,
   this is a login shell so it loads the login environment; explicit commands
   are unchanged. Recovery shells use the same rule.

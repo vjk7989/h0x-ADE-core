@@ -1,4 +1,4 @@
-//! WT-C5: HyperOx Worktrees is a copy of worktrunk; NOTICE and README credit it, and the
+//! WT-C5: Hyper-0x Worktrees is a copy of worktrunk; NOTICE and README credit it, and the
 //! notices h0x-core embeds and ships (`h0x-core --licenses`) carry its licence text in full,
 //! put there by `scripts/notices` from `distribution/notices/worktrunk.txt`.
 
@@ -11,12 +11,12 @@ fn repo(rel: &str) -> String {
 }
 
 const URL: &str = "https://github.com/max-sixty/worktrunk";
-const LABEL: &str = "HyperOx Worktrees, from worktrunk (MIT OR Apache-2.0)";
+const LABEL: &str = "Hyper-0x Worktrees, from worktrunk (MIT OR Apache-2.0)";
 
 #[test]
 fn notices_edge_notice_and_readme_credit_worktrunk_with_its_url_and_licences() {
     let notice = repo("NOTICE");
-    for want in ["HyperOx Worktrees", "worktrunk", URL, "MIT OR Apache-2.0", "Maximilian Roos"] {
+    for want in ["Hyper-0x Worktrees", "worktrunk", URL, "MIT OR Apache-2.0", "Maximilian Roos"] {
         assert!(notice.contains(want), "NOTICE lacks {want:?}:\n{notice}");
     }
     // The herdr and Ghostty credits are still there.

@@ -385,13 +385,13 @@ pub fn connect_error(error: &io::Error, existing_only: bool) -> Option<crate::rp
         Some(crate::rpc::RpcError::new(
             "unavailable",
             format!("the Windows core exists but this process cannot access its pipe: {error}"),
-            "if it was started elevated or over SSH, stop it with 'h0x-core server stop' in an elevated terminal on that Windows machine, then open HyperOx or run 'h0x-core server start' in a normal desktop terminal",
+            "if it was started elevated or over SSH, stop it with 'h0x-core server stop' in an elevated terminal on that Windows machine, then open Hyper-0x or run 'h0x-core server start' in a normal desktop terminal",
         ))
     } else if existing_only {
         Some(crate::rpc::RpcError::new(
             "unavailable",
             format!("the Windows core is not reachable: {error}"),
-            "open HyperOx on that Windows machine, or run 'h0x-core server start' there",
+            "open Hyper-0x on that Windows machine, or run 'h0x-core server start' there",
         ))
     } else {
         None

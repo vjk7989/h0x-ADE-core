@@ -1,4 +1,4 @@
-valuable (a dependency of HyperOx Worktrees, h0x-wt)
+valuable (a dependency of Hyper-0x Worktrees, h0x-wt)
 
 Copyright (c) the valuable authors, see https://github.com/tokio-rs/valuable (MIT License)
 

@@ -6,4 +6,4 @@ Include your `h0x-core --version`, OS, whether the problem is local or remote, s
 
 Only the latest release is supported. We'll follow up in the private report; there's no fixed response deadline.
 
-See [Security and trust](docs/security.md) for HyperOx core's access and trust model.
+See [Security and trust](docs/security.md) for Hyper-0x ADE core's access and trust model.

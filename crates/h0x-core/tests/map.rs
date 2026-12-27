@@ -71,7 +71,7 @@ fn outside_a_terminal_the_map_is_exit_2_with_one_line() {
         let out = map_outside("outside", &root, args);
         assert_eq!(out.status.code(), Some(2), "{args:?}");
         assert!(out.stdout.is_empty(), "{args:?}");
-        assert_eq!(String::from_utf8_lossy(&out.stderr).trim_end(), "map works inside HyperOx terminals", "{args:?}");
+        assert_eq!(String::from_utf8_lossy(&out.stderr).trim_end(), "map works inside Hyper-0x terminals", "{args:?}");
     }
 }
 

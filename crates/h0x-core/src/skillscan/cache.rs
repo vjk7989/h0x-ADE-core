@@ -172,7 +172,7 @@ fn merge(own: &[Finding], outcome: &ScanOutcome) -> SkillResult {
             scanner = Some(ScannerSummary { score: r.score, severity: clean(&r.severity), recommendation });
         }
         ScanOutcome::NotInstalled => {
-            findings.push(note("scanner-missing", "SkillSpector not installed: only HyperOx's own checks ran", "."));
+            findings.push(note("scanner-missing", "SkillSpector not installed: only Hyper-0x's own checks ran", "."));
         }
         ScanOutcome::Failed(m) => findings.push(note("scanner-error", &clean(m), ".")),
         ScanOutcome::Stopped => findings.push(note("scanner-error", "the scan was stopped", ".")),

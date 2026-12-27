@@ -103,7 +103,7 @@ pub fn run() -> i32 {
         return 0;
     }
     if !crate::client::vouched() {
-        return 0; // outside a HyperOx terminal: no rewrite
+        return 0; // outside a Hyper-0x terminal: no rewrite
     }
     std::panic::set_hook(Box::new(|_| {})); // a hook never talks to the agent: pass through quietly
     let out = std::panic::catch_unwind(|| String::from_utf8(raw).ok().and_then(|s| replace(&s)));
@@ -195,7 +195,7 @@ fn shrink(ev: &Value, text: &str, bytes: usize) -> Option<String> {
             let how = if tsv { "TSV; empty cell = key absent, \"quoted\" cell = JSON string" } else { "compact JSON" };
             let kb = bytes as f64 / 1024.0;
             return Some(format!(
-                "[HyperOx Token Saver: this command printed JSON ({kb:.1} KB); shown re-encoded as {how}; keys sorted]\n{t}"
+                "[Hyper-0x Token Saver: this command printed JSON ({kb:.1} KB); shown re-encoded as {how}; keys sorted]\n{t}"
             ));
         }
     }
@@ -225,7 +225,7 @@ fn shrink(ev: &Value, text: &str, bytes: usize) -> Option<String> {
         }
     };
     let note = format!(
-        "[HyperOx Token Saver: output {:.1} KB, {} lines, not shown in full: {how}. Re-run narrower for exact lines.]",
+        "[Hyper-0x Token Saver: output {:.1} KB, {} lines, not shown in full: {how}. Re-run narrower for exact lines.]",
         bytes as f64 / 1024.0,
         text.split('\n').count()
     );
@@ -845,7 +845,7 @@ mod tests {
     fn the_limit_is_8192_bytes_inclusive() {
         assert_eq!(process(&bash(&ticks(8192))), None);
         let out = shown(process(&bash(&ticks(8193))));
-        assert!(out.starts_with("[HyperOx Token Saver: output 8.0 KB, "), "{out}");
+        assert!(out.starts_with("[Hyper-0x Token Saver: output 8.0 KB, "), "{out}");
         assert!(out.contains("[x"), "{out}");
     }
 
@@ -1098,7 +1098,7 @@ mod tests {
         assert_eq!(
             note,
             format!(
-                "[HyperOx Token Saver: this command printed JSON ({kb:.1} KB); shown re-encoded as TSV; empty cell = key absent, \"quoted\" cell = JSON string; keys sorted]"
+                "[Hyper-0x Token Saver: this command printed JSON ({kb:.1} KB); shown re-encoded as TSV; empty cell = key absent, \"quoted\" cell = JSON string; keys sorted]"
             )
         );
         let lines: Vec<&str> = tsv.split('\n').collect();
@@ -1126,7 +1126,7 @@ mod tests {
     fn other_json_is_compacted_when_small_enough() {
         let doc = serde_json::to_string_pretty(&json!({"a": vec![1; 4000], "b": {"c": "d"}})).unwrap();
         let out = shown(process(&bash(&doc)));
-        assert!(out.starts_with("[HyperOx Token Saver: this command printed JSON ("), "{out}");
+        assert!(out.starts_with("[Hyper-0x Token Saver: this command printed JSON ("), "{out}");
         assert!(out.contains("); shown re-encoded as compact JSON; keys sorted]\n{"), "{out}");
     }
 
@@ -1289,7 +1289,7 @@ mod tests {
     fn json_note(bytes: usize, how: &str) -> String {
         let kb = bytes as f64 / 1024.0;
         format!(
-            "[HyperOx Token Saver: this command printed JSON ({kb:.1} KB); shown re-encoded as {how}; keys sorted]\n"
+            "[Hyper-0x Token Saver: this command printed JSON ({kb:.1} KB); shown re-encoded as {how}; keys sorted]\n"
         )
     }
 
@@ -1336,7 +1336,7 @@ mod tests {
         assert!(doc.len() > LIMIT);
         let out = shown(process(&bash(&doc)));
         let (note, _) = out.split_once('\n').unwrap();
-        assert!(note.starts_with("[HyperOx Token Saver: this command printed JSON ("), "{note}");
+        assert!(note.starts_with("[Hyper-0x Token Saver: this command printed JSON ("), "{note}");
         assert!(note.contains(" KB); shown re-encoded as TSV;"), "{note}");
     }
 
@@ -1353,7 +1353,7 @@ mod tests {
         assert_eq!(process(&bash(&padded(LIMIT))), None, "8192 bytes with CRLF stay as they are");
         let compact = serde_json::from_str::<Value>(&doc).unwrap().to_string();
         let want = format!(
-            "[HyperOx Token Saver: this command printed JSON (8.0 KB); shown re-encoded as compact JSON; keys sorted]\n{compact}"
+            "[Hyper-0x Token Saver: this command printed JSON (8.0 KB); shown re-encoded as compact JSON; keys sorted]\n{compact}"
         );
         assert_eq!(shown(process(&bash(&padded(LIMIT + 1)))), want);
     }
@@ -1371,7 +1371,7 @@ mod tests {
             (10240, "10.0"),
         ] {
             let out = shown(process(&bash(&format!("{doc}{}", " ".repeat(n - doc.len())))));
-            let want = format!("[HyperOx Token Saver: this command printed JSON ({kb} KB); shown re-encoded");
+            let want = format!("[Hyper-0x Token Saver: this command printed JSON ({kb} KB); shown re-encoded");
             assert!(out.starts_with(&want), "{n}: {out}");
         }
     }
@@ -1390,7 +1390,7 @@ mod tests {
         for open in ["{", "[", "{\"a\": 1} trailing"] {
             let text = format!("{open}\n{}", ticks(9000));
             let out = shown(process(&bash(&text)));
-            assert!(out.starts_with("[HyperOx Token Saver: output "), "{out}");
+            assert!(out.starts_with("[Hyper-0x Token Saver: output "), "{out}");
             assert!(!out.contains("printed JSON") && out.contains("[x"), "{out}");
         }
     }
@@ -1520,7 +1520,7 @@ mod tests {
             let out = within(20, &what, move || process(&bash(&line)));
             let out = shown(out);
             let (note, body) = out.split_once('\n').unwrap();
-            assert!(note.starts_with("[HyperOx Token Saver: output "), "{what}: {note}");
+            assert!(note.starts_with("[Hyper-0x Token Saver: output "), "{what}: {note}");
             assert!(body.len() <= BUDGET, "{what}: {} bytes", body.len());
         }
     }
@@ -1620,7 +1620,7 @@ mod tests {
                 let whole = format!("{{\"tool_name\":\"Bash\",\"tool_input\":{{}},\"tool_response\":{deep}}}");
                 assert_eq!(process(&whole), None, "an event too deep to parse passes through");
                 let out = shown(process(&bash(&deep)));
-                assert!(out.starts_with("[HyperOx Token Saver: output "), "{out}");
+                assert!(out.starts_with("[Hyper-0x Token Saver: output "), "{out}");
             }
         });
     }

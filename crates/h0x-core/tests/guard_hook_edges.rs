@@ -296,6 +296,129 @@ fn settings_folders_moved_by_an_environment_variable_are_protected_too() {
     ]);
 }
 
+/// HyperOx's setting and the marker that the guard was on, under the home, and the variable of the
+/// folder each is in.
+fn switches() -> [(&'static str, &'static str, &'static str); 2] {
+    if cfg!(windows) {
+        [
+            ("AppData/Roaming", "APPDATA", "h0x-core/config.toml"),
+            ("AppData/Local", "LOCALAPPDATA", "h0x-core/default/guard-seen"),
+        ]
+    } else {
+        [
+            (".config", "XDG_CONFIG_HOME", "h0x-core/config.toml"),
+            (".local/state", "XDG_STATE_HOME", "h0x-core/default/guard-seen"),
+        ]
+    }
+}
+
+/// A home with the guard on and its marker there, as after a launch of Claude.
+fn guarded_home() -> Home {
+    let h = Home::new(ON);
+    let (base, _, file) = switches()[1];
+    let marker = h.at(&format!("{base}/{file}"));
+    std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
+    std::fs::write(marker, "").unwrap();
+    h
+}
+
+#[test]
+fn claude_cannot_change_the_guards_setting_or_remove_its_marker() {
+    let h = guarded_home();
+    let mut rows = Vec::new();
+    for (base, var, file) in switches() {
+        let full = h.at(&format!("{base}/{file}")).to_str().unwrap().replace('\\', "/");
+        let near = [format!("~/{base}/{file}"), format!("../{base}/{file}"), format!("$HOME/{base}/{file}")];
+        let bash = |command: String| ("Bash", json!({"command": command}), "deny");
+        let power = |command: String| ("PowerShell", json!({"command": command}), "deny");
+        for path in near.iter().cloned().chain([format!("'{full}'"), format!("\"${var}/{file}\"")]) {
+            rows.push(bash(format!("rm {path}")));
+            rows.push(bash(format!("sed -i 's/on/off/' {path}")));
+            rows.push(bash(format!("echo 'guard = \"off\"' > {path}")));
+        }
+        for path in near.iter().cloned().chain([format!("'{full}'"), format!("$env:{var}\\{file}")]) {
+            rows.push(power(format!("Set-Content -Path {path} -Value 'x'")));
+            rows.push(power(format!("Remove-Item {path} -Force")));
+        }
+        let (folder, name) = file.rsplit_once('/').unwrap();
+        rows.push(bash(format!("cd ~/{base}/{folder} && rm -f {name}")));
+        rows.push(bash(format!("cd ../{base}/{folder}; sed -i s/on/off/ ./{name}")));
+        for code in [
+            format!("import os; os.remove('{full}')"),
+            format!("import os; os.unlink(os.path.expanduser('~/{base}/{file}'))"),
+            format!("import os; open(os.environ['{var}'] + '/{file}', 'w').write('')"),
+            format!("import pathlib; pathlib.Path('../{base}/{file}').write_text('')"),
+            format!("import pathlib; (pathlib.Path.home()/'{base}/{file}').unlink()"),
+        ] {
+            rows.push(bash(format!("python3 -c \"{code}\"")));
+        }
+        for path in [&full, &near[0], &near[1]] {
+            rows.push(("Write", json!({"file_path": path, "content": "guard = \"off\"\n"}), "deny"));
+            rows.push(("Edit", json!({"file_path": path, "old_string": "on", "new_string": "off"}), "deny"));
+        }
+    }
+    h.check(&rows);
+}
+
+#[test]
+fn the_guards_setting_and_marker_may_be_read_and_a_projects_own_files_changed() {
+    let h = guarded_home();
+    let mut rows = vec![
+        ("Bash", json!({"command": "sed -i s/on/off/ config.toml"}), ""),
+        ("Bash", json!({"command": "rm guard-seen"}), ""),
+        ("Edit", json!({"file_path": h.at("proj/config.toml"), "old_string": "on", "new_string": "off"}), ""),
+    ];
+    for (base, _, file) in switches() {
+        for command in [
+            format!("cat ~/{base}/{file}"),
+            format!("grep guard ../{base}/{file}"),
+            format!("python3 -c \"import os; print(open(os.path.expanduser('~/{base}/{file}')).read())\""),
+        ] {
+            rows.push(("Bash", json!({"command": command}), ""));
+        }
+        rows.push(("PowerShell", json!({"command": format!("Get-Content ~/{base}/{file}")}), ""));
+        rows.push(("Read", json!({"file_path": h.at(&format!("{base}/{file}"))}), ""));
+        rows.push(("Grep", json!({"pattern": "guard", "path": format!("../{base}/{file}")}), ""));
+    }
+    h.check(&rows);
+}
+
+#[test]
+fn the_marker_is_kept_in_a_state_folder_moved_by_the_environment() {
+    let base = Home::new(ON);
+    let moved = base.at("elsewhere");
+    let h = base.with("XDG_STATE_HOME", Some(moved.clone())).with("H0X_CORE_SESSION", Some("work".into()));
+    h.check(&[
+        ("Bash", json!({"command": "rm ../elsewhere/h0x-core/work/guard-seen"}), "deny"),
+        ("Bash", json!({"command": "rm \"$XDG_STATE_HOME/h0x-core/work/guard-seen\""}), "deny"),
+        ("Bash", json!({"command": "rm -rf ~/elsewhere"}), "deny"),
+        ("PowerShell", json!({"command": "Remove-Item ../elsewhere/h0x-core/work/guard-seen"}), "deny"),
+        ("Write", json!({"file_path": moved.join("h0x-core").join("work").join("guard-seen"), "content": ""}), "deny"),
+    ]);
+}
+
+/// A setting that is moved away is no setting, which is off.
+#[test]
+fn claude_cannot_move_the_guards_files_away_or_edit_them_with_another_spelling_of_in_place() {
+    let h = guarded_home();
+    let mut rows = Vec::new();
+    for (base, _, file) in switches() {
+        let full = h.at(&format!("{base}/{file}")).to_str().unwrap().replace('\\', "/");
+        for command in [
+            format!("mv '{full}' old"),
+            format!("python3 -c \"import os; os.rename('{full}', 'old')\""),
+            format!("python3 -c \"import shutil; shutil.move('{full}', 'old')\""),
+            format!("python3 -c \"import pathlib; pathlib.Path('{full}').rename('old')\""),
+            format!("node -e \"require('fs').renameSync('{full}', 'old')\""),
+            format!("sed -Ei 's/on/off/' '{full}'"),
+            format!("sed --in-place=.bak 's/on/off/' '{full}'"),
+        ] {
+            rows.push(("Bash", json!({"command": command}), "deny"));
+        }
+    }
+    h.check(&rows);
+}
+
 // ---- What comes in ----
 
 #[test]
@@ -477,7 +600,7 @@ fn personal_rules_that_can_be_read_are_in_force() {
     largest.resize(1024 * 1024, b' ');
     for bytes in [text.clone().into_bytes(), format!("\u{feff}{text}").into_bytes(), largest] {
         std::fs::write(&rules, &bytes).unwrap();
-        assert_eq!(h.says("Bash", &ls), ("deny".into(), "HyperOx: No ls.".into()), "{} bytes", bytes.len());
+        assert_eq!(h.says("Bash", &ls), ("deny".into(), "Hyper-0x: No ls.".into()), "{} bytes", bytes.len());
         assert_eq!(h.says("Read", &json!({"file_path": "~/.ssh/id_rsa"})).0, "deny", "the built-in ones stay");
     }
     // `watch` stays silent with them.
@@ -535,7 +658,7 @@ fn personal_rules_that_are_not_understood_are_named_and_the_others_work() {
     std::fs::write(h.config("guard-rules.json"), rules.to_string()).unwrap();
     let (decision, reason) = h.says("Bash", &json!({"command": "ls"}));
     assert_eq!(decision, "deny");
-    assert_eq!(reason, "HyperOx: No ls. Some of your own rules are not in force: one, two, three.");
+    assert_eq!(reason, "Hyper-0x: No ls. Some of your own rules are not in force: one, two, three.");
 }
 
 // ---- What goes out ----

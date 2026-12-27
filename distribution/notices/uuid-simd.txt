@@ -1,4 +1,4 @@
-uuid-simd (a dependency of HyperOx Worktrees, h0x-wt)
+uuid-simd (a dependency of Hyper-0x Worktrees, h0x-wt)
 
 Copyright (c) the uuid-simd authors, see https://github.com/Nugine/simd (MIT License)
 

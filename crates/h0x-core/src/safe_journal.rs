@@ -1,7 +1,8 @@
 //! Reading and masking the safeagents call journal.
 //!
 //! One JSON object per line. Only the verdict, tool, a short masked command and
-//! the finding leave this module: never `task` or the raw `arguments`.
+//! the finding leave this module as calls: never `task` or the raw `arguments`.
+//! `mask_line` takes the secrets out of a line of the file itself.
 
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, Read, Seek, SeekFrom};
@@ -156,6 +157,162 @@ pub fn count(path: &Path) -> Counts {
         line.clear();
     }
     counts
+}
+
+/// How many strings holding JSON objects, one inside another, are looked into.
+const MAX_DEPTH: usize = 4;
+
+/// Where in the line one byte of a decoded text was written: all of its character or escape.
+type Span = (usize, usize);
+
+/// `line` with its secrets overwritten by `*`, byte for byte as long. A line of JSON is read value by
+/// value, so only strings change (whole escapes, so they stay valid) and numbers under a secret name
+/// (digits to `1`); never a key, nor the call's own `id`, `time`, `verdict` and `tool`.
+/// A line that is not JSON gets `redact`'s cuts as it stands, unless that would make it JSON.
+/// A line that is not UTF-8 comes back as it is.
+pub(crate) fn mask_line(line: &[u8]) -> Vec<u8> {
+    let mut out = line.to_vec();
+    let Ok(text) = std::str::from_utf8(line) else { return out };
+    let at: Vec<Span> = (0..line.len()).map(|i| (i, i + 1)).collect();
+    if is_json(text) {
+        mask_json(text, &at, 0, &mut out);
+    } else {
+        mask_cuts(text, &at, &mut out);
+        if std::str::from_utf8(&out).is_ok_and(is_json) {
+            return line.to_vec();
+        }
+    }
+    out
+}
+
+fn is_json(text: &str) -> bool {
+    serde_json::from_str::<serde::de::IgnoredAny>(text).is_ok()
+}
+
+/// Mask the values of `doc`, which is valid JSON and `depth` strings deep in the line.
+fn mask_json(doc: &str, at: &[Span], depth: usize, out: &mut [u8]) {
+    let b = doc.as_bytes();
+    // For each open object or list, of the value at hand: is its name secret, is it to be kept.
+    let mut open: Vec<(bool, bool)> = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        let (secret, kept) = open.last().copied().unwrap_or_default();
+        match b[i] {
+            b'{' => open.push((false, false)),
+            // What is in a list goes by the list's name.
+            b'[' => open.push((secret, kept)),
+            b'}' | b']' => {
+                open.pop();
+            }
+            b'"' => {
+                let mut end = i + 1;
+                while b[end] != b'"' {
+                    end += if b[end] == b'\\' { 2 } else { 1 };
+                }
+                let is_key = b[end + 1..].iter().find(|c| !c.is_ascii_whitespace()) == Some(&b':');
+                if is_key || !kept {
+                    let (text, spans) = decode(&doc[i + 1..end], &at[i + 1..end]);
+                    if is_key {
+                        let own = depth == 0 && open.len() == 1;
+                        let kept = own && matches!(text.as_str(), "id" | "time" | "verdict" | "tool");
+                        if let Some(slot) = open.last_mut() {
+                            *slot = (names_secret(&text), kept);
+                        }
+                    } else if secret {
+                        cover(&spans, out);
+                    } else if depth < MAX_DEPTH && text.trim_start().starts_with('{') && is_json(&text) {
+                        mask_json(&text, &spans, depth + 1, out);
+                    } else {
+                        mask_text(&text, &spans, out);
+                    }
+                }
+                i = end;
+            }
+            b'-' | b'0'..=b'9' => {
+                let end = i + b[i..].iter().take_while(|c| b"+-.eE0123456789".contains(c)).count();
+                let ones: String = doc[i..end].chars().map(|c| if c.is_ascii_digit() { '1' } else { c }).collect();
+                if secret && !kept && serde_json::from_str::<serde_json::Number>(&ones).is_ok() {
+                    for (_, &(from, to)) in b[i..end].iter().zip(&at[i..end]).filter(|(c, _)| c.is_ascii_digit()) {
+                        out[from..to].fill(b'1');
+                    }
+                }
+                i = end - 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+}
+
+/// Whether `redact` cuts the value of a pair with this key.
+fn names_secret(key: &str) -> bool {
+    let pair = format!("\"{key}\": \"x\"");
+    crate::bridge::cuts(&pair).iter().any(|&(_, end)| end == pair.len() - 1)
+}
+
+/// Mask what `redact` cuts in a plain text, as it stands and as a program that takes its escapes
+/// would read it (`printf 'a\nsk-...'`).
+fn mask_text(text: &str, at: &[Span], out: &mut [u8]) {
+    mask_cuts(text, at, out);
+    if text.contains('\\') {
+        let (read, spans) = decode(text, at);
+        mask_cuts(&read, &spans, out);
+    }
+}
+
+fn mask_cuts(text: &str, at: &[Span], out: &mut [u8]) {
+    for (from, to) in crate::bridge::cuts(text) {
+        cover(&at[from..to], out);
+    }
+}
+
+fn cover(spans: &[Span], out: &mut [u8]) {
+    for &(from, to) in spans {
+        out[from..to].fill(b'*');
+    }
+}
+
+/// The text a JSON string's content stands for, and for each of its bytes where the line has it.
+/// A backslash that starts no JSON escape stands for itself.
+fn decode(raw: &str, at: &[Span]) -> (String, Vec<Span>) {
+    let (mut text, mut spans) = (String::with_capacity(raw.len()), Vec::with_capacity(raw.len()));
+    let mut i = 0;
+    while let Some(first) = raw[i..].chars().next() {
+        let (c, len) =
+            if first == '\\' { escape(&raw.as_bytes()[i..]) } else { None }.unwrap_or((first, first.len_utf8()));
+        text.push(c);
+        spans.resize(text.len(), (at[i].0, at[i + len - 1].1));
+        i += len;
+    }
+    (text, spans)
+}
+
+/// The character of the escape `b` starts with, and its length; a surrogate pair is one.
+fn escape(b: &[u8]) -> Option<(char, usize)> {
+    let c = match *b.get(1)? {
+        c @ (b'"' | b'\\' | b'/') => char::from(c),
+        b'b' => '\u{8}',
+        b'f' => '\u{c}',
+        b'n' => '\n',
+        b'r' => '\r',
+        b't' => '\t',
+        b'u' => {
+            let hex = |from: usize| {
+                let digits = b.get(from..from + 4).filter(|d| d.iter().all(u8::is_ascii_hexdigit))?;
+                u32::from_str_radix(std::str::from_utf8(digits).ok()?, 16).ok()
+            };
+            let unit = hex(2)?;
+            let low = hex(8).filter(|low| {
+                (0xd800..0xdc00).contains(&unit) && b[6..].starts_with(b"\\u") && (0xdc00..0xe000).contains(low)
+            });
+            return Some(match low {
+                Some(low) => (char::from_u32(0x10000 + ((unit - 0xd800) << 10) + (low - 0xdc00))?, 12),
+                None => (char::from_u32(unit).unwrap_or(char::REPLACEMENT_CHARACTER), 6),
+            });
+        }
+        _ => return None,
+    };
+    Some((c, 2))
 }
 
 const NAME_CHARS: usize = 64;
@@ -1017,5 +1174,228 @@ mod tests {
         assert_eq!(count(&temp("count-crlf", &body)), Counts { block: 1, flag: 2, warn: 1 });
         let dir = temp("count-dir", b"");
         assert_eq!(count(dir.parent().unwrap()), Counts::default(), "a folder");
+    }
+
+    /// Fake secrets, built here so that no scanner takes them for real ones.
+    fn fake(prefix: &str) -> String {
+        format!("{prefix}{}", "Zq9".repeat(8))
+    }
+
+    /// The same keys and types, whatever the values.
+    fn same_shape(a: &serde_json::Value, b: &serde_json::Value) -> bool {
+        use serde_json::Value::{Array, Object};
+        match (a, b) {
+            (Object(a), Object(b)) => {
+                a.len() == b.len() && a.iter().all(|(k, v)| b.get(k).is_some_and(|w| same_shape(v, w)))
+            }
+            (Array(a), Array(b)) => a.len() == b.len() && a.iter().zip(b).all(|(v, w)| same_shape(v, w)),
+            _ => std::mem::discriminant(a) == std::mem::discriminant(b),
+        }
+    }
+
+    /// `line` masked, after checking what must hold for every line of a journal.
+    fn masked(line: &str) -> String {
+        let out = String::from_utf8(mask_line(line.as_bytes())).unwrap();
+        assert_eq!(out.len(), line.len(), "{line}\n{out}");
+        let json = |s: &str| serde_json::from_str::<serde_json::Value>(s);
+        let (before, after) = (json(line).unwrap(), json(&out).unwrap_or_else(|e| panic!("{e}: {out}")));
+        assert!(same_shape(&before, &after), "{line}\n{out}");
+        for key in ["id", "time", "verdict", "tool"] {
+            assert_eq!(before[key], after[key], "{key}: {out}");
+        }
+        if let Some(Ok(args)) = before["arguments"].as_str().map(json) {
+            let new = json(after["arguments"].as_str().unwrap());
+            assert!(new.is_ok_and(|new| same_shape(&args, &new)), "the arguments are no longer the same JSON: {out}");
+        }
+        assert_eq!(mask_line(out.as_bytes()), out.as_bytes(), "a masked line has nothing left to mask");
+        out
+    }
+
+    /// A line whose command is `text`, and one whose task is.
+    fn both(text: &str) -> [String; 2] {
+        let command = serde_json::json!({ "command": text }).to_string();
+        let task = serde_json::to_string(text).unwrap();
+        [entry(1.5, "blocked", &command), entry(1.5, "blocked", "{}").replace(r#""SECRET TASK""#, &task)]
+    }
+
+    #[test]
+    fn a_secret_is_masked_wherever_it_stands_and_nothing_else() {
+        let (sk, gh) = (fake("sk-"), fake("ghp_"));
+        let cases = [
+            sk.clone(),
+            format!("{sk} at the start"),
+            format!("at the end {sk}"),
+            format!("three {sk} on {gh} a line {sk}"),
+            format!("echo\n{sk}\nls"),
+            format!("echo\r\n{gh}\r\nls"),
+            format!("echo\t{sk}\tls"),
+            format!("echo\r{sk}"),
+            // Two characters, a backslash and a letter, as `printf` takes them.
+            format!(r"printf 'a\n{sk}\t{gh}'"),
+            format!("naïve ✓{sk}🎉 完成"),
+            format!(r"type C:\new\table\readme.txt {sk} D:\key.txt"),
+        ];
+        for text in cases {
+            for line in both(&text) {
+                let want = line.replace(&sk, &"*".repeat(sk.len())).replace(&gh, &"*".repeat(gh.len()));
+                assert_eq!(masked(&line), want, "{text:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn no_value_of_a_pasted_env_file_survives() {
+        let gh = fake("ghp_");
+        for eol in ["\n", "\r\n"] {
+            let file = [
+                "# settings",
+                "DB_PASSWORD=hunter2one",
+                "export API_KEY='hunter2two'",
+                "AUTH_TOKEN = hunter2three",
+                gh.as_str(),
+                "CLIENT_SECRET: hunter2four",
+            ]
+            .join(eol);
+            for line in both(&format!("cat > .env <<EOF{eol}{file}{eol}EOF")) {
+                let out = masked(&line);
+                assert!(!out.contains("hunter2") && !out.contains("Zq9"), "{out}");
+                assert!(out.contains("cat > .env"), "{out}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_secret_whose_name_is_a_key_and_value_a_string_is_masked_and_the_key_stays() {
+        let stars = "*".repeat("hunter2zz".len());
+        let args = r#"{"command":"ls","api_key":"hunter2zz","env":{"DB_PASSWORD" : "hunter2zz"}}"#;
+        let line = entry(1.5, "blocked", args);
+        assert_eq!(masked(&line), line.replace("hunter2zz", &stars));
+        // The same with `arguments` an object, not a string that holds one.
+        let line = format!(r#"{{"id":1,"time":2,"verdict":"flagged","tool":"T","arguments":{args}}}"#);
+        assert_eq!(masked(&line), line.replace("hunter2zz", &stars));
+    }
+
+    #[test]
+    fn a_double_quoted_value_in_a_command_is_masked() {
+        // In the file each of these quotes is `\\\"`: a string in JSON in a string.
+        for command in [
+            r#"export API_KEY="hunter2zz"; ls"#,
+            r#"curl -d '{"password":"hunter2zz"}' http://localhost"#,
+            r#"curl -d '{"password": "hunter2zz"}' http://localhost"#,
+        ] {
+            assert!(!crate::bridge::redact(command).contains("hunter2zz"), "redact knows it: {command}");
+            for line in both(command) {
+                let out = masked(&line);
+                assert!(!out.contains("hunter2zz"), "{out}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_secret_right_after_any_other_escape_is_masked() {
+        // The journal may write what is not ASCII as `\u....`, and a terminal colour ends in a letter.
+        let sk = fake("sk-");
+        for before in [r"\b", r"\f", r"\u000b", r"\u00e9", r"\u2028", r"\ud83c\udf89"] {
+            let args = serde_json::to_string(&format!(r#"{{"command":"echo {before}{sk}"}}"#)).unwrap();
+            let line = format!(
+                r#"{{"id":1,"time":2,"verdict":"flagged","tool":"T","arguments":{args},"task":"a{before}{sk} b"}}"#
+            );
+            let json: serde_json::Value = serde_json::from_str(&line).unwrap();
+            assert!(!crate::bridge::redact(json["task"].as_str().unwrap()).contains(&sk), "redact knows it");
+            let out = masked(&line);
+            assert!(!out.contains(&sk), "after {before}: {out}");
+        }
+    }
+
+    #[test]
+    fn a_bearer_token_after_a_tab_or_line_break_is_masked() {
+        let token = "Zq9".repeat(8);
+        for gap in [" ", "\t", "\n", "\r\n", "\u{a0}"] {
+            for line in both(&format!("curl -H 'Authorization: Bearer{gap}{token}' http://localhost")) {
+                let out = masked(&line);
+                assert!(!out.contains(&token), "{gap:?}: {out}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_whole_key_block_is_masked_and_the_command_after_it_stays() {
+        let body = "Zq9".repeat(21);
+        for kind in ["RSA PRIVATE KEY", "PRIVATE KEY"] {
+            let block = format!("cat <<E\n-----BEGIN {kind}-----\n{body}\n{body}\n-----END {kind}-----\nE\nls -la");
+            for line in both(&block) {
+                let out = masked(&line);
+                assert!(!out.contains("Zq9") && out.contains("cat <<E") && out.contains("ls -la"), "{out}");
+            }
+        }
+    }
+
+    #[test]
+    fn numbers_under_secret_names_stay_numbers_and_the_command_stays_visible() {
+        for args in [
+            r#"{"command":"ls -la","password":123456}"#,
+            r#"{"command":"ls -la","token":0,"key":-12.5e+6,"secret":9e300}"#,
+            "{\n  \"command\": \"ls -la\",\n  \"password\": 123456\n}",
+            "{\r\n\t\"password\": 123456,\r\n\t\"command\": \"ls -la\"\r\n}",
+        ] {
+            let out = masked(&entry(1.5, "blocked", args));
+            assert!(!out.contains("123456") && !out.contains("12.5"), "{out}");
+            assert_eq!(read_tail(&temp("numbers", out.as_bytes()), 1)[0].command, "ls -la", "{args}");
+        }
+    }
+
+    #[test]
+    fn json_of_any_layout_under_secret_names_keeps_the_command_visible() {
+        for args in [
+            r#"{"command":"ls -la","key":{}}"#,
+            r#"{"command":"ls -la","key":""}"#,
+            r#"{"command":"ls -la","key":null,"token":true}"#,
+            r#"{"command":"ls -la","key":["a"]}"#,
+            r#"{"command":"ls -la","key":[]}"#,
+            r#"{"command":"ls -la","key":[1,null]}"#,
+            "{\n  \"command\": \"ls -la\",\n  \"key\": null\n}",
+            r#"{"command":"ls -la","password" : 123456}"#,
+        ] {
+            let out = masked(&entry(1.5, "blocked", args));
+            assert_eq!(read_tail(&temp("words", out.as_bytes()), 1)[0].command, "ls -la", "{args}");
+        }
+    }
+
+    #[test]
+    fn the_verdict_and_tool_stay_even_after_a_key_block_that_never_ends() {
+        let sk = fake("sk-");
+        let line = format!(
+            r#"{{"task":"-----BEGIN PRIVATE KEY-----\nZq9","id":1,"time":2.5,"signals":[{{"tool":"{sk}"}}],"verdict":"blocked","tool":"Bash"}}"#
+        );
+        let out = masked(&line);
+        assert!(!out.contains("Zq9"), "a deeper `tool` is not the call's own: {out}");
+        assert!(out.ends_with(r#""verdict":"blocked","tool":"Bash"}"#), "{out}");
+    }
+
+    #[test]
+    fn lines_without_a_secret_come_back_byte_for_byte() {
+        for name in ["calls.jsonl", "calls-log-only.jsonl"] {
+            for line in std::fs::read(fixture(name)).unwrap().split_inclusive(|b| *b == b'\n') {
+                assert_eq!(mask_line(line), line);
+            }
+        }
+        let odd = ["", "\n", "\r\n", "{}", "[]", "null", "\"", "\"\\", "not json", r#"{"key":""}"#];
+        for line in odd.map(String::from).into_iter().chain(both(r"copy C:\Users\me\key.txt \\server\share\token.txt"))
+        {
+            assert_eq!(mask_line(line.as_bytes()), line.as_bytes(), "{line}");
+        }
+        // Not UTF-8: left as it is.
+        let bytes = [fake("sk-").as_bytes(), &[0xff, b'\n']].concat();
+        assert_eq!(mask_line(&bytes), bytes);
+    }
+
+    #[test]
+    fn a_line_cut_at_any_byte_keeps_its_length_and_never_panics() {
+        for line in both(&format!(r#"é "{}" \u {} password="a\"b" 🎉"#, fake("sk-"), fake("ghp_"))) {
+            for end in 0..=line.len() {
+                assert_eq!(mask_line(&line.as_bytes()[..end]).len(), end, "{line}");
+                assert_eq!(mask_line(&line.as_bytes()[end..]).len(), line.len() - end, "{line}");
+            }
+        }
     }
 }

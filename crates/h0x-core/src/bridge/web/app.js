@@ -506,7 +506,7 @@ function connect() {
 // ---- sign in ----
 
 const LOGIN_ERRORS = {
-  login_off: 'Browser login is off on this computer. Use the pairing link from HyperOx (Settings → Remote).',
+  login_off: 'Browser login is off on this computer. Use the pairing link from Hyper-0x (Settings → Remote).',
   login_insecure: 'Sign-in only works over a secure link (https) or your local network.',
   login_failed: 'Wrong username, password or code.',
 };
@@ -705,7 +705,7 @@ function notice(n) {
   const needs = n.kind === 'needs_you';
   toast(body, needs ? 'needs' : n.kind === 'error' ? 'bad' : 'good', n.terminal, needs ? 0 : 8000);
   if (window.Notification && Notification.permission === 'granted' && document.hidden) {
-    try { new Notification(`HyperOx: ${text}`, { body: String(n.excerpt || ''), tag: String(n.terminal) }); } catch { /* needs a service worker here */ }
+    try { new Notification(`Hyper-0x: ${text}`, { body: String(n.excerpt || ''), tag: String(n.terminal) }); } catch { /* needs a service worker here */ }
   }
   refreshSoon();
   if (current === n.terminal) read();

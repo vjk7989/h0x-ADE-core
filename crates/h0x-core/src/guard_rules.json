@@ -303,49 +303,49 @@
       "effect": "ask",
       "action": "command.run",
       "match": { "trait": ["unreadable"] },
-      "reason": "HyperOx can't tell what this does."
+      "reason": "Hyper-0x can't tell what this does."
     },
     {
       "id": "unreadable",
       "effect": "ask",
       "action": "file.read",
       "match": { "trait": ["unreadable"] },
-      "reason": "HyperOx can't tell what this does."
+      "reason": "Hyper-0x can't tell what this does."
     },
     {
       "id": "unreadable",
       "effect": "ask",
       "action": "file.write",
       "match": { "trait": ["unreadable"] },
-      "reason": "HyperOx can't tell what this does."
+      "reason": "Hyper-0x can't tell what this does."
     },
     {
       "id": "unreadable",
       "effect": "ask",
       "action": "file.delete",
       "match": { "trait": ["unreadable"] },
-      "reason": "HyperOx can't tell what this does."
+      "reason": "Hyper-0x can't tell what this does."
     },
     {
       "id": "unreadable",
       "effect": "ask",
       "action": "net.get",
       "match": { "trait": ["unreadable"] },
-      "reason": "HyperOx can't tell what this does."
+      "reason": "Hyper-0x can't tell what this does."
     },
     {
       "id": "unreadable",
       "effect": "ask",
       "action": "net.send",
       "match": { "trait": ["unreadable"] },
-      "reason": "HyperOx can't tell what this does."
+      "reason": "Hyper-0x can't tell what this does."
     },
     {
       "id": "unreadable",
       "effect": "ask",
       "action": "tool.call",
       "match": { "trait": ["unreadable"] },
-      "reason": "HyperOx can't tell what this does."
+      "reason": "Hyper-0x can't tell what this does."
     },
     {
       "id": "persist",

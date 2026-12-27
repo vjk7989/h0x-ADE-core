@@ -1007,6 +1007,11 @@ fn on_a_paused_clock(f: &Fixture, listener: std::net::TcpListener, sent: &[u8], 
             }
         };
         let mut heard = Vec::new();
+        // A whole head is answered at once: the clock is held until then, or an idle jump
+        // before the server has read it would move the server's own start.
+        if sent.ends_with(b"\r\n\r\n") {
+            heard.push(spinning(rd.read_u8()).await.unwrap());
+        }
         let ((), _) = tokio::join!(talk, rd.read_to_end(&mut heard));
         let took = start.elapsed();
         served.await.unwrap();
@@ -1095,16 +1100,28 @@ fn on_a_paused_clock_secure(
         let mut chan = pending.finish(&hello, &f.web.key.fp()).unwrap();
         let sealed = chan.seal(first.to_string().as_bytes()).unwrap();
         wr.write_all(&http::client_frame(2, &sealed)).await.unwrap();
-        let answer = spinning(read_frame(&mut rd)).await;
+        // Up to the answer to `first`: the heartbeat due at once can come before it, and an idle
+        // jump then would move the moment the server reads `first`.
+        let mut frames = Vec::new();
+        loop {
+            let (op, payload) = spinning(read_frame(&mut rd)).await;
+            let payload = if op == 2 { chan.open(&payload).unwrap() } else { payload };
+            let beat = op == 2 && serde_json::from_slice::<Value>(&payload).unwrap()["name"] == "heartbeat";
+            frames.push((op, payload));
+            if !beat {
+                break;
+            }
+        }
         let mut heard = Vec::new();
         rd.read_to_end(&mut heard).await.unwrap();
         let took = start.elapsed();
         served.await.unwrap();
         drop(wr);
-        let frames = std::iter::once(answer)
-            .chain(frames_from(&heard))
-            .map(|(op, payload)| if op == 2 { (op, chan.open(&payload).unwrap()) } else { (op, payload) })
-            .collect();
+        frames.extend(
+            frames_from(&heard)
+                .into_iter()
+                .map(|(op, payload)| if op == 2 { (op, chan.open(&payload).unwrap()) } else { (op, payload) }),
+        );
         (frames, took)
     })
 }

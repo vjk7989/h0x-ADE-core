@@ -519,7 +519,7 @@ mod tests {
         let password = set["password"].as_str().expect("a generated password is printed");
         assert_eq!((password.len(), password.matches('-').count()), (23, 3), "{password}");
         let otpauth = set["otpauth"].as_str().unwrap();
-        assert!(otpauth.starts_with("otpauth://totp/HyperOx:ana?secret="), "{otpauth}");
+        assert!(otpauth.starts_with("otpauth://totp/Hyper-0x:ana?secret="), "{otpauth}");
         assert_eq!(set["qr"], crate::bridge::web::qr_json(otpauth).unwrap(), "the same shape as `bridge qr --json`");
         let recovery = set["recovery"].as_array().unwrap();
         assert_eq!(recovery.len(), 10);

@@ -37,6 +37,8 @@ enum Does {
     RemoveTree,
     /// Reads the first argument and writes the second.
     Copy,
+    /// A `Copy` that takes the first away. `Path(..).rename(to)` takes what it is called on.
+    Move,
     /// Fetches the first argument into the second.
     Download,
 }
@@ -71,13 +73,17 @@ const FILE_CALLS: &[(&str, Does)] = &[
     ("os.unlink(", Does::Remove),
     ("File.delete(", Does::Remove),
     (".unlink(", Does::Remove),
-    ("os.rename(", Does::Copy),
-    ("os.replace(", Does::Copy),
-    ("shutil.move(", Does::Copy),
+    ("os.rename(", Does::Move),
+    ("os.replace(", Does::Move),
+    ("shutil.move(", Does::Move),
+    ("fs.rename(", Does::Move),
+    ("promises.rename(", Does::Move),
+    (".rename(", Does::Move),
+    (".replace(", Does::Move),
     ("shutil.copy(", Does::Copy),
     ("shutil.copyfile(", Does::Copy),
     ("shutil.copytree(", Does::Copy),
-    ("renameSync(", Does::Copy),
+    ("renameSync(", Does::Move),
     ("copyFileSync(", Does::Copy),
 ];
 
@@ -329,6 +335,7 @@ impl Walk<'_> {
                 let second = args.get(1).copied().unwrap_or("");
                 let mut what = *what;
                 let mut target = first;
+                let mut to = second;
                 // `open(path, "w")`, or `path.open("w")`.
                 if what == Does::Open {
                     let mode_of =
@@ -351,6 +358,13 @@ impl Walk<'_> {
                     // `fs.unlink(path)` names it in the call.
                     if !first.is_empty() && matches!(what, Does::Remove) {
                         target = first;
+                    }
+                    // Text has `replace` too, with two arguments: only a path built here counts.
+                    if what == Does::Move {
+                        if args.len() != 1 || !["Path(", "Path.home("].iter().any(|p| target.contains(p)) {
+                            continue;
+                        }
+                        to = first;
                     }
                 }
                 let path = values.value(target);
@@ -377,12 +391,15 @@ impl Walk<'_> {
                         }
                         None => self.vague(cmd.at, Kind::FileDelete),
                     },
-                    Does::Copy => {
+                    Does::Copy | Does::Move => {
                         if let Some(from) = &path {
                             secret |= self.tainted(&self.full(from));
                             self.file(cmd.at, Kind::FileRead, &Arg::new(from.as_str()));
+                            if what == Does::Move {
+                                self.moved(cmd.at, &Arg::new(from.as_str()));
+                            }
                         }
-                        match values.value(second) {
+                        match values.value(to) {
                             Some(to) => {
                                 written.push(self.full(&to));
                                 self.file(cmd.at, Kind::FileWrite, &Arg::new(to));

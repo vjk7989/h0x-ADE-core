@@ -2450,7 +2450,7 @@
       }
     },
     {
-      "description": "Cost and tokens the coding agents in HyperOx terminals reported to this core (only while telemetry is on; empty otherwise). No prompts or account details are kept.",
+      "description": "Cost and tokens the coding agents in Hyper-0x terminals reported to this core (only while telemetry is on; empty otherwise). No prompts or account details are kept.",
       "errors": [],
       "name": "telemetry.stats",
       "paramStructure": "by-name",
@@ -4394,7 +4394,7 @@
       }
     },
     {
-      "description": "The agent sessions that ran in a folder, here or on a machine (`on`), newest first: every agent HyperOx has a session finder for (Claude Code, Codex, OpenCode, Gemini and more), read from each agent's own store (OpenCode's database read-only). Files that cannot be read are left out.",
+      "description": "The agent sessions that ran in a folder, here or on a machine (`on`), newest first: every agent Hyper-0x has a session finder for (Claude Code, Codex, OpenCode, Gemini and more), read from each agent's own store (OpenCode's database read-only). Files that cannot be read are left out.",
       "errors": [
         {
           "code": -32602,

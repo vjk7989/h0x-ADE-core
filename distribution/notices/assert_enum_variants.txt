@@ -1,4 +1,4 @@
-assert_enum_variants (a dependency of HyperOx Worktrees, h0x-wt)
+assert_enum_variants (a dependency of Hyper-0x Worktrees, h0x-wt)
 
 Copyright (c) Dmitrii Demenev, see https://github.com/JohnScience/assert_enum_variants (MIT License, chosen
 from "MIT OR Apache-2.0")

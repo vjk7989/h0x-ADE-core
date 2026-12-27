@@ -1,5 +1,5 @@
 //! Git worktrees: list them with their status, create one at a fixed place, merge one into the
-//! default branch, and remove one safely. All of it is done by `h0x-wt` (HyperOx Worktrees, a
+//! default branch, and remove one safely. All of it is done by `h0x-wt` (Hyper-0x Worktrees, a
 //! modified copy of worktrunk, MIT OR Apache-2.0), the tool shipped beside this binary in
 //! `h0x-core-tools/`. Core only runs it (never through a shell, never on PATH, never with `--yes`
 //! or hooks) and maps its JSON and exit codes onto the types below.
@@ -190,7 +190,7 @@ fn spawn(program: &Path, dir: &Path, args: &[String], env: &[(&str, String)]) ->
         cmd.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
     }
     // The install path is not for users' eyes: the message says nothing about where the tool is.
-    let out = cmd.output().map_err(|_| Error::Failed("HyperOx Worktrees tool failed to start".into()))?;
+    let out = cmd.output().map_err(|_| Error::Failed("Hyper-0x Worktrees tool failed to start".into()))?;
     Ok(Out {
         ok: out.status.success(),
         stdout: String::from_utf8_lossy(&out.stdout).into_owned(),

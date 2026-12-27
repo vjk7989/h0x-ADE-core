@@ -588,7 +588,7 @@ fn sk3_safe_in_a_skill_name_is_user_data_and_hyperox_adds_no_safe_of_its_own() {
     let md = t.md();
     assert!(md.contains(name), "{md}");
     let theirs = md.replace(name, "").replace("safe_mode.md", "").to_lowercase();
-    assert!(!theirs.contains("safe"), "HyperOx wrote 'safe' itself: {theirs}");
+    assert!(!theirs.contains("safe"), "Hyper-0x wrote 'safe' itself: {theirs}");
     let cache = std::fs::read_to_string(t.state().join("skillscan.json")).unwrap();
     let cache = cache.replace(name, "").replace("safe_mode.md", "").to_lowercase();
     assert!(!cache.contains("safe"), "{cache}");

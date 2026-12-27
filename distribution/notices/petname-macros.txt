@@ -1,4 +1,4 @@
-petname-macros (a dependency of HyperOx Worktrees, h0x-wt)
+petname-macros (a dependency of Hyper-0x Worktrees, h0x-wt)
 
 Copyright (c) Gavin Panella, see https://github.com/allenap/rust-petname (Apache License 2.0)
 

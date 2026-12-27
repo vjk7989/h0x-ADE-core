@@ -28,7 +28,7 @@ use update::*;
 use worktree::*;
 
 #[derive(Parser)]
-#[command(name = "h0x-core", version, about = "HyperOx core: terminals for coding agents")]
+#[command(name = "h0x-core", version, about = "Hyper-0x ADE core: terminals for coding agents")]
 struct Cli {
     /// JSON output even in a terminal.
     #[arg(long, global = true)]
@@ -189,7 +189,7 @@ enum MapAction {
 enum SafeAction {
     /// Whether the guard is installed, what an install needs, and the guards running now.
     Status,
-    /// Download and install the guard (uv and safeagents, pinned and checked) into HyperOx's own folder.
+    /// Download and install the guard (uv and safeagents, pinned and checked) into Hyper-0x's own folder.
     Install,
     /// The guard's newest calls that were flagged or blocked, newest first.
     Calls {
@@ -232,7 +232,7 @@ enum SkillsAction {
         /// The skill's folder.
         path: std::path::PathBuf,
     },
-    /// Download and install the skill scanner (SkillSpector, pinned and offline) into HyperOx's own folder.
+    /// Download and install the skill scanner (SkillSpector, pinned and offline) into Hyper-0x's own folder.
     Install,
 }
 

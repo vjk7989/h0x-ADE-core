@@ -79,7 +79,7 @@ methods! { Ctx<'_>;
         "What the Token Saver has saved on this machine: tokens, replaced outputs, bytes in and bytes shown (zeros when it never ran).",
         errors [];
     "telemetry.stats" => telemetry_stats, Empty => crate::telemetry::AgentUsage,
-        "Cost and tokens the coding agents in HyperOx terminals reported to this core (only while telemetry is on; empty otherwise). No prompts or account details are kept.",
+        "Cost and tokens the coding agents in Hyper-0x terminals reported to this core (only while telemetry is on; empty otherwise). No prompts or account details are kept.",
         errors [];
     "route" => route, crate::route::RouteParams => crate::route::RouteResult,
         "Classify a session start from its working directory and first prompt, with rules only: the session kind, the tools it needs, whether a code map helps and whether the cheap model is enough. Without `cwd` (a remote machine) there is no code map and no model change; an empty prompt or an unreadable directory gives the edit profile.",
@@ -156,7 +156,7 @@ methods! { Ctx<'_>;
         "Write an opaque JSON document (at most 1 MiB) if its version still matches. Null deletes the value but retains its version. Persists atomically and emits a doc event.",
         errors ["invalid_params", "conflict", "internal", "machine_unknown", "unavailable", "needs_update"];
     "session.list" => session_list, SessionListParams => SessionListResult,
-        "The agent sessions that ran in a folder, here or on a machine (`on`), newest first: every agent HyperOx has a session finder for (Claude Code, Codex, OpenCode, Gemini and more), read from each agent's own store (OpenCode's database read-only). Files that cannot be read are left out.",
+        "The agent sessions that ran in a folder, here or on a machine (`on`), newest first: every agent Hyper-0x has a session finder for (Claude Code, Codex, OpenCode, Gemini and more), read from each agent's own store (OpenCode's database read-only). Files that cannot be read are left out.",
         errors ["invalid_params", "machine_unknown", "unavailable", "needs_update"];
     "session.resume_argv" => session_resume_argv, SessionParams => SessionResumeResult,
         "The command (argv, never a shell string) that resumes an agent's session, here or on a machine (`on`): Claude Code, Codex, OpenCode and the other agents the runtime restores. The id must have its agent's shape.",

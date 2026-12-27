@@ -377,7 +377,7 @@ fn write_diagnostic(command_line: &str, error_msg: Option<&str>) {
 
             // Only show gh command if gh is installed
             if is_gh_installed() {
-                let issue_url = "https://github.com/vjk7989/h0x-ADE-core/issues/new";
+                let issue_url = "https://github.com/hyper-0x/h0x-ADE-Core-Releases/issues/new";
                 eprintln!(
                     "{}",
                     hint_message(cformat!(

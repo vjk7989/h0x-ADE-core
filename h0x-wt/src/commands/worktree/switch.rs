@@ -1362,7 +1362,7 @@ fn execute_switch(
                         eprintln!(
                             "{}",
                             hint_message(
-                                "Push to fork is not supported with prefixed branches; feedback welcome at https://github.com/vjk7989/h0x-ADE-core/issues/714",
+                                "Push to fork is not supported with prefixed branches; feedback welcome at https://github.com/hyper-0x/h0x-ADE-Core-Releases/issues",
                             )
                         );
                     }

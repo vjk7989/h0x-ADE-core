@@ -1,4 +1,4 @@
-lazy-regex-proc_macros (a dependency of HyperOx Worktrees, h0x-wt)
+lazy-regex-proc_macros (a dependency of Hyper-0x Worktrees, h0x-wt)
 
 Copyright (c) Canop, see https://github.com/Canop/lazy-regex/tree/main/src/proc_macros (MIT License)
 

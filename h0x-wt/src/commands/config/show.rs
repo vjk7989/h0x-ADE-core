@@ -1634,7 +1634,7 @@ fn render_shell_status(out: &mut String) -> anyhow::Result<()> {
             unmatched_summary.join("\n")
         );
         let issue_url = format!(
-            "https://github.com/vjk7989/h0x-ADE-core/issues/new?title={}&body={}",
+            "https://github.com/hyper-0x/h0x-ADE-Core-Releases/issues/new?title={}&body={}",
             urlencoding::encode("Shell integration detection false negative"),
             urlencoding::encode(&body)
         );
@@ -1718,12 +1718,12 @@ fn format_version_status(latest: &str) -> FormattedMessage {
     }
 }
 
-/// Render the version line. HyperOx Worktrees makes no network call here (PATCHES.md).
+/// Render the version line. Hyper-0x Worktrees makes no network call here (PATCHES.md).
 fn render_version_check(out: &mut String) -> anyhow::Result<()> {
     writeln!(
         out,
         "{}",
-        hint_message("Version check is not available in HyperOx Worktrees")
+        hint_message("Version check is not available in Hyper-0x Worktrees")
     )?;
     Ok(())
 }
@@ -1792,7 +1792,7 @@ mod tests {
         let mut out = String::new();
         render_version_check(&mut out).unwrap();
         assert!(
-            out.contains("not available in HyperOx Worktrees"),
+            out.contains("not available in Hyper-0x Worktrees"),
             "got: {out}"
         );
     }
