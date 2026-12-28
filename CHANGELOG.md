@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Added
+- What a session last reported to the session that started it is part of its listing (`last_report`) and comes as a `report` event: one line, at most 300 characters, known secret shapes redacted.
+
 ## [0.1.31] - 2026-12-28
 
 Clearer questions before a remote answer is sent.

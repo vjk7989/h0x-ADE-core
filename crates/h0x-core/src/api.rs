@@ -177,7 +177,7 @@ methods! { Ctx<'_>;
         "Merge a worktree's branch into the default branch (or `target`), squashed unless `squash` is false (then rebased and fast-forwarded), and remove the worktree and branch, here or on a machine (`on`). `conflict` lists the conflicting files and leaves both branches as they were. Never runs hooks.",
         errors ["not_git", "missing_tool", "conflict", "unpushed", "main_checkout", "failed", "invalid_params", "machine_unknown", "unavailable", "needs_update"];
     "events.subscribe" => events_subscribe, SubscribeParams => SubscribeResult,
-        "Snapshot of matching terminals, then every fact change in order (created, lost, restarted, keep, finished, removed, status, turn, title, labels, size, doc) as `event` notifications, `heartbeat` every 15 s, and `missed` + fresh snapshot for a subscriber that fell behind.",
+        "Snapshot of matching terminals, then every fact change in order (created, lost, restarted, keep, finished, removed, status, turn, title, labels, report, size, doc) as `event` notifications, `heartbeat` every 15 s, and `missed` + fresh snapshot for a subscriber that fell behind.",
         errors ["not_found", "machine_unknown"];
     "machine.add" => machine_add, MachineAddParams => crate::machines::Machine,
         "Add another machine: dial it over ssh, check that h0x-core answers there, and keep it under a name.",
@@ -610,8 +610,12 @@ async fn terminal_send(core: Ctx<'_>, p: SendParams) -> Result<SendResult, RpcEr
     let timeout = wait_timeout(core, p.timeout)?; // checked before anything is typed
     let id = resolve(core, &p.terminal)?;
     let text = core.tagged(p.caller.as_deref(), id, &p.text, false);
+    let child = p.caller.as_deref().and_then(crate::terminals::parse_id);
+    // The sender's turn now: the send may wait for the parent until after it ends.
+    let turn = child.and_then(|c| core.lock().reg.terminals.get(&c).map(|t| t.turn)).unwrap_or_default();
     let sent = core.send(id, &text, p.force, p.only_if.map(|w| word(&w)).as_deref()).await?;
-    if let Some(child) = p.caller.as_deref().and_then(crate::terminals::parse_id) {
+    if let Some(child) = child {
+        let report = crate::terminals::Report::new(&p.text, crate::runtime::now_ms());
         let mut st = core.lock();
         if let Some(c) = st
             .reg
@@ -620,6 +624,12 @@ async fn terminal_send(core: Ctx<'_>, p: SendParams) -> Result<SendResult, RpcEr
             .filter(|c| c.parent.as_deref() == Some(crate::terminals::address(id).as_str()))
         {
             c.told_parent = true;
+            if let Some(mut report) = report {
+                report.turn = turn;
+                c.last_report = Some(report.clone());
+                core.save(&st);
+                core.emit(&mut st, "report", child, json!({"last_report": report}));
+            }
         }
     }
     if sent.status.as_deref() == Some("working") {
