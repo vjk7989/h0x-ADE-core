@@ -3,7 +3,9 @@
 ## [Unreleased]
 
 ### Added
-- Claude Code and Codex sessions in a Hyper-0x terminal are told how to open more sessions, each with its own worktree, for when you ask for them. `H0X_SESSIONS_HINT=0` in the terminal's environment switches this off.
+- Claude Code, Codex and OpenCode sessions in a Hyper-0x terminal are told how to open more sessions, each with its own worktree, for when you ask for them. Sessions started by a session are told too, and open more only when a person asks them. `H0X_SESSIONS_HINT=0` in the terminal's environment switches this off.
+- `h0x-core run ... opencode|gemini|agy 'TASK'` starts the agent with that first task, like `claude` and `codex`.
+- A session 3 levels below the one you started cannot start more sessions.
 - What a session last reported to the session that started it is part of its listing (`last_report`) and comes as a `report` event: one line, at most 300 characters, known secret shapes redacted.
 
 ## [0.1.31] - 2026-12-28

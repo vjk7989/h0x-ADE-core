@@ -187,7 +187,7 @@ fn system_codex_config() -> PathBuf {
 }
 
 /// The sessions hint for a Codex started in this terminal, as Claude's session hook gives it: None
-/// for a child session, and when the core does not say in time.
+/// when the core does not say in time, or `H0X_SESSIONS_HINT` is `0`.
 fn hint_here() -> Option<&'static str> {
     let terminal = std::env::var("H0X_TERMINAL_ID").ok()?;
     let params = json!({"terminal": terminal});

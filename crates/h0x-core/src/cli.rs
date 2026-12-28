@@ -1837,28 +1837,29 @@ mod tests {
 
     #[test]
     fn every_command_in_the_sessions_hint_is_understood_as_meant() {
-        let hint = crate::session_hook::SESSIONS_HINT;
-        let code: Vec<&str> = hint.split('`').skip(1).step_by(2).collect();
-        let [run, create, cwd, git, wt, merge, manual] = code[..] else { panic!("{code:?}") };
-        assert_eq!((git, wt, manual), ("git worktree", "wt", "h0x-core --skill"));
+        for hint in [crate::session_hook::SESSIONS_HINT, crate::session_hook::CHILD_SESSIONS_HINT] {
+            let code: Vec<&str> = hint.split('`').skip(1).step_by(2).collect();
+            let [run, create, cwd, git, wt, merge, manual] = code[..] else { panic!("{code:?}") };
+            assert_eq!((git, wt, manual), ("git worktree", "wt", "h0x-core --skill"));
 
-        let Cmd::Run(p) = documented(run) else { panic!("{run}") };
-        assert_eq!((p.bg, p.name.as_deref(), p.cwd.as_deref()), (true, Some("NAME"), None));
-        assert_eq!(p.argv, ["AGENT", "TASK"]);
-        // `--cwd 'PATH'` goes before AGENT; a path and a task with spaces, `&` and Windows slashes stay whole.
-        let with_cwd = run
-            .replace("AGENT", &format!("{cwd} AGENT"))
-            .replace("PATH", r"C:\R&D files\fix-é")
-            .replace("AGENT", "codex")
-            .replace("TASK", "Fix a.rs & b.rs; run it");
-        let Cmd::Run(p) = documented(&with_cwd) else { panic!("{with_cwd}") };
-        assert_eq!((p.bg, p.cwd.as_deref()), (true, Some(r"C:\R&D files\fix-é")));
-        assert_eq!(p.argv, ["codex", "Fix a.rs & b.rs; run it"]);
+            let Cmd::Run(p) = documented(run) else { panic!("{run}") };
+            assert_eq!((p.bg, p.name.as_deref(), p.cwd.as_deref()), (true, Some("NAME"), None));
+            assert_eq!(p.argv, ["AGENT", "TASK"]);
+            // `--cwd 'PATH'` goes before AGENT; a path and a task with spaces, `&` and Windows slashes stay whole.
+            let with_cwd = run
+                .replace("AGENT", &format!("{cwd} AGENT"))
+                .replace("PATH", r"C:\R&D files\fix-é")
+                .replace("AGENT", "codex")
+                .replace("TASK", "Fix a.rs & b.rs; run it");
+            let Cmd::Run(p) = documented(&with_cwd) else { panic!("{with_cwd}") };
+            assert_eq!((p.bg, p.cwd.as_deref()), (true, Some(r"C:\R&D files\fix-é")));
+            assert_eq!(p.argv, ["codex", "Fix a.rs & b.rs; run it"]);
 
-        let Cmd::Worktree { action: WorktreeCmd::Create(p) } = documented(create) else { panic!("{create}") };
-        assert_eq!(to(&p), json!({"branch": "BRANCH", "folder": "."}), "in the folder the agent is in");
-        let Cmd::Worktree { action: WorktreeCmd::Merge(p) } = documented(merge) else { panic!("{merge}") };
-        assert_eq!(to(&p), json!({"path": "PATH", "squash": true}));
+            let Cmd::Worktree { action: WorktreeCmd::Create(p) } = documented(create) else { panic!("{create}") };
+            assert_eq!(to(&p), json!({"branch": "BRANCH", "folder": "."}), "in the folder the agent is in");
+            let Cmd::Worktree { action: WorktreeCmd::Merge(p) } = documented(merge) else { panic!("{merge}") };
+            assert_eq!(to(&p), json!({"path": "PATH", "squash": true}));
+        }
     }
 
     #[test]

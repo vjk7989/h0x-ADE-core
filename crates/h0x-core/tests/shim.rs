@@ -121,7 +121,13 @@ fn lines(out: &Output) -> Vec<String> {
 /// What a top-level Codex without `developer_instructions` of its own gets, then `rest` in brackets.
 #[cfg(unix)]
 fn hinted(rest: &[&str]) -> Vec<String> {
-    let hint = serde_json::json!(h0x_core::session_hook::SESSIONS_HINT);
+    hinted_by(h0x_core::session_hook::SESSIONS_HINT, rest)
+}
+
+/// `hinted`, with the text for a top-level session or a child's.
+#[cfg(unix)]
+fn hinted_by(hint: &str, rest: &[&str]) -> Vec<String> {
+    let hint = serde_json::json!(hint);
     let pair = ["[-c]".to_owned(), format!("[developer_instructions={hint}]")];
     pair.into_iter().chain(rest.iter().map(|a| format!("[{a}]"))).collect()
 }
@@ -2603,10 +2609,10 @@ fn codex_rig(name: &str) -> (Rig, PathBuf, String) {
     (rig, codex, home)
 }
 
-/// A child gets our `notify`, never the hint; with a top-level terminal beside it as the control.
+/// A child gets our `notify` and the child's text; with a top-level terminal beside it as the control.
 #[cfg(unix)]
 #[test]
-fn a_child_codex_is_not_told_about_sessions() {
+fn a_child_codex_is_told_the_childs_text() {
     let (rig, codex, home) = codex_rig("codex-child");
     let s = common::Session::new();
     let extra = [("CODEX_HOME", home.as_str())];
@@ -2625,12 +2631,13 @@ fn a_child_codex_is_not_told_about_sessions() {
     common::run(&s, &["--parent", &parent, "sh", "-c", &body]);
     common::wait_until("the child", || s.root.join("child.done").exists());
     let child: Vec<String> = std::fs::read_to_string(out).unwrap().lines().map(str::to_owned).collect();
-    assert_eq!((child.len(), child[0].as_str(), child[2].as_str()), (3, "[-c]", "[hi]"), "{child:?}");
+    assert_eq!(child[0], "[-c]", "{child:?}");
     assert!(child[1].starts_with("[notify="), "{child:?}");
+    assert_eq!(child[2..], hinted_by(h0x_core::session_hook::CHILD_SESSIONS_HINT, &["hi"]), "{child:?}");
 }
 
 /// `H0X_SESSIONS_HINT` as `terminal.run` sets it for a terminal: exactly `0` switches the hint off,
-/// for both agents. A child has none either way, and the Token Saver text follows only its own switch.
+/// for both agents, also in a child, which has its own text. The Token Saver text follows only its own switch.
 #[cfg(unix)]
 #[test]
 fn only_a_zero_switches_the_hint_off_and_the_token_saver_text_never_depends_on_it() {
@@ -2644,8 +2651,6 @@ fn only_a_zero_switches_the_hint_off_and_the_token_saver_text_never_depends_on_i
     );
     let s = common::Session::new();
     let parent = common::run(&s, &["sleep", "100"]);
-    let told = serde_json::json!({"hookSpecificOutput": {
-        "hookEventName": "SessionStart", "additionalContext": h0x_core::session_hook::SESSIONS_HINT}});
     let mut n = 0;
     for value in [None, Some(""), Some("1"), Some("00"), Some("false"), Some("0")] {
         for child in [false, true] {
@@ -2672,7 +2677,13 @@ fn only_a_zero_switches_the_hint_off_and_the_token_saver_text_never_depends_on_i
             assert!(started["error"].is_null(), "{what}: {started}");
             common::wait_until(&what, || out("done").exists());
 
-            let hint = value != Some("0") && !child;
+            let hint = value != Some("0");
+            let words = match child {
+                true => h0x_core::session_hook::CHILD_SESSIONS_HINT,
+                false => h0x_core::session_hook::SESSIONS_HINT,
+            };
+            let told = serde_json::json!({"hookSpecificOutput": {
+                "hookEventName": "SessionStart", "additionalContext": words}});
             let read = |name: &str| -> Vec<String> {
                 std::fs::read_to_string(out(name)).unwrap().lines().map(str::to_owned).collect()
             };
@@ -2684,7 +2695,7 @@ fn only_a_zero_switches_the_hint_off_and_the_token_saver_text_never_depends_on_i
             }
             let got = read("codex");
             assert!(got[1].starts_with("[notify="), "{what}: {got:?}");
-            assert_eq!(got[2..], if hint { hinted(&["hi"]) } else { vec!["[hi]".to_owned()] }, "{what}");
+            assert_eq!(got[2..], if hint { hinted_by(words, &["hi"]) } else { vec!["[hi]".to_owned()] }, "{what}");
         }
     }
 }

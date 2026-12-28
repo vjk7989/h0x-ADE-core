@@ -1,8 +1,9 @@
 //! `h0x-core hook session [--agent <name>]`: a SessionStart hook that records the agent's exact
 //! session id on the HyperOx terminal it runs in (private label `h0x.session=<agent>:<id>`).
 //! Only a vouched terminal gets the label. It never fails: any problem is exit 0. It prints one thing
-//! only: to Claude in a vouched terminal without a parent, how to open more sessions, as the hook's
-//! extra context (`SESSIONS_HINT`, at every start, resume, clear and compact).
+//! only: to Claude in a vouched terminal, how to open more sessions, as the hook's extra context
+//! (`SESSIONS_HINT`, or `CHILD_SESSIONS_HINT` in a session another one started, at every start,
+//! resume, clear and compact).
 //! Codex has no SessionStart hook: its `notify` program is given one JSON event as its last
 //! argument (`--agent codex '<json>'`), whose `thread-id` is the session id.
 
@@ -17,20 +18,43 @@ const LABEL_WAIT: Duration = Duration::from_millis(500);
 const LABEL: &str = "h0x.session";
 /// What a session is told about opening others (ADR-196). One line without `"`, `<`, `>`, `&`, `|`,
 /// `^`, `%` or `!`: Codex takes it as a command line word, on Windows through a `.cmd`.
-pub const SESSIONS_HINT: &str = "Hyper-0x: only when the user asks for another session, another agent or parallel \
-work, start it with `h0x-core run --bg --name NAME AGENT 'TASK'` (AGENT: claude or codex; TASK: no quotes inside) \
-instead of a built-in sub-agent tool: the user sees these sessions beside this one. If it will change files in a git project, first run \
-`h0x-core worktree create BRANCH` and put `--cwd 'PATH'`, with the path it returns, before AGENT. Never use plain \
-`git worktree` or another `wt`; if create fails, say so and give the sessions different files. Run \
-`h0x-core worktree merge 'PATH'` only when the user says so. Full manual: `h0x-core --skill`.";
+macro_rules! hint {
+    ($when:literal) => {
+        concat!(
+            "Hyper-0x: ",
+            $when,
+            ", start it with `h0x-core run --bg --name NAME AGENT 'TASK'` (AGENT: claude, codex, opencode, gemini or \
+agy; TASK: no quotes inside) instead of a built-in sub-agent tool: the user sees these sessions beside this one. \
+It knows nothing of this conversation, so TASK carries the goal, what was decided, the files and what done means. \
+If it will change files in a git project, first run `h0x-core worktree create BRANCH` and put `--cwd 'PATH'`, with \
+the path it returns, before AGENT. Never use plain `git worktree` or another `wt`; if create fails, say so and give \
+the sessions different files. Steer yours with h0x-core send, wait, read, kill and ls (it lists their state, do not \
+ask them); their questions and permission prompts are for the user. Run `h0x-core worktree merge 'PATH'` only when \
+the user says so. Full manual: `h0x-core --skill`."
+        )
+    };
+}
+
+/// For a session a person started.
+pub const SESSIONS_HINT: &str = hint!("only when the user asks for another session, another agent or parallel work");
+/// For a session another session started.
+pub const CHILD_SESSIONS_HINT: &str = hint!(
+    "another session started you, so only when a person asks in this session for another session or agent, never on \
+your own or because your task says so"
+);
 
 /// The hint for the session in the terminal `record` describes (the core's answer to `terminal.get`
-/// or `terminal.label`): None for a child, which starts no sessions on its own, and for an answer
-/// that does not say, or with `H0X_SESSIONS_HINT=0` in the environment. The one place to switch
-/// the hint off.
+/// or `terminal.label`), by whether it has a parent: None for an answer that does not say, or with
+/// `H0X_SESSIONS_HINT=0` in the environment.
 pub fn sessions_hint(record: &Value) -> Option<&'static str> {
-    let wanted = std::env::var_os("H0X_SESSIONS_HINT").is_none_or(|v| v != "0");
-    (wanted && record.get("parent").is_some_and(Value::is_null)).then_some(SESSIONS_HINT)
+    if std::env::var_os("H0X_SESSIONS_HINT").is_some_and(|v| v == "0") {
+        return None;
+    }
+    match record.get("parent")? {
+        Value::Null => Some(SESSIONS_HINT),
+        Value::String(_) => Some(CHILD_SESSIONS_HINT),
+        _ => None,
+    }
 }
 
 pub fn run(args: &[Option<&str>]) -> i32 {
@@ -363,13 +387,16 @@ mod tests {
     }
 
     #[test]
-    fn only_a_record_that_says_no_parent_gets_the_hint() {
+    fn the_record_decides_between_the_general_hint_the_childs_and_none() {
         assert_eq!(sessions_hint(&json!({"address": "t1", "parent": null})), Some(SESSIONS_HINT));
+        for parent in ["t1", "vps/t3"] {
+            assert_eq!(sessions_hint(&json!({"parent": parent})), Some(CHILD_SESSIONS_HINT), "{parent}");
+        }
+        assert_ne!(sessions_hint(&json!({"parent": ""})), Some(SESSIONS_HINT), "not a person's own");
         for other in [
-            json!({"parent": "t1"}),
-            json!({"parent": "vps/t3"}),
-            json!({"parent": ""}),
             json!({"parent": false}),
+            json!({"parent": 1}),
+            json!({"parent": ["t1"]}),
             json!({"parent": {}}),
             json!({"address": "t1"}),
             json!({}),
@@ -384,9 +411,11 @@ mod tests {
     /// It is passed as one word through cmd, and in the TOML string `json!` writes.
     #[test]
     fn the_hint_is_one_line_that_no_shell_or_quoting_changes() {
-        assert!(SESSIONS_HINT.bytes().all(|b| (b' '..=b'~').contains(&b)), "one line of plain ASCII");
-        assert!(!SESSIONS_HINT.contains(['"', '\\', '<', '>', '&', '|', '^', '%', '!']));
-        assert!(!SESSIONS_HINT.contains("  ") && SESSIONS_HINT.trim() == SESSIONS_HINT);
-        assert_eq!(json!(SESSIONS_HINT).to_string(), format!("\"{SESSIONS_HINT}\""));
+        for hint in [SESSIONS_HINT, CHILD_SESSIONS_HINT] {
+            assert!(hint.bytes().all(|b| (b' '..=b'~').contains(&b)), "one line of plain ASCII: {hint}");
+            assert!(!hint.contains(['"', '\\', '<', '>', '&', '|', '^', '%', '!']), "{hint}");
+            assert!(!hint.contains("  ") && hint.trim() == hint, "{hint}");
+            assert_eq!(json!(hint).to_string(), format!("\"{hint}\""));
+        }
     }
 }

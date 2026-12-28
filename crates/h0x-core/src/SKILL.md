@@ -28,7 +28,8 @@ h0x-core run --bg --name review --cwd /path/to/repo reviewer "Review only src/x.
   your output. Give each agent a name and an exact scope.
 - Run agents interactively, never `pi -p` or another one-shot print mode.
   They must remain watchable, steerable, and available for another turn.
-- Do not let children start more agents unless you explicitly assign that.
+- A session started by a session opens more only when a person asks in it, not
+  because its task says so.
 - Put the first task in `run`: a send to a booting agent can be dropped.
   Templates combine their instructions and your task into the first message.
 - Without a fitting template, start an interactive agent directly:
@@ -53,6 +54,25 @@ NOT sent; `h0x-core get <t>` keeps `first_message: {sent: false, reason}` for la
 inspection, even after the core restarts. To recover: `h0x-core read <t>`; resolve readiness first (a trust dialog may need
 `h0x-core keys <t> down enter`), then send the task. Do not blindly resend after a
 failed send: it may still have arrived; read first.
+
+## Sessions that start sessions
+
+`run --bg --name NAME AGENT 'TASK'` starts `claude`, `codex`, `opencode`,
+`gemini` or `agy` with that first task. A new session knows nothing of yours:
+put the goal, what was decided, the files and what done means in TASK.
+
+Steer the ones you started with `send`, `wait`, `read` and `kill`; `ls` lists
+their state, so do not ask them for it. Their questions and permission prompts
+are for your user.
+
+A session that was itself started by a session opens more only when a person
+asks it to. Three levels below the session a person started, `run` is refused.
+`run --no-parent` is the person's way out: that session has no parent and its
+count starts again (from a shell already three levels down `run` stays refused).
+
+Claude Code, Codex and OpenCode are told this when they start
+(`H0X_SESSIONS_HINT=0` in the terminal's environment switches it off; OpenCode
+takes the value the terminal started with).
 
 ## Worktrees: own files for each session
 

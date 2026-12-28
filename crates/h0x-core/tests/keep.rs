@@ -538,3 +538,27 @@ fn auto_resume_edge_two_terminals_with_the_same_newest_session_resume_it_once() 
     assert_eq!(resumed, 1, "one session is resumed in one terminal only: {runs:?}");
     assert_eq!(runs.len(), 3, "{runs:?}");
 }
+
+#[test]
+fn a_restarted_terminal_keeps_the_sessions_text_for_its_place() {
+    use h0x_core::session_hook::{CHILD_SESSIONS_HINT, SESSIONS_HINT};
+    let mut s = Session::new();
+    s.env.push(("SHELL".into(), "/bin/sh".into()));
+    let top = run(&s, &["--keep", "sleep", "100"]);
+    let child = run(&s, &["--keep", "--parent", &top, "--outlive-parent", "sleep", "100"]);
+    let pid = |t: &str| get(&s, t)["pid"].as_i64();
+    let old = [pid(&top), pid(&child)];
+    let holder = s.json(&["server", "status"])["holder"]["pid"].as_i64().unwrap();
+    unsafe {
+        libc::kill(holder as i32, libc::SIGKILL);
+    }
+    for (t, old, text) in [(&top, old[0], SESSIONS_HINT), (&child, old[1], CHILD_SESSIONS_HINT)] {
+        wait_until("replacement shell", || pid(t).is_some_and(|p| Some(p) != old));
+        let out = s.root.join(format!("{t}.config"));
+        let line = format!("printf %s \"$OPENCODE_CONFIG_CONTENT\" > {0}.part; mv {0}.part {0}", out.display());
+        s.json(&["send", t, &line]);
+        wait_until("its config", || out.exists());
+        let config: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
+        assert_eq!(std::fs::read_to_string(config["instructions"][0].as_str().unwrap()).unwrap(), text, "{t}");
+    }
+}

@@ -348,9 +348,9 @@ fn start_resume_clear_and_compact_each_print_one_object_and_record_the_session()
     }
 }
 
-/// Children are recorded like any session but told nothing, also when their parent is gone.
+/// Children are recorded like any session and told the child's text, also when their parent is gone.
 #[test]
-fn a_child_claude_is_recorded_and_told_nothing_even_after_its_parent_ended() {
+fn a_child_claude_is_recorded_and_told_the_childs_text_even_after_its_parent_ended() {
     let s = Session::new();
     let root = s.root.display();
     std::fs::write(s.root.join("event.json"), event(INSIDE)).unwrap();
@@ -368,11 +368,13 @@ fn a_child_claude_is_recorded_and_told_nothing_even_after_its_parent_ended() {
         wait_until("the child's hook", || s.root.join(format!("done-{n}")).exists());
         std::fs::read_to_string(s.root.join(format!("out-{n}"))).unwrap()
     };
-    assert_eq!(out("1"), "", "a child starts no sessions on its own");
+    let told = hint_line().replace(h0x_core::session_hook::SESSIONS_HINT, h0x_core::session_hook::CHILD_SESSIONS_HINT);
+    assert_ne!(told, hint_line());
+    assert_eq!(out("1"), told, "a child is told to wait for a person");
     assert_eq!(get(&s, &child)["labels"]["h0x.session"], format!("claude:{INSIDE}"));
     s.json(&["kill", &parent]);
     s.json(&["rm", &parent]);
-    assert_eq!(out("2"), "", "still a child without its parent");
+    assert_eq!(out("2"), told, "still a child without its parent");
     assert_eq!(std::fs::read_to_string(s.root.join("codes")).unwrap(), "0\n0\n");
 }
 

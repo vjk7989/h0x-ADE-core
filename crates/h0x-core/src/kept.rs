@@ -100,7 +100,7 @@ impl Core {
                 .unwrap_or_else(|| {
                     env.get("HOME").or_else(|| env.get("USERPROFILE")).cloned().unwrap_or_else(|| "/".into())
                 });
-            let (env, scope) = crate::api::terminal_env(&self, id, &cwd, env);
+            let (env, scope) = crate::api::terminal_env(&self, id, &cwd, env, t.parent.is_some());
             t.scope = Some(scope);
             t.holder = Some(instance);
             t.argv = shell.clone();
