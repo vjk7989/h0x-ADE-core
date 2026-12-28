@@ -313,7 +313,10 @@ async fn refuse_long(mut read: Reader, mut write: Writer, ended: bool) -> io::Re
     let reply = serde_json::json!({"jsonrpc": "2.0", "id": null, "error": error.to_json()});
     write.write_all(format!("{reply}\n").as_bytes()).await?;
     let rest = async {
-        while !ended {
+        if ended {
+            return;
+        }
+        loop {
             let Ok(bytes) = read.fill_buf().await else { return };
             let n = bytes.len();
             if n == 0 || bytes.contains(&b'\n') {
