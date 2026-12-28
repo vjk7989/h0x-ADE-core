@@ -1,10 +1,11 @@
-# The web panel is embedded with include_str!, so its bytes are the served bytes
-# and must not change with the checkout platform (assets_stay_small).
+# The web panel and the manual (SKILL.md) are embedded with include_str!, so their bytes are the
+# shipped bytes and must not change with the checkout platform (assets_stay_small, the SKILL tests).
 crates/h0x-core/src/bridge/web/*.js text eol=lf
 crates/h0x-core/src/bridge/web/*.mjs text eol=lf
 crates/h0x-core/src/bridge/web/*.html text eol=lf
 crates/h0x-core/src/bridge/web/*.css text eol=lf
 crates/h0x-core/src/bridge/web/*.json text eol=lf
+crates/h0x-core/src/SKILL.md text eol=lf
 
 # The e2e scripts run under Git Bash on Windows runners: LF only.
 scripts/e2e/** text eol=lf

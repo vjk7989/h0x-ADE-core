@@ -2912,7 +2912,8 @@ fn on_windows_codex_is_found_by_pathext_and_never_as_the_file_without_an_ending(
 }
 
 /// Windows: `h0x-core` in a terminal is the core's own, before an old one on the person's PATH, whose
-/// order stays.
+/// order stays. A terminal's PATH comes from the registry, not from whoever started the core, so the
+/// person's goes with the request, as a client's own settings do; the batch file only looks at it.
 #[cfg(windows)]
 #[test]
 fn on_windows_a_terminal_finds_its_own_cores_h0x_core_before_an_old_one() {
@@ -2922,21 +2923,35 @@ fn on_windows_a_terminal_finds_its_own_cores_h0x_core_before_an_old_one() {
     std::fs::write(old.join("h0x-core.exe"), "old").unwrap();
     let person = [old.display().to_string(), rig.real.display().to_string(), std::env::var("PATH").unwrap()].join(";");
     let s = inside::Session::new();
-    let cmd = |args: &[&str]| {
-        let mut cmd = s.cmd(args);
-        cmd.env("PATH", &person);
-        cmd
-    };
+    let started = s.cmd(&["server", "start"]).output().unwrap();
+    assert!(started.status.success(), "{}", String::from_utf8_lossy(&started.stderr));
+
+    let script = s.root.join("look.cmd");
+    let text = r#"@echo off
+"%SystemRoot%\System32\where.exe" h0x-core > "%~dp0found"
+path > "%~dp0path"
+type nul > "%~dp0done"
+"#;
+    std::fs::write(&script, text.replace('\n', "\r\n")).unwrap();
+    let state = s.root.join("state").join("h0x-core").join(&s.name);
+    let (dir, prefix) = h0x_core::platform::endpoints(&state);
+    let core = h0x_core::platform::connect(&dir.join(format!("{prefix}{}.sock", s.name))).unwrap();
+    let run = serde_json::json!({"argv": ["cmd", "/d", "/c", &script], "cwd": &s.root, "env": {"PATH": person}});
+    h0x_core::client::call(&core, "terminal.run", run).unwrap();
+    let limit = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !s.root.join("done").exists() {
+        assert!(std::time::Instant::now() < limit, "the terminal never finished");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+
     let norm = |p: &str| p.replace('/', "\\").to_ascii_lowercase();
-    let bin = s.root.join("state").join("h0x-core").join(&s.name).join("bin");
-    let system = Path::new(&std::env::var("SystemRoot").unwrap()).join("System32");
-    let it = s.root.join("it");
-    let found = inside::in_terminal_as(&cmd, &it, &system.join("where.exe"), &["h0x-core"], b"", None, &[]);
-    let found: Vec<String> = lines(&found).iter().map(|l| norm(l)).collect();
+    let said = |name: &str| norm(&String::from_utf8_lossy(&std::fs::read(s.root.join(name)).unwrap()));
+    let bin = state.join("bin");
+    let found = said("found");
+    let found: Vec<&str> = found.lines().collect();
     let want = [bin.join("h0x-core.exe"), old.join("h0x-core.exe")].map(|p| norm(&p.display().to_string()));
-    assert_eq!(found[..2], want, "{found:?}");
-    let path = inside::in_terminal_as(&cmd, &it, &system.join("cmd.exe"), &["/d", "/c", "path"], b"", None, &[]);
-    let path = norm(&lines(&path).join(""));
-    let ordered = norm(&format!("{};{};{}", bin.display(), old.display(), rig.real.display()));
-    assert!(path.starts_with(&format!("path={ordered}")), "{path}");
+    assert!(found.len() >= 2 && found[..2] == want, "{found:?}, not {want:?} first");
+    let ordered = norm(&format!("path={};{};{}", bin.display(), old.display(), rig.real.display()));
+    let path = said("path");
+    assert!(path.starts_with(&ordered), "{path}, not {ordered}");
 }
