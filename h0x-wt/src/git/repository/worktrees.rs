@@ -880,7 +880,7 @@ pub fn duplicated_branches(worktrees: &[WorktreeInfo]) -> HashSet<&str> {
 /// branch to the first worktree git lists, leaving the others reachable only by
 /// path. The warning surfaces that otherwise-silent choice — naming every
 /// path — without changing which worktree is used. Deduplicated per branch so
-/// a command that resolves the same branch repeatedly (the picker, `wt list`)
+/// a command that resolves the same branch repeatedly (`wt list`)
 /// warns only once.
 ///
 /// Called only from `worktree_for_branch` with `paths.len() > 1`, so `paths[1..]`

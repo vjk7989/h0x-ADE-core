@@ -39,12 +39,12 @@ pub trait RepositoryCliExt {
     /// removal is performed by the output handler. Planning is a pure read —
     /// every mutation, including unregistering a stale worktree entry
     /// (`RemovalPlan::BranchOnly::prune_entry`), happens at execution — so
-    /// callers may plan speculatively: on a `--dry-run` scan, before an
-    /// approval prompt, or on the picker's event loop.
+    /// callers may plan speculatively: on a `--dry-run` scan or before an
+    /// approval prompt.
     ///
     /// `current_path` is the worktree the caller started in. Callers resolve it
     /// once at their boundary so target preparation never depends on a later
-    /// process-CWD lookup (notably on picker and prune background paths).
+    /// process-CWD lookup (notably on prune background paths).
     ///
     /// `worktrees` provides a pre-fetched worktree list to avoid redundant
     /// `git worktree list` calls. Pass `None` to fetch on demand.

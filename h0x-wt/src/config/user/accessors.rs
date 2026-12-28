@@ -18,7 +18,7 @@ use super::UserConfig;
 use super::merge::Merge;
 use super::sections::{
     CommitConfig, CommitGenerationConfig, CopyIgnoredConfig, ListConfig, MergeConfig, RemoveConfig,
-    StepConfig, SwitchConfig, SwitchPickerConfig,
+    StepConfig, SwitchConfig,
 };
 
 /// Default worktree path template
@@ -180,21 +180,6 @@ impl UserConfig {
     /// Returns the `wt step copy-ignored` config for a specific project.
     pub fn copy_ignored(&self, project: Option<&ProjectId>) -> CopyIgnoredConfig {
         self.step(project).copy_ignored.unwrap_or_default()
-    }
-
-    /// Returns the switch picker config for a specific project.
-    ///
-    /// Merges project-specific settings with global settings, where project
-    /// settings take precedence for fields that are set. Deprecated `[select]`
-    /// sections are normalized into `[switch.picker]` during config loading.
-    pub fn switch_picker(&self, project: Option<&ProjectId>) -> SwitchPickerConfig {
-        self.project_overrides(project)
-            .into_iter()
-            .filter_map(|config| config.switch.picker.as_ref())
-            .fold(
-                self.switch.picker.clone().unwrap_or_default(),
-                |merged, proj| merged.merge_with(proj),
-            )
     }
 
     /// Returns effective hooks for a specific project.

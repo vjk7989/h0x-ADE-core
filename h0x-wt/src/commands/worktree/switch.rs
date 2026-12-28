@@ -2,7 +2,7 @@
 //!
 //! Planning and executing worktree switches, plus [`SwitchPipeline`] — the
 //! full switch sequence (bare-repo fix-up, hooks, approval, execution, output)
-//! shared by the `wt switch` argument path and the interactive picker.
+//! behind `wt switch`.
 
 use std::path::{Path, PathBuf};
 
@@ -157,8 +157,7 @@ impl SwitchTarget {
 ///
 /// [`Repository::resolve_worktree`] — the ladder every worktree argument goes
 /// through, `@` resolving by path — plus one rewrite: a remote-tracking name
-/// such as `origin/feature`, which the picker passes for a remote branch,
-/// names the local branch `feature` unless a local branch is literally called
+/// such as `origin/feature` names the local branch `feature` unless a local branch is literally called
 /// `origin/feature`.
 fn resolve_switch_argument(
     repo: &Repository,
@@ -1832,27 +1831,15 @@ fn capture_switch_source(repo: &Repository, is_recovered: bool) -> (String, Stri
     (source_branch, source_path)
 }
 
-/// The full switch sequence shared by the argument path ([`run_switch`]) and
-/// the interactive picker.
+/// The full switch sequence behind [`run_switch`].
 ///
-/// Each caller only supplies the identifier and loads config; everything
-/// else runs in [`SwitchPipeline::run`] — target resolution, the bare-repo
-/// path-fix offer, pre-switch hooks, source-identity capture, `plan_switch` →
+/// The caller supplies the identifier and loads config; everything else runs in
+/// [`SwitchPipeline::run`] — target resolution, the bare-repo path-fix offer,
+/// pre-switch hooks, source-identity capture, `plan_switch` →
 /// `approve_switch_hooks` → `validate_switch_templates` → `execute_switch` →
-/// output → background hooks → `--execute`. One sequence, so the two entry
-/// points cannot drift. In particular the single `verify` / `yes` pair gates
-/// every hook, so the picker and the argument path cannot diverge on hook
-/// approval — the picker once auto-approved `pre-switch` hooks because it kept
-/// its own copy of that call.
-///
-/// The picker-vs-argument differences are field values, not separate code: the
-/// picker passes `verify: true`, `yes: false`, `suggestion_ctx: None`, and
-/// `shell_integration_binary: None`. It threads `execute` / `execute_args`
-/// through from `wt switch -x <cmd>` (no branch), and — like the argument path
-/// — captures the pre-switch source worktree, so a picked worktree runs the
-/// command and resolves its `{{ base }}` exactly as the argument path does.
-/// Source capture is no longer a divergence axis: both entry points always
-/// capture, with `is_recovered` the only thing that suppresses it.
+/// output → background hooks → `--execute`. The single `verify` / `yes` pair
+/// gates every hook, and `is_recovered` is the only thing that suppresses the
+/// pre-switch source capture.
 pub(crate) struct SwitchPipeline<'a> {
     pub repo: &'a Repository,
     /// Mutable because the bare-repo path-fix offer
@@ -1860,7 +1847,7 @@ pub(crate) struct SwitchPipeline<'a> {
     /// (`prompt_shell_integration`) record onto it; every other step reborrows
     /// it shared.
     pub config: &'a mut UserConfig,
-    /// Branch identifier — a CLI argument or the picker's selection. Symbolic
+    /// Branch identifier — a CLI argument. Symbolic
     /// forms (`-`, `@`, `pr:`/`mr:`) and worktree paths are resolved by
     /// [`SwitchTarget::resolve`].
     pub identifier: &'a str,
@@ -1881,15 +1868,12 @@ pub(crate) struct SwitchPipeline<'a> {
     /// no live source worktree to read).
     pub is_recovered: bool,
     /// Error-enrichment context for a failed `plan_switch`, so the hint
-    /// suggests the full `wt switch … --execute=… -- …`. `None` for the picker,
-    /// which has no branch argument to embed in that suggested command.
+    /// suggests the full `wt switch … --execute=… -- …`.
     pub suggestion_ctx: Option<SwitchSuggestionCtx>,
-    /// `--execute` command and its trailing args. Flows from `wt switch -x
-    /// <cmd>` on both the argument path and the picker (no branch given).
+    /// `--execute` command and its trailing args, from `wt switch -x <cmd>`.
     pub execute: Option<&'a str>,
     pub execute_args: &'a [String],
-    /// Binary name for the shell-integration offer. `Some` only on the argument
-    /// path; the picker does not offer shell integration.
+    /// Binary name for the shell-integration offer.
     pub shell_integration_binary: Option<&'a str>,
 }
 
@@ -1935,8 +1919,7 @@ impl SwitchPipeline<'_> {
 
         // Run pre-switch hooks before worktree creation. Skip when recovered —
         // the source worktree is gone, nothing to run hooks against. `yes` is
-        // the single switch-wide flag, so the picker (no `--yes`) and the
-        // argument path gate `pre-switch` hooks identically.
+        // the single switch-wide flag.
         let hooks_ran =
             verify && !is_recovered && run_pre_switch_hooks(repo, config, &target, yes)?;
 
@@ -2025,7 +2008,7 @@ impl SwitchPipeline<'_> {
         // the prompt/hint when shell integration isn't working). With
         // --execute, show hints only — don't interrupt with a prompt. Skip when
         // change_dir is false (the user opted out of cd, so shell integration
-        // is irrelevant) and on the picker path (no `binary_name`).
+        // is irrelevant).
         // Best-effort: don't fail the switch if the offer fails, but stop on
         // cancellation.
         if let Some(binary_name) = shell_integration_binary
@@ -2199,30 +2182,15 @@ fn run_switch(
 pub fn handle_switch_command(args: SwitchArgs, yes: bool) -> anyhow::Result<()> {
     let verify = args.hooks.resolve();
 
-    // With no branch argument, `wt switch` opens a TUI picker — config
-    // deprecation warnings would render above the picker and push it down.
-    // They're still shown by other commands (`wt list`, `wt merge`, …).
-    if args.branch.is_none() {
-        h0x_wt::config::suppress_warnings();
-    }
-
     UserConfig::load()
         .context("Failed to load config")
         .and_then(|mut config| {
-            // No branch argument: open interactive picker
             let change_dir_flag = flag_pair(args.cd, args.no_cd);
 
             let Some(branch) = args.branch else {
-                // No branch argument: open the interactive picker. `--execute`
-                // (and its trailing args) run against the picked worktree.
-                return crate::commands::handle_picker(
-                    args.branches,
-                    args.remotes,
-                    args.prs,
-                    change_dir_flag,
-                    args.format,
-                    args.execute.as_deref(),
-                    &args.execute_args,
+                anyhow::bail!(
+                    "Name a branch to switch to: {name} switch <branch>. {name} list shows the worktrees.",
+                    name = crate::binary_name()
                 );
             };
 

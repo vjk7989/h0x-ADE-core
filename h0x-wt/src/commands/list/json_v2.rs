@@ -952,15 +952,9 @@ mod tests {
             ci_status,
             source,
             is_stale: false,
-            is_priming: false,
             url: None,
             number: None,
             review_state: None,
-            title: None,
-            body: None,
-            author: None,
-            comment_count: None,
-            updated_at: None,
         }
     }
 

@@ -120,22 +120,6 @@ impl<'a> PreparedDiff<'a> {
             .unwrap_or_default()
     }
 
-    /// Capture a stat header followed by the colored patch.
-    ///
-    /// Returns `None` when the stat is empty, avoiding the second git command.
-    pub fn capture_stat_and_patch(&self, width: usize) -> anyhow::Result<Option<String>> {
-        let stat = self.capture([
-            "--stat".to_string(),
-            "--color=always".to_string(),
-            format!("--stat-width={width}"),
-        ])?;
-        if stat.trim().is_empty() {
-            return Ok(None);
-        }
-
-        let patch = self.capture(["--patch", "--color=always"])?;
-        Ok(Some(format!("{stat}{patch}")))
-    }
 }
 
 impl Repository {

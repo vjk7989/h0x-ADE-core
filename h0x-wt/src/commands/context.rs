@@ -11,8 +11,8 @@ use super::command_executor::CommandContext;
 ///
 /// Used by commands that act on a single worktree — the one named by `--branch`,
 /// or `@` without it (`merge`, `step commit`, `step squash`, `hook`). Commands that
-/// inspect multiple worktrees or run without a config/branch requirement (`list`, the
-/// picker, some `worktree` helpers) still call `Repository::current()` directly so
+/// inspect multiple worktrees or run without a config/branch requirement (`list`,
+/// some `worktree` helpers) still call `Repository::current()` directly so
 /// they can operate in broader contexts without forcing config loads or branch
 /// resolution.
 pub struct CommandEnv {

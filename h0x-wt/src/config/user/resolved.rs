@@ -7,7 +7,7 @@
 use super::UserConfig;
 use super::sections::{
     CommitConfig, CommitGenerationConfig, ListConfig, MergeConfig, RemoveConfig, StepConfig,
-    SwitchConfig, SwitchPickerConfig,
+    SwitchConfig,
 };
 use crate::config::ProjectId;
 
@@ -25,9 +25,8 @@ use crate::config::ProjectId;
 /// let full = resolved.list.full();                          // bool, default applied
 /// let squash = resolved.merge.squash();                     // bool, default applied
 /// let stage = resolved.commit.stage();                      // StageMode, default applied
-/// let pager = resolved.switch_picker.pager();               // Option<&str>
 /// let cd = resolved.switch.cd();                            // bool, default applied
-/// # let _ = (full, squash, stage, pager, cd);
+/// # let _ = (full, squash, stage, cd);
 /// ```
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedConfig {
@@ -37,8 +36,6 @@ pub struct ResolvedConfig {
     pub commit: CommitConfig,
     /// Resolved commit generation config
     pub commit_generation: CommitGenerationConfig,
-    /// Resolved switch picker config
-    pub switch_picker: SwitchPickerConfig,
     /// Resolved switch config
     pub switch: SwitchConfig,
     /// Resolved `wt step` config (access copy-ignored via `step.copy_ignored()`)
@@ -54,7 +51,6 @@ impl ResolvedConfig {
             remove: config.remove(project),
             commit: config.commit(project),
             commit_generation: config.commit_generation(project),
-            switch_picker: config.switch_picker(project),
             switch: config.switch(project),
             step: config.step(project),
         }

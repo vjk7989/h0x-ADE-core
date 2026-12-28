@@ -145,7 +145,7 @@ fn log_invocation(cmd_name: &str, args: &[String]) {
 ///
 /// A single `write_all` of the line *including* its newline, never
 /// `writeln!`: the latter issues the newline as a second write, and mocks
-/// log concurrently — the picker overlaps `gh pr list` with `gh pr view`, and
+/// log concurrently — `wt` runs several mocked commands at once, and
 /// every mock opens the log itself. Two appends can then interleave into one
 /// merged line plus an empty one, so a spawn that a test filters for by
 /// prefix vanishes from the log even though the command ran. An append-mode

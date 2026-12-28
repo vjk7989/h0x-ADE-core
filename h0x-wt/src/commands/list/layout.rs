@@ -213,7 +213,7 @@ use super::collect::{TaskKind, parse_port_from_url};
 use super::columns::{COLUMN_SPECS, ColumnKind, ColumnSpec, column_display_index};
 use super::custom_columns::ResolvedCustomColumn;
 
-// Re-export DiffVariant for external use (e.g., picker module)
+// Re-export DiffVariant for external use
 pub use super::columns::DiffVariant;
 
 /// Ensures a column width is at least as wide as its header.
@@ -364,6 +364,7 @@ impl DiffDisplayConfig {
     ///
     /// Numbers are right-aligned within a 3-digit column width.
     /// Returns empty spaces if both values are zero.
+    #[cfg(test)]
     pub fn format_aligned(&self, positive: usize, negative: usize) -> String {
         const DIGITS: usize = 3;
         let positive_width = 1 + DIGITS; // symbol + digits
@@ -581,60 +582,6 @@ pub struct LayoutConfig {
     pub link_style: LinkStyle,
 }
 
-/// `Send + Sync` snapshot of the column geometry: `(kind, start, width)` per
-/// visible column, in display order. `LayoutConfig` itself can't cross
-/// threads, so renderers running outside `collect` — the picker's `--prs`
-/// thread — take this snapshot to place their cells on the same grid as the
-/// worktree rows.
-#[derive(Clone, Debug)]
-pub struct ColumnGrid {
-    pub columns: Vec<GridColumn>,
-    /// The layout's [`LinkStyle`], so a row rendered off-thread presents its
-    /// references exactly as the worktree rows beside it do.
-    pub link_style: LinkStyle,
-}
-
-impl Default for ColumnGrid {
-    /// An empty grid places no cells, so it emits nothing either way;
-    /// [`LinkStyle::Expanded`] is the inert choice.
-    fn default() -> Self {
-        Self {
-            columns: Vec::new(),
-            link_style: LinkStyle::Expanded,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct GridColumn {
-    pub kind: ColumnKind,
-    pub start: usize,
-    pub width: usize,
-}
-
-impl ColumnGrid {
-    pub fn column(&self, kind: ColumnKind) -> Option<GridColumn> {
-        self.columns.iter().copied().find(|col| col.kind == kind)
-    }
-}
-
-impl LayoutConfig {
-    pub fn column_grid(&self) -> ColumnGrid {
-        ColumnGrid {
-            columns: self
-                .columns
-                .iter()
-                .map(|col| GridColumn {
-                    kind: col.kind,
-                    start: col.start,
-                    width: col.width,
-                })
-                .collect(),
-            link_style: self.link_style,
-        }
-    }
-}
-
 /// The user's column configuration for one render: which columns to show and
 /// the resolved custom columns available to render.
 ///
@@ -678,13 +625,9 @@ pub enum LinkStyle {
     /// An underlined OSC 8 link. A dev-server URL shows as `:3000` with the URL
     /// itself inside the escape.
     Linked,
-    /// The same short text, with neither escape nor underline: a picker row is
-    /// parsed by `ansi_to_tui` (`items::ansi_to_line`), whose OSC arm reads
-    /// to a BEL, while `osc8` terminates a link with ST — so the parser runs
-    /// off the end of the line and takes the link's own text with it. Nothing
-    /// on those rows is clickable, so nothing is underlined.
-    /// The column is sized for the short form either way, so a dev-server URL
-    /// still collapses to `:3000`.
+    /// The same short text, with neither escape nor underline, for output that
+    /// does not carry escapes to the terminal. The column is sized for the short
+    /// form either way, so a dev-server URL still collapses to `:3000`.
     Unlinked,
     /// The terminal doesn't draw OSC 8, so there is no escape to hide a URL in
     /// and a dev-server URL prints in full, staying copyable. A PR reference
@@ -709,10 +652,7 @@ impl LinkStyle {
 /// an OSC 8 escape survives the trip.
 ///
 /// The two travel together because one fact decides both. `wt list` writes to
-/// the terminal, so it gets the full width and its escapes arrive intact. The
-/// picker hands its rows to skim, which grants the list only part of the
-/// terminal — the rest is the preview pane — and takes them link-free
-/// ([`LinkStyle::Unlinked`] has the reason).
+/// the terminal, so it gets the full width and its escapes arrive intact.
 #[derive(Clone, Copy, Debug)]
 pub struct Destination {
     pub width: usize,
@@ -725,14 +665,6 @@ impl Destination {
         Self {
             width,
             link_style: LinkStyle::for_destination(true),
-        }
-    }
-
-    /// Rows handed to skim — the interactive picker.
-    pub fn picker(width: usize) -> Self {
-        Self {
-            width,
-            link_style: LinkStyle::for_destination(false),
         }
     }
 }
@@ -1229,9 +1161,6 @@ fn allocate_columns_with_priority(
 }
 
 /// Calculate responsive layout for an explicit terminal width.
-///
-/// (Contexts like skim pass a width smaller than the full terminal because the
-/// list only gets part of it; the rest belongs to the preview pane.)
 ///
 /// Uses pre-allocated width estimates for expensive-to-compute columns (status, diffs, time, CI).
 /// This is faster than scanning all data and provides consistent layout between buffered and

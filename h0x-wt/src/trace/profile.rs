@@ -44,7 +44,7 @@ const SLOWEST_LIMIT: usize = 20;
 /// How many cache offenders the text summary lists before collapsing the rest.
 const CACHE_OFFENDER_LIMIT: usize = 10;
 
-// Milestone event strings emitted by the `wt list` / picker collect pipeline
+// Milestone event strings emitted by the `wt list` collect pipeline
 // (`src/commands/list/collect/mod.rs`). These literals must match the emit
 // sites; a rename there is caught by the integration test
 // `test_logs_profile_real_capture_has_key_intervals`.
@@ -52,7 +52,7 @@ const CACHE_OFFENDER_LIMIT: usize = 10;
 // `List collect started`, `Parallel execution started`, `All results drained`,
 // and `List collect complete` always fire on a collect run, so `collect_total`
 // and `parallel_phase` are present in any capture. `Skeleton rendered` fires
-// only for a progressive consumer — a TTY `wt list` or the picker — and
+// only for a progressive consumer — a TTY `wt list` — and
 // `First result received` only for the progressive `wt list` table; both are
 // absent from a piped capture, so the intervals built from them are too.
 const M_COLLECT_STARTED: &str = "List collect started";
@@ -114,7 +114,7 @@ pub struct Profile {
     pub cache: CacheReport,
     /// Milestone events with the gap since the previous milestone.
     pub phases: Vec<Phase>,
-    /// Whether this capture is a `wt list`/picker collect run (the start anchor
+    /// Whether this capture is a `wt list` collect run (the start anchor
     /// milestone is present). Drives the skeleton/first-result "not recorded"
     /// note; not serialized (derivable from `phases`).
     #[serde(skip)]

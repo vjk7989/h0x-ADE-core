@@ -39,7 +39,6 @@ pub(crate) use crate::cli::{OutputFormat, StatuslineFormat};
 use crate::output::print_json;
 
 use commands::commit::HookGate;
-use commands::handle_picker;
 use commands::worktree::{PushKind, PushOutcome, PushResult, handle_no_ff_merge, handle_push};
 use commands::{
     HookCliArgs, MergeFlagOverrides, MergeOptions, RebaseResult, SquashResult, add_approvals,
@@ -108,15 +107,6 @@ pub(crate) fn enhance_clap_error(err: clap::Error) -> anyhow::Error {
     let exit_code = err.exit_code();
     print_enhanced_clap_error(&err);
     WorktrunkError::AlreadyDisplayed { exit_code }.into()
-}
-
-fn warn_select_deprecated() {
-    eprintln!(
-        "{}",
-        warning_message(cformat!(
-            "wt select is deprecated; use <bold>h0x-wt switch</> instead"
-        ))
-    );
 }
 
 /// Emit the deprecation notice for a `wt config state` subcommand that has
@@ -690,24 +680,9 @@ fn handle_list_command(args: ListArgs) -> anyhow::Result<()> {
     }
 }
 
-fn handle_select_command(branches: bool, remotes: bool) -> anyhow::Result<()> {
-    // Deprecated: show warning and delegate to handle_picker
-    warn_select_deprecated();
-    h0x_wt::config::suppress_warnings();
-    handle_picker(
-        branches,
-        remotes,
-        false,
-        None,
-        SwitchFormat::Text,
-        None,
-        &[],
-    )
-}
-
 /// Rayon thread count sized for mixed git+network I/O workloads.
 ///
-/// `wt list` and the picker's preview pre-compute both run git subprocesses
+/// `wt list` runs git subprocesses
 /// (often blocked on pipe reads) alongside occasional network requests. 2x CPU
 /// cores lets threads waiting on I/O overlap with compute work without excessive
 /// context-switch overhead.
@@ -878,9 +853,8 @@ fn handle_merge_command(args: MergeArgs, yes: bool) -> anyhow::Result<()> {
 /// True when the parsed command should silence prewarm-time deprecation
 /// warnings. Two reasons qualify:
 ///
-/// - **TUI / stderr-sensitive output** (`select`, `switch` picker mode,
-///   `list statusline`) — warnings on stderr would land above the picker
-///   or shell prompt and visually break it.
+/// - **stderr-sensitive output** (`list statusline`) — warnings on stderr
+///   would land above the shell prompt and visually break it.
 /// - **`config update`** — the handler renders the deprecations and a diff
 ///   itself, so the prewarm-time warning + `wt config update` hint is
 ///   redundant noise above its own UI.
@@ -891,8 +865,6 @@ fn handle_merge_command(args: MergeArgs, yes: bool) -> anyhow::Result<()> {
 /// both calls hit the same `OnceLock` so the second is a no-op.
 fn command_suppresses_warnings(command: Option<&Commands>) -> bool {
     match command {
-        Some(Commands::Select { .. }) => true,
-        Some(Commands::Switch(args)) => args.branch.is_none(),
         Some(Commands::List(args)) => {
             matches!(args.subcommand, Some(ListSubcommand::Statusline { .. }))
         }
@@ -923,7 +895,6 @@ fn dispatch_command(
         Commands::Config { action } => handle_config_command(action, yes),
         Commands::Step { action } => handle_step_command(action, working_dir, yes),
         Commands::Hook { action } => handle_hook_command(action, yes),
-        Commands::Select { branches, remotes } => handle_select_command(branches, remotes),
         Commands::List(args) => handle_list_command(args),
         Commands::Switch(args) => handle_switch_command(args, yes),
         Commands::Remove(args) => handle_remove_command(args, yes),
@@ -1186,8 +1157,7 @@ fn main() {
     apply_global_options(directory.clone(), config, config_override);
 
     // Latch warning suppression for commands whose UX is broken by stderr
-    // noise — TUI pickers (`switch` without a branch, `select`) and
-    // statusline output rendered above each shell prompt. Must fire before
+    // noise — statusline output rendered above each shell prompt. Must fire before
     // `Repository::prewarm` since `prewarm_user_config` loads `UserConfig`
     // eagerly and would otherwise emit deprecation warnings before the
     // command handler's own `suppress_warnings()` call could latch.

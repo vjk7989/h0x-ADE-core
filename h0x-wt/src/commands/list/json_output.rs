@@ -501,12 +501,6 @@ impl JsonCi {
             repo,
             url: pr.url.clone(),
             review_state: pr.review_state,
-            // TODO(json-pr-title-body): `PrStatus` now carries `title`/`body`
-            // and `comment_count` (for the picker's `pr` preview pane), but
-            // they're deliberately not surfaced here — `wt list --json` stays
-            // scoped to CI/review status. Add them (with
-            // `skip_serializing_if = "Option::is_none"` plus a row in the
-            // docs/src/content/docs/list.md ci-object table) if a JSON consumer needs them.
         }
     }
 }
@@ -586,15 +580,9 @@ mod tests {
                 ci_status: CiStatus::Passed,
                 source: CiSource::PullRequest,
                 is_stale: false,
-                is_priming: false,
                 url: Some("https://github.com/org/repo/pull/123".to_string()),
                 number: Some(PrRef::pr(123)),
                 review_state: None,
-                title: None,
-                body: None,
-                author: None,
-                comment_count: None,
-                updated_at: None,
             },
             None,
         );
@@ -629,15 +617,9 @@ mod tests {
                 ci_status: CiStatus::Failed,
                 source: CiSource::Branch,
                 is_stale: true,
-                is_priming: false,
                 url: None,
                 number: None,
                 review_state: None,
-                title: None,
-                body: None,
-                author: None,
-                comment_count: None,
-                updated_at: None,
             },
             None,
         );
@@ -662,15 +644,9 @@ mod tests {
                     ci_status,
                     source: CiSource::Branch,
                     is_stale: false,
-                    is_priming: false,
                     url: None,
                     number: None,
                     review_state: None,
-                    title: None,
-                    body: None,
-                    author: None,
-                    comment_count: None,
-                    updated_at: None,
                 },
                 None,
             );
@@ -687,15 +663,9 @@ mod tests {
             ci_status: CiStatus::Passed,
             source: CiSource::PullRequest,
             is_stale: false,
-            is_priming: false,
             url: Some("https://git.example.com/org/repo/pull/7".to_string()),
             number: Some(PrRef::pr(7)),
             review_state: None,
-            title: None,
-            body: None,
-            author: None,
-            comment_count: None,
-            updated_at: None,
         };
 
         let without = JsonCi::from_pr_status(&pr, None);

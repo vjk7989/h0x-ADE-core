@@ -108,8 +108,7 @@
 #
 # timeout-ms = 0     # Wall-clock budget for the entire collect phase; 0 disables
 #
-# `columns` selects and orders the columns the `wt list` table and the `wt switch`
-# picker render; `--format json` ignores it and always emits every field. Omit it
+# `columns` selects and orders the columns the `wt list` table renders; `--format json` ignores it and always emits every field. Omit it
 # for the default set. It is meant to drive a per-invocation
 # alias (https://worktrunk.dev/extending/#aliases) (`wt --config-set 'list.columns=[…]' list`),
 # giving a named view without disturbing the default `wt list`. A static setting
@@ -210,9 +209,6 @@
 # [switch]
 # cd = true          # Change directory after switching (--no-cd to skip)
 #
-# [switch.picker]
-# pager = "delta --paging=never"   # Example: override git's core.pager for diff preview
-# preview = true                   # Show the preview panel on open (Alt-p toggles)
 #
 # ### Step
 #

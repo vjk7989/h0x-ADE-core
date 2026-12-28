@@ -37,8 +37,8 @@
 //! [`Approvals`] stores and the prompt shows.
 //!
 //! `ApprovedHookPlan` is obtainable *only* via [`HookPlan::approve`] (the
-//! interactive / `--yes` gate) or `HookPlan::approve_readonly` (the picker,
-//! which can't prompt mid-render; `#[cfg(unix)]`). [`HookPlanBuilder::add`] — the sole
+//! interactive / `--yes` gate) or `HookPlan::approve_readonly` (`wt step
+//! prune`, which can't prompt mid-stream). [`HookPlanBuilder::add`] — the sole
 //! config→commands step for the covered hooks — is the only place
 //! `load_project_config()`'s result is selected from.
 
@@ -231,8 +231,8 @@ impl HookPlan {
     /// identifier) drops every project pipeline — fail-closed, never run
     /// unapproved.
     ///
-    /// Used by the picker (can't prompt mid-render) and by `wt step prune`
-    /// (streams removals — would deadlock against a prompt).
+    /// Used by `wt step prune` (streams removals — would deadlock against a
+    /// prompt).
     pub fn approve_readonly(
         self,
         approvals: &Approvals,
@@ -464,7 +464,7 @@ mod tests {
         );
     }
 
-    /// The picker's read-only gate keeps user pipelines but drops project
+    /// The read-only gate keeps user pipelines but drops project
     /// pipelines whose templates aren't already approved (no prompt).
     #[cfg(unix)]
     #[test]
