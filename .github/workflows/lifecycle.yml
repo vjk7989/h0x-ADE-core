@@ -1,13 +1,19 @@
 name: lifecycle
 
 # The life of an install, from the PUBLIC releases only: update, uninstall and install
-# again, a first install, broken updates (scripts/e2e/lifecycle.sh). No secrets;
-# read-only token.
+# again, a first install, broken updates (scripts/e2e/lifecycle.sh). `build` makes a
+# release build of an app branch as version 0.1.99 (unsigned, never published); the
+# updater of the public old apps then has to take it (the U cases). No secrets;
+# read-only token. Each system builds and tests on its own: Mac runners can be late.
 
 on:
   workflow_dispatch:
+    inputs:
+      app_ref:
+        description: h0x-ADE-app branch to build as the new version
+        default: fix/update-older-core
   push:
-    branches: [ci/lifecycle]
+    branches: ['ci/lifecycle*']
 
 permissions:
   contents: read
@@ -17,10 +23,108 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # As the app's own release.yml builds and packs, without signing.
+  build:
+    name: new build (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: linux-x86_64, runner: ubuntu-22.04 }
+          - { target: macos-aarch64, runner: macos-15 }
+          - { target: windows-x86_64, runner: windows-2022 }
+    env:
+      RUST_TOOLCHAIN: 1.95.0
+      ZIG_VERSION: 0.17.0
+      ZIG_GLOBAL_CACHE_DIR: ${{ github.workspace }}/.zig-cache
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: vjk7989/h0x-ADE-app
+          ref: ${{ inputs.app_ref || 'fix/update-older-core' }}
+          submodules: true
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: ${{ env.ZIG_VERSION }}
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: &cache-paths |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            .zig-cache
+            target
+          key: newbuild-v1-${{ matrix.target }}-${{ hashFiles('Cargo.lock') }}-${{ github.run_id }}
+          restore-keys: |
+            newbuild-v1-${{ matrix.target }}-${{ hashFiles('Cargo.lock') }}-
+            newbuild-v1-${{ matrix.target }}-
+      - name: Fetch Zig packages
+        timeout-minutes: 20
+        run: scripts/zig-fetch vendor/ghostty
+      - name: Linux build dependencies
+        if: runner.os == 'Linux'
+        timeout-minutes: 10
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config clang libclang-dev \
+            libasound2-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
+            libvulkan-dev libfontconfig-dev libfreetype-dev
+      - name: Windows build dependencies
+        if: runner.os == 'Windows'
+        run: echo "LIBCLANG_PATH=C:\\Program Files\\LLVM\\bin" >> "$GITHUB_ENV"
+      - name: Keep unchanged sources fresh
+        run: scripts/ci-sources restore
+      - name: Call it 0.1.99, in this checkout only
+        run: |
+          awk '!done && /^version = /{sub(/"[^"]*"/, "\"0.1.99\""); done = 1} 1' Cargo.toml > Cargo.toml.new
+          mv Cargo.toml.new Cargo.toml
+          sed -i.bak '/^name = "h0x-ade"/{n;s/"[^"]*"/"0.1.99"/;}' Cargo.lock
+      # scripts/package sets H0X_ADE_RELEASE=1, so the build updates itself; macOS is signed ad hoc.
+      - name: Build and pack
+        run: scripts/package
+      - name: Note the sources the cache was built from
+        run: scripts/ci-sources record
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: *cache-paths
+          key: newbuild-v1-${{ matrix.target }}-${{ hashFiles('Cargo.lock') }}-${{ github.run_id }}
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: lifecycle
+          persist-credentials: false
+      - name: What the app needs to open a window under xvfb (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get install -y --no-install-recommends xvfb libvulkan1 mesa-vulkan-drivers \
+            libxkbcommon0 libxkbcommon-x11-0 libwayland-client0 libfontconfig1 libx11-xcb1 libxcb-xkb1 libegl1 libgl1
+      - name: The public old updaters take the new build
+        run: |
+          here=$PWD temp=$RUNNER_TEMP
+          if [ "$RUNNER_OS" = Windows ]; then here=$(cygpath -m "$here"); fi
+          export U_ARCHIVE=$here/dist/h0x-ade-${{ matrix.target }}.tar.gz U_ONLY=1
+          if [ "$RUNNER_OS" = Windows ]; then temp=$(cygpath -u "$temp"); fi
+          E2E_ROOT=$temp/lc bash lifecycle/scripts/e2e/lifecycle.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: new-build-${{ matrix.target }}
+          path: ${{ runner.temp }}/lc/log
+          if-no-files-found: warn
+
   lifecycle:
     name: lifecycle (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: 50
     strategy:
       fail-fast: false
       matrix:

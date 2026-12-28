@@ -4,9 +4,12 @@
 #   E2E_ROOT=/tmp/lc bash scripts/e2e/lifecycle.sh
 # Every check prints PASS, FAIL or NOTE with an id; the run goes on after a failure and
 # ends with a table (also $E2E_ROOT/result.md and $GITHUB_STEP_SUMMARY). Logs: $E2E_ROOT/log.
+# U_ARCHIVE (optional): a release build not published yet (h0x-ade-<os>-<arch>.tar.gz). The U cases
+# then run first: the updater of the public old apps puts it in from a staged folder, as after a
+# checked download.
 # Each case has its own home under E2E_ROOT. On Windows the public installers write the
 # user's registry, so there it runs on GitHub Actions only.
-# Needs: curl, tar; Linux also xvfb-run.
+# Needs: curl, tar; Linux also xvfb-run; the U cases also python.
 set -uo pipefail
 
 : "${E2E_ROOT:?E2E_ROOT is not set}"
@@ -48,7 +51,8 @@ case $os in
   windows) exe=h0x-ade.exe syscurl=/c/Windows/System32/curl.exe ;;
 esac
 
-# The versions this run starts from; the targets are read from the releases.
+# The versions this run starts from. The targets (APP_NEW, CORE_NEW, RT_NEW) are read from the
+# releases unless the caller sets them.
 APP_OLD=0.1.52 CORE_OLD=0.1.30 RT_OLD=0.9.17 CORE_OLDEST=0.1.26
 app_rel=https://github.com/hyper-0x/h0x-ADE-Releases/releases
 core_rel=https://github.com/hyper-0x/h0x-ADE-Core-Releases/releases
@@ -145,7 +149,7 @@ no_status() { ! status; }
 app_pid=
 app_procs() {
   if [ "$os" = windows ]; then
-    [ -n "$(winps -Command "Get-Process | Where-Object { \$_.Path -eq '$(cygpath -w "$HX")' } | ForEach-Object Id" | tr -d '\r')" ]
+    [ -n "$(winps -Command "Get-Process | Where-Object { \$_.Path -like '*$(cygpath -w "$HX")' } | ForEach-Object Id" | tr -d '\r')" ]
   else
     pgrep -f "^$HX( |\$)" >/dev/null
   fi
@@ -154,7 +158,7 @@ no_app() { ! app_procs; }
 # Kills this case's app (and its downloads) as a crash or a power cut would.
 kill_app() {
   if [ "$os" = windows ]; then
-    winps -Command "Get-CimInstance Win32_Process | Where-Object { \$_.ExecutablePath -like '$(cygpath -w "$inst")\\*' -or (\$_.Name -eq 'curl.exe' -and \$_.CommandLine -like '*h0x-ade*') } | ForEach-Object { Stop-Process -Id \$_.ProcessId -Force -ErrorAction SilentlyContinue }"
+    winps -Command "Get-CimInstance Win32_Process | Where-Object { \$_.ExecutablePath -like '*$(cygpath -w "$inst")\\*' -or (\$_.Name -eq 'curl.exe' -and \$_.CommandLine -like '*h0x-ade*') } | ForEach-Object { Stop-Process -Id \$_.ProcessId -Force -ErrorAction SilentlyContinue }"
   else
     pkill -9 -f "^$HX( |\$)"
     pkill -9 -f "curl .*$root/$name/"
@@ -180,7 +184,7 @@ start_app() {
 open_app() {
   start_app
   if poll 90 status; then return 0; fi
-  fail "$1" "the app never answered status: $(tail -n 3 "$applog" 2>/dev/null)"
+  fail "$1" "the main window never answered. status says: $("$HX" status 2>&1 | tr '\n' ' ') log: $(grep -E 'h0x|core' "$applog" 2>/dev/null | tail -n 3)"
   return 1
 }
 quit_app() {
@@ -209,33 +213,43 @@ n=0
 while :; do n=$((n + 1)); echo "$n" >"$2/$1.count"; sleep 1; done
 TERM_SH
 term_argv() { printf '["%s","%s","%s","%s"]' "$bashx" "$root/tools/term.sh" "$1" "$data"; }
-core_term() { "$HC" run --bg --name "$1" -- "$bashx" "$root/tools/term.sh" "$1" "$data" >>"$ilog" 2>&1; }
+# keep_id NAME KEY ANSWER: the core's id of the terminal just made, for every later read and get.
+keep_id() {
+  printf '%s\n' "$3" >>"$ilog"
+  printf '%s' "$3" | sed -n "s/.*\"$2\": *\"\([^\"]*\)\".*/\1/p" | head -n 1 >"$data/$1.id"
+  [ -s "$data/$1.id" ]
+}
+core_term() { keep_id "$1" address "$("$HC" --json run --bg --name "$1" -- "$bashx" "$root/tools/term.sh" "$1" "$data" 2>&1)"; }
+# A terminal opened in the window has no core name: its id is in the answer.
+app_term() { keep_id "$1" terminal "$("$HX" do terminal.open "{\"name\":\"$1\",\"argv\":$(term_argv "$1")}" 2>&1)"; }
 count() { cat "$data/$1.count" 2>/dev/null || echo 0; }
 counted_past() { [ "$(count "$1")" -gt "$2" ]; }
 # alive NAME...: the same program (started once), still counting, its old output readable.
 # Prints what is wrong; nothing when all is well.
 alive() {
-  local t n
+  local t n id
   for t in "$@"; do
     n=$(count "$t")
+    id=$(cat "$data/$t.id" 2>/dev/null)
     [ "$(wc -l <"$data/$t.pid" 2>/dev/null | tr -d ' ')" = 1 ] || { echo "$t: not started exactly once;"; continue; }
     poll 8 counted_past "$t" "$n" || echo "$t: stopped counting;"
-    "$HC" read "$t" 2>&1 | grep -q "marker-$t" || echo "$t: its output is not readable;"
-    "$HC" get "$t" >/dev/null 2>&1 || echo "$t: the core does not know it;"
+    "$HC" read "$id" 2>&1 | grep -q "marker-$t" || echo "$t: its output is not readable as '$id';"
+    "$HC" get "$id" >/dev/null 2>&1 || echo "$t: the core does not know '$id';"
   done
 }
 check_alive() {
   local id=$1 bad
   shift
   bad=$(alive "$@")
-  if [ -z "$bad" ]; then pass "$id" "$* : same pid, counting, output readable"; else fail "$id" "$bad"; fi
+  if [ -z "$bad" ]; then pass "$id" "$* : same id and pid, counting, output readable"; else fail "$id" "$bad"; fi
 }
 # The window's spaces, tabs and terminals.
 layout() { "$HX" ls 2>/dev/null | grep -Eo '"(name|terminal)": *("[^"]*"|null)' | sort; }
 
 # e_check CASE: the core answers, starts a terminal and keeps it over an app restart.
 e_check() {
-  local id=E.$1 t=e-$1
+  local id=E.$1 t
+  t=e-$(printf '%s' "$1" | tr 'A-Z' 'a-z')
   if ! core_term "$t" || ! poll 20 test -s "$data/$t.count"; then fail "$id" "no new terminal: $(tail -n 3 "$ilog")"; return; fi
   status >/dev/null 2>&1 || open_app "$id" || return
   quit_app
@@ -250,11 +264,13 @@ old_installer() {
   fetch "$1/download/v$2/$3" "$root/dl/$3.orig" || return 1
   sed "s|/latest/download/latest\\.json|/download/v$2/latest.json|g" "$root/dl/$3.orig" >"$root/dl/$3"
 }
+# install_old_app [VERSION]
 install_old_app() {
+  local v=${1:-$APP_OLD}
   if [ "$os" = windows ]; then
-    old_installer "$app_rel" "$APP_OLD" install.ps1 && run_logged winps -File "$root/dl/install.ps1"
+    old_installer "$app_rel" "$v" install.ps1 && run_logged winps -File "$root/dl/install.ps1"
   else
-    old_installer "$app_rel" "$APP_OLD" install.sh && run_logged sh "$root/dl/install.sh"
+    old_installer "$app_rel" "$v" install.sh && run_logged sh "$root/dl/install.sh"
   fi
 }
 install_runtime() {
@@ -276,8 +292,10 @@ one_line() {
 install_core_at() { H0X_CORE_VERSION=$1 one_line "$core_rel"; }
 why() { tail -n 3 "$ilog" 2>/dev/null; }
 
+proxy_pid=
 cleanup() {
   local n
+  [ -z "$proxy_pid" ] || kill "$proxy_pid" 2>/dev/null
   for n in ${homes[@]+"${homes[@]}"}; do
     new_home "$n" >/dev/null 2>&1
     end_case >/dev/null 2>&1
@@ -287,9 +305,14 @@ trap cleanup EXIT
 
 # Failure reports are sent whatever the analytics setting says (docs/security.md).
 # So everything but GitHub goes to a proxy that is not there.
-export https_proxy=http://127.0.0.1:9 HTTPS_PROXY=http://127.0.0.1:9
-export no_proxy=github.com,githubusercontent.com,127.0.0.1,localhost
-export NO_PROXY=$no_proxy
+# via PROXY [DIRECT-HOSTS]
+via() {
+  export https_proxy=$1 HTTPS_PROXY=$1
+  export no_proxy=127.0.0.1,localhost${2:+,$2}
+  export NO_PROXY=$no_proxy
+}
+net_usual() { via http://127.0.0.1:9 github.com,githubusercontent.com; }
+net_usual
 if "$syscurl" -s -m 10 https://eu.i.posthog.com >/dev/null 2>&1; then
   fail 0.analytics "eu.i.posthog.com is reachable"
 else
@@ -299,9 +322,9 @@ fi
 fetch "$app_rel/latest/download/latest.json" "$root/dl/app.json"
 fetch "$core_rel/latest/download/latest.json" "$root/dl/core.json"
 fetch "$rt_rel/latest/download/latest.json" "$root/dl/rt.json"
-APP_NEW=$(version_in "$root/dl/app.json")
-CORE_NEW=$(version_in "$root/dl/core.json")
-RT_NEW=$(version_in "$root/dl/rt.json")
+APP_NEW=${APP_NEW:-$(version_in "$root/dl/app.json")}
+CORE_NEW=${CORE_NEW:-$(version_in "$root/dl/core.json")}
+RT_NEW=${RT_NEW:-$(version_in "$root/dl/rt.json")}
 if [ -n "$APP_NEW" ] && [ -n "$CORE_NEW" ] && [ -n "$RT_NEW" ]; then
   note 0.latest "app $APP_NEW, core $CORE_NEW, runtime $RT_NEW; from app $APP_OLD, core $CORE_OLD, runtime $RT_OLD"
 else
@@ -322,63 +345,192 @@ wait_latest() {
   if [ -n "$rt_t" ]; then note "$id.runtime" "runtime $RT_NEW by itself after ${rt_t}s"; else note "$id.runtime" "runtime still $(ver "$HRT") after 6 min"; fi
 }
 
-# --- A: an old install updates
+# --- U: the updater people already have watches a new, unpublished build.
+# Rows per case: .1 the new version still runs after 120 s, .2 the core became latest by itself,
+# .3 the terminals (same id and pid, output), .4 last-good.json, .5 nothing was put back.
 TERMS="one two counter"
+# u_setup CASE APP CORE: the public app and core of those versions, three terminals, the app closed.
+u_setup() {
+  local id=$1 n
+  id=$(printf '%s' "$id" | tr 'a-z' 'A-Z')
+  new_home "$1"
+  install_core_at "$3" && install_old_app "$2" || { fail "$id.install" "$(why)"; return 1; }
+  [ "$(ver "$HX") $(ver "$HC")" = "$2 $3" ] || { fail "$id.install" "app $(ver "$HX") core $(ver "$HC"), wanted $2 and $3"; return 1; }
+  seed
+  run_logged "$HC" server start
+  core_term one && core_term two && core_term counter || { fail "$id.terminals" "$(why)"; return 1; }
+  for n in $TERMS; do poll 30 test -s "$data/$n.count"; done
+  check_alive "$id.before" $TERMS
+}
+# The staged folder and receipt, exactly as download_update leaves them.
+stage_new() {
+  cp -a "$new_build" "$(beside new)" && printf '{"version":"%s"}' "$U_NEW" >"$(beside new.json)"
+}
+u_good() { [ "$(version_in "$H0X_ADE_HOME/last-good.json")" = "$U_NEW" ]; }
+nothing_put_back() {
+  local left
+  left=$(ls -d "$inst".failed-* 2>/dev/null)
+  if [ -z "$left" ]; then pass "$1" "no .failed folder"; else fail "$1" "put back: $left"; fi
+}
+# u_watch ID: start the app, wait for the core (up to 6 min) and at least 120 s, then the rows.
+u_watch() {
+  local id=$1 t=$SECONDS core_t=
+  start_app
+  while [ $((SECONDS - t)) -lt 360 ]; do
+    [ "$(core_running)" = "$CORE_NEW" ] && { core_t=$((SECONDS - t)); break; }
+    sleep 3
+  done
+  while [ $((SECONDS - t)) -lt 120 ]; do sleep 5; done
+  poll 60 u_good
+  if [ "$(ver "$HX")" = "$U_NEW" ] && app_procs && poll 30 status; then
+    pass "$id.1" "$U_NEW runs and answers after $((SECONDS - t))s"
+  else
+    fail "$id.1" "installed $(ver "$HX"); status says: $("$HX" status 2>&1 | tr '\n' ' ') log: $(grep -E 'h0x|core' "$applog" 2>/dev/null | tail -n 3)"
+  fi
+  if [ -n "$core_t" ]; then pass "$id.2" "core $CORE_NEW by itself after ${core_t}s"; else fail "$id.2" "core still $(core_running)"; fi
+  check_alive "$id.3" $TERMS
+  is "$id.4" "$(version_in "$H0X_ADE_HOME/last-good.json")" "$U_NEW"
+  nothing_put_back "$id.5"
+}
+case_u() {
+  u_setup "$1" "$2" "$CORE_OLD" || return 1
+  stage_new || { fail "$1.stage" "cannot stage the new build"; return 1; }
+  u_watch "$(printf '%s' "$1" | tr 'a-z' 'A-Z')"
+}
+# The core download takes more than 90 s.
+case_u6() {
+  u_setup u6 "$APP_OLD" "$CORE_OLD" || return 1
+  stage_new || { fail U6.stage "cannot stage the new build"; return 1; }
+  local py
+  py=$(command -v python3 || command -v python) || { fail U6.proxy "python is missing"; return 1; }
+  rm -f "$root/tools/port"
+  # About 16 MB of core at 120 kB/s: over two minutes.
+  "$py" "$here/slow_proxy.py" "$root/tools/port" 120000 >"$log/u6-proxy.log" 2>&1 &
+  proxy_pid=$!
+  poll 20 test -s "$root/tools/port" || { fail U6.proxy "the slow proxy did not start"; return 1; }
+  via "http://127.0.0.1:$(cat "$root/tools/port")"
+  u_watch U6
+  note U6.speed "the core had to arrive through 120 kB/s; U6.2 has the seconds (under 90 proves nothing)"
+  end_case
+  kill "$proxy_pid" 2>/dev/null
+  proxy_pid=
+  net_usual
+}
+# No connection at all, then the connection back.
+case_u7() {
+  u_setup u7 "$APP_OLD" "$CORE_OLD" || return 1
+  stage_new || { fail U7.stage "cannot stage the new build"; return 1; }
+  local said
+  via http://127.0.0.1:9
+  start_app
+  sleep 120
+  if [ "$(ver "$HX")" = "$U_NEW" ] && app_procs; then pass U7.1 "offline: $U_NEW is still open after 120 s"; else fail U7.1 "offline: installed $(ver "$HX"), or the app is not open"; fi
+  said=$("$HX" status 2>&1 | tr '\n' ' ')
+  case $said in
+    *"the window did not answer"*) pass U7.screen "the setup screen stays open" ;;
+    *) note U7.screen "status says: $said" ;;
+  esac
+  note U7.core "core $(core_running) while offline"
+  check_alive U7.3 $TERMS
+  nothing_put_back U7.5
+  kill_app
+  net_usual
+  u_watch U7.back
+}
+# Already stuck: the new build's files where 0.1.53 was, core 0.1.26, no update before.
+case_u8() {
+  u_setup u8 0.1.53 "$CORE_OLDEST" || return 1
+  rm -rf "$inst" && cp -a "$new_build" "$inst" || { fail U8.replace "cannot replace the app"; return 1; }
+  u_watch U8
+}
+
+# --- A, AA: an old install updates. A: the app while the core is still old. AA: the core first,
+# by itself (idle 2 minutes) or else by `h0x-core update`, then the app: the way most people take.
+core_is_new() { [ "$(core_running)" = "$CORE_NEW" ]; }
+app_is_new() { [ "$(version_in "$H0X_ADE_HOME/last-good.json")" = "$APP_NEW" ]; }
+# The swap removes the receipt; the reply itself can be lost when the window goes.
+swapped() { "$HX" do app.update; [ ! -e "$(beside new.json)" ]; }
+# A6: after the put-back, is the version offered again, and does it go in once the core is new?
+after_put_back() {
+  local t=$SECONDS
+  run_logged "$HX" do app.check_updates
+  if poll 300 staged_is "$APP_NEW"; then
+    pass A6.offered "$APP_NEW staged again after $((SECONDS - t))s"
+  else
+    fail A6.offered "not offered again; state: $(cat "$H0X_ADE_HOME/update-state.json" 2>/dev/null)"; return
+  fi
+  note A6.core "core $(core_running) before the second try"
+  sleep 3
+  poll 30 swapped || { fail A6.goes-in "app.update was refused: $("$HX" do app.update 2>&1)"; return; }
+  poll 150 app_is_new
+  is A6.goes-in "$(ver "$HX")" "$APP_NEW"
+  poll 90 status
+  check_alive A6.terms $TERMS
+}
 case_a() {
-  new_home a
-  local t=$SECONDS t_update old_pid before
-  install_old_app || { fail A1.app "$(why)"; return 1; }
-  is A1.app "$(ver "$HX")" "$APP_OLD"
-  is A1.core "$(ver "$HC")" "$CORE_OLD"
-  if install_runtime "$RT_OLD"; then is A1.runtime "$(ver "$HRT")" "$RT_OLD"; else fail A1.runtime "$(why)"; fi
-  note A1.time "$((SECONDS - t))s"
+  new_home "$1"
+  local p t=$SECONDS t_update old_pid before
+  p=$(printf '%s' "$1" | tr 'a-z' 'A-Z')
+  install_old_app || { fail "$p"1.app "$(why)"; return 1; }
+  is "$p"1.app "$(ver "$HX")" "$APP_OLD"
+  is "$p"1.core "$(ver "$HC")" "$CORE_OLD"
+  if install_runtime "$RT_OLD"; then is "$p"1.runtime "$(ver "$HRT")" "$RT_OLD"; else fail "$p"1.runtime "$(why)"; fi
+  note "$p"1.time "$((SECONDS - t))s"
 
   seed
-  open_app A2.open || return 1
+  open_app "$p"2.open || return 1
   run_logged "$HX" do space.new "{\"name\":\"lc-space\"}" &&
-    run_logged "$HX" do terminal.open "{\"name\":\"one\",\"argv\":$(term_argv one)}" &&
-    run_logged "$HX" do terminal.open "{\"name\":\"two\",\"argv\":$(term_argv two)}" &&
-    core_term counter || fail A2.create "$(why)"
+    app_term one && app_term two && core_term counter || fail "$p"2.create "$(why)"
   local n
   for n in $TERMS; do poll 30 test -s "$data/$n.count"; done
-  check_alive A2.terms $TERMS
+  check_alive "$p"2.terms $TERMS
   sleep 3
-  layout >"$log/a-layout-before.txt"
-  if grep -q lc-space "$log/a-layout-before.txt"; then pass A2.spaces "space lc-space is there"; else fail A2.spaces "no space lc-space in 'h0x-ade ls'"; fi
-  note A2.pids "$(for n in $TERMS; do printf '%s=%s ' "$n" "$(head -n 1 "$data/$n.pid" 2>/dev/null)"; done)"
+  layout >"$log/$name-layout-before.txt"
+  if grep -q lc-space "$log/$name-layout-before.txt"; then pass "$p"2.spaces "space lc-space is there"; else fail "$p"2.spaces "no space lc-space in 'h0x-ade ls'"; fi
+  note "$p"2.pids "$(for n in $TERMS; do printf '%s=%s ' "$n" "$(head -n 1 "$data/$n.pid" 2>/dev/null)"; done)"
 
+  if [ "$p" = AA ]; then
+    t=$SECONDS
+    if poll 360 core_is_new; then
+      note AA3.core-first "core $CORE_NEW by itself after $((SECONDS - t))s"
+    else
+      run_logged "$HC" update
+      note AA3.core-first "not by itself in 6 min; ran h0x-core update"
+    fi
+    is AA3.core "$(core_running)" "$CORE_NEW"
+    check_alive AA3.terms $TERMS
+  fi
   t=$SECONDS
   run_logged "$HX" do app.check_updates
   if poll 300 staged_is "$APP_NEW"; then
-    pass A3.staged "$APP_NEW staged after $((SECONDS - t))s"
+    pass "$p"3.staged "$APP_NEW staged after $((SECONDS - t))s"
   else
-    fail A3.staged "$(beside new.json) never named $APP_NEW"; return 1
+    fail "$p"3.staged "$(beside new.json) never named $APP_NEW"; return 1
   fi
-  note A3.before "before the restart: core $(core_running), runtime $(ver "$HRT")"
+  note "$p"3.before "before the restart: core $(core_running), runtime $(ver "$HRT")"
   # The receipt is written just before the app marks the update ready.
   sleep 3
   old_pid=$app_pid
   t_update=$SECONDS
-  # The swap removes the receipt; the reply itself can be lost when the window goes.
-  swapped() { "$HX" do app.update; [ ! -e "$(beside new.json)" ]; }
-  poll 30 swapped || { fail A3.update "app.update was refused: $("$HX" do app.update 2>&1)"; return 1; }
+  poll 30 swapped || { fail "$p"3.update "app.update was refused: $("$HX" do app.update 2>&1)"; return 1; }
   gone() { ! kill -0 "$old_pid"; }
-  if poll 60 gone && poll 90 status; then pass A3.update "restarted by itself in $((SECONDS - t_update))s"; else fail A3.update "no restart into the update"; fi
+  if poll 60 gone && poll 90 status; then pass "$p"3.update "restarted by itself in $((SECONDS - t_update))s"; else fail "$p"3.update "no restart into the update"; fi
   app_pid=
 
-  good() { [ "$(version_in "$H0X_ADE_HOME/last-good.json")" = "$APP_NEW" ]; }
-  poll 90 good
-  is A4.app "$(ver "$HX")" "$APP_NEW"
-  is A4.last-good "$(version_in "$H0X_ADE_HOME/last-good.json")" "$APP_NEW"
-  wait_latest A4 "$t_update"
+  poll 90 app_is_new
+  is "$p"4.app "$(ver "$HX")" "$APP_NEW"
+  is "$p"4.last-good "$(version_in "$H0X_ADE_HOME/last-good.json")" "$APP_NEW"
+  wait_latest "$p"4 "$t_update"
 
-  check_alive A5.terms $TERMS
-  layout >"$log/a-layout-after.txt"
-  if before=$(diff "$log/a-layout-before.txt" "$log/a-layout-after.txt"); then pass A5.spaces "spaces and terminals unchanged"; else fail A5.spaces "$before"; fi
-  settings_kept A5.settings
+  check_alive "$p"5.terms $TERMS
+  layout >"$log/$name-layout-after.txt"
+  if before=$(diff "$log/$name-layout-before.txt" "$log/$name-layout-after.txt"); then pass "$p"5.spaces "spaces and terminals unchanged"; else fail "$p"5.spaces "$before"; fi
+  settings_kept "$p"5.settings
   quit_app
-  open_app A5.restart || return 1
-  check_alive A5.restart $TERMS
+  open_app "$p"5.restart || return 1
+  check_alive "$p"5.restart $TERMS
+  [ "$p" = A ] || return 0
+  if [ "$(ver "$HX")" = "$APP_NEW" ]; then note A6 "no put-back: the app is $APP_NEW"; else after_put_back; fi
 }
 settings_kept() {
   local f bad=
@@ -523,10 +675,22 @@ case_c2() {
   one_line "$app_rel" || { fail C2.install "$(why)"; return 1; }
   note C2.after-script "right after the script: core file $(ver "$HC"), running $(core_running)"
   seed
-  open_app C2.open || return 1
+  local opened=1 said
   t=$SECONDS
+  start_app
+  if poll 90 status; then
+    pass C2.open "the main window answers"
+  else
+    opened=
+    said=$("$HX" status 2>&1 | tr '\n' ' ')
+    case $said in
+      *"the window did not answer"*) fail C2.open "the setup screen, not the main window: core $(core_running) is older than the app needs; status says: $said" ;;
+      *) fail C2.open "status says: $said log: $(grep -E 'h0x|core' "$applog" 2>/dev/null | tail -n 3)" ;;
+    esac
+  fi
   wait_latest C2 "$t"
   check_alive C2.old-terminal old
+  [ -n "$opened" ]
 }
 
 # --- D: broken updates
@@ -626,8 +790,46 @@ case_f() {
   "$h/.h0x/packages/standalone/current/h0x.exe" server stop >/dev/null 2>&1
 }
 
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+if [ "$os" = windows ]; then here=$(cygpath -m "$here"); fi
+if [ -n "${U_ARCHIVE:-}" ]; then
+  mkdir -p "$root/newbuild"
+  if [ "$os" = windows ]; then
+    # Windows' own tar: Git Bash's reads `D:` as a remote host.
+    /c/Windows/System32/tar.exe -xzf "$(cygpath -w "$U_ARCHIVE")" -C "$(cygpath -w "$root/newbuild")"
+  else
+    tar -xzf "$U_ARCHIVE" -C "$root/newbuild"
+  fi
+  case $os in
+    macos) new_build=$root/newbuild/HyperOx.app ;;
+    *) new_build=$root/newbuild/h0x-ade ;;
+  esac
+  U_NEW=$(ver "$new_build/$exe")
+  if [ -z "$U_NEW" ]; then
+    fail U.build "$U_ARCHIVE holds no h0x-ade that runs"
+  else
+    note U.build "new build $U_NEW"
+    case_u u52 0.1.52
+    end_case
+    case_u u53 0.1.53
+    end_case
+    case_u6
+    end_case
+    net_usual
+    case_u7
+    end_case
+    net_usual
+    case_u8
+    end_case
+  fi
+else
+  note U "no U_ARCHIVE: skipped"
+fi
+
+# U_ONLY: just the cases above.
+if [ -z "${U_ONLY:-}" ]; then
 # After a case that worked, the E check; then the case's app and core stop.
-if case_a; then
+if case_a a; then
   e_check A5
   if case_b; then e_check B2; fi
 else
@@ -640,6 +842,8 @@ if [ "$os" = windows ]; then
 fi
 end_case
 new_home a >/dev/null && end_case
+if case_a aa; then e_check AA5; fi
+end_case
 if case_c1; then e_check C1; fi
 end_case
 if case_c2; then e_check C2; fi
@@ -655,6 +859,7 @@ if [ "$os" = windows ]; then
   case_f "$RT_NEW"
 else
   note F "Windows only"
+fi
 fi
 
 {
