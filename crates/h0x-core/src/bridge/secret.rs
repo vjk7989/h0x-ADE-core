@@ -2,7 +2,9 @@
 //! file (ADR-064). Windows: a DPAPI blob in `<name>.dpapi` (current user only).
 //! macOS: the login keychain through `security -i`, the secret on stdin.
 //! Linux: `secret-tool` (libsecret), the secret on stdin; without it, or without
-//! a running keyring, a 0600 file `<name>` and one warning per process.
+//! a running keyring, a 0600 file `<name>` and one warning per process. Once a
+//! secret is in the keyring an empty `<name>.keyring` says so, and a missing
+//! `secret-tool`, or one that finds nothing, is then an error.
 //! An entry is tied to the bridge folder, so scratch homes never meet real ones.
 //! A legacy plaintext `<name>` is moved into the store on first read.
 
@@ -365,10 +367,39 @@ mod imp {
         run("secret-tool", &args, b"", NOT_FOUND)
     }
 
+    /// The empty file that says `name` is in the keyring.
+    fn marker(name: &str) -> String {
+        format!("{name}.keyring")
+    }
+
+    fn mark(b: &Bridge, name: &str) -> io::Result<()> {
+        if b.dir.join(marker(name)).exists() {
+            return Ok(());
+        }
+        b.write_private(&marker(name), b"").map_err(|e| io::Error::other(e.message))
+    }
+
     pub fn get(b: &Bridge, name: &str) -> io::Result<Option<Vec<u8>>> {
-        match lookup(&account(b, name)?) {
-            Ok(found) => found.map(|text| from_text(&text)).transpose(), // a bad entry is an error
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),   // no secret-tool: nothing was stored
+        let found = lookup(&account(b, name)?);
+        let nothing = match &found {
+            Ok(found) => found.is_none(),
+            Err(e) => e.kind() == io::ErrorKind::NotFound,
+        };
+        // Noted as in the keyring: no tool and no entry are both an error, never "none".
+        if nothing && b.dir.join(marker(name)).exists() {
+            return Err(io::Error::other(format!(
+                "secret-tool was not found, or found nothing, and this secret is in the keyring: install it (libsecret) \
+                 or unlock the keyring, or delete {} in the bridge folder to start over",
+                marker(name)
+            )));
+        }
+        match found {
+            Ok(Some(text)) => {
+                let _ = mark(b, name); // for a secret stored before there were markers
+                from_text(&text).map(Some) // a bad entry is an error
+            }
+            Ok(None) => Ok(None),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None), // no secret-tool: nothing was stored
             Err(e) => Err(e), // the tool failed or hung: not the same as "not found"
         }
     }
@@ -378,7 +409,7 @@ mod imp {
         let acct = account(b, name)?;
         let args = ["store", "--label=h0x-core bridge", "service", "h0x-core bridge", "account", &acct];
         match run("secret-tool", &args, to_text(value).as_bytes(), i32::MAX) {
-            Ok(_) => Ok(true),
+            Ok(_) => mark(b, name).map(|()| true),
             Err(_) => file_instead(b, name, value),
         }
     }
@@ -388,6 +419,7 @@ mod imp {
         // Missing tool or keyring: the file removal that follows is what counts.
         let existed = matches!(lookup(&acct), Ok(Some(_)));
         let _ = run("secret-tool", &["clear", "service", "h0x-core bridge", "account", &acct], b"", NOT_FOUND);
+        remove_file(&b.dir.join(marker(name)))?;
         Ok(existed)
     }
 }

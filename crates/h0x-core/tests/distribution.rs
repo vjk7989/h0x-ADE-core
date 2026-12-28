@@ -921,9 +921,8 @@ fn put_installed(bin: &Path, script: &str) {
     std::fs::set_permissions(bin.join("h0x-core"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
 }
 
-/// An installed core that hangs on --version cannot say what it is: the
-/// downloaded one checks instead. One that hangs on --check fails the install
-/// (verification is never skipped).
+/// An installed core that hangs, on --version or on --check, fails the install:
+/// nothing is swapped.
 #[test]
 fn the_install_script_does_not_hang_on_an_installed_core_that_hangs() {
     let s = Session::new();
@@ -932,19 +931,18 @@ fn the_install_script_does_not_hang_on_an_installed_core_that_hangs() {
         "#!/bin/sh\ncase \"$*\" in\n  --version) echo 'h0x-core 9.9.9' ;;\n  *--check*) echo downloaded >> '{}' ;;\nesac\nexit 0\n",
         asked.display()
     );
-    let (stub, _name, new_bytes) = stubbed_release(&s, "", &downloaded);
+    let (stub, _name, _) = stubbed_release(&s, "", &downloaded);
     // --version hangs (in a child, as a real stuck process might).
     let bin = s.root.join("hangs-version");
-    put_installed(
-        &bin,
-        "#!/bin/sh\ncase \"$1\" in\n  --version) sleep 600 ;;\n  update*) case \"$3\" in *.tar.gz) exit 1 ;; esac; cp \"$3\" \"$0.new\" && mv \"$0.new\" \"$0\" ;;\nesac\n",
-    );
+    let stuck = "#!/bin/sh\ncase \"$1\" in\n  --version) sleep 600 ;;\n  update*) case \"$3\" in *.tar.gz) exit 1 ;; esac; cp \"$3\" \"$0.new\" && mv \"$0.new\" \"$0\" ;;\nesac\n";
+    put_installed(&bin, stuck);
     let started = std::time::Instant::now();
     let out = install_signed_within(&stub, &bin, "1");
     assert!(started.elapsed() < std::time::Duration::from_secs(60), "bounded");
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    assert_eq!(std::fs::read_to_string(&asked).unwrap().trim(), "downloaded", "the downloaded core checked");
-    assert_eq!(std::fs::read(bin.join("h0x-core")).unwrap(), new_bytes);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("did not answer within 1 seconds"));
+    assert!(!asked.exists(), "the downloaded core is not asked");
+    assert_eq!(std::fs::read(bin.join("h0x-core")).unwrap(), stuck.as_bytes());
     // --check hangs: the install fails and nothing is swapped.
     let bin = s.root.join("hangs-check");
     let hangs = "#!/bin/sh\ncase \"$*\" in\n  --version) echo 'h0x-core 0.1.9' ;;\n  *--check*) sleep 600 ;;\nesac\n";
@@ -955,6 +953,34 @@ fn the_install_script_does_not_hang_on_an_installed_core_that_hangs() {
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("is not signed by the h0x-core release key"));
     assert_eq!(std::fs::read(bin.join("h0x-core")).unwrap(), hangs.as_bytes());
+}
+
+/// Slow is not stuck: an installed core that answers within the time still checks. One that
+/// does not leaves its folder as it was, with nothing staged beside it.
+#[test]
+fn the_install_script_takes_a_slow_answer_and_leaves_the_folder_alone_without_one() {
+    let s = Session::new();
+    let asked = s.root.join("asked.log");
+    let (stub, _name, new_bytes) = stubbed_release(&s, "", "#!/bin/sh\necho 'h0x-core 9.9.9'\n");
+    let installed = |wait: &str| {
+        format!(
+            "#!/bin/sh\ncase \"$*\" in\n  --version) sleep {wait}; echo 'h0x-core 0.1.9' ;;\n  *--check*) echo installed >> '{}' ;;\n  update*) case \"$3\" in *.tar.gz) exit 1 ;; esac; cp \"$3\" \"$0.new\" && mv \"$0.new\" \"$0\" ;;\nesac\n",
+            asked.display()
+        )
+    };
+    let slow = s.root.join("slow");
+    put_installed(&slow, &installed("1"));
+    let out = install_signed_within(&stub, &slow, "10");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(std::fs::read_to_string(&asked).unwrap().trim(), "installed");
+    assert_eq!(std::fs::read(slow.join("h0x-core")).unwrap(), new_bytes);
+
+    let stuck = s.root.join("stuck");
+    put_installed(&stuck, &installed("600"));
+    let out = install_signed_within(&stub, &stuck, "1");
+    assert!(!out.status.success());
+    let left: Vec<_> = std::fs::read_dir(&stuck).unwrap().map(|e| e.unwrap().file_name()).collect();
+    assert_eq!(left, ["h0x-core"], "nothing staged");
 }
 
 /// A prerelease of 0.1.9 is older than 0.1.9: it is not trusted to verify.

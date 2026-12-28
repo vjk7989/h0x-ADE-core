@@ -143,28 +143,50 @@ pub fn through(req: &http::Request, tunnel: Option<&str>) -> Result<bool, u16> {
 /// machine, so the header is only believed from a loopback peer on a request
 /// that came through the tunnel). Behind `--via` (the request's `Host` is the vps's
 /// `public` host, and the ssh reverse forward connects from loopback) the visitor is the
-/// last hop of the proxy's `X-Forwarded-For`, else its `X-Real-IP`. Anywhere else, or
-/// without those headers, the socket's own `peer`.
+/// last hop of the proxy's `X-Forwarded-For`, else its `X-Real-IP`. Anywhere else, without
+/// those headers, or when the two name different addresses ([`unverified`]), the socket's own
+/// `peer`.
 pub fn client(req: &http::Request, peer: Option<IpAddr>, via_tunnel: bool, public: Option<&str>) -> Option<IpAddr> {
-    if !peer.is_some_and(loopback) {
-        return peer;
-    }
-    if via_tunnel {
+    if via_tunnel && peer.is_some_and(loopback) {
         let seen = req.header("cf-connecting-ip").and_then(|v| v.parse::<IpAddr>().ok());
         return seen.or(peer);
+    }
+    match named(req, peer, via_tunnel, public) {
+        Some(names) if !differ(names) => names.0.or(names.1).or(peer),
+        _ => peer,
+    }
+}
+
+/// Whether the proxy's two headers name different visitors: then [`client`] is the socket's
+/// address, and it does not say that the visitor is on this machine or a private network.
+pub fn unverified(req: &http::Request, peer: Option<IpAddr>, via_tunnel: bool, public: Option<&str>) -> bool {
+    named(req, peer, via_tunnel, public).is_some_and(differ)
+}
+
+/// The addresses in the proxy's `X-Forwarded-For` (last hop) and `X-Real-IP`.
+type Names = (Option<IpAddr>, Option<IpAddr>);
+
+fn differ((forwarded, real): Names) -> bool {
+    forwarded.zip(real).is_some_and(|(a, b)| a.to_canonical() != b.to_canonical())
+}
+
+/// The proxy's headers, on a request where they count: behind `--via`, from loopback, for
+/// the public host.
+fn named(req: &http::Request, peer: Option<IpAddr>, via_tunnel: bool, public: Option<&str>) -> Option<Names> {
+    if via_tunnel || !peer.is_some_and(loopback) {
+        return None;
     }
     // The public host, with or without its scheme's default port.
     let ours = |h: &str| {
         let bare = h.strip_suffix(":443").or_else(|| h.strip_suffix(":80")).unwrap_or(h);
         public.is_some_and(|host| bare.eq_ignore_ascii_case(host))
     };
-    if req.header("host").is_some_and(ours) {
+    req.header("host").filter(|h| ours(h)).map(|_| {
         let hop = |v: &str| v.rsplit(',').next().and_then(|last| last.trim().parse::<IpAddr>().ok());
         let forwarded = req.headers.iter().rev().find(|(n, _)| n == "x-forwarded-for").and_then(|(_, v)| hop(v));
-        let real = req.header("x-real-ip").and_then(|v| v.trim().parse::<IpAddr>().ok());
-        return forwarded.or(real).or(peer);
-    }
-    peer
+        let real = req.headers.iter().rev().find(|(n, _)| n == "x-real-ip");
+        (forwarded, real.and_then(|(_, v)| v.trim().parse::<IpAddr>().ok()))
+    })
 }
 
 /// Loopback, in either family, including `::ffff:127.0.0.1` (a dual-stack socket).
@@ -1302,7 +1324,7 @@ mod hardening_tests {
         assert_eq!(seen(&xff, "127.0.0.1", pub_host), ip("198.51.100.7"), "the last hop, not the client's own claim");
         assert_eq!(seen(&proxied(&[("x-real-ip", "2001:db8::7")]), "::1", pub_host), ip("2001:db8::7"));
         let both = proxied(&[("x-real-ip", "203.0.113.1"), ("x-forwarded-for", "198.51.100.7")]);
-        assert_eq!(seen(&both, "127.0.0.1", pub_host), ip("198.51.100.7"), "X-Forwarded-For first");
+        assert_eq!(seen(&both, "127.0.0.1", pub_host), ip("127.0.0.1"), "two different names: the socket's");
         let two = proxied(&[("x-forwarded-for", "6.6.6.6"), ("x-forwarded-for", "198.51.100.8")]);
         assert_eq!(seen(&two, "127.0.0.1", pub_host), ip("198.51.100.8"), "the last header line");
         assert_eq!(seen(&proxied(&[]), "127.0.0.1", pub_host), ip("127.0.0.1"), "no header: the socket's");
@@ -1326,11 +1348,15 @@ mod hardening_tests {
             let req = request(&[("host", "panel.example.org"), ("x-forwarded-for", xff), ("x-real-ip", real)]);
             client(&req, ip("127.0.0.1"), false, pub_host)
         };
-        assert_eq!(seen("6.6.6.6, 2001:db8::9"), ip("2001:db8::9"), "an IPv6 last hop");
-        assert_eq!(seen("6.6.6.6,198.51.100.7"), ip("198.51.100.7"), "no space after the comma");
-        assert_eq!(seen(" \t198.51.100.7 \t"), ip("198.51.100.7"), "spaces and tabs around it");
+        let alone = |xff: &str| {
+            let req = request(&[("host", "panel.example.org"), ("x-forwarded-for", xff)]);
+            client(&req, ip("127.0.0.1"), false, pub_host)
+        };
+        assert_eq!(alone("6.6.6.6, 2001:db8::9"), ip("2001:db8::9"), "an IPv6 last hop");
+        assert_eq!(alone("6.6.6.6,198.51.100.7"), ip("198.51.100.7"), "no space after the comma");
+        assert_eq!(alone(" \t198.51.100.7 \t"), ip("198.51.100.7"), "spaces and tabs around it");
         let many = (0..500).map(|n| format!("10.0.{}.{}", n / 250, n % 250)).collect::<Vec<_>>().join(", ");
-        assert_eq!(seen(&format!("{many}, 198.51.100.9")), ip("198.51.100.9"), "hundreds of hops: still the last");
+        assert_eq!(alone(&format!("{many}, 198.51.100.9")), ip("198.51.100.9"), "hundreds of hops: still the last");
         for odd in [
             "",
             "198.51.100.7, garbage",
@@ -1375,6 +1401,37 @@ mod hardening_tests {
         let xff = request(&[("host", "panel.example.org"), ("x-forwarded-for", "198.51.100.7")]);
         assert_eq!(client(&xff, ip("::ffff:127.0.0.1"), false, pub_host), ip("198.51.100.7"));
         assert_eq!(client(&xff, None, false, pub_host), None);
+    }
+
+    #[test]
+    fn behind_the_vps_two_headers_count_only_when_they_name_the_same_address() {
+        let ip = |s: &str| Some(s.parse::<IpAddr>().unwrap());
+        let seen = |peer: &str, extra: &[(&str, &str)]| {
+            let mut headers = vec![("host", "panel.example.org")];
+            headers.extend_from_slice(extra);
+            client(&request(&headers), ip(peer), false, Some("panel.example.org"))
+        };
+        let visitor = ip("198.51.100.7");
+        let same = [("x-forwarded-for", "6.6.6.6, 198.51.100.7"), ("x-real-ip", " 198.51.100.7 ")];
+        assert_eq!(seen("127.0.0.1", &same), visitor, "the last hop is what is compared");
+        let v6 = [("x-real-ip", "2001:0DB8:0:0::9"), ("x-forwarded-for", "2001:db8::9")];
+        assert_eq!(seen("::1", &v6), ip("2001:db8::9"), "one address written two ways, in either order");
+        // An earlier hop that matches does not make the last one right.
+        let earlier = [("x-forwarded-for", "198.51.100.7, 6.6.6.6"), ("x-real-ip", "198.51.100.7")];
+        assert_eq!(seen("::1", &earlier), ip("::1"), "the socket's own address, in its family");
+        // The last line of each header counts.
+        let lines = [("x-real-ip", "6.6.6.6"), ("x-real-ip", "198.51.100.7")];
+        assert_eq!(seen("127.0.0.1", &lines), visitor);
+        let both = [("x-real-ip", "6.6.6.6"), ("x-forwarded-for", "198.51.100.7"), ("x-real-ip", "198.51.100.7")];
+        assert_eq!(seen("127.0.0.1", &both), visitor);
+        // One that is no address does not disagree with the other.
+        for odd in ["", "unknown", "198.51.100.7:80"] {
+            assert_eq!(
+                seen("127.0.0.1", &[("x-forwarded-for", "198.51.100.7"), ("x-real-ip", odd)]),
+                visitor,
+                "{odd:?}"
+            );
+        }
     }
 
     #[test]

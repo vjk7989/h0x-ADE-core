@@ -11,7 +11,7 @@ use serde_json::Value;
 use std::io::{self, Write};
 use std::path::Path;
 use std::sync::Arc;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
 tokio::task_local! {
     pub(crate) static SEND_CANCELLED: Arc<std::sync::atomic::AtomicBool>;
@@ -197,8 +197,8 @@ fn hostname() -> String {
     crate::addr::clean_name(name.split('.').next().unwrap_or_default())
 }
 
-/// A connection starts in plain mode (one JSON-RPC message per line);
-/// a successful `hello` with `framed: true` switches it to frames.
+/// A connection starts in plain mode (one JSON-RPC message per line, no longer
+/// than a frame's [`wire::MAX_PAYLOAD`]); a successful `hello` with `framed: true` switches it to frames.
 async fn connection(
     core: Arc<Core>,
     read: platform::AsyncRead,
@@ -210,16 +210,31 @@ async fn connection(
     let plain = std::sync::Mutex::new(None);
     let mut ahead = Vec::new(); // what came while an exec ran
     loop {
+        // A large message's memory is given back before waiting for the next.
         line.clear();
-        match ahead.iter().position(|b| *b == b'\n') {
-            Some(at) => line = String::from_utf8_lossy(&ahead.drain(..=at).collect::<Vec<u8>>()).into_owned(),
+        line.shrink_to_fit();
+        let bytes = match ahead.iter().position(|b| *b == b'\n') {
+            Some(at) => {
+                let bytes = ahead.drain(..=at).collect::<Vec<u8>>();
+                ahead.shrink_to_fit();
+                bytes
+            }
             None => {
-                if read.read_line(&mut line).await? == 0 && ahead.is_empty() {
+                let mut bytes = std::mem::take(&mut ahead);
+                // One byte past the limit is enough to know the message is over it.
+                let room = (wire::MAX_PAYLOAD + 1).saturating_sub(bytes.len()) as u64;
+                if (&mut read).take(room).read_until(b'\n', &mut bytes).await? == 0 && bytes.is_empty() {
                     return Ok(());
                 }
-                line.insert_str(0, &String::from_utf8_lossy(&std::mem::take(&mut ahead)));
+                bytes
             }
+        };
+        if bytes.strip_suffix(b"\n").unwrap_or(&bytes).len() > wire::MAX_PAYLOAD {
+            let ended = bytes.ends_with(b"\n");
+            drop(bytes);
+            return refuse_long(read, write, ended).await;
         }
+        line = String::from_utf8(bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         if line.trim().is_empty() {
             continue;
         }
@@ -287,6 +302,30 @@ async fn connection(
     result
 }
 
+/// Answers a plain message over the limit, then reads the rest of its line
+/// without keeping it (for a bounded time), so the sender gets to the answer.
+async fn refuse_long(mut read: Reader, mut write: Writer, ended: bool) -> io::Result<()> {
+    let error = RpcError::new(
+        "too_large",
+        format!("the message is longer than {} bytes", wire::MAX_PAYLOAD),
+        "send less in one message",
+    );
+    let reply = serde_json::json!({"jsonrpc": "2.0", "id": null, "error": error.to_json()});
+    write.write_all(format!("{reply}\n").as_bytes()).await?;
+    let rest = async {
+        while !ended {
+            let Ok(bytes) = read.fill_buf().await else { return };
+            let n = bytes.len();
+            if n == 0 || bytes.contains(&b'\n') {
+                return;
+            }
+            read.consume(n);
+        }
+    };
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(10), rest).await;
+    Ok(())
+}
+
 /// Returns once a plain connection is closed; what it sends meanwhile is
 /// kept in `ahead` (up to a frame's worth, then it stops looking).
 async fn closed(read: &mut Reader, ahead: &mut Vec<u8>) {
@@ -314,7 +353,6 @@ async fn plain_events(core: &Arc<Core>, mut sub: api::PlainSub, mut read: Reader
     let stuck = std::time::Duration::from_secs(30);
     let mut tick = tokio::time::interval(heartbeat_every());
     tick.tick().await;
-    let mut ignored = String::new();
     loop {
         let line = tokio::select! {
             line = sub.rx.recv() => match line {
@@ -322,9 +360,11 @@ async fn plain_events(core: &Arc<Core>, mut sub: api::PlainSub, mut read: Reader
                 None => return Ok(()),
             },
             _ = tick.tick() => crate::events::heartbeat_line(core.lock().events.seq),
-            n = read.read_line(&mut ignored) => {
-                ignored.clear();
-                if n? == 0 { return Ok(()) }
+            n = read.fill_buf() => {
+                // Nothing more is asked here: what comes is dropped unkept.
+                let n = n?.len();
+                if n == 0 { return Ok(()) }
+                read.consume(n);
                 continue;
             }
         };

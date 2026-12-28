@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+### Changed
+- One message on the local plain connection can be up to 16 MiB; a longer one is answered with a `too_large` error and the connection closes.
+- Browser login: wrong tries are counted per address first; a user name is locked after 20 wrong tries within an hour.
+- Own server (`--via`): when `X-Forwarded-For` and `X-Real-IP` name different addresses, neither is used and password login is refused.
+- Linux: when a secret is kept in the keyring and `secret-tool` is missing or finds nothing, core reports an error.
+- The installers stop when the installed h0x-core does not answer in time.
+
 ## [0.1.31] - 2026-12-28
 
 Clearer questions before a remote answer is sent.
