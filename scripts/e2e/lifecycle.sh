@@ -241,7 +241,13 @@ keep_id() {
 }
 core_term() { keep_id "$1" address "$("$HC" --json run --bg --name "$1" -- "$bashx" "$root/tools/term.sh" "$1" "$data" 2>&1)"; }
 # A terminal opened in the window has no core name: its id is in the answer.
-app_term() { keep_id "$1" terminal "$("$HX" do terminal.open "{\"name\":\"$1\",\"argv\":$(term_argv "$1")}" 2>&1)"; }
+app_term() {
+  # In a variable first: macOS' bash 3.2 splits {a,b} inside nested quotes.
+  local args said
+  args="{\"name\":\"$1\",\"argv\":$(term_argv "$1")}"
+  said=$("$HX" do terminal.open "$args" 2>&1)
+  keep_id "$1" terminal "$said"
+}
 count() { cat "$data/$1.count" 2>/dev/null || echo 0; }
 counted_past() { [ "$(count "$1")" -gt "$2" ]; }
 # alive NAME...: the same program (started once), still counting, its old output readable.
@@ -965,6 +971,8 @@ if [ -n "${U_ARCHIVE:-}" ]; then
     note U.build "new build $U_NEW"
     # A download keeps the quarantine mark, which Gatekeeper asks about.
     [ "$os" != macos ] || xattr -dr com.apple.quarantine "$new_build" 2>/dev/null
+    # U_CASES=n: only the fresh installs of the new build.
+    if [ "${U_CASES:-}" != n ]; then
     if case_u u52 0.1.52; then e_check U52; fi
     end_case
     if case_u u53 0.1.53; then e_check U53; fi
@@ -988,6 +996,7 @@ if [ -n "${U_ARCHIVE:-}" ]; then
     end_case
     if case_u10 u10b 2 '"0.1.53"'; then e_check U10B; fi
     end_case
+    fi
     if case_n1; then
       e_check N1
       if case_n3; then e_check N3; fi
