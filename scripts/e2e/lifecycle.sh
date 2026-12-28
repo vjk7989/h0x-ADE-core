@@ -27,6 +27,14 @@ esac
 if [ "$os" = windows ] && [ "${GITHUB_ACTIONS:-}" != true ]; then
   echo "on Windows this changes the real user's PATH and registry: GitHub Actions only" >&2; exit 1
 fi
+local_mac=
+if [ "$os" = macos ] && [ "${GITHUB_ACTIONS:-}" != true ]; then
+  # A person's Mac: a clean environment, so none of their variables reaches the app, core or
+  # installers, and none of their programs is found on PATH.
+  [ -n "${LC_CLEAN:-}" ] || exec env -i LC_CLEAN=1 PATH=/usr/bin:/bin:/usr/sbin:/sbin E2E_ROOT="$E2E_ROOT" \
+    U_ARCHIVE="${U_ARCHIVE:-}" APP_NEW="${APP_NEW:-}" CORE_NEW="${CORE_NEW:-}" RT_NEW="${RT_NEW:-}" /bin/bash "$0"
+  local_mac=1
+fi
 # One display for the whole run.
 if [ "$os" = linux ] && [ -z "${DISPLAY:-}" ]; then exec xvfb-run -a bash "$0"; fi
 
@@ -44,6 +52,12 @@ rm -rf "$log"
 mkdir -p "$log" "$root/tools" "$root/dl"
 rows=$log/rows.md
 : >"$rows"
+if [ -n "$local_mac" ]; then
+  # One relaunch path of the app uses `open`, which would start it in the real home.
+  mkdir -p "$root/tools/bin"
+  printf '#!/bin/sh\nexec "$1/Contents/MacOS/HyperOx"\n' >"$root/tools/bin/open"
+  chmod 755 "$root/tools/bin/open"
+fi
 
 case $os in
   linux) exe=h0x-ade syscurl=curl ;;
@@ -96,47 +110,53 @@ homes=()
 new_home() {
   name=$1
   h=$root/$name/h
-  export HOME=$h USERPROFILE=$h
+  ade=$h/.config/h0x-ade
   if [ "$os" = windows ]; then
-    export APPDATA=$h/AppData/Roaming LOCALAPPDATA=$h/AppData/Local
-    export TEMP=$LOCALAPPDATA/Temp TMP=$LOCALAPPDATA/Temp
-    mkdir -p "$APPDATA/Microsoft/Windows/Start Menu/Programs" "$TEMP"
+    # Programs get backslashes, as on a real machine; the script keeps C:/ copies (h, lad, ade).
+    lad=$h/AppData/Local
+    export HOME=$(cygpath -w "$h") USERPROFILE=$(cygpath -w "$h")
+    export APPDATA=$(cygpath -w "$h/AppData/Roaming") LOCALAPPDATA=$(cygpath -w "$lad")
+    export TEMP=$(cygpath -w "$lad/Temp") TMP=$(cygpath -w "$lad/Temp") H0X_ADE_HOME=$(cygpath -w "$ade")
+    mkdir -p "$h/AppData/Roaming/Microsoft/Windows/Start Menu/Programs" "$lad/Temp"
     menu=$(winps -Command '[Environment]::GetFolderPath("Programs")' | tr -d '\r')
-    menu=$(cygpath -m "${menu:-$APPDATA/Microsoft/Windows/Start Menu/Programs}")
+    menu=$(cygpath -m "${menu:-$h/AppData/Roaming/Microsoft/Windows/Start Menu/Programs}")
   else
+    export HOME=$h USERPROFILE=$h H0X_ADE_HOME=$ade
     export XDG_CONFIG_HOME=$h/.config XDG_STATE_HOME=$h/.local/state XDG_DATA_HOME=$h/.local/share XDG_CACHE_HOME=$h/.cache
     export XDG_RUNTIME_DIR=$h/run TMPDIR=$h/tmp
     mkdir -p "$XDG_RUNTIME_DIR" "$TMPDIR"
     chmod 700 "$XDG_RUNTIME_DIR"
   fi
-  export H0X_ADE_HOME=$h/.config/h0x-ade H0X_CORE_SESSION=e2e H0X_SESSION=e2e
+  export H0X_CORE_SESSION=e2e H0X_SESSION=e2e
+  # macOS frameworks take the home from the user record, not from HOME.
+  [ -z "$local_mac" ] || export CFFIXED_USER_HOME=$h
   # Without it a Windows start from a shell logs nowhere.
   export H0X_ADE_LOG=warn,h0x_ade=info
   case $os in
     linux) inst=$h/.local/share/h0x-ade HC=$h/.local/bin/h0x-core HRT=$h/.local/bin/h0x ;;
     macos) inst=$h/Applications/HyperOx.app HC=$h/.local/bin/h0x-core HRT=$h/.local/bin/h0x ;;
     windows)
-      inst=$LOCALAPPDATA/Programs/h0x-ade
-      HC=$LOCALAPPDATA/Programs/h0x-core/h0x-core.exe
-      HRT=$LOCALAPPDATA/Programs/HyperOx/bin/h0x.exe
+      inst=$lad/Programs/h0x-ade
+      HC=$lad/Programs/h0x-core/h0x-core.exe
+      HRT=$lad/Programs/HyperOx/bin/h0x.exe
       ;;
   esac
   HX=$inst/$exe
   data=$h/lc-data
   applog=$log/$name-app.log
   ilog=$log/$name-install.log
-  mkdir -p "$data" "$H0X_ADE_HOME"
+  mkdir -p "$data" "$ade"
   homes+=("$name")
 }
 
 # A person who has been through the welcome: signed-in screen skipped, terms agreed, updates on,
 # analytics off.
 seed() {
-  echo 1 >"$H0X_ADE_HOME/signin-done"
-  echo '{"consent": {"version": "beta-1", "at": 1700000000}, "check_updates": true, "share_analytics": false}' >"$H0X_ADE_HOME/settings.json"
-  echo '{"frame.welcomed": "finished"}' >"$H0X_ADE_HOME/shared.json"
-  echo "my own notes, nothing may touch them" >"$H0X_ADE_HOME/e2e-user-file.txt"
-  cp "$H0X_ADE_HOME/settings.json" "$H0X_ADE_HOME/e2e-user-file.txt" "$data/"
+  echo 1 >"$ade/signin-done"
+  echo '{"consent": {"version": "beta-1", "at": 1700000000}, "check_updates": true, "share_analytics": false}' >"$ade/settings.json"
+  echo '{"frame.welcomed": "finished"}' >"$ade/shared.json"
+  echo "my own notes, nothing may touch them" >"$ade/e2e-user-file.txt"
+  cp "$ade/settings.json" "$ade/e2e-user-file.txt" "$data/"
 }
 
 # The updater's folders and receipt beside the install (macOS adds .noindex).
@@ -160,8 +180,7 @@ kill_app() {
   if [ "$os" = windows ]; then
     winps -Command "Get-CimInstance Win32_Process | Where-Object { \$_.ExecutablePath -like '*$(cygpath -w "$inst")\\*' -or (\$_.Name -eq 'curl.exe' -and \$_.CommandLine -like '*h0x-ade*') } | ForEach-Object { Stop-Process -Id \$_.ProcessId -Force -ErrorAction SilentlyContinue }"
   else
-    pkill -9 -f "^$HX( |\$)"
-    pkill -9 -f "curl .*$root/$name/"
+    kill -9 $(pgrep -f "^$HX( |\$)") $(pgrep -f "curl .*$root/$name/") 2>/dev/null
   fi
   app_pid=
   sleep 2
@@ -173,7 +192,8 @@ start_app() {
     for d in "$(dirname "$HC")" "$(dirname "$HRT")"; do path=$path$(cygpath -u "$d"):; done
     path=$path/c/Windows/System32:/c/Windows:/usr/bin
   else
-    path=$h/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+    path=$(dirname "$HC"):$h/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+    [ -z "$local_mac" ] || path=$root/tools/bin:$path
   fi
   cd "$h" || return 1
   PATH=$path "$HX" >>"$applog" 2>&1 </dev/null &
@@ -259,10 +279,13 @@ e_check() {
 
 # --- installers
 run_logged() { "$@" >>"$ilog" 2>&1; }
+# On a person's Mac the app installer must not register with LaunchServices.
+quiet_installer() { [ -z "$local_mac" ] || sed -i '' '/lsregister -f/s/.*/:/' "$1"; }
 # The release's own installer, told to read that release's manifest instead of the latest.
 old_installer() {
   fetch "$1/download/v$2/$3" "$root/dl/$3.orig" || return 1
-  sed "s|/latest/download/latest\\.json|/download/v$2/latest.json|g" "$root/dl/$3.orig" >"$root/dl/$3"
+  sed "s|/latest/download/latest\\.json|/download/v$2/latest.json|g" "$root/dl/$3.orig" >"$root/dl/$3" &&
+    quiet_installer "$root/dl/$3"
 }
 # install_old_app [VERSION]
 install_old_app() {
@@ -274,6 +297,8 @@ install_old_app() {
   fi
 }
 install_runtime() {
+  # The runtime manages launchd jobs of the whole login session.
+  [ -z "$local_mac" ] || return 1
   if [ "$os" = windows ]; then
     fetch "$rt_rel/download/v$1/install.ps1" "$root/dl/rt-install.ps1" &&
       run_logged winps -File "$root/dl/rt-install.ps1" -ManifestUrl "$rt_rel/download/v$1/latest.json"
@@ -285,6 +310,8 @@ install_runtime() {
 one_line() {
   if [ "$os" = windows ]; then
     run_logged winps -Command "irm $1/latest/download/install.ps1 | iex"
+  elif [ -n "$local_mac" ]; then
+    fetch "$1/latest/download/install.sh" "$root/dl/one.sh" && quiet_installer "$root/dl/one.sh" && run_logged sh "$root/dl/one.sh"
   else
     curl -fsSL "$1/latest/download/install.sh" 2>>"$ilog" | sh >>"$ilog" 2>&1
   fi
@@ -300,6 +327,13 @@ cleanup() {
     new_home "$n" >/dev/null 2>&1
     end_case >/dev/null 2>&1
   done
+  # What is left of this run, by id: programs from E2E_ROOT and the test terminals.
+  [ "$os" = windows ] || kill $(pgrep -f "^$root/") $(pgrep -f "$root/tools/term.sh") 2>/dev/null
+  if [ -n "$local_mac" ]; then
+    # macOS registers a bundle it has started: taken out again.
+    find "$root" -maxdepth 6 -name '*.app*' -type d -exec \
+      /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -u {} \; 2>/dev/null
+  fi
 }
 trap cleanup EXIT
 
@@ -342,7 +376,12 @@ wait_latest() {
   done
   if [ -n "$core_t" ]; then pass "$id.core" "core $CORE_NEW by itself after ${core_t}s"; else fail "$id.core" "still $(core_running) after 6 min"; fi
   [ -x "$HRT" ] || return 0
-  if [ -n "$rt_t" ]; then note "$id.runtime" "runtime $RT_NEW by itself after ${rt_t}s"; else note "$id.runtime" "runtime still $(ver "$HRT") after 6 min"; fi
+  if [ -z "$rt_t" ] && [ "$os" = windows ]; then
+    # The app's update failed quietly: once by hand in the same home, for the installer's own error.
+    bounded 180 "$HRT" update --yes --json >"$log/$name-runtime-update.txt" 2>&1
+    note "$id.runtime-by-hand" "exit $?; h0x $(ver "$HRT") after; $(tail -n 5 "$log/$name-runtime-update.txt") (all in $name-runtime-update.txt)"
+  fi
+  if [ -n "$rt_t" ]; then note "$id.runtime" "runtime $RT_NEW by itself after ${rt_t}s"; else note "$id.runtime" "runtime still $(ver "$HRT") after 6 min; beside it: $(ls "$(dirname "$HRT")" 2>/dev/null | tr '\n' ' ')"; fi
 }
 
 # --- U: the updater people already have watches a new, unpublished build.
@@ -366,7 +405,7 @@ u_setup() {
 stage_new() {
   cp -a "$new_build" "$(beside new)" && printf '{"version":"%s"}' "$U_NEW" >"$(beside new.json)"
 }
-u_good() { [ "$(version_in "$H0X_ADE_HOME/last-good.json")" = "$U_NEW" ]; }
+u_good() { [ "$(version_in "$ade/last-good.json")" = "$U_NEW" ]; }
 nothing_put_back() {
   local left
   left=$(ls -d "$inst".failed-* 2>/dev/null)
@@ -389,13 +428,53 @@ u_watch() {
   fi
   if [ -n "$core_t" ]; then pass "$id.2" "core $CORE_NEW by itself after ${core_t}s"; else fail "$id.2" "core still $(core_running)"; fi
   check_alive "$id.3" $TERMS
-  is "$id.4" "$(version_in "$H0X_ADE_HOME/last-good.json")" "$U_NEW"
+  is "$id.4" "$(version_in "$ade/last-good.json")" "$U_NEW"
   nothing_put_back "$id.5"
 }
 case_u() {
   u_setup "$1" "$2" "$CORE_OLD" || return 1
   stage_new || { fail "$1.stage" "cannot stage the new build"; return 1; }
   u_watch "$(printf '%s' "$1" | tr 'a-z' 'A-Z')"
+}
+# U9: a core we may not replace (laid out as Homebrew does) and too old. The new build must leave it
+# alone, the old version must come back, the programs keep running.
+case_u9() {
+  if [ "$os" = windows ]; then
+    note U9 "no core is recognised as managed on Windows: the path marks use forward slashes, and the folder test always says replaceable"
+    return 1
+  fi
+  new_home u9
+  HC=$h/Cellar/h0x-core/$CORE_OLD/bin/h0x-core
+  PATH=$(dirname "$HC"):$PATH H0X_CORE_INSTALL_DIR=$(dirname "$HC") install_core_at "$CORE_OLD" &&
+    PATH=$(dirname "$HC"):$PATH install_old_app || { fail U9.install "$(why)"; return 1; }
+  seed
+  run_logged "$HC" server start
+  note U9.managed "installed_by: $("$HC" server status --json 2>/dev/null | grep -Eo '"installed_by": *("[^"]*"|null)')"
+  core_term one && core_term two && core_term counter || { fail U9.terminals "$(why)"; return 1; }
+  local n
+  for n in $TERMS; do poll 30 test -s "$data/$n.count"; done
+  stage_new || { fail U9.stage "cannot stage the new build"; return 1; }
+  start_app
+  sleep 100
+  if [ "$(ver "$HX")" = "$APP_OLD" ] && poll 60 status; then pass U9.1 "$APP_OLD is back and answers"; else fail U9.1 "installed $(ver "$HX"); status says: $("$HX" status 2>&1 | tr '\n' ' ')"; fi
+  is U9.2 "$(ver "$HC")" "$CORE_OLD"
+  check_alive U9.3 $TERMS
+  if [ -n "$(ls -d "$inst".failed-* 2>/dev/null)" ]; then pass U9.4 "the new build was put back"; else fail U9.4 "no .failed folder"; fi
+  # Without this the old app would now fetch the public latest, and the E check's quit would put it in.
+  kill_app
+  echo '{"consent": {"version": "beta-1", "at": 1700000000}, "check_updates": false, "share_analytics": false}' >"$ade/settings.json"
+  rm -rf "$(beside new)" "$(beside new.json)"
+}
+# U10: 0.1.53 was put back before (FAILURES times; BAD: given up), as 0.1.52 leaves update-state.json.
+case_u10() {
+  local id
+  id=$(printf '%s' "$1" | tr 'a-z' 'A-Z')
+  u_setup "$1" "$APP_OLD" "$CORE_OLD" || return 1
+  printf '{"current":"%s","ok":1,"trying":null,"launching":null,"failed":"0.1.53","failures":%s,"bad":%s}' \
+    "$APP_OLD" "$2" "$3" >"$ade/update-state.json"
+  stage_new || { fail "$id.stage" "cannot stage the new build"; return 1; }
+  u_watch "$id"
+  note "$id.state" "$(cat "$ade/update-state.json" 2>/dev/null)"
 }
 # The core download takes more than 90 s.
 case_u6() {
@@ -411,10 +490,6 @@ case_u6() {
   via "http://127.0.0.1:$(cat "$root/tools/port")"
   u_watch U6
   note U6.speed "the core had to arrive through 120 kB/s; U6.2 has the seconds (under 90 proves nothing)"
-  end_case
-  kill "$proxy_pid" 2>/dev/null
-  proxy_pid=
-  net_usual
 }
 # No connection at all, then the connection back.
 case_u7() {
@@ -444,10 +519,68 @@ case_u8() {
   u_watch U8
 }
 
+# --- N: the new build as a fresh install: put where the installers put it, core from its public installer.
+put_new() { mkdir -p "$(dirname "$inst")" && cp -a "$new_build" "$inst"; }
+# no_update ID: nothing is downloaded or staged for 3 minutes.
+no_update() {
+  local t=$SECONDS
+  while [ $((SECONDS - t)) -lt 180 ]; do
+    if [ -e "$(beside download)" ] || [ -e "$(beside new.json)" ]; then fail "$1" "an update began after $((SECONDS - t))s"; return; fi
+    sleep 2
+  done
+  pass "$1" "no download or staged update in 3 minutes; state: $(cat "$ade/update-state.json" 2>/dev/null)"
+}
+# n_open ID: the new build answers, and is what is installed.
+n_open() {
+  start_app
+  if poll 150 status; then pass "$1.1" "opens and answers"; else fail "$1.1" "status says: $("$HX" status 2>&1 | tr '\n' ' ')"; return 1; fi
+  is "$1.app" "$(ver "$HX")" "$U_NEW"
+  poll 60 core_is_new
+  is "$1.core" "$(core_running)" "$CORE_NEW"
+}
+# N1: an empty home.
+case_n1() {
+  new_home n1
+  one_line "$core_rel" && put_new || { fail N1.install "$(why)"; return 1; }
+  seed
+  n_open N1 || return 1
+  no_update N1.no-update
+}
+# N2: an old core is already there.
+case_n2() {
+  new_home n2
+  install_core_at "$CORE_OLD" || { fail N2.install "$(why)"; return 1; }
+  run_logged "$HC" server start
+  core_term old && poll 30 test -s "$data/old.count" || fail N2.terminal "$(why)"
+  put_new || { fail N2.install "cannot put the new build in"; return 1; }
+  seed
+  n_open N2 || return 1
+  check_alive N2.old-terminal old
+  no_update N2.no-update
+}
+# N3 (in N1's home): the app removed and put in again.
+case_n3() {
+  local n gone
+  run_logged "$HX" do space.new "{\"name\":\"lc-space\"}" &&
+    app_term one && app_term two && core_term counter || { fail N3.create "$(why)"; return 1; }
+  for n in $TERMS; do poll 30 test -s "$data/$n.count"; done
+  sleep 3
+  layout >"$log/n3-layout-before.txt"
+  quit_app
+  rm -rf "$inst" && put_new || { fail N3.again "cannot replace the app"; return 1; }
+  open_app N3.open || return 1
+  sleep 3
+  check_alive N3.terms $TERMS
+  layout >"$log/n3-layout-after.txt"
+  gone=$(comm -23 "$log/n3-layout-before.txt" "$log/n3-layout-after.txt")
+  if [ -z "$gone" ] && grep -q lc-space "$log/n3-layout-after.txt"; then pass N3.spaces "earlier spaces and terminals are back"; else fail N3.spaces "missing: $gone"; fi
+  settings_kept N3.settings
+}
+
 # --- A, AA: an old install updates. A: the app while the core is still old. AA: the core first,
 # by itself (idle 2 minutes) or else by `h0x-core update`, then the app: the way most people take.
 core_is_new() { [ "$(core_running)" = "$CORE_NEW" ]; }
-app_is_new() { [ "$(version_in "$H0X_ADE_HOME/last-good.json")" = "$APP_NEW" ]; }
+app_is_new() { [ "$(version_in "$ade/last-good.json")" = "$APP_NEW" ]; }
 # The swap removes the receipt; the reply itself can be lost when the window goes.
 swapped() { "$HX" do app.update; [ ! -e "$(beside new.json)" ]; }
 # A6: after the put-back, is the version offered again, and does it go in once the core is new?
@@ -457,7 +590,7 @@ after_put_back() {
   if poll 300 staged_is "$APP_NEW"; then
     pass A6.offered "$APP_NEW staged again after $((SECONDS - t))s"
   else
-    fail A6.offered "not offered again; state: $(cat "$H0X_ADE_HOME/update-state.json" 2>/dev/null)"; return
+    fail A6.offered "not offered again; state: $(cat "$ade/update-state.json" 2>/dev/null)"; return
   fi
   note A6.core "core $(core_running) before the second try"
   sleep 3
@@ -474,7 +607,9 @@ case_a() {
   install_old_app || { fail "$p"1.app "$(why)"; return 1; }
   is "$p"1.app "$(ver "$HX")" "$APP_OLD"
   is "$p"1.core "$(ver "$HC")" "$CORE_OLD"
-  if install_runtime "$RT_OLD"; then is "$p"1.runtime "$(ver "$HRT")" "$RT_OLD"; else fail "$p"1.runtime "$(why)"; fi
+  if [ -n "$local_mac" ]; then
+    note "$p"1.runtime "not installed on a person's Mac (launchd)"
+  elif install_runtime "$RT_OLD"; then is "$p"1.runtime "$(ver "$HRT")" "$RT_OLD"; else fail "$p"1.runtime "$(why)"; fi
   note "$p"1.time "$((SECONDS - t))s"
 
   seed
@@ -519,7 +654,7 @@ case_a() {
 
   poll 90 app_is_new
   is "$p"4.app "$(ver "$HX")" "$APP_NEW"
-  is "$p"4.last-good "$(version_in "$H0X_ADE_HOME/last-good.json")" "$APP_NEW"
+  is "$p"4.last-good "$(version_in "$ade/last-good.json")" "$APP_NEW"
   wait_latest "$p"4 "$t_update"
 
   check_alive "$p"5.terms $TERMS
@@ -535,7 +670,7 @@ case_a() {
 settings_kept() {
   local f bad=
   for f in settings.json e2e-user-file.txt; do
-    cmp -s "$data/$f" "$H0X_ADE_HOME/$f" || bad="$bad $f changed: $(head -c 150 "$H0X_ADE_HOME/$f" 2>&1)"
+    cmp -s "$data/$f" "$ade/$f" || bad="$bad $f changed: $(head -c 150 "$ade/$f" 2>&1)"
   done
   if [ -z "$bad" ]; then pass "$1" "settings and own file unchanged"; else fail "$1" "$bad"; fi
 }
@@ -547,7 +682,8 @@ case_b() {
   quit_app
   if [ "$os" != windows ]; then
     # install.sh takes no arguments: --help runs the installer again.
-    out=$(curl -fsSL "$app_rel/latest/download/install.sh" | sh -s -- --help 2>&1)
+    fetch "$app_rel/latest/download/install.sh" "$root/dl/help.sh" && quiet_installer "$root/dl/help.sh"
+    out=$(sh "$root/dl/help.sh" --help 2>&1)
     printf '%s\n' "$out" >>"$ilog"
     printf '%s' "$out" | grep -qi uninstall && said="install.sh --help"
   fi
@@ -569,7 +705,7 @@ case_b() {
   esac
   listing b-after.txt
   note B1.left "beside the removed app: $(cd "$(dirname "$inst")" && ls -d "$(basename "$inst")".* 2>/dev/null | tr '\n' ' ')(file lists in the log folder)"
-  if [ ! -e "$inst" ] && [ -f "$H0X_ADE_HOME/settings.json" ]; then pass B1.removed "app removed by hand, app home and core state kept"; else fail B1.removed "the app is still there or the data is gone"; fi
+  if [ ! -e "$inst" ] && [ -f "$ade/settings.json" ]; then pass B1.removed "app removed by hand, app home and core state kept"; else fail B1.removed "the app is still there or the data is gone"; fi
   check_alive B1.core-runs $TERMS
 
   one_line "$app_rel" || { fail B2.install "$(why)"; return 1; }
@@ -640,13 +776,13 @@ case_setup() {
   if poll 90 uninstalled; then pass B1.setup-uninstall; else fail B1.setup-uninstall "the app or its uninstall key is still there"; fi
   sleep 5
   note B1.setup-after "$(snapshot setup-after.txt)"
-  if [ -f "$H0X_ADE_HOME/settings.json" ]; then pass B1.setup-data "app home kept"; else fail B1.setup-data "the app home is gone"; fi
+  if [ -f "$ade/settings.json" ]; then pass B1.setup-data "app home kept"; else fail B1.setup-data "the app home is gone"; fi
 }
 
 # --- C: a first install with the one public command
 case_c1() {
   new_home c1
-  local t=$SECONDS asked=
+  local t=$SECONDS
   one_line "$app_rel" || { fail C1.install "$(why)"; return 1; }
   note C1.time "$((SECONDS - t))s"
   is C1.app "$(ver "$HX")" "$APP_NEW"
@@ -655,13 +791,8 @@ case_c1() {
   note C1.files "app $inst; core $HC; file list c1-files.txt"
   seed
   open_app C1.open || return 1
-  t=$SECONDS
-  while [ $((SECONDS - t)) -lt 180 ]; do
-    if [ -e "$(beside download)" ] || [ -e "$(beside new.json)" ]; then asked=$((SECONDS - t)); break; fi
-    sleep 2
-  done
+  no_update C1.no-update
   "$HX" status >"$log/c1-status.json" 2>&1
-  if [ -z "$asked" ]; then pass C1.no-update "no download or staged update in 3 minutes; state: $(cat "$H0X_ADE_HOME/update-state.json" 2>/dev/null)"; else fail C1.no-update "a fresh install of the latest began an update after ${asked}s"; fi
   if [ -x "$HRT" ]; then note C1.runtime "h0x is there: $(ver "$HRT")"; else note C1.runtime "no h0x runtime: only its own installer installs it"; fi
 }
 case_c2() {
@@ -707,7 +838,7 @@ later_update() {
   if poll 300 staged_is "$APP_NEW"; then
     pass "$1" "a later check staged $APP_NEW after $((SECONDS - t))s"
   else
-    fail "$1" "not staged; state: $(cat "$H0X_ADE_HOME/update-state.json" 2>/dev/null)"
+    fail "$1" "not staged; state: $(cat "$ade/update-state.json" 2>/dev/null)"
   fi
 }
 case_d1() {
@@ -739,7 +870,7 @@ case_d2() {
     poll 60 status
   fi
   if status >/dev/null 2>&1 && [ "$(ver "$HX")" = "$APP_OLD" ]; then pass D2.old-works "$APP_OLD answers after $starts start(s)"; else fail D2.old-works "version '$(ver "$HX")' after $starts start(s): $(tail -n 3 "$applog")"; fi
-  note D2.state "update-state.json: $(cat "$H0X_ADE_HOME/update-state.json" 2>/dev/null)"
+  note D2.state "update-state.json: $(cat "$ade/update-state.json" 2>/dev/null)"
   later_update D2.later
 }
 case_d3() {
@@ -754,7 +885,7 @@ case_d3() {
   sleep 1
   if kill -0 "$pid" 2>/dev/null; then
     kill -9 "$pid" 2>/dev/null
-    [ "$os" = windows ] || pkill -9 -f "curl .*$root/$name/"
+    [ "$os" = windows ] || kill -9 $(pgrep -f "curl .*$root/$name/") 2>/dev/null
     note D3.cut "h0x-core update killed after 1s"
   else
     note D3.cut "h0x-core update had finished within 1s"
@@ -770,24 +901,47 @@ case_d3() {
   seed
 }
 
-# --- F (Windows): `h0x update` with the store there but the HyperOx\bin junction gone. Notes only.
+# --- F (Windows): `h0x update` on a healthy install, as the installer left it. Notes only.
+# case_f VERSION [running|broken]: `running`: an h0x server of this home is open the whole time;
+# `broken` (row F.broken): the HyperOx\bin junction is removed first, a state the script makes.
 case_f() {
-  local v=$1 out
-  new_home "f-$v"
-  install_runtime "$v" || { note "F.$v" "did not install: $(why)"; return 0; }
-  cmd /c rmdir "$(cygpath -w "$(dirname "$HRT")")" >>"$ilog" 2>&1
-  [ ! -e "$HRT" ] || { note "F.$v" "could not remove the junction"; return 0; }
+  local v=$1 how=${2:-} id out rc cur server_pid=
+  id=F.$1${how:+.$how}
+  [ "$how" != broken ] || id=F.broken.$v
+  new_home "f-$v${how:+-$how}"
+  install_runtime "$v" || { note "$id" "did not install: $(why)"; return 0; }
+  cur=$h/.h0x/packages/standalone/current/h0x.exe
+  if [ "$how" = running ]; then
+    "$cur" server >"$log/$name-server.log" 2>&1 </dev/null &
+    server_pid=$!
+    sleep 5
+    note "$id.server" "$("$cur" status server 2>&1 | tr '\n' ' ')"
+  fi
+  if [ "$how" = broken ]; then
+    cmd /c rmdir "$(cygpath -w "$(dirname "$HRT")")" >>"$ilog" 2>&1
+    [ ! -e "$HRT" ] || { note "$id" "could not remove the junction"; return 0; }
+  fi
   # To a file: a server it starts would hold a pipe open.
-  bounded 180 "$h/.h0x/packages/standalone/current/h0x.exe" update >"$log/f-$v.txt" 2>&1
-  local rc=$?
-  out=$(cat "$log/f-$v.txt")
+  bounded 180 "$cur" update >"$log/$name.txt" 2>&1
+  rc=$?
+  out=$(cat "$log/$name.txt")
   printf '%s\n' "$out" >>"$ilog"
   if printf '%s' "$out" | grep -q 'failed to keep the current binary as'; then
-    note "F.$v" "the message appears (exit $rc): $(printf '%s' "$out" | grep 'failed to keep')"
+    note "$id" "the message appears (exit $rc): $(printf '%s' "$out" | grep 'failed to keep')"
   else
-    note "F.$v" "no 'failed to keep' message (exit $rc): $(printf '%s' "$out" | tail -n 3)"
+    note "$id" "exit $rc, h0x $(ver "$cur") after: $(printf '%s' "$out" | tail -n 3)"
   fi
-  "$h/.h0x/packages/standalone/current/h0x.exe" server stop >/dev/null 2>&1
+  if [ "$rc" != 0 ]; then
+    note "$id.old" "after the failed update the old h0x answers '$(ver "$cur")'"
+    if one_line "$rt_rel"; then
+      note "$id.again" "install.ps1 again: h0x $(ver "$HRT") (current: $(ver "$cur"))"
+    else
+      note "$id.again" "install.ps1 again failed: $(why)"
+    fi
+  fi
+  "$cur" server stop >/dev/null 2>&1
+  [ -z "$server_pid" ] || kill "$server_pid" 2>/dev/null
+  true
 }
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -809,17 +963,37 @@ if [ -n "${U_ARCHIVE:-}" ]; then
     fail U.build "$U_ARCHIVE holds no h0x-ade that runs"
   else
     note U.build "new build $U_NEW"
-    case_u u52 0.1.52
+    # A download keeps the quarantine mark, which Gatekeeper asks about.
+    [ "$os" != macos ] || xattr -dr com.apple.quarantine "$new_build" 2>/dev/null
+    if case_u u52 0.1.52; then e_check U52; fi
     end_case
-    case_u u53 0.1.53
+    if case_u u53 0.1.53; then e_check U53; fi
     end_case
-    case_u6
+    if case_u6; then
+      kill "$proxy_pid" 2>/dev/null
+      proxy_pid=
+      net_usual
+      e_check U6
+    fi
     end_case
     net_usual
-    case_u7
+    if case_u7; then e_check U7; fi
     end_case
     net_usual
-    case_u8
+    if case_u8; then e_check U8; fi
+    end_case
+    if case_u9; then e_check U9; fi
+    end_case
+    if case_u10 u10 1 null; then e_check U10; fi
+    end_case
+    if case_u10 u10b 2 '"0.1.53"'; then e_check U10B; fi
+    end_case
+    if case_n1; then
+      e_check N1
+      if case_n3; then e_check N3; fi
+    fi
+    end_case
+    if case_n2; then e_check N2; fi
     end_case
   fi
 else
@@ -856,6 +1030,8 @@ if case_d3; then e_check D3; fi
 end_case
 if [ "$os" = windows ]; then
   case_f "$RT_OLD"
+  case_f "$RT_OLD" running
+  case_f "$RT_OLD" broken
   case_f "$RT_NEW"
 else
   note F "Windows only"

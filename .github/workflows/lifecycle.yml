@@ -2,15 +2,16 @@ name: lifecycle
 
 # The life of an install, from the PUBLIC releases only: update, uninstall and install
 # again, a first install, broken updates (scripts/e2e/lifecycle.sh). `build` makes a
-# release build of an app branch as version 0.1.99 (unsigned, never published); the
-# updater of the public old apps then has to take it (the U cases). No secrets;
+# release build of an app branch at its own version (unsigned, never published); the
+# updater of the public old apps then has to take it (U cases), and it has to work as
+# a fresh install (N cases). No secrets;
 # read-only token. Each system builds and tests on its own: Mac runners can be late.
 
 on:
   workflow_dispatch:
     inputs:
       app_ref:
-        description: h0x-ADE-app branch to build as the new version
+        description: h0x-ADE-app branch holding the new version
         default: fix/update-older-core
   push:
     branches: ['ci/lifecycle*']
@@ -84,11 +85,6 @@ jobs:
         run: echo "LIBCLANG_PATH=C:\\Program Files\\LLVM\\bin" >> "$GITHUB_ENV"
       - name: Keep unchanged sources fresh
         run: scripts/ci-sources restore
-      - name: Call it 0.1.99, in this checkout only
-        run: |
-          awk '!done && /^version = /{sub(/"[^"]*"/, "\"0.1.99\""); done = 1} 1' Cargo.toml > Cargo.toml.new
-          mv Cargo.toml.new Cargo.toml
-          sed -i.bak '/^name = "h0x-ade"/{n;s/"[^"]*"/"0.1.99"/;}' Cargo.lock
       # scripts/package sets H0X_ADE_RELEASE=1, so the build updates itself; macOS is signed ad hoc.
       - name: Build and pack
         run: scripts/package
@@ -124,7 +120,7 @@ jobs:
   lifecycle:
     name: lifecycle (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 50
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
