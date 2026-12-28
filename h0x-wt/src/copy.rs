@@ -935,4 +935,69 @@ mod tests {
         );
         assert!(!dest.exists());
     }
+
+    #[test]
+    fn reflink_or_copy_leaves_an_occupied_destination_alone() {
+        // `copy_leaf` checks first; this is the later check, for a destination
+        // another process put there in between.
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        fs::write(&src, b"source content").unwrap();
+        let file = dir.path().join("file");
+        fs::write(&file, b"theirs").unwrap();
+        let folder = dir.path().join("folder");
+        fs::create_dir(&folder).unwrap();
+
+        for dest in [&file, &folder] {
+            let err = reflink_or_copy(&src, dest).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::AlreadyExists, "{}", dest.display());
+        }
+        assert_eq!(fs::read(&file).unwrap(), b"theirs");
+        assert!(folder.is_dir());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_copies_a_read_only_file_in_full_at_a_long_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut deep = dir.path().join("node_modules");
+        while deep.as_os_str().len() < 320 {
+            deep.push("nested-dependency-directory");
+        }
+        fs::create_dir_all(&deep).unwrap();
+        let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_500_000_000);
+
+        for (name, content) in [("empty", &b""[..]), ("full", &b"content"[..])] {
+            let src = deep.join(name);
+            let dest = deep.join(format!("{name}.copy"));
+            fs::write(&src, content).unwrap();
+            fs::File::options()
+                .write(true)
+                .open(&src)
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+            let mut permissions = fs::metadata(&src).unwrap().permissions();
+            permissions.set_readonly(true);
+            fs::set_permissions(&src, permissions).unwrap();
+
+            assert_eq!(
+                reflink_or_copy(&src, &deep.join(format!("{name}.raw"))).unwrap(),
+                Some(content.len() as u64),
+                "written in full, never reported as a reflink"
+            );
+            let copied = copy_leaf(&src, &dest, Some(dir.path()), false).unwrap();
+            assert_eq!(copied.map(|(bytes, _)| bytes), Some(content.len() as u64));
+            assert_eq!(fs::read(&dest).unwrap(), content);
+            let meta = fs::metadata(&dest).unwrap();
+            assert!(meta.permissions().readonly());
+            assert_eq!(meta.modified().unwrap(), old);
+
+            // A second run skips the read-only copy instead of failing on it.
+            assert_eq!(
+                copy_leaf(&src, &dest, Some(dir.path()), false).unwrap(),
+                None
+            );
+        }
+    }
 }

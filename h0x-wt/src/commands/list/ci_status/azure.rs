@@ -33,7 +33,7 @@ fn azure_context(repo: &Repository, branch: &CiBranchName) -> Option<AzureContex
         // Clone URLs percent-encode the name (`My%20Repo`), and `az` encodes
         // `--repository` again when building the REST path.
         let repository =
-            String::from_utf8_lossy(&urlencoding::decode_binary(parsed.repo().as_bytes()))
+            String::from_utf8_lossy(&h0x_wt::git::percent_decode(parsed.repo()))
                 .into_owned();
         let org_url = az_url::az_org_url(&host, &organization);
         Some(AzureContext {

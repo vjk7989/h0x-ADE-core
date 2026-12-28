@@ -49,12 +49,12 @@ pub fn invocation_path() -> String {
 
 /// Render an `argv[0]` value as a display string with forward-slash separators.
 ///
-/// Uses [`path_slash`] rather than an unconditional `\` → `/` replacement so the
+/// Uses [`PathExt`](crate::path::PathExt) rather than an unconditional `\` → `/` replacement so the
 /// conversion is platform-aware: on Windows (where `\` is a path separator) the
 /// separators become `/`, while a literal `\` in a Unix path — a valid filename
 /// character there, not a separator — is left untouched.
 fn normalize_invocation_path(arg0: &std::ffi::OsStr) -> String {
-    use path_slash::PathExt as _;
+    use crate::path::PathExt as _;
     std::path::Path::new(arg0).to_slash_lossy().into_owned()
 }
 

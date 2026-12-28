@@ -6,9 +6,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
 use dashmap::mapref::entry::Entry;
-use path_slash::PathExt;
-
-use crate::path::canonicalize_with_parents;
+use crate::path::{PathExt, canonicalize_with_parents};
 use crate::shell_exec::Cmd;
 use dunce::canonicalize;
 

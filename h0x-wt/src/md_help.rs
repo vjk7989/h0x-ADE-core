@@ -708,6 +708,20 @@ mod tests {
     }
 
     #[test]
+    fn test_unterminated_fence_still_renders_its_content() {
+        // A summary can open a fence and never close it: the block is flushed
+        // at end of input rather than swallowing the rest of the body.
+        let unclosed = render_markdown_in_help("before\n```sh\nwt list\nwt merge");
+        assert_eq!(
+            unclosed,
+            render_markdown_in_help("before\n```sh\nwt list\nwt merge\n```")
+        );
+        for text in ["before", "list", "merge"] {
+            assert!(unclosed.contains(text), "{unclosed}");
+        }
+    }
+
+    #[test]
     fn test_unterminated_fence_keeps_the_gutter_form_too() {
         // The same flush in gutter mode, so both render contexts are pinned:
         // the block keeps its language handling rather than being dropped.

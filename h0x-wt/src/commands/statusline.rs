@@ -1225,8 +1225,8 @@ mod tests {
         let ci = StatuslineSegment::from_column(
             format!(
                 "{}#3550{}",
-                osc8::Hyperlink::new("https://github.com/vjk7989/h0x-ADE-core/pull/3550"),
-                osc8::Hyperlink::END
+                h0x_wt::styling::osc8("https://github.com/vjk7989/h0x-ADE-core/pull/3550"),
+                h0x_wt::styling::osc8("")
             ),
             ColumnKind::CiStatus,
         );

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+- `h0x-wt switch` needs a branch: the interactive picker is gone. `h0x-wt list` shows the worktrees.
+- Help and errors of `h0x-core` commands are plain text, with no colours and no "did you mean" suggestion.
+
 ## [0.1.31] - 2026-12-28
 
 Clearer questions before a remote answer is sent.

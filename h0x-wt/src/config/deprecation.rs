@@ -5216,4 +5216,60 @@ approved-commands = ["npm test"]
         );
         insta::assert_snapshot!(migration_diff(content, &migrated));
     }
+
+    /// The picker is gone, so nothing takes over its settings: no migration
+    /// touches them, and `config update` leaves the user's text as it is.
+    #[test]
+    fn old_picker_sections_are_never_rewritten() {
+        for content in [
+            "[select]\npager = \"delta\"  # mine\ntimeout-ms = 500\n",
+            "[select]\n",
+            "select = { pager = \"delta\" }\n",
+            "select = \"not a table\"\n",
+            "[switch.picker]\npager = \"delta\"\ntimeout-ms = 500\n",
+            "switch = { cd = false, picker = { pager = \"delta\" } }\n",
+            "[projects.\"github.com/u/r\".select]\npager = \"bat\"\n",
+        ] {
+            assert!(detect_deprecations(content).is_empty(), "{content:?}");
+            assert_eq!(migrate_content(content), content);
+            assert_eq!(compute_migrated_content(content), content);
+        }
+
+        // Beside a migration that does run, inline siblings included.
+        let migrated = compute_migrated_content(
+            "switch = { no-cd = true, picker = { pager = \"delta\" } }\n\n[select]\npreview = \"p\"\n",
+        );
+        let doc: toml_edit::DocumentMut = migrated.parse().unwrap();
+        assert_eq!(doc["switch"]["cd"].as_bool(), Some(false), "{migrated}");
+        assert_eq!(
+            doc["switch"]["picker"]["pager"].as_str(),
+            Some("delta"),
+            "{migrated}"
+        );
+        assert_eq!(doc["select"]["preview"].as_str(), Some("p"), "{migrated}");
+    }
+
+    #[test]
+    fn old_picker_sections_warn_as_unknown_fields() {
+        use crate::config::{UnknownWarning, UserConfig, collect_unknown_warnings};
+
+        let warnings = collect_unknown_warnings::<UserConfig>("[select]\npager = \"delta\"\n");
+        assert!(
+            matches!(
+                warnings.as_slice(),
+                [UnknownWarning::TopLevelUnknown { key }] if key == "select"
+            ),
+            "{warnings:?}"
+        );
+
+        let warnings =
+            collect_unknown_warnings::<UserConfig>("[switch.picker]\npager = \"delta\"\n");
+        assert!(
+            matches!(
+                warnings.as_slice(),
+                [UnknownWarning::NestedUnknown { path }] if path == "switch.picker"
+            ),
+            "{warnings:?}"
+        );
+    }
 }

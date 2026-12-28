@@ -10,7 +10,6 @@ use crate::display::format_relative_time_short;
 use anyhow::{Context, bail};
 use color_print::cformat;
 use dunce::canonicalize;
-use normalize_path::NormalizePath;
 use serde::Serialize;
 use h0x_wt::HookType;
 use h0x_wt::config::{
@@ -979,7 +978,9 @@ fn plan_switch(
     // the path git records agree.
     let requested_path = path
         .map(|path| -> anyhow::Result<PathBuf> {
-            Ok(std::path::absolute(resolve_input_path(path))?.normalize())
+            Ok(h0x_wt::path::normalize_path(&std::path::absolute(
+                resolve_input_path(path),
+            )?))
         })
         .transpose()?;
 
@@ -2446,5 +2447,27 @@ mod tests {
         test.write_project_config("[forge]\nplatform = \"github\"\n");
 
         assert_eq!(choose_pr_forge(&test.repo).unwrap(), ForgeKind::GitHub);
+    }
+
+    /// The branch is checked without looking at stdin, so a terminal gets the
+    /// same error as a script.
+    #[test]
+    fn switch_without_a_branch_asks_for_one() {
+        use crate::cli::{Cli, Commands};
+        use clap::Parser;
+
+        for rest in [
+            &["--execute", "claude"][..],
+            &["--no-cd", "--no-hooks", "--format", "json"][..],
+            &[][..],
+        ] {
+            let args = ["h0x-wt", "switch"].iter().chain(rest);
+            let Some(Commands::Switch(args)) = Cli::try_parse_from(args).unwrap().command else {
+                panic!("{rest:?} is not a switch");
+            };
+            let err = handle_switch_command(args, true).unwrap_err().to_string();
+            assert!(err.contains("Name a branch to switch to"), "{err}");
+            assert!(err.contains("switch <branch>"), "{err}");
+        }
     }
 }

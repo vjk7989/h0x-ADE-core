@@ -6,7 +6,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 
-use normalize_path::NormalizePath;
 
 use crate::config::commands::CommandConfig;
 use crate::config::expansion::expand_template;
@@ -301,6 +300,6 @@ impl UserConfig {
         let project = repo.project_identifier().ok();
         let expanded_path = self.format_path(repo_name, branch, repo, project.as_ref())?;
 
-        Ok(repo_root.join(expanded_path).normalize())
+        Ok(crate::path::normalize_path(&repo_root.join(expanded_path)))
     }
 }

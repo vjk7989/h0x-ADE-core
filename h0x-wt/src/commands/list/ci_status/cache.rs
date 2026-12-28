@@ -251,4 +251,56 @@ mod tests {
             ttls.len()
         );
     }
+
+    /// Versions with the picker also stored the PR's title, body, author,
+    /// comment count and `updatedAt`.
+    #[test]
+    fn a_cache_file_of_the_picker_version_still_reads() {
+        let test = TestRepo::with_initial_commit();
+        let repo = Repository::at(test.root_path()).unwrap();
+        let file = CachedCiStatus::cache_file(&repo, "feature/x");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(
+            &file,
+            r##"{"status":{"ci_status":"passed","source":"pr","is_stale":false,
+                "url":"https://github.com/o/r/pull/7","number":{"number":7,"sigil":"#"},
+                "review_state":"approved","title":"T","author":"bob","body":"B",
+                "comment_count":3,"updated_at":"2026-06-28T00:00:00Z"},
+                "checked_at":100,"head":"abc","branch":"feature/x"}"##,
+        )
+        .unwrap();
+
+        let cached = CachedCiStatus::read(&repo, "feature/x").expect("still a hit");
+        let status = cached.status.clone().unwrap();
+        assert_eq!(status.number.unwrap().to_string(), "#7");
+        assert_eq!(status.url.as_deref(), Some("https://github.com/o/r/pull/7"));
+        assert_eq!(CachedCiStatus::list_all(&repo).len(), 1);
+
+        // The next fetch writes the current form over it.
+        cached.write(&repo, "feature/x");
+        let rewritten = std::fs::read_to_string(&file).unwrap();
+        assert!(!rewritten.contains("comment_count"), "{rewritten}");
+        assert_eq!(
+            CachedCiStatus::read(&repo, "feature/x").unwrap().status,
+            Some(status)
+        );
+    }
+
+    #[test]
+    fn a_cached_status_is_valid_for_its_head_until_the_ttl() {
+        let root = Path::new("/some/repo");
+        let ttl = CachedCiStatus::ttl_for_repo(root);
+        let cached = CachedCiStatus {
+            status: None,
+            checked_at: 100,
+            head: "abc".to_string(),
+            branch: "feature".to_string(),
+        };
+
+        assert!(cached.is_valid("abc", 100, root));
+        assert!(cached.is_valid("abc", 100 + ttl - 1, root));
+        assert!(!cached.is_valid("abc", 100 + ttl, root));
+        assert!(!cached.is_valid("def", 100, root), "the branch moved");
+        assert!(cached.is_valid("abc", 0, root), "the clock went back");
+    }
 }

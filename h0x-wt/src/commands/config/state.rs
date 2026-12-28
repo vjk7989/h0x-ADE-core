@@ -73,7 +73,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 use color_print::cformat;
-use path_slash::PathExt as _;
+use h0x_wt::path::PathExt as _;
 use h0x_wt::git::{BranchRef, CommandError, Repository, resolve_input_path, sha_cache};
 use h0x_wt::path::{format_path_for_display, sanitize_for_filename};
 use h0x_wt::progress::Progress;

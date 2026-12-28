@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
 use color_print::cformat;
-use path_slash::PathExt as _;
+use h0x_wt::path::PathExt as _;
 use h0x_wt::copy::{copy_dir_recursive, copy_leaf};
 use h0x_wt::git::{Repository, duplicated_branches};
 use h0x_wt::path::format_path_for_display;

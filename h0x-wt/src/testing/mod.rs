@@ -62,7 +62,7 @@ use std::process::Command;
 use crate::config::sanitize_branch_name;
 use crate::git::Repository;
 use crate::shell_exec::{self, Cmd, INHERITED_GIT_PATH_VARS};
-use path_slash::PathExt;
+use crate::path::PathExt;
 
 use self::mock_commands::{MockConfig, MockResponse, TEA_TEST_LOGINS, tea_api_include_stderr};
 
@@ -3629,7 +3629,7 @@ mod tests {
                 .unwrap()
         };
 
-        let local = ls_remote(&path_slash::PathExt::to_slash_lossy(repo.root_path()));
+        let local = ls_remote(&repo.root_path().to_slash_lossy());
         let local_stderr = String::from_utf8_lossy(&local.stderr);
         assert!(
             local.status.success(),
@@ -3681,7 +3681,7 @@ mod tests {
 
         // `protocol.allow = never` would take local remotes down with the
         // network ones without the `file` exception beside it.
-        let local = ls_remote(&path_slash::PathExt::to_slash_lossy(repo.root_path()));
+        let local = ls_remote(&repo.root_path().to_slash_lossy());
         let local_stderr = String::from_utf8_lossy(&local.stderr);
         assert!(
             local.status.success(),

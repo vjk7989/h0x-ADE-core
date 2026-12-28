@@ -1528,3 +1528,81 @@ mod read_only_object_store_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod branch_diff_spec_tests {
+    use super::*;
+    use crate::testing::TestRepo;
+
+    fn commit(test: &TestRepo, file: &str) -> String {
+        std::fs::write(test.root_path().join(file), file).unwrap();
+        test.run_git(&["add", file]);
+        test.run_git(&["commit", "-m", file]);
+        test.git_output(&["rev-parse", "HEAD"])
+    }
+
+    /// Local `main` lags its upstream: the base is the upstream tip, whether
+    /// resolved lazily or primed from the list's own ref scan.
+    #[test]
+    fn base_is_the_upstream_when_the_local_default_lags() {
+        let test = TestRepo::with_initial_commit();
+        test.run_git(&["checkout", "-b", "origin-main"]);
+        let upstream = commit(&test, "upstream.txt");
+        test.run_git(&["checkout", "-b", "feature"]);
+        let head = commit(&test, "feature.txt");
+        test.run_git(&["branch", "--set-upstream-to=origin-main", "main"]);
+
+        for primed in [false, true] {
+            let repo = Repository::at(test.root_path()).unwrap();
+            if primed {
+                repo.prime_comparison_base(&repo.capture_refs().unwrap());
+            }
+            let spec = repo.branch_diff_spec(&head).unwrap();
+            assert_eq!(spec.base_name, "origin-main", "primed: {primed}");
+            assert_eq!(spec.diff_base.as_ref(), Some(&upstream));
+        }
+    }
+
+    #[test]
+    fn an_orphan_diffs_against_the_empty_tree() {
+        let test = TestRepo::with_initial_commit();
+        test.run_git(&["checkout", "--orphan", "orphan"]);
+        let head = commit(&test, "orphan.txt");
+        let repo = Repository::at(test.root_path()).unwrap();
+
+        let spec = repo.branch_diff_spec(&head).unwrap();
+        assert_eq!(spec.diff_base.as_deref(), Some(EMPTY_TREE_SHA1));
+        let stat = repo
+            .prepare_diff(EMPTY_TREE_SHA1, &head)
+            .capture(["--stat"])
+            .unwrap();
+        assert!(stat.contains("orphan.txt"), "{stat}");
+    }
+
+    #[test]
+    fn several_merge_bases_resolve_to_one_of_them() {
+        let test = TestRepo::with_initial_commit();
+        test.run_git(&["branch", "feature"]);
+        let main_side = commit(&test, "main-side.txt");
+        test.run_git(&["checkout", "feature"]);
+        let feature_side = commit(&test, "feature-side.txt");
+        test.run_git(&["merge", "--no-edit", &main_side]);
+        let head = commit(&test, "feature-only.txt");
+        test.run_git(&["checkout", "main"]);
+        test.run_git(&["merge", "--no-edit", &feature_side]);
+        let repo = Repository::at(test.root_path()).unwrap();
+
+        let base = repo.branch_diff_spec(&head).unwrap().diff_base.unwrap();
+        assert!([main_side, feature_side].contains(&base), "{base}");
+    }
+
+    /// An unreadable head is not an orphan: no base, rather than the whole tree.
+    #[test]
+    fn an_unknown_head_has_no_diff_base() {
+        let test = TestRepo::with_initial_commit();
+        let repo = Repository::at(test.root_path()).unwrap();
+
+        let spec = repo.branch_diff_spec(&"1".repeat(40)).unwrap();
+        assert_eq!(spec.diff_base, None);
+    }
+}

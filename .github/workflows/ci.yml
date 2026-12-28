@@ -73,7 +73,7 @@ jobs:
           LIBSQLITE3_SYS_USE_PKG_CONFIG: "1"
 
   # Hyper-0x Worktrees (h0x-wt, a modified worktrunk copy in h0x-wt/): its own workspace and
-  # toolchain. Builds and tests it, checks its licenses and sources, and hands the built binary
+  # toolchain. Builds and tests it, checks its advisories, licenses and sources, and hands the built binary
   # to the test job, whose end-to-end test (tests/worktree.rs) runs it behind a real core.
   wt:
     strategy:
@@ -108,12 +108,17 @@ jobs:
         run: cargo build --release --locked --target ${{ matrix.target }}
       - name: Tests
         working-directory: h0x-wt
-        run: cargo test --locked --lib --target ${{ matrix.target }}
+        # bash stops at the first failure on Windows too.
+        shell: bash
+        run: |
+          cargo test --locked --lib --target ${{ matrix.target }}
+          # Of the program itself these groups; one of the others needs a file of upstream that is not here.
+          cargo test --locked --bins --target ${{ matrix.target }} -- cli:: commands::list commands::worktree commands::alias commands::custom commands::repository_ext summary::
       - if: matrix.os == 'linux'
         uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1
         with:
           manifest-path: h0x-wt/Cargo.toml
-          command: check licenses bans sources
+          command: check advisories licenses bans sources
       - if: matrix.os != 'windows'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

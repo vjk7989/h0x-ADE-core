@@ -2635,7 +2635,9 @@ Hooks, aliases and `step.copy-ignored.exclude` accumulate rather than replace, s
 
 #[cfg(test)]
 mod tests {
-    use super::{non_empty_branch, resolve_version};
+    use super::{Cli, Commands, non_empty_branch, resolve_version};
+    use clap::Parser;
+    use clap::error::ErrorKind;
 
     #[test]
     fn non_empty_branch_rejects_blank() {
@@ -2666,5 +2668,58 @@ mod tests {
         // Building from the crates.io package archive: no git worktree, so the
         // build script never sets VERGEN_GIT_DESCRIBE (#3123).
         assert_eq!(resolve_version(None, "0.59.0"), "0.59.0");
+    }
+
+    #[test]
+    fn the_picker_options_are_unknown_arguments() {
+        for option in ["--branches", "--remotes", "--prs"] {
+            for args in [
+                vec!["h0x-wt", "switch", option],
+                vec!["h0x-wt", "switch", option, "feature"],
+            ] {
+                let err = Cli::try_parse_from(&args).map(|_| ()).unwrap_err();
+                assert_eq!(err.kind(), ErrorKind::UnknownArgument, "{args:?}");
+                assert_eq!(err.exit_code(), 2);
+            }
+        }
+        // `list` keeps its own two.
+        assert!(Cli::try_parse_from(["h0x-wt", "list", "--branches", "--remotes"]).is_ok());
+    }
+
+    /// `select` is no command any more, so it reaches the lookup every unknown
+    /// name does (an alias or an `h0x-wt-select` on PATH, else the error).
+    #[test]
+    fn select_is_an_unknown_command() {
+        let cli = Cli::try_parse_from(["h0x-wt", "select", "--branches"]).unwrap();
+        assert!(
+            matches!(&cli.command, Some(Commands::Custom(args)) if args == &["select", "--branches"])
+        );
+    }
+
+    #[test]
+    fn switch_still_takes_a_branch_a_shortcut_and_create() {
+        let switch = |rest: &[&str]| {
+            let args = ["h0x-wt", "switch"].iter().chain(rest);
+            match Cli::try_parse_from(args).unwrap().command {
+                Some(Commands::Switch(args)) => args,
+                _ => panic!("{rest:?} is not a switch"),
+            }
+        };
+        for branch in ["feature/x", "-", "@", "^", "pr:7"] {
+            let args = switch(&[branch]);
+            assert_eq!(args.branch.as_deref(), Some(branch));
+            assert!(!args.create);
+        }
+        let args = switch(&["--create", "new", "--base", "main"]);
+        assert_eq!(args.branch.as_deref(), Some("new"));
+        assert!(args.create);
+        assert_eq!(args.base.as_deref(), Some("main"));
+
+        for args in [
+            vec!["h0x-wt", "switch", "--create"],
+            vec!["h0x-wt", "switch", ""],
+        ] {
+            assert!(Cli::try_parse_from(&args).is_err(), "{args:?}");
+        }
     }
 }

@@ -9,7 +9,7 @@ use std::io::IsTerminal;
 use std::path::PathBuf;
 
 use color_print::cformat;
-use path_slash::PathExt as _;
+use h0x_wt::path::PathExt as _;
 use h0x_wt::config::UserConfig;
 use h0x_wt::git::Repository;
 use h0x_wt::path::{format_path_for_display, paths_match};

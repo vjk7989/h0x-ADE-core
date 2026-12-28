@@ -3240,3 +3240,146 @@ fn test_env_layer_reports_malformed_lower_table() {
     assert_eq!(table, original);
     assert!(warnings.is_empty());
 }
+
+// =========================================================================
+// Settings of the removed picker: `[select]` and `[switch.picker]`
+// =========================================================================
+
+#[test]
+fn a_config_with_the_old_picker_settings_keeps_every_other_setting() {
+    let config = UserConfig::load_from_str(
+        r#"
+worktree-path = "../{{ repo }}.{{ branch }}"
+
+[select]
+pager = "delta --paging=never"
+timeout-ms = 500
+
+[switch]
+cd = false
+
+[switch.picker]
+pager = "bat"
+preview = false
+
+[list]
+full = true
+
+[projects."github.com/user/repo"]
+worktree-path = "../mine/{{ branch }}"
+
+[projects."github.com/user/repo".select]
+pager = "less"
+
+[projects."github.com/user/repo".switch.picker]
+preview = false
+"#,
+    )
+    .unwrap();
+
+    assert_eq!(
+        config.worktree_path.as_deref(),
+        Some("../{{ repo }}.{{ branch }}")
+    );
+    assert_eq!(config.switch.cd, Some(false));
+    assert_eq!(config.list.full, Some(true));
+    let project = ProjectId::from("github.com/user/repo");
+    assert_eq!(
+        config.worktree_path_for_project(&project),
+        "../mine/{{ branch }}"
+    );
+    assert!(!config.switch(Some(&project)).cd());
+}
+
+#[test]
+fn old_picker_settings_of_any_shape_never_fail_the_load() {
+    for old in [
+        "[select]\n",
+        "select = {}\n",
+        "select = \"not a table\"\n",
+        "[switch.picker]\n",
+        "switch = { picker = { timeout-ms = 500 } }\n",
+        "switch = { picker = \"not a table\" }\n",
+        "[switch.picker]\npager = 5\npreview = \"yes\"\n",
+    ] {
+        // Before the table, so the scalar stays at the top level.
+        let content = format!("worktree-path = \"kept\"\n{old}");
+        let config = UserConfig::load_from_str(&content)
+            .unwrap_or_else(|e| panic!("{content:?} must still load: {e}"));
+        assert_eq!(config.worktree_path.as_deref(), Some("kept"), "{content:?}");
+        assert!(config.switch.cd(), "{content:?}");
+    }
+}
+
+#[test]
+fn writing_a_setting_leaves_the_old_picker_settings_in_the_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("config.toml");
+    let picker = "[select]\npager = \"delta\"  # mine\nheight = \"50%\"\n\n\
+                  [switch.picker]\npreview = false\n";
+
+    // Written into the file as it is.
+    std::fs::write(&config_path, format!("{picker}\n[merge]\nno-ff = true\n")).unwrap();
+    UserConfig::default()
+        .set_skip_shell_integration_prompt(&config_path)
+        .unwrap();
+    let after = std::fs::read_to_string(&config_path).unwrap();
+    assert!(after.contains(picker), "{after}");
+    assert!(after.contains("no-ff = true"), "{after}");
+    assert!(
+        UserConfig::load_from_str(&after)
+            .unwrap()
+            .skip_shell_integration_prompt
+    );
+
+    // Written into the migrated file: the other deprecated section moves, the
+    // picker's sections stay.
+    std::fs::write(
+        &config_path,
+        format!("{picker}\n[commit-generation]\ntemplate = \"MINE\"\n"),
+    )
+    .unwrap();
+    UserConfig::default()
+        .set_commit_generation_command("llm".to_string(), &config_path)
+        .unwrap();
+    let after = std::fs::read_to_string(&config_path).unwrap();
+    assert!(after.contains(picker), "{after}");
+    let generation = UserConfig::load_from_str(&after)
+        .unwrap()
+        .commit
+        .generation
+        .unwrap();
+    assert_eq!(generation.command.as_deref(), Some("llm"));
+    assert_eq!(generation.template.as_deref(), Some("MINE"));
+}
+
+#[test]
+fn old_picker_overrides_do_not_cost_the_other_overrides() {
+    let var = |name: &str, path: &[&str], value: &str| super::EnvVar {
+        name: name.into(),
+        segments: path.iter().map(|s| s.to_string()).collect(),
+        typed_value: super::try_parse_value(value),
+        raw_value: value.into(),
+    };
+    let vars = [
+        var(
+            "H0X_WT__SWITCH__PICKER__PAGER",
+            &["switch", "picker", "pager"],
+            "delta",
+        ),
+        var("H0X_WT__SELECT__PAGER", &["select", "pager"], "delta"),
+        var("H0X_WT__SWITCH__CD", &["switch", "cd"], "false"),
+    ];
+    let mut table = toml::Table::new();
+    let mut warnings = Vec::new();
+    UserConfig::apply_env_vars(&vars, &mut table, &mut warnings).unwrap();
+    assert!(warnings.is_empty());
+    assert_eq!(loaded(table).switch.cd, Some(false));
+
+    let (table, warnings) = apply_overrides(
+        toml::Table::new(),
+        &["switch.picker.pager = \"delta\"", "switch.cd = false"],
+    );
+    assert!(warnings.is_empty());
+    assert_eq!(loaded(table).switch.cd, Some(false));
+}

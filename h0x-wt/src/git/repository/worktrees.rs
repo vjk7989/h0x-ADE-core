@@ -704,7 +704,7 @@ impl Repository {
     /// The path is reported as the selector spells it, resolved against `-C`
     /// but not otherwise tidied — so a `-C` base and a `./`-prefixed selector
     /// join to a visible `/./`. Cosmetic, and Unix-only: rendering runs through
-    /// `format_path_for_display` and so through `path_slash`'s
+    /// `format_path_for_display` and so through `PathExt`'s
     /// `to_slash_lossy`, which is `to_string_lossy` verbatim there but rebuilds
     /// the string from `Path::components()` on Windows, collapsing an interior
     /// `/./`.
