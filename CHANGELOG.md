@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Added
+- Claude Code and Codex sessions in a Hyper-0x terminal are told how to open more sessions, each with its own worktree, for when you ask for them. `H0X_SESSIONS_HINT=0` in the terminal's environment switches this off.
+
 ## [0.1.31] - 2026-12-28
 
 Clearer questions before a remote answer is sent.

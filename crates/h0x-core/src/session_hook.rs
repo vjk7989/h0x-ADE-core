@@ -26,9 +26,11 @@ instead of a built-in sub-agent tool: the user sees these sessions beside this o
 
 /// The hint for the session in the terminal `record` describes (the core's answer to `terminal.get`
 /// or `terminal.label`): None for a child, which starts no sessions on its own, and for an answer
-/// that does not say. The one place to switch the hint off.
+/// that does not say, or with `H0X_SESSIONS_HINT=0` in the environment. The one place to switch
+/// the hint off.
 pub fn sessions_hint(record: &Value) -> Option<&'static str> {
-    record.get("parent").is_some_and(Value::is_null).then_some(SESSIONS_HINT)
+    let wanted = std::env::var_os("H0X_SESSIONS_HINT").is_none_or(|v| v != "0");
+    (wanted && record.get("parent").is_some_and(Value::is_null)).then_some(SESSIONS_HINT)
 }
 
 pub fn run(args: &[Option<&str>]) -> i32 {

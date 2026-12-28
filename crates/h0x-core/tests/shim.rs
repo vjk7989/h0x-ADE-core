@@ -2629,6 +2629,66 @@ fn a_child_codex_is_not_told_about_sessions() {
     assert!(child[1].starts_with("[notify="), "{child:?}");
 }
 
+/// `H0X_SESSIONS_HINT` as `terminal.run` sets it for a terminal: exactly `0` switches the hint off,
+/// for both agents. A child has none either way, and the Token Saver text follows only its own switch.
+#[cfg(unix)]
+#[test]
+fn only_a_zero_switches_the_hint_off_and_the_token_saver_text_never_depends_on_it() {
+    let (rig, codex, home) = codex_rig("hint-switch");
+    // As Claude does: its words, then its SessionStart hook, whose output is what Claude is told.
+    write_fake(
+        &rig.real.join("claude"),
+        "#!/bin/sh\nfor a; do printf '[%s]\\n' \"$a\"; done\n\
+         echo '{\"session_id\":\"0b1c2d3e-4f50-4a6b-8c7d-9e0f1a2b3c4d\",\"source\":\"startup\"}' | \
+         \"$H0X_CORE_EXE\" hook session --agent claude\n",
+    );
+    let s = common::Session::new();
+    let parent = common::run(&s, &["sleep", "100"]);
+    let told = serde_json::json!({"hookSpecificOutput": {
+        "hookEventName": "SessionStart", "additionalContext": h0x_core::session_hook::SESSIONS_HINT}});
+    let mut n = 0;
+    for value in [None, Some(""), Some("1"), Some("00"), Some("false"), Some("0")] {
+        for child in [false, true] {
+            n += 1;
+            let what = format!("{value:?}, child: {child}");
+            let out = |name: &str| s.root.join(format!("switch-{n}-{name}"));
+            let body = format!(
+                "export PATH='{}'; for i in 0 1; do H0X_TOKEN_SAVER=$i '{}' hi > '{}'$i; done; '{}' hi > '{}'; \
+                 : > '{}'; sleep 100",
+                rig.path(),
+                rig.shim.display(),
+                out("claude").display(),
+                codex.display(),
+                out("codex").display(),
+                out("done").display()
+            );
+            let mut env = serde_json::json!({"CODEX_HOME": home});
+            if let Some(value) = value {
+                env["H0X_SESSIONS_HINT"] = value.into();
+            }
+            let params =
+                serde_json::json!({"argv": ["sh", "-c", body], "env": env, "parent": child.then_some(&parent)});
+            let started = s.connect().call(1, "terminal.run", params);
+            assert!(started["error"].is_null(), "{what}: {started}");
+            common::wait_until(&what, || out("done").exists());
+
+            let hint = value != Some("0") && !child;
+            let read = |name: &str| -> Vec<String> {
+                std::fs::read_to_string(out(name)).unwrap().lines().map(str::to_owned).collect()
+            };
+            for (name, saver) in [("claude0", false), ("claude1", true)] {
+                let mut want =
+                    vec!["[--settings]".to_owned(), format!("[{}]", claude_settings(saver)), "[hi]".to_owned()];
+                want.extend(hint.then(|| told.to_string()));
+                assert_eq!(read(name), want, "{what}, Token Saver: {saver}");
+            }
+            let got = read("codex");
+            assert!(got[1].starts_with("[notify="), "{what}: {got:?}");
+            assert_eq!(got[2..], if hint { hinted(&["hi"]) } else { vec!["[hi]".to_owned()] }, "{what}");
+        }
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn a_core_that_is_late_broken_or_gone_starts_codex_soon_and_without_the_hint() {
