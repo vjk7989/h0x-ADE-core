@@ -9,6 +9,9 @@
 - Linux: when a secret is kept in the keyring and `secret-tool` is missing or finds nothing, core reports an error.
 - The installers stop when the installed h0x-core does not answer in time.
 
+### Fixed
+- `h0x-core run --rm` prints the program's output when the terminal has no parent that runs it; before, it could print an empty line. The terminal is removed once everyone who waits for it has read it.
+
 ## [0.1.31] - 2026-12-28
 
 Clearer questions before a remote answer is sent.

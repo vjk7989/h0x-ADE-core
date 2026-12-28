@@ -466,3 +466,97 @@ fn rm_children_go_once_a_waiting_parent_has_the_exit_code() {
     assert_eq!(waiting.join().unwrap()["exit_code"], 5);
     wait_until("removed after the wait", || s.core(&["get", &kid]).status.code() == Some(3));
 }
+
+#[test]
+fn an_rm_terminal_stays_until_its_last_waiter_has_the_exit_code() {
+    let s = session();
+    let p = run(&s, &[], "sleep 100");
+    let kid = run(&s, &["--parent", &p, "--rm"], "w a; exit 5");
+    let wait = |caller: Option<&String>, timeout: &str| {
+        let mut cmd = s.cmd();
+        cmd.envs(caller.map(|c| ("H0X_TERMINAL_ID", c))).args(["wait", &kid, "--timeout", timeout]);
+        std::thread::spawn(move || serde_json::from_slice::<Value>(&cmd.output().unwrap().stdout).unwrap())
+    };
+    // One gives up before it ends; the parent and a stranger see it through.
+    assert_eq!(wait(None, "0.1").join().unwrap()["ended"], false);
+    let waits = [wait(Some(&p), "10"), wait(None, "10"), wait(None, "10")];
+    std::thread::sleep(Duration::from_millis(500));
+    touch(&s, "a");
+    for wait in waits {
+        assert_eq!(wait.join().unwrap()["exit_code"], 5);
+    }
+    wait_until("gone after the last one", || s.core(&["get", &kid]).status.code() == Some(3));
+}
+
+#[test]
+fn waiting_for_children_reports_each_rm_child_once_in_either_order() {
+    let s = session();
+    let p = run(&s, &[], "sleep 100");
+    let gone = |t: &str| wait_until("a reported child gone", || s.core(&["get", t]).status.code() == Some(3));
+    let codes = |r: &Value| -> Vec<(String, i64)> {
+        let kids = r["children"].as_array().unwrap().iter().filter(|c| c["reason"] == "exit");
+        kids.map(|c| (c["terminal"].as_str().unwrap().into(), c["exit_code"].as_i64().unwrap())).collect()
+    };
+    for (n, second_first) in [false, true].into_iter().enumerate() {
+        let kid = |go: &str, code: i64| {
+            let t = run(&s, &["--parent", &p, "--rm"], &format!("w {go}-{n}; exit {code}"));
+            (t, code)
+        };
+        let end = |go: &str| touch(&s, &format!("{go}-{n}"));
+        let order = if second_first { ["b", "a"] } else { ["a", "b"] };
+
+        // All of them: the one that ended first is kept until both are reported.
+        let kids = [kid("a", 5), kid("b", 6)];
+        let all = wait_children(&s, &p, "all");
+        std::thread::sleep(Duration::from_millis(500));
+        end(order[0]);
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!all.is_finished(), "one still runs");
+        end(order[1]);
+        assert_eq!(codes(&all.join().unwrap()), kids);
+        kids.iter().for_each(|(t, _)| gone(t));
+
+        // Any of them: the first to end is reported and goes, the other one is next.
+        let mut kids = [kid("c", 7), kid("d", 8)];
+        let mut order = ["c", "d"];
+        if second_first {
+            kids.reverse();
+            order.reverse();
+        }
+        for (go, kid) in order.iter().zip(&kids) {
+            let any = wait_children(&s, &p, "any");
+            std::thread::sleep(Duration::from_millis(500));
+            end(go);
+            assert_eq!(codes(&any.join().unwrap()), std::slice::from_ref(kid));
+            gone(&kid.0);
+        }
+    }
+}
+
+/// The parent hears of it in the reply that timed out or in the next one.
+#[test]
+fn an_rm_child_that_ended_during_a_wait_that_timed_out_is_still_reported() {
+    let s = session();
+    let p = run(&s, &[], "sleep 100");
+    let short = run(&s, &["--parent", &p, "--rm"], "w a; exit 5");
+    let long = run(&s, &["--parent", &p, "--rm"], "w b; exit 6");
+    let wait = |timeout: &str| {
+        let mut cmd = s.cmd();
+        cmd.env("H0X_TERMINAL_ID", &p).args(["wait", "--children", "all", "--timeout", timeout]);
+        std::thread::spawn(move || serde_json::from_slice::<Value>(&cmd.output().unwrap().stdout).unwrap())
+    };
+    let first = wait("2");
+    std::thread::sleep(Duration::from_millis(500));
+    touch(&s, "a");
+    let first = first.join().unwrap();
+    assert_eq!(first["ended"], false, "{first}");
+    let second = wait("10");
+    std::thread::sleep(Duration::from_millis(500));
+    touch(&s, "b");
+    let second = second.join().unwrap();
+    for (t, code) in [(&short, 5), (&long, 6)] {
+        let mut told = [&first, &second].into_iter().flat_map(|r| r["children"].as_array().unwrap());
+        assert!(told.any(|c| c["terminal"] == t.as_str() && c["exit_code"] == code), "{t}: {first} {second}");
+        wait_until("gone once told", || s.core(&["get", t]).status.code() == Some(3));
+    }
+}

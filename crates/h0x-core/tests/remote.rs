@@ -876,3 +876,13 @@ fn a_machine_that_drops_off_is_shown_not_waited_on_and_comes_back() {
     wait_until("rohan back", || s.json(&["machine", "ls"])["machines"][0]["state"] == "connected");
     assert_eq!(addresses(&s.json(&["ls"])), ["rohan/t1"]);
 }
+
+#[test]
+fn a_waited_rm_run_on_another_machine_brings_its_output_back_and_leaves_nothing_there() {
+    let (rohan, s) = with_rohan();
+    let out = s.core(&["run", "--on", "rohan", "--rm", "sh", "-c", "echo from afar; exit 6"]);
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(6), "{said}");
+    assert!(said.starts_with("from afar"), "{said}");
+    assert_eq!(rohan.json(&["ls", "--all"])["terminals"], json!([]));
+}
