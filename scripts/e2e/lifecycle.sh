@@ -1,0 +1,670 @@
+#!/usr/bin/env bash
+# Does a person's install survive its life: update, uninstall and install again, a
+# first install, a broken update? Only the PUBLIC releases are used.
+#   E2E_ROOT=/tmp/lc bash scripts/e2e/lifecycle.sh
+# Every check prints PASS, FAIL or NOTE with an id; the run goes on after a failure and
+# ends with a table (also $E2E_ROOT/result.md and $GITHUB_STEP_SUMMARY). Logs: $E2E_ROOT/log.
+# Each case has its own home under E2E_ROOT. On Windows the public installers write the
+# user's registry, so there it runs on GitHub Actions only.
+# Needs: curl, tar; Linux also xvfb-run.
+set -uo pipefail
+
+: "${E2E_ROOT:?E2E_ROOT is not set}"
+case "$(uname -s)" in
+  Linux) os=linux ;;
+  Darwin) os=macos ;;
+  MINGW* | MSYS* | CYGWIN*) os=windows ;;
+  *) echo "no build for $(uname -s)" >&2; exit 1 ;;
+esac
+case "$(uname -m)" in
+  x86_64 | amd64) arch=x86_64 ;;
+  arm64 | aarch64) arch=aarch64 ;;
+  *) echo "no build for $(uname -m)" >&2; exit 1 ;;
+esac
+if [ "$os" = windows ] && [ "${GITHUB_ACTIONS:-}" != true ]; then
+  echo "on Windows this changes the real user's PATH and registry: GitHub Actions only" >&2; exit 1
+fi
+# One display for the whole run.
+if [ "$os" = linux ] && [ -z "${DISPLAY:-}" ]; then exec xvfb-run -a bash "$0"; fi
+
+mkdir -p "$E2E_ROOT"
+root=$(cd "$E2E_ROOT" && pwd -P)
+bashx=bash
+if [ "$os" = windows ]; then
+  root=$(cygpath -m "$root")
+  bashx=$(cygpath -m "$(command -v bash)")
+  # Arguments like /VERYSILENT and JSON stay as written; paths here are all C:/ ones.
+  export MSYS2_ARG_CONV_EXCL='*' MSYS_NO_PATHCONV=1
+fi
+log=$root/log
+rm -rf "$log"
+mkdir -p "$log" "$root/tools" "$root/dl"
+rows=$log/rows.md
+: >"$rows"
+
+case $os in
+  linux) exe=h0x-ade syscurl=curl ;;
+  macos) exe=Contents/MacOS/HyperOx syscurl=/usr/bin/curl ;;
+  windows) exe=h0x-ade.exe syscurl=/c/Windows/System32/curl.exe ;;
+esac
+
+# The versions this run starts from; the targets are read from the releases.
+APP_OLD=0.1.52 CORE_OLD=0.1.30 RT_OLD=0.9.17 CORE_OLDEST=0.1.26
+app_rel=https://github.com/hyper-0x/h0x-ADE-Releases/releases
+core_rel=https://github.com/hyper-0x/h0x-ADE-Core-Releases/releases
+rt_rel=https://github.com/hyper-0x/h0x-ADE-Runtime-Releases/releases
+
+# --- results
+fails=0
+row() {
+  local detail
+  detail=$(printf '%s' "${3:-}" | tr '\n\r|' '  /' | head -c 400)
+  printf '%s  %s%s\n' "$1" "$2" "${detail:+  -- $detail}"
+  echo "| $2 | $1 | $detail |" >>"$rows"
+}
+pass() { row PASS "$1" "${2:-}"; }
+fail() { row FAIL "$1" "${2:-}"; fails=$((fails + 1)); }
+note() { row NOTE "$1" "${2:-}"; }
+# is ID GOT WANT
+is() { if [ "$2" = "$3" ]; then pass "$1" "$2"; else fail "$1" "it is '$2', not '$3'"; fi; }
+poll() { local end=$((SECONDS + $1)); shift; while [ "$SECONDS" -lt "$end" ]; do "$@" >/dev/null 2>&1 && return 0; sleep 0.5; done; return 1; }
+bounded() {
+  local secs=$1 pid dog rc
+  shift
+  "$@" </dev/null &
+  pid=$!
+  (sleep "$secs"; kill "$pid" 2>/dev/null) >/dev/null 2>&1 &
+  dog=$!
+  wait "$pid"; rc=$?
+  kill "$dog" 2>/dev/null
+  return "$rc"
+}
+
+version_in() { sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' "$1" 2>/dev/null | head -n 1; }
+number() { grep -Eo '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1; }
+ver() { "$1" --version 2>/dev/null | number; }
+core_running() { "$HC" server status --json 2>/dev/null | grep -Eo '"version": *"[^"]*"' | head -n 1 | number; }
+fetch() { curl -fsSL --retry 3 --proto '=https' --proto-redir '=https' "$1" -o "$2"; }
+winps() { env -u PSModulePath powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass "$@"; }
+
+# --- homes: new_home NAME makes and enters an empty, isolated home.
+homes=()
+new_home() {
+  name=$1
+  h=$root/$name/h
+  export HOME=$h USERPROFILE=$h
+  if [ "$os" = windows ]; then
+    export APPDATA=$h/AppData/Roaming LOCALAPPDATA=$h/AppData/Local
+    export TEMP=$LOCALAPPDATA/Temp TMP=$LOCALAPPDATA/Temp
+    mkdir -p "$APPDATA/Microsoft/Windows/Start Menu/Programs" "$TEMP"
+    menu=$(winps -Command '[Environment]::GetFolderPath("Programs")' | tr -d '\r')
+    menu=$(cygpath -m "${menu:-$APPDATA/Microsoft/Windows/Start Menu/Programs}")
+  else
+    export XDG_CONFIG_HOME=$h/.config XDG_STATE_HOME=$h/.local/state XDG_DATA_HOME=$h/.local/share XDG_CACHE_HOME=$h/.cache
+    export XDG_RUNTIME_DIR=$h/run TMPDIR=$h/tmp
+    mkdir -p "$XDG_RUNTIME_DIR" "$TMPDIR"
+    chmod 700 "$XDG_RUNTIME_DIR"
+  fi
+  export H0X_ADE_HOME=$h/.config/h0x-ade H0X_CORE_SESSION=e2e H0X_SESSION=e2e
+  # Without it a Windows start from a shell logs nowhere.
+  export H0X_ADE_LOG=warn,h0x_ade=info
+  case $os in
+    linux) inst=$h/.local/share/h0x-ade HC=$h/.local/bin/h0x-core HRT=$h/.local/bin/h0x ;;
+    macos) inst=$h/Applications/HyperOx.app HC=$h/.local/bin/h0x-core HRT=$h/.local/bin/h0x ;;
+    windows)
+      inst=$LOCALAPPDATA/Programs/h0x-ade
+      HC=$LOCALAPPDATA/Programs/h0x-core/h0x-core.exe
+      HRT=$LOCALAPPDATA/Programs/HyperOx/bin/h0x.exe
+      ;;
+  esac
+  HX=$inst/$exe
+  data=$h/lc-data
+  applog=$log/$name-app.log
+  ilog=$log/$name-install.log
+  mkdir -p "$data" "$H0X_ADE_HOME"
+  homes+=("$name")
+}
+
+# A person who has been through the welcome: signed-in screen skipped, terms agreed, updates on,
+# analytics off.
+seed() {
+  echo 1 >"$H0X_ADE_HOME/signin-done"
+  echo '{"consent": {"version": "beta-1", "at": 1700000000}, "check_updates": true, "share_analytics": false}' >"$H0X_ADE_HOME/settings.json"
+  echo '{"frame.welcomed": "finished"}' >"$H0X_ADE_HOME/shared.json"
+  echo "my own notes, nothing may touch them" >"$H0X_ADE_HOME/e2e-user-file.txt"
+  cp "$H0X_ADE_HOME/settings.json" "$H0X_ADE_HOME/e2e-user-file.txt" "$data/"
+}
+
+# The updater's folders and receipt beside the install (macOS adds .noindex).
+beside() { if [ "$os" = macos ]; then echo "$inst.$1.noindex"; else echo "$inst.$1"; fi; }
+staged_is() { [ "$(version_in "$(beside new.json)")" = "$1" ]; }
+
+# --- the app
+status() { "$HX" status; }
+no_status() { ! status; }
+app_pid=
+app_procs() {
+  if [ "$os" = windows ]; then
+    [ -n "$(winps -Command "Get-Process | Where-Object { \$_.Path -eq '$(cygpath -w "$HX")' } | ForEach-Object Id" | tr -d '\r')" ]
+  else
+    pgrep -f "^$HX( |\$)" >/dev/null
+  fi
+}
+no_app() { ! app_procs; }
+# Kills this case's app (and its downloads) as a crash or a power cut would.
+kill_app() {
+  if [ "$os" = windows ]; then
+    winps -Command "Get-CimInstance Win32_Process | Where-Object { \$_.ExecutablePath -like '$(cygpath -w "$inst")\\*' -or (\$_.Name -eq 'curl.exe' -and \$_.CommandLine -like '*h0x-ade*') } | ForEach-Object { Stop-Process -Id \$_.ProcessId -Force -ErrorAction SilentlyContinue }"
+  else
+    pkill -9 -f "^$HX( |\$)"
+    pkill -9 -f "curl .*$root/$name/"
+  fi
+  app_pid=
+  sleep 2
+}
+start_app() {
+  local path d
+  if [ "$os" = windows ]; then
+    path=
+    for d in "$(dirname "$HC")" "$(dirname "$HRT")"; do path=$path$(cygpath -u "$d"):; done
+    path=$path/c/Windows/System32:/c/Windows:/usr/bin
+  else
+    path=$h/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+  fi
+  cd "$h" || return 1
+  PATH=$path "$HX" >>"$applog" 2>&1 </dev/null &
+  app_pid=$!
+  cd "$root" || return 1
+}
+# open_app ID: started and answering.
+open_app() {
+  start_app
+  if poll 90 status; then return 0; fi
+  fail "$1" "the app never answered status: $(tail -n 3 "$applog" 2>/dev/null)"
+  return 1
+}
+quit_app() {
+  [ -x "${HX:-}" ] || return 0
+  if status >/dev/null 2>&1; then
+    "$HX" do app.quit >/dev/null 2>&1
+    poll 30 no_status
+  fi
+  if ! poll 15 no_app; then
+    note "$name.quit" "app.quit did not end the app; killed it"
+    kill_app
+  fi
+  app_pid=
+}
+end_case() {
+  quit_app
+  [ -x "$HC" ] && "$HC" server stop >/dev/null 2>&1
+  true
+}
+
+# --- terminals: each writes its pid once, prints a marker, then counts.
+cat >"$root/tools/term.sh" <<'TERM_SH'
+echo $$ >>"$2/$1.pid"
+echo "marker-$1"
+n=0
+while :; do n=$((n + 1)); echo "$n" >"$2/$1.count"; sleep 1; done
+TERM_SH
+term_argv() { printf '["%s","%s","%s","%s"]' "$bashx" "$root/tools/term.sh" "$1" "$data"; }
+core_term() { "$HC" run --bg --name "$1" -- "$bashx" "$root/tools/term.sh" "$1" "$data" >>"$ilog" 2>&1; }
+count() { cat "$data/$1.count" 2>/dev/null || echo 0; }
+counted_past() { [ "$(count "$1")" -gt "$2" ]; }
+# alive NAME...: the same program (started once), still counting, its old output readable.
+# Prints what is wrong; nothing when all is well.
+alive() {
+  local t n
+  for t in "$@"; do
+    n=$(count "$t")
+    [ "$(wc -l <"$data/$t.pid" 2>/dev/null | tr -d ' ')" = 1 ] || { echo "$t: not started exactly once;"; continue; }
+    poll 8 counted_past "$t" "$n" || echo "$t: stopped counting;"
+    "$HC" read "$t" 2>&1 | grep -q "marker-$t" || echo "$t: its output is not readable;"
+    "$HC" get "$t" >/dev/null 2>&1 || echo "$t: the core does not know it;"
+  done
+}
+check_alive() {
+  local id=$1 bad
+  shift
+  bad=$(alive "$@")
+  if [ -z "$bad" ]; then pass "$id" "$* : same pid, counting, output readable"; else fail "$id" "$bad"; fi
+}
+# The window's spaces, tabs and terminals.
+layout() { "$HX" ls 2>/dev/null | grep -Eo '"(name|terminal)": *("[^"]*"|null)' | sort; }
+
+# e_check CASE: the core answers, starts a terminal and keeps it over an app restart.
+e_check() {
+  local id=E.$1 t=e-$1
+  if ! core_term "$t" || ! poll 20 test -s "$data/$t.count"; then fail "$id" "no new terminal: $(tail -n 3 "$ilog")"; return; fi
+  status >/dev/null 2>&1 || open_app "$id" || return
+  quit_app
+  open_app "$id" || return
+  check_alive "$id" "$t"
+}
+
+# --- installers
+run_logged() { "$@" >>"$ilog" 2>&1; }
+# The release's own installer, told to read that release's manifest instead of the latest.
+old_installer() {
+  fetch "$1/download/v$2/$3" "$root/dl/$3.orig" || return 1
+  sed "s|/latest/download/latest\\.json|/download/v$2/latest.json|g" "$root/dl/$3.orig" >"$root/dl/$3"
+}
+install_old_app() {
+  if [ "$os" = windows ]; then
+    old_installer "$app_rel" "$APP_OLD" install.ps1 && run_logged winps -File "$root/dl/install.ps1"
+  else
+    old_installer "$app_rel" "$APP_OLD" install.sh && run_logged sh "$root/dl/install.sh"
+  fi
+}
+install_runtime() {
+  if [ "$os" = windows ]; then
+    fetch "$rt_rel/download/v$1/install.ps1" "$root/dl/rt-install.ps1" &&
+      run_logged winps -File "$root/dl/rt-install.ps1" -ManifestUrl "$rt_rel/download/v$1/latest.json"
+  else
+    old_installer "$rt_rel" "$1" install.sh && run_logged sh "$root/dl/install.sh"
+  fi
+}
+# one_line URL-OF-RELEASES: the public command, as the READMEs give it.
+one_line() {
+  if [ "$os" = windows ]; then
+    run_logged winps -Command "irm $1/latest/download/install.ps1 | iex"
+  else
+    curl -fsSL "$1/latest/download/install.sh" 2>>"$ilog" | sh >>"$ilog" 2>&1
+  fi
+}
+install_core_at() { H0X_CORE_VERSION=$1 one_line "$core_rel"; }
+why() { tail -n 3 "$ilog" 2>/dev/null; }
+
+cleanup() {
+  local n
+  for n in ${homes[@]+"${homes[@]}"}; do
+    new_home "$n" >/dev/null 2>&1
+    end_case >/dev/null 2>&1
+  done
+}
+trap cleanup EXIT
+
+# Failure reports are sent whatever the analytics setting says (docs/security.md).
+# So everything but GitHub goes to a proxy that is not there.
+export https_proxy=http://127.0.0.1:9 HTTPS_PROXY=http://127.0.0.1:9
+export no_proxy=github.com,githubusercontent.com,127.0.0.1,localhost
+export NO_PROXY=$no_proxy
+if "$syscurl" -s -m 10 https://eu.i.posthog.com >/dev/null 2>&1; then
+  fail 0.analytics "eu.i.posthog.com is reachable"
+else
+  pass 0.analytics "the analytics host is blocked"
+fi
+
+fetch "$app_rel/latest/download/latest.json" "$root/dl/app.json"
+fetch "$core_rel/latest/download/latest.json" "$root/dl/core.json"
+fetch "$rt_rel/latest/download/latest.json" "$root/dl/rt.json"
+APP_NEW=$(version_in "$root/dl/app.json")
+CORE_NEW=$(version_in "$root/dl/core.json")
+RT_NEW=$(version_in "$root/dl/rt.json")
+if [ -n "$APP_NEW" ] && [ -n "$CORE_NEW" ] && [ -n "$RT_NEW" ]; then
+  note 0.latest "app $APP_NEW, core $CORE_NEW, runtime $RT_NEW; from app $APP_OLD, core $CORE_OLD, runtime $RT_OLD"
+else
+  fail 0.latest "cannot read the latest versions: app '$APP_NEW' core '$CORE_NEW' runtime '$RT_NEW'"
+fi
+
+# wait_latest ID SINCE: core (and the runtime, if there) becoming latest by themselves, up to 6 min.
+wait_latest() {
+  local id=$1 since=$2 core_t= rt_t= end=$((SECONDS + 360))
+  while [ "$SECONDS" -lt "$end" ]; do
+    [ -n "$core_t" ] || [ "$(core_running)" != "$CORE_NEW" ] || core_t=$((SECONDS - since))
+    [ -n "$rt_t" ] || [ ! -x "$HRT" ] || [ "$(ver "$HRT")" != "$RT_NEW" ] || rt_t=$((SECONDS - since))
+    [ -n "$core_t" ] && { [ -n "$rt_t" ] || [ ! -x "$HRT" ]; } && break
+    sleep 5
+  done
+  if [ -n "$core_t" ]; then pass "$id.core" "core $CORE_NEW by itself after ${core_t}s"; else fail "$id.core" "still $(core_running) after 6 min"; fi
+  [ -x "$HRT" ] || return 0
+  if [ -n "$rt_t" ]; then note "$id.runtime" "runtime $RT_NEW by itself after ${rt_t}s"; else note "$id.runtime" "runtime still $(ver "$HRT") after 6 min"; fi
+}
+
+# --- A: an old install updates
+TERMS="one two counter"
+case_a() {
+  new_home a
+  local t=$SECONDS t_update old_pid before
+  install_old_app || { fail A1.app "$(why)"; return 1; }
+  is A1.app "$(ver "$HX")" "$APP_OLD"
+  is A1.core "$(ver "$HC")" "$CORE_OLD"
+  if install_runtime "$RT_OLD"; then is A1.runtime "$(ver "$HRT")" "$RT_OLD"; else fail A1.runtime "$(why)"; fi
+  note A1.time "$((SECONDS - t))s"
+
+  seed
+  open_app A2.open || return 1
+  run_logged "$HX" do space.new "{\"name\":\"lc-space\"}" &&
+    run_logged "$HX" do terminal.open "{\"name\":\"one\",\"argv\":$(term_argv one)}" &&
+    run_logged "$HX" do terminal.open "{\"name\":\"two\",\"argv\":$(term_argv two)}" &&
+    core_term counter || fail A2.create "$(why)"
+  local n
+  for n in $TERMS; do poll 30 test -s "$data/$n.count"; done
+  check_alive A2.terms $TERMS
+  sleep 3
+  layout >"$log/a-layout-before.txt"
+  if grep -q lc-space "$log/a-layout-before.txt"; then pass A2.spaces "space lc-space is there"; else fail A2.spaces "no space lc-space in 'h0x-ade ls'"; fi
+  note A2.pids "$(for n in $TERMS; do printf '%s=%s ' "$n" "$(head -n 1 "$data/$n.pid" 2>/dev/null)"; done)"
+
+  t=$SECONDS
+  run_logged "$HX" do app.check_updates
+  if poll 300 staged_is "$APP_NEW"; then
+    pass A3.staged "$APP_NEW staged after $((SECONDS - t))s"
+  else
+    fail A3.staged "$(beside new.json) never named $APP_NEW"; return 1
+  fi
+  note A3.before "before the restart: core $(core_running), runtime $(ver "$HRT")"
+  # The receipt is written just before the app marks the update ready.
+  sleep 3
+  old_pid=$app_pid
+  t_update=$SECONDS
+  # The swap removes the receipt; the reply itself can be lost when the window goes.
+  swapped() { "$HX" do app.update; [ ! -e "$(beside new.json)" ]; }
+  poll 30 swapped || { fail A3.update "app.update was refused: $("$HX" do app.update 2>&1)"; return 1; }
+  gone() { ! kill -0 "$old_pid"; }
+  if poll 60 gone && poll 90 status; then pass A3.update "restarted by itself in $((SECONDS - t_update))s"; else fail A3.update "no restart into the update"; fi
+  app_pid=
+
+  good() { [ "$(version_in "$H0X_ADE_HOME/last-good.json")" = "$APP_NEW" ]; }
+  poll 90 good
+  is A4.app "$(ver "$HX")" "$APP_NEW"
+  is A4.last-good "$(version_in "$H0X_ADE_HOME/last-good.json")" "$APP_NEW"
+  wait_latest A4 "$t_update"
+
+  check_alive A5.terms $TERMS
+  layout >"$log/a-layout-after.txt"
+  if before=$(diff "$log/a-layout-before.txt" "$log/a-layout-after.txt"); then pass A5.spaces "spaces and terminals unchanged"; else fail A5.spaces "$before"; fi
+  settings_kept A5.settings
+  quit_app
+  open_app A5.restart || return 1
+  check_alive A5.restart $TERMS
+}
+settings_kept() {
+  local f bad=
+  for f in settings.json e2e-user-file.txt; do
+    cmp -s "$data/$f" "$H0X_ADE_HOME/$f" || bad="$bad $f changed: $(head -c 150 "$H0X_ADE_HOME/$f" 2>&1)"
+  done
+  if [ -z "$bad" ]; then pass "$1" "settings and own file unchanged"; else fail "$1" "$bad"; fi
+}
+
+# --- B: uninstall and install again, in A's home
+listing() { (cd "$h" && find . -maxdepth 6 \( -name '*h0x*' -o -name '*HyperOx*' \) | sort) >"$log/$1" 2>/dev/null; }
+case_b() {
+  local said= out n
+  quit_app
+  if [ "$os" != windows ]; then
+    # install.sh takes no arguments: --help runs the installer again.
+    out=$(curl -fsSL "$app_rel/latest/download/install.sh" | sh -s -- --help 2>&1)
+    printf '%s\n' "$out" >>"$ilog"
+    printf '%s' "$out" | grep -qi uninstall && said="install.sh --help"
+  fi
+  "$HX" --help 2>&1 | grep -qi uninstall && said="$said h0x-ade --help"
+  "$HC" --help 2>&1 | grep -qi uninstall && said="$said h0x-core --help"
+  if [ -z "$said" ]; then note B1.no-uninstall "no uninstall command in any --help (install.sh ignores arguments and installs)"; else note B1.no-uninstall "'uninstall' is named by: $said"; fi
+
+  listing b-before.txt
+  case $os in
+    linux)
+      rm -rf "$inst" "$h/.local/bin/h0x-ade" "$XDG_DATA_HOME/applications/h0x-ade.desktop" \
+        "$XDG_DATA_HOME/icons/hicolor/scalable/apps/h0x-ade.svg"
+      ;;
+    macos) rm -rf "$inst" "$h/.local/bin/h0x-ade" ;;
+    windows)
+      rm -rf "$inst" "$menu/HyperOx.lnk"
+      winps -File "$root/tools/win.ps1" clean 'h0x-ade'
+      ;;
+  esac
+  listing b-after.txt
+  note B1.left "beside the removed app: $(cd "$(dirname "$inst")" && ls -d "$(basename "$inst")".* 2>/dev/null | tr '\n' ' ')(file lists in the log folder)"
+  if [ ! -e "$inst" ] && [ -f "$H0X_ADE_HOME/settings.json" ]; then pass B1.removed "app removed by hand, app home and core state kept"; else fail B1.removed "the app is still there or the data is gone"; fi
+  check_alive B1.core-runs $TERMS
+
+  one_line "$app_rel" || { fail B2.install "$(why)"; return 1; }
+  is B2.install "$(ver "$HX")" "$APP_NEW"
+  open_app B2.open || return 1
+  sleep 3
+  check_alive B2.terms $TERMS
+  layout >"$log/b-layout-after.txt"
+  # A's layout plus the terminals the E check started is expected: nothing from A may be missing.
+  n=$(comm -23 "$log/a-layout-before.txt" "$log/b-layout-after.txt")
+  if [ -z "$n" ]; then pass B2.spaces "earlier spaces and terminals are back"; else fail B2.spaces "missing: $n"; fi
+  settings_kept B2.settings
+}
+
+# --- B on Windows: the Setup.exe and its own uninstaller (writes for the real user: CI only).
+cat >"$root/tools/win.ps1" <<'WIN_PS1'
+param($mode, $pattern)
+$ErrorActionPreference = "SilentlyContinue"
+if ($mode -eq "clean") {
+    $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("Environment", $true)
+    $raw = [string]$key.GetValue("Path", "", [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+    $kept = ($raw -split ";" | Where-Object { $_ -notmatch $pattern }) -join ";"
+    $key.SetValue("Path", $kept, [Microsoft.Win32.RegistryValueKind]::ExpandString)
+    return
+}
+$un = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\h0x-ade_is1"
+if ($mode -eq "where") { return (Get-ItemProperty $un).InstallLocation }
+"uninstall key: $(Test-Path $un)"
+$run = (Get-ItemProperty "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run").PSObject.Properties |
+    Where-Object { "$($_.Value)" -match "h0x|HyperOx" } | ForEach-Object { "$($_.Name)=$($_.Value)" }
+"Run key: $run"
+"user PATH: $(([Environment]::GetEnvironmentVariable('Path', 'User') -split ';' | Where-Object { $_ -match 'h0x|HyperOx' }) -join ';')"
+foreach ($d in [Environment]::GetFolderPath("Programs"), [Environment]::GetFolderPath("Desktop")) {
+    Get-ChildItem $d -Recurse -Filter "*.lnk" | Where-Object { $_.Name -match "h0x|Hyper" } | ForEach-Object { "shortcut: $($_.FullName)" }
+}
+foreach ($base in ([Environment]::GetFolderPath("LocalApplicationData"), $env:LOCALAPPDATA | Sort-Object -Unique)) {
+    foreach ($d in "Programs\h0x-ade", "Programs\h0x-core", "h0x-core") {
+        $p = Join-Path $base $d
+        if (Test-Path $p) { "folder: $p ($((Get-ChildItem $p -Recurse -File).Count) files)" }
+    }
+}
+if (Test-Path $env:H0X_ADE_HOME) { "data: $env:H0X_ADE_HOME ($((Get-ChildItem $env:H0X_ADE_HOME -Recurse -File).Count) files)" }
+WIN_PS1
+snapshot() { winps -File "$root/tools/win.ps1" snapshot | tr -d '\r' >"$log/$1"; tr '\n' ';' <"$log/$1"; }
+case_setup() {
+  local checker=$HC asset=HyperOx-Setup-x64.exe setup loc t
+  setup=$root/dl/$asset
+  fetch "$app_rel/download/v$APP_OLD/$asset" "$setup" && fetch "$app_rel/download/v$APP_OLD/$asset.minisig" "$setup.minisig" ||
+    { fail B1.setup-download "no Setup.exe of $APP_OLD"; return 1; }
+  if "$checker" update --from "$setup" --check >/dev/null 2>&1; then pass B1.setup-signature; else note B1.setup-signature "h0x-core update --check does not accept it"; fi
+  new_home s
+  winps -File "$root/tools/win.ps1" clean 'h0x|HyperOx'
+  seed
+  note B1.setup-before "$(snapshot setup-before.txt)"
+  t=$SECONDS
+  "$setup" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- >>"$ilog" 2>&1 || { fail B1.setup-install "exit $?"; return 1; }
+  loc=$(winps -File "$root/tools/win.ps1" where | tr -d '\r')
+  [ -n "$loc" ] || { fail B1.setup-install "no uninstall key"; return 1; }
+  inst=$(cygpath -m "$loc")
+  inst=${inst%/}
+  HX=$inst/$exe
+  is B1.setup-install "$(ver "$HX")" "$APP_OLD"
+  note B1.setup-time "$((SECONDS - t))s"
+  open_app B1.setup-open && quit_app
+  note B1.setup-installed "$(snapshot setup-installed.txt)"
+  "$inst/unins000.exe" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART >>"$ilog" 2>&1
+  uninstalled() { [ -z "$(winps -File "$root/tools/win.ps1" where | tr -d '\r')" ] && [ ! -e "$HX" ]; }
+  if poll 90 uninstalled; then pass B1.setup-uninstall; else fail B1.setup-uninstall "the app or its uninstall key is still there"; fi
+  sleep 5
+  note B1.setup-after "$(snapshot setup-after.txt)"
+  if [ -f "$H0X_ADE_HOME/settings.json" ]; then pass B1.setup-data "app home kept"; else fail B1.setup-data "the app home is gone"; fi
+}
+
+# --- C: a first install with the one public command
+case_c1() {
+  new_home c1
+  local t=$SECONDS asked=
+  one_line "$app_rel" || { fail C1.install "$(why)"; return 1; }
+  note C1.time "$((SECONDS - t))s"
+  is C1.app "$(ver "$HX")" "$APP_NEW"
+  is C1.core "$(ver "$HC")" "$CORE_NEW"
+  (cd "$h" && find . \( -type f -o -type l \) | sort) >"$log/c1-files.txt"
+  note C1.files "app $inst; core $HC; file list c1-files.txt"
+  seed
+  open_app C1.open || return 1
+  t=$SECONDS
+  while [ $((SECONDS - t)) -lt 180 ]; do
+    if [ -e "$(beside download)" ] || [ -e "$(beside new.json)" ]; then asked=$((SECONDS - t)); break; fi
+    sleep 2
+  done
+  "$HX" status >"$log/c1-status.json" 2>&1
+  if [ -z "$asked" ]; then pass C1.no-update "no download or staged update in 3 minutes; state: $(cat "$H0X_ADE_HOME/update-state.json" 2>/dev/null)"; else fail C1.no-update "a fresh install of the latest began an update after ${asked}s"; fi
+  if [ -x "$HRT" ]; then note C1.runtime "h0x is there: $(ver "$HRT")"; else note C1.runtime "no h0x runtime: only its own installer installs it"; fi
+}
+case_c2() {
+  new_home c2
+  local t
+  install_core_at "$CORE_OLDEST" || { fail C2.old-core "$(why)"; return 1; }
+  is C2.old-core "$(ver "$HC")" "$CORE_OLDEST"
+  run_logged "$HC" server start
+  core_term old || fail C2.old-terminal "$(why)"
+  poll 30 test -s "$data/old.count"
+  one_line "$app_rel" || { fail C2.install "$(why)"; return 1; }
+  note C2.after-script "right after the script: core file $(ver "$HC"), running $(core_running)"
+  seed
+  open_app C2.open || return 1
+  t=$SECONDS
+  wait_latest C2 "$t"
+  check_alive C2.old-terminal old
+}
+
+# --- D: broken updates
+# A fresh old app, open and about to update.
+old_install() {
+  new_home "$1"
+  install_old_app || { fail "$2.install" "$(why)"; return 1; }
+  seed
+  open_app "$2.open"
+}
+later_update() {
+  local t=$SECONDS
+  run_logged "$HX" do app.check_updates
+  if poll 300 staged_is "$APP_NEW"; then
+    pass "$1" "a later check staged $APP_NEW after $((SECONDS - t))s"
+  else
+    fail "$1" "not staged; state: $(cat "$H0X_ADE_HOME/update-state.json" 2>/dev/null)"
+  fi
+}
+case_d1() {
+  old_install d1 D1 || return 1
+  local end=$((SECONDS + 180)) work
+  work=$(beside download)
+  run_logged "$HX" do app.check_updates
+  while [ ! -e "$work" ] && [ "$SECONDS" -lt "$end" ]; do sleep 0.1; done
+  sleep 1
+  if [ -e "$(beside new.json)" ]; then note D1.cut "the download had finished before the kill"; elif [ -e "$work" ]; then note D1.cut "killed during the download"; else note D1.cut "no download was seen"; fi
+  kill_app
+  open_app D1.restart || return 1
+  is D1.old-works "$(ver "$HX")" "$APP_OLD"
+  later_update D1.later
+}
+case_d2() {
+  old_install d2 D2 || return 1
+  run_logged "$HX" do app.check_updates
+  poll 300 staged_is "$APP_NEW" || { fail D2.staged "nothing staged"; return 1; }
+  sleep 3
+  # Killed, not quit: a quit would put the update in.
+  kill_app
+  : >"$(beside new)/$exe" || { fail D2.destroy "cannot cut the staged program"; return 1; }
+  local starts=1
+  start_app
+  if ! poll 60 status; then
+    starts=2
+    start_app
+    poll 60 status
+  fi
+  if status >/dev/null 2>&1 && [ "$(ver "$HX")" = "$APP_OLD" ]; then pass D2.old-works "$APP_OLD answers after $starts start(s)"; else fail D2.old-works "version '$(ver "$HX")' after $starts start(s): $(tail -n 3 "$applog")"; fi
+  note D2.state "update-state.json: $(cat "$H0X_ADE_HOME/update-state.json" 2>/dev/null)"
+  later_update D2.later
+}
+case_d3() {
+  new_home d3
+  install_core_at "$CORE_OLD" || { fail D3.install "$(why)"; return 1; }
+  run_logged "$HC" server start
+  core_term kept || fail D3.terminal "$(why)"
+  poll 30 test -s "$data/kept.count"
+  local pid
+  "$HC" update >>"$ilog" 2>&1 </dev/null &
+  pid=$!
+  sleep 1
+  if kill -0 "$pid" 2>/dev/null; then
+    kill -9 "$pid" 2>/dev/null
+    [ "$os" = windows ] || pkill -9 -f "curl .*$root/$name/"
+    note D3.cut "h0x-core update killed after 1s"
+  else
+    note D3.cut "h0x-core update had finished within 1s"
+  fi
+  sleep 3
+  core_running >/dev/null || run_logged "$HC" server start
+  if [ -n "$(ver "$HC")" ] && [ -n "$(core_running)" ]; then pass D3.core-works "core $(core_running) answers"; else fail D3.core-works "$(why)"; fi
+  check_alive D3.terminal kept
+  run_logged "$HC" update
+  is D3.next-update "$(ver "$HC")" "$CORE_NEW"
+  # The app, for the E check.
+  one_line "$app_rel" || { fail D3.app "$(why)"; return 1; }
+  seed
+}
+
+# --- F (Windows): `h0x update` with the store there but the HyperOx\bin junction gone. Notes only.
+case_f() {
+  local v=$1 out
+  new_home "f-$v"
+  install_runtime "$v" || { note "F.$v" "did not install: $(why)"; return 0; }
+  cmd /c rmdir "$(cygpath -w "$(dirname "$HRT")")" >>"$ilog" 2>&1
+  [ ! -e "$HRT" ] || { note "F.$v" "could not remove the junction"; return 0; }
+  # To a file: a server it starts would hold a pipe open.
+  bounded 180 "$h/.h0x/packages/standalone/current/h0x.exe" update >"$log/f-$v.txt" 2>&1
+  local rc=$?
+  out=$(cat "$log/f-$v.txt")
+  printf '%s\n' "$out" >>"$ilog"
+  if printf '%s' "$out" | grep -q 'failed to keep the current binary as'; then
+    note "F.$v" "the message appears (exit $rc): $(printf '%s' "$out" | grep 'failed to keep')"
+  else
+    note "F.$v" "no 'failed to keep' message (exit $rc): $(printf '%s' "$out" | tail -n 3)"
+  fi
+  "$h/.h0x/packages/standalone/current/h0x.exe" server stop >/dev/null 2>&1
+}
+
+# After a case that worked, the E check; then the case's app and core stop.
+if case_a; then
+  e_check A5
+  if case_b; then e_check B2; fi
+else
+  note B "skipped: A did not get far enough"
+fi
+if [ "$os" = windows ]; then
+  # HC is still A's: it checks the Setup.exe signature.
+  quit_app
+  case_setup
+fi
+end_case
+new_home a >/dev/null && end_case
+if case_c1; then e_check C1; fi
+end_case
+if case_c2; then e_check C2; fi
+end_case
+if case_d1; then e_check D1; fi
+end_case
+if case_d2; then e_check D2; fi
+end_case
+if case_d3; then e_check D3; fi
+end_case
+if [ "$os" = windows ]; then
+  case_f "$RT_OLD"
+  case_f "$RT_NEW"
+else
+  note F "Windows only"
+fi
+
+{
+  echo "### lifecycle ($os-$arch): $fails failed, ${SECONDS}s"
+  echo
+  echo "| step | result | detail |"
+  echo "|---|---|---|"
+  cat "$rows"
+} >"$root/result.md"
+cp "$root/result.md" "$log/result.md"
+cat "$root/result.md"
+if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then cat "$root/result.md" >>"$GITHUB_STEP_SUMMARY"; fi
+[ "$fails" = 0 ]
