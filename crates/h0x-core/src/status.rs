@@ -89,7 +89,7 @@ pub struct Status {
 /// bidi overrides, marks and isolates, zero-width spaces, word joiners, invisible
 /// math operators, the Mongolian vowel separator or BOM. The joiners ZWNJ/ZWJ
 /// (U+200C/D) stay: emoji and Persian or Devanagari words need them.
-fn plain(text: &str) -> String {
+pub(crate) fn plain(text: &str) -> String {
     let hidden = |c: &char| {
         c.is_control()
             || matches!(

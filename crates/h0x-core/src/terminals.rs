@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 pub const RETAIN_MS: u64 = 24 * 60 * 60 * 1000;
 pub const MAX_FINISHED: usize = 500;
 pub const KEEP_RETRY_MS: u64 = 1500;
+const REPORT_CHARS: usize = 300;
 
 #[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq)]
 pub struct Terminal {
@@ -107,6 +108,9 @@ pub struct Terminal {
     /// It messaged its parent during this turn: the turn's end tells nothing new.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub told_parent: bool,
+    /// What it last sent to its parent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_report: Option<Report>,
     /// Lines it printed, at least: more than its history holds means some
     /// were dropped, so a read reaching back that far is not complete.
     #[serde(default, skip_serializing_if = "is_zero")]
@@ -150,6 +154,45 @@ pub struct Terminal {
     /// The agent in front now, for auto-resume after a loss (private).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<AgentRun>,
+}
+
+/// What a child sent to its parent, to show: known secret shapes redacted (a
+/// pattern list, not a guarantee), no escape sequences, one line, at most 300
+/// characters.
+#[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq)]
+pub struct Report {
+    pub text: String,
+    /// When it was sent, ms since the epoch.
+    pub ms: u64,
+    /// The sender's `turn` when it was sent.
+    #[serde(default)]
+    pub turn: u64,
+}
+
+impl Report {
+    /// `sent` as kept; `None` if nothing readable is left.
+    pub fn new(sent: &str, ms: u64) -> Option<Self> {
+        // Whatever can't be seen goes before redaction (inside a key it would
+        // hide it), the cut after it (half a key would not be recognized).
+        let spaced = sent.replace("\r\n", "\n").replace(['\r', '\u{2028}', '\u{2029}'], "\n").replace('\t', " ");
+        let seen: Vec<String> = crate::wait::strip(spaced.as_bytes()).lines().map(crate::status::plain).collect();
+        let mut kept = String::new();
+        for c in seen.join("\n").chars() {
+            // Emoji and Persian words keep their joiners and selectors; a key,
+            // which is ASCII, cannot hide one.
+            let joiner = matches!(c, '\u{200C}' | '\u{200D}' | '\u{FE00}'..='\u{FE0F}');
+            let unseen = matches!(c, '\u{AD}' | '\u{E0000}'..='\u{E007F}');
+            if !(unseen || joiner && kept.ends_with(|last: char| last.is_ascii())) {
+                kept.push(c);
+            }
+        }
+        let clean = crate::bridge::redact(&kept);
+        let line = clean.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" ");
+        // Again on the one line: a name and its value may have been on two.
+        let line = crate::bridge::redact(&line);
+        let text = line.chars().take(REPORT_CHARS).collect::<String>().trim_end().to_string();
+        (!text.is_empty()).then_some(Self { text, ms, turn: 0 })
+    }
 }
 
 /// An agent program seen in front of a terminal: never a prompt, only what a resume keeps.
@@ -336,6 +379,7 @@ impl Registry {
                 seen: 0,
                 noted: 0,
                 told_parent: false,
+                last_report: None,
                 scope: None,
                 printed: 0,
                 full_screen: false,
@@ -782,5 +826,62 @@ mod tests {
         assert!(!text.contains("123e4567") && !text.contains("started_ms") && !text.contains("o3"), "{text}");
         let schema = serde_json::to_value(schemars::schema_for!(Public)).unwrap();
         assert!(schema["properties"].get("agent").is_none());
+    }
+
+    #[test]
+    fn a_report_is_kept_redacted_on_one_line_and_cut() {
+        let text = |sent: &str| Report::new(sent, 7).map(|r| r.text);
+        assert_eq!(text("done:\r\n\r\n  \x1b[31mall\x1b[0m\tgreen\x07\r"), Some("done: all green".into()));
+        for empty in ["", " \r\n\t", "\x1b[2J\x07", "\u{200B}"] {
+            assert_eq!(text(empty), None, "{empty:?}");
+        }
+        // A key is redacted even with something invisible inside it.
+        for hidden in ["", "\x1b[0m", "\x1b(B", "\u{200B}", "\x00"] {
+            let sent = format!("token=sk-abcdefgh{hidden}ijklmnopqrst ok");
+            assert_eq!(text(&sent), Some("token=[redacted] ok".into()), "{hidden:?}");
+        }
+        // Redacted first, cut second: no half of a key is left at the end.
+        let sent = format!("{} sk-abcdefghijklmnopqrst", "é".repeat(289));
+        assert_eq!(text(&sent), Some(format!("{} [redacted]", "é".repeat(289))));
+        assert_eq!(text(&"é".repeat(301)), Some("é".repeat(300)));
+        assert_eq!(text(&format!("{} end", "é".repeat(299))), Some("é".repeat(299)), "no space left at the cut");
+    }
+
+    #[test]
+    fn a_private_key_over_many_lines_is_redacted_whole_in_a_report() {
+        for end in ["\n", "\r\n", "\r", "\u{2028}"] {
+            let key = ["-----BEGIN OPENSSH PRIVATE KEY-----", "b3BlbnNzaA", "a2V5LXYxAA"].join(end);
+            let sent = format!("before{end}{key}{end}-----END OPENSSH PRIVATE KEY-----{end}after");
+            assert_eq!(Report::new(&sent, 7).unwrap().text, "before [redacted] after", "{end:?}");
+            assert_eq!(Report::new(&key, 7).unwrap().text, "[redacted]", "without its end, {end:?}");
+        }
+    }
+
+    #[test]
+    fn nothing_unseen_inside_a_bare_key_keeps_it_from_being_redacted_in_a_report() {
+        // No `token=` before it: only the key's own shape gives it away.
+        let leaked: Vec<&str> =
+            ["\x1b[0m", "\x1b\x1b[0m", "\u{9b}1;31m", "\u{200C}", "\u{200D}", "\u{AD}", "\u{FE0F}", "\u{E0041}"]
+                .into_iter()
+                .filter(|hidden| {
+                    let sent = format!("key sk-abcdefgh{hidden}ijklmnopqrst ok");
+                    Report::new(&sent, 7).unwrap().text != "key [redacted] ok"
+                })
+                .collect();
+        assert!(leaked.is_empty(), "{leaked:?}");
+    }
+
+    #[test]
+    fn a_report_survives_the_state_file_and_records_without_one_still_load() {
+        let mut reg = Registry::default();
+        let id = reg.create(new(None), 0).unwrap();
+        let raw = serde_json::to_string(&reg).unwrap();
+        assert!(!raw.contains("last_report"), "nothing sent, nothing written: {raw}");
+        assert_eq!(serde_json::from_str::<Registry>(&raw).unwrap().terminals[&id].last_report, None);
+
+        let report = Report { text: r"built C:\repo\out ✓".into(), ms: 7, turn: 3 };
+        reg.terminals.get_mut(&id).unwrap().last_report = Some(report.clone());
+        let raw = serde_json::to_string(&reg).unwrap();
+        assert_eq!(serde_json::from_str::<Registry>(&raw).unwrap().terminals[&id].last_report, Some(report));
     }
 }
