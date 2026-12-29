@@ -100,10 +100,6 @@ impl CiBranchName {
 
 // Re-export public types
 pub(crate) use cache::{CachedCiStatus, MaxPrNumber};
-// Only the `--prs` picker consumes these re-exports: `GitHubPrInfo` to parse the
-// `gh pr list` payload, `GitHubComment` to parse `gh pr view --json comments`
-// into the shared comment shape (the worktree CI call reuses the same type).
-pub(crate) use github::{GitHubComment, GitHubPrInfo};
 
 /// Maximum number of PRs/MRs to fetch when filtering by source repository.
 ///
@@ -263,10 +259,6 @@ impl PrRef {
         }
     }
 
-    pub fn ref_type(self) -> RefType {
-        self.ref_type
-    }
-
     pub fn sigil(self) -> char {
         match self.ref_type {
             RefType::Pr => '#',
@@ -346,13 +338,6 @@ pub struct PrStatus {
     pub source: CiSource,
     /// True if local HEAD differs from remote HEAD (unpushed changes)
     pub is_stale: bool,
-    /// True for the picker's cache-prime placeholder: the number is shown
-    /// from cache while the live `CiStatus` task refreshes, but the cached
-    /// CI color isn't yet trusted, so the cell renders neutral-dim instead of
-    /// green/red until the fetch overwrites it. Set only by
-    /// [`populate_from_cache`]; a transient render hint, never cached.
-    #[serde(skip)]
-    pub is_priming: bool,
     /// URL to the PR/MR (if available)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
@@ -365,46 +350,6 @@ pub struct PrStatus {
     /// Review state of the PR/MR (absent when the forge reports no review signal)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub review_state: Option<ReviewState>,
-    /// PR/MR title. Absent for branch workflows (no PR) and for cache entries
-    /// written before this field existed. Shown in the picker's worktree-row
-    /// `pr` preview pane, riding the same forge call the CI column already makes.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub title: Option<String>,
-    /// PR/MR author login (GitHub) / username (GitLab). Absent as for `title`.
-    /// Folded into a worktree row's matcher text so a PR filters by author the
-    /// same whether it's shown as a worktree row or a listed `--prs` row.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub author: Option<String>,
-    /// PR/MR description (GitHub `body`, GitLab/Azure/Gitea `description`/`body`),
-    /// rendered as markdown in the `pr` preview pane. Absent as for `title`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub body: Option<String>,
-    /// Number of conversation comments on the PR/MR — GitHub issue comments,
-    /// GitLab user notes, Gitea PR comments — shown as a `comments` line in the
-    /// picker's `pr` preview pane. Rides the same forge list call as
-    /// `title`/`body`. Zero is flattened to `None` at the mapping boundary so a
-    /// PR with no comments shows nothing; also `None` for branch workflows (no
-    /// PR), for Azure DevOps (its PR-list call carries no comment count), and
-    /// for cache entries written before this field existed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub comment_count: Option<u32>,
-    /// PR `updatedAt` (GitHub) — the forge's "last modified" timestamp, an
-    /// RFC-3339 string. Rides the same `gh pr list` / `gh pr view` call as
-    /// `title` / `body`, and keys the picker's on-disk `comments` cache
-    /// (`picker::preview_cache::comments_key`): a GitHub PR's `updatedAt` bumps
-    /// on comment add, edit, review, and review-comment, so a stable value means
-    /// the thread is unchanged and a later `wt switch` can skip the per-row
-    /// `gh pr view --json comments` fetch. Comment *deletion* is the one event
-    /// GitHub doesn't reflect here, so a deleted comment can linger in the cache
-    /// until the next bump — an accepted best-effort gap for a read-only preview.
-    ///
-    /// `None` for GitLab MRs — their `updated_at` is throttled to once per minute
-    /// for note activity (so it misses a quick reply) *and* never moves on note
-    /// deletion, so it can't key a comments cache; the MR comments tab stays
-    /// uncached. Also `None` for branch workflows (no PR) and for cache entries
-    /// written before this field existed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub updated_at: Option<String>,
 }
 
 impl CiStatus {
@@ -447,12 +392,6 @@ impl PrStatus {
 
     /// Get the style for this PR status (color + dimming for stale/draft)
     pub fn style(&self) -> Style {
-        // Cache-prime placeholder: the number is real but the cached color is
-        // a guess the live fetch is about to overwrite, so render neutral-dim
-        // (no green/red) rather than assert a CI verdict we don't yet trust.
-        if self.is_priming {
-            return Style::new().dimmed();
-        }
         let style = Style::new().fg_color(Some(Color::Ansi(self.color())));
         if self.is_stale || self.review_state == Some(ReviewState::Draft) {
             style.dimmed()
@@ -500,7 +439,7 @@ impl PrStatus {
     ///
     /// Under any style but [`LinkStyle::Linked`] the cell is colored but not
     /// clickable, and carries no underline to suggest otherwise — the `wt list`
-    /// table on a terminal without OSC 8, and every picker row.
+    /// table on a terminal without OSC 8.
     pub fn format_cell(&self, max_width: usize, link: LinkStyle) -> String {
         match self.number {
             Some(r) if !matches!(self.ci_status, CiStatus::Error) && r.width() <= max_width => {
@@ -516,15 +455,9 @@ impl PrStatus {
             ci_status: CiStatus::Error,
             source: CiSource::Branch,
             is_stale: false,
-            is_priming: false,
             url: None,
             number: None,
             review_state: None,
-            title: None,
-            body: None,
-            author: None,
-            comment_count: None,
-            updated_at: None,
         }
     }
 
@@ -642,62 +575,9 @@ impl PrStatus {
     }
 }
 
-/// Prime `pr_status` on items from the CI cache without touching the network.
-///
-/// The interactive picker fetches CI live, but a cached result is local data,
-/// so priming it lets the CI column and `pr` tab show cached status on the
-/// first frame while the live `CiStatus` task refreshes each row behind it. A valid
-/// entry (HEAD unchanged, within TTL) is used as-is. An expired entry that
-/// names a PR/MR is kept with `is_priming` set: a PR/MR number is stable per
-/// branch *identity*, so it still identifies the PR, but the cached CI color
-/// may be outdated, so `is_priming` renders the number neutral-dim (no
-/// green/red) until the live fetch overwrites it. An expired entry without a
-/// number is dropped — a stale dot conveys nothing but the outdated color.
-///
-/// Rows with no usable cache entry are left `None` (pending): the live task
-/// fills them, so they must not be resolved to "no PR" here.
-///
-/// `ListItem::branch()` is the cache key for every row shape: local worktrees and
-/// branches cache under the bare name, remote rows under `origin/...` —
-/// the same `full_name` the `CiStatus` task writes.
-pub(crate) fn populate_from_cache(repo: &Repository, items: &mut [super::model::ListItem]) {
-    // Common never-fetched case (no `wt list --full`/statusline run yet):
-    // skip the per-row file probes entirely.
-    if !CachedCiStatus::cache_dir_exists(repo) {
-        return;
-    }
-    let Ok(repo_path) = repo.current_worktree().root() else {
-        return;
-    };
-    let now_secs = epoch_now();
-    for item in items.iter_mut() {
-        let Some(branch) = item.branch() else {
-            continue;
-        };
-        let Some(cached) = CachedCiStatus::read(repo, branch) else {
-            continue;
-        };
-        if cached.is_valid(item.head(), now_secs, &repo_path) {
-            item.pr_status = Some(cached.status);
-        } else if let Some(stale) = cached.status.filter(|s| s.number.is_some()) {
-            // Show the number now, but render it neutral-dim: the cached color
-            // is stale and the live task will overwrite this cell shortly.
-            // `is_stale` (a SHA mismatch) carries through from the cache as-is —
-            // the live fetch recomputes it; `is_priming` alone drives the
-            // placeholder rendering, so this never fabricates a SHA mismatch.
-            item.pr_status = Some(Some(PrStatus {
-                is_priming: true,
-                ..stale
-            }));
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::super::model::ListItem;
     use super::*;
-    use h0x_wt::testing::TestRepo;
 
     #[test]
     fn test_ci_status_color() {
@@ -717,15 +597,9 @@ mod tests {
             ci_status: CiStatus::Passed,
             source: CiSource::PullRequest,
             is_stale: false,
-            is_priming: false,
             url: None,
             number: None,
             review_state: None,
-            title: None,
-            body: None,
-            author: None,
-            comment_count: None,
-            updated_at: None,
         };
         assert_eq!(pr_passed.indicator(), "#");
 
@@ -733,15 +607,9 @@ mod tests {
             ci_status: CiStatus::Running,
             source: CiSource::Branch,
             is_stale: false,
-            is_priming: false,
             url: None,
             number: None,
             review_state: None,
-            title: None,
-            body: None,
-            author: None,
-            comment_count: None,
-            updated_at: None,
         };
         assert_eq!(branch_running.indicator(), "#");
 
@@ -749,15 +617,9 @@ mod tests {
             ci_status: CiStatus::Error,
             source: CiSource::PullRequest,
             is_stale: false,
-            is_priming: false,
             url: None,
             number: None,
             review_state: None,
-            title: None,
-            body: None,
-            author: None,
-            comment_count: None,
-            updated_at: None,
         };
         assert_eq!(error_status.indicator(), "⚠");
     }
@@ -770,15 +632,9 @@ mod tests {
             ci_status: CiStatus::Passed,
             source: CiSource::PullRequest,
             is_stale: false,
-            is_priming: false,
             url: Some("https://github.com/owner/repo/pull/123".to_string()),
             number: Some(PrRef::pr(123)),
             review_state: None,
-            title: None,
-            body: None,
-            author: None,
-            comment_count: None,
-            updated_at: None,
         };
 
         // Number fits → PR reference, underlined and linked only where the
@@ -844,7 +700,7 @@ mod tests {
         assert_eq!(pr_ref_width(3035), 5);
         assert_eq!(pr_ref_width(99999), 6);
         let mr = PrRef::mr(3035);
-        assert_eq!(mr.ref_type(), RefType::Mr);
+        assert_eq!(mr.ref_type, RefType::Mr);
         assert_eq!(mr.to_string(), "!3035");
         assert_eq!(mr.width(), 5);
 
@@ -892,25 +748,19 @@ mod tests {
 
     #[test]
     fn test_pr_status_style() {
-        let passed = |is_stale: bool, is_priming: bool| PrStatus {
+        let passed = |is_stale: bool| PrStatus {
             ci_status: CiStatus::Passed,
             source: CiSource::PullRequest,
             is_stale,
-            is_priming,
             url: None,
             number: Some(PrRef::pr(12)),
             review_state: None,
-            title: None,
-            body: None,
-            author: None,
-            comment_count: None,
-            updated_at: None,
         };
         let green = "\u{1b}[32m";
         let dim = "\u{1b}[2m";
 
         // Fresh verdict: green, not dimmed.
-        let fresh = passed(false, false).format_cell(3, LinkStyle::Unlinked);
+        let fresh = passed(false).format_cell(3, LinkStyle::Unlinked);
         assert!(
             fresh.contains(green) && !fresh.contains(dim),
             "fresh: green, no dim: {fresh:?}"
@@ -918,18 +768,10 @@ mod tests {
 
         // SHA-mismatch stale keeps its verdict color, dimmed — `wt list` flags a
         // failing/passing pushed commit even when local HEAD has moved on.
-        let stale = passed(true, false).format_cell(3, LinkStyle::Unlinked);
+        let stale = passed(true).format_cell(3, LinkStyle::Unlinked);
         assert!(
             stale.contains(green) && stale.contains(dim),
             "stale: green + dim: {stale:?}"
-        );
-
-        // Cache-prime placeholder: dimmed and neutral — the number shows, but no
-        // green/red is asserted until the live fetch lands.
-        let priming = passed(false, true).format_cell(3, LinkStyle::Unlinked);
-        assert!(
-            priming.contains(dim) && !priming.contains(green),
-            "priming: dim, neutral: {priming:?}"
         );
     }
 
@@ -939,15 +781,9 @@ mod tests {
             ci_status,
             source: CiSource::PullRequest,
             is_stale: false,
-            is_priming: false,
             url: None,
             number: None,
             review_state,
-            title: None,
-            body: None,
-            author: None,
-            comment_count: None,
-            updated_at: None,
         };
 
         // Changes-requested outranks running and passed — waiting can't clear it
@@ -1001,144 +837,5 @@ mod tests {
                 .fg_color(Some(Color::Ansi(AnsiColor::Green)))
                 .dimmed()
         );
-    }
-
-    fn passed_pr_status(number: Option<u64>) -> PrStatus {
-        PrStatus {
-            ci_status: CiStatus::Passed,
-            source: CiSource::PullRequest,
-            is_stale: false,
-            is_priming: false,
-            url: None,
-            number: number.map(PrRef::pr),
-            review_state: None,
-            title: None,
-            body: None,
-            author: None,
-            comment_count: None,
-            updated_at: None,
-        }
-    }
-
-    fn seed_cache(
-        repo: &Repository,
-        branch: &str,
-        status: Option<PrStatus>,
-        checked_at: u64,
-        head: &str,
-    ) {
-        CachedCiStatus {
-            status,
-            checked_at,
-            head: head.to_string(),
-            branch: branch.to_string(),
-        }
-        .write(repo, branch);
-    }
-
-    #[test]
-    fn test_populate_from_cache() {
-        let test = TestRepo::new();
-        let repo = &test.repo;
-        let now = epoch_now();
-
-        seed_cache(repo, "fresh", Some(passed_pr_status(Some(123))), now, "aaa");
-        // Expired (past the 60s max TTL) but carries a number
-        seed_cache(
-            repo,
-            "expired-pr",
-            Some(passed_pr_status(Some(77))),
-            now - 10_000,
-            "bbb",
-        );
-        // Expired branch-workflow dot — no number to preserve
-        seed_cache(
-            repo,
-            "expired-dot",
-            Some(passed_pr_status(None)),
-            now - 10_000,
-            "ccc",
-        );
-        // Fresh "no CI found" entry
-        seed_cache(repo, "fresh-none", None, now, "ddd");
-
-        let mut items = vec![
-            ListItem::new_branch("aaa".to_string(), "fresh".to_string()),
-            ListItem::new_branch("bbb".to_string(), "expired-pr".to_string()),
-            ListItem::new_branch("ccc".to_string(), "expired-dot".to_string()),
-            ListItem::new_branch("ddd".to_string(), "fresh-none".to_string()),
-            ListItem::new_branch("eee".to_string(), "uncached".to_string()),
-        ];
-        populate_from_cache(repo, &mut items);
-
-        let fresh = items[0].pr_status.as_ref().unwrap().as_ref().unwrap();
-        assert_eq!(fresh.number.unwrap().number, 123);
-        assert!(!fresh.is_stale);
-
-        let expired = items[1].pr_status.as_ref().unwrap().as_ref().unwrap();
-        assert_eq!(expired.number.unwrap().number, 77);
-        assert!(expired.is_priming, "expired entries render neutral-dim");
-        // Same HEAD, only TTL expired — not a SHA mismatch, so `is_stale` stays
-        // as cached (false). The neutral-dim comes from `is_priming`, not a
-        // fabricated `is_stale`.
-        assert!(!expired.is_stale);
-
-        assert!(
-            items[2].pr_status.is_none(),
-            "expired dot with no number conveys nothing — left pending for the live fetch"
-        );
-        assert!(
-            matches!(items[3].pr_status, Some(None)),
-            "a valid no-CI entry resolves the cell to empty"
-        );
-        assert!(
-            items[4].pr_status.is_none(),
-            "uncached row stays pending — the live fetch will fill it"
-        );
-    }
-
-    #[test]
-    fn test_populate_from_cache_head_moved_primes_number() {
-        let test = TestRepo::new();
-        let repo = &test.repo;
-
-        // Fresh timestamp but the branch has new commits since the fetch —
-        // the number still identifies the PR, the colors may not.
-        seed_cache(
-            repo,
-            "feature",
-            Some(passed_pr_status(Some(9))),
-            epoch_now(),
-            "old-head",
-        );
-        let mut items = vec![ListItem::new_branch(
-            "new-head".to_string(),
-            "feature".to_string(),
-        )];
-        populate_from_cache(repo, &mut items);
-        let status = items[0].pr_status.as_ref().unwrap().as_ref().unwrap();
-        assert_eq!(status.number.unwrap().number, 9);
-        // Primed as a placeholder: the number shows now, but neutral-dim — the
-        // cached color isn't asserted until the live fetch refreshes it (which
-        // is also where `is_stale` is recomputed against the moved HEAD).
-        assert!(status.is_priming);
-    }
-
-    #[test]
-    fn test_populate_from_cache_leaves_uncached_rows_pending() {
-        // No cache at all: the row stays pending for the live fetch.
-        let test = TestRepo::new();
-        let mut items = vec![ListItem::new_branch(
-            "aaa".to_string(),
-            "feature".to_string(),
-        )];
-        populate_from_cache(&test.repo, &mut items);
-        assert!(items[0].pr_status.is_none());
-
-        // A fresh "no CI" entry is a real cache hit, so it resolves the cell
-        // to empty rather than leaving it pending for the live fetch.
-        seed_cache(&test.repo, "feature", None, epoch_now(), "aaa");
-        populate_from_cache(&test.repo, &mut items);
-        assert!(matches!(items[0].pr_status, Some(None)));
     }
 }

@@ -29,10 +29,8 @@
 //! - CI status cache (`.git/h0x-wt/cache/ci-status/`, plus the PR-number width
 //!   ratchet in `.git/h0x-wt/cache/pr-number/`)
 //! - Summary cache (`.git/h0x-wt/cache/summary/`)
-//! - Git commands cache (`.git/h0x-wt/cache/{merge-tree-conflicts,is-ancestor,picker-preview,…}/`)
-//!   — one user-facing category covering every SHA-keyed disk cache, even
-//!   when implementation lives in different modules (`sha_cache` for parsed
-//!   results, `commands::picker::preview_cache` for rendered previews)
+//! - Git commands cache (`.git/h0x-wt/cache/{merge-tree-conflicts,is-ancestor,…}/`)
+//!   — one user-facing category covering every SHA-keyed disk cache
 //! - Hints (git config `h0x-wt.hints.*`)
 //!
 //! Each category has a `clear_*_reported` helper that clears it and prints its
@@ -73,10 +71,9 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-use crate::commands::picker::preview_cache;
 use anyhow::Context;
 use color_print::cformat;
-use path_slash::PathExt as _;
+use h0x_wt::path::PathExt as _;
 use h0x_wt::git::{BranchRef, CommandError, Repository, resolve_input_path, sha_cache};
 use h0x_wt::path::{format_path_for_display, sanitize_for_filename};
 use h0x_wt::progress::Progress;
@@ -1179,12 +1176,11 @@ fn clear_summary_reported(repo: &Repository) -> anyhow::Result<bool> {
 }
 
 /// Clear all SHA-keyed git command caches: parsed results (merge-tree,
-/// ancestry, diff-stats) plus rendered picker previews (log, branch-diff,
-/// upstream-diff). Surfaced as one user-facing category — see the parity
+/// ancestry, diff-stats). Surfaced as one user-facing category — see the parity
 /// docstring at the top of this file.
 fn clear_git_commands_reported(repo: &Repository) -> anyhow::Result<bool> {
     Ok(report_cleared_count(
-        sha_cache::clear_all(repo)? + preview_cache::clear_all(repo)?,
+        sha_cache::clear_all(repo)?,
         "git commands cache entry",
         "git commands cache entries",
     ))
@@ -1310,7 +1306,7 @@ fn handle_state_show_json(repo: &Repository) -> anyhow::Result<()> {
         "ci_status": ci_status,
         "max_pr_number": MaxPrNumber::read(repo),
         "summaries": summaries,
-        "git_commands_cache": sha_cache::count_all(repo) + preview_cache::count_all(repo),
+        "git_commands_cache": sha_cache::count_all(repo),
         "vars": vars_data,
         "command_log": command_log,
         "hook_output": hook_output,
@@ -1494,7 +1490,7 @@ fn handle_cache_get_json(repo: &Repository) -> anyhow::Result<()> {
         "ci_status": ci_status_json(repo),
         "max_pr_number": MaxPrNumber::read(repo),
         "summaries": summaries_json(repo),
-        "git_commands_cache": sha_cache::count_all(repo) + preview_cache::count_all(repo),
+        "git_commands_cache": sha_cache::count_all(repo),
         "hints": repo.list_shown_hints(),
     });
 
@@ -1578,13 +1574,10 @@ fn render_summary_section(out: &mut String, repo: &Repository) -> anyhow::Result
     Ok(())
 }
 
-/// Render the git commands cache summary. Spans both `sha_cache` (parsed
-/// SHA-keyed results) and the picker preview cache (rendered SHA-keyed
-/// previews) — one user-facing category covering every SHA-keyed disk cache,
-/// regardless of which module owns the entries.
+/// Render the git commands cache summary.
 fn render_git_commands_section(out: &mut String, repo: &Repository) -> anyhow::Result<()> {
     writeln!(out, "{}", format_heading("GIT COMMANDS CACHE", None))?;
-    let cache_count = sha_cache::count_all(repo) + preview_cache::count_all(repo);
+    let cache_count = sha_cache::count_all(repo);
     if cache_count == 0 {
         writeln!(out, "{}", format_with_gutter("(none)", None))?;
     } else {

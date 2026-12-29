@@ -207,7 +207,7 @@ fn validate_remove_targets(
             // Resolution tried the argument as a branch and as a worktree path
             // and matched neither, so a directory sitting there is a leftover
             // skeleton rather than anything wt can remove. Only a typed
-            // selector reaches this arm — the picker and `wt step prune` call
+            // selector reaches this arm — `wt step prune` calls
             // `prepare_worktree_removal` with a branch read off a row, which is
             // nobody's path.
             ResolvedWorktree::NoWorktreeAtPath { path } => {

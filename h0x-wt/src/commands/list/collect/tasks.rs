@@ -138,7 +138,7 @@ impl TaskContext {
     /// and immune to a stale local default.
     ///
     /// Resolved via the shared `select_comparison_base` rule — the same one the
-    /// diff/summary preview panes use — so the column number and the pane can't
+    /// diff summaries use — so the column number and the summary can't
     /// drift onto different bases. Falls back to the raw default branch name
     /// when integration targets could not be resolved (snapshot capture failed)
     /// so the columns still render in that degraded mode.

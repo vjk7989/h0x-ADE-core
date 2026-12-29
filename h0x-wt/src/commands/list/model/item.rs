@@ -7,7 +7,7 @@ use std::path::Path;
 
 use color_print::cformat;
 use h0x_wt::git::{
-    BranchRef, GitItemId, InProgressOperation, IntegrationReason, IntegrationSignals, LineDiff,
+    BranchRef, InProgressOperation, IntegrationReason, IntegrationSignals, LineDiff,
     WorktreeRef, check_integration,
 };
 
@@ -148,14 +148,10 @@ impl ItemKind {
     /// The single-character gutter glyph identifying this row's kind:
     /// worktrees by location (`@` current, `^` primary/main, `+` other
     /// linked), branches by scope (`/` local, `|` remote). Single-width
-    /// ASCII by design — the gutter must dodge skim's `width_cjk` clipping.
+    /// ASCII by design.
     ///
-    /// Canonical source shared by the rendered Gutter column (which appends
-    /// a trailing space for the two-cell sigil) and the picker's fuzzy-search
-    /// text, so the glyph a user sees is the glyph they can type to filter.
-    /// A skeleton-time fact — `is_current`/`is_main` are set at construction
-    /// and `BranchScope` is structural — so folding it into the search text
-    /// keeps fuzzy ranks stable across the picker's progressive column updates.
+    /// The rendered Gutter column appends a trailing space for the two-cell
+    /// sigil.
     pub fn gutter_glyph(&self) -> char {
         match self {
             ItemKind::Worktree(data) => data.presence().gutter_glyph(),
@@ -188,8 +184,7 @@ pub enum WorktreePresence {
 impl WorktreePresence {
     /// The gutter glyph for a worktree row at this presence: `@` current,
     /// `^` primary, `+` other linked. See [`ItemKind::gutter_glyph`] for the
-    /// row-kind axis this feeds and how the rendered sigil and picker search
-    /// text share it.
+    /// row-kind axis this feeds.
     pub const fn gutter_glyph(self) -> char {
         match self {
             WorktreePresence::Current => '@',
@@ -223,7 +218,7 @@ pub enum BranchScope {
 impl BranchScope {
     /// The gutter glyph for a branch row of this scope: `/` local, `|`
     /// remote. See [`ItemKind::gutter_glyph`] for the row-kind axis this
-    /// feeds and how the rendered sigil and picker search text share it.
+    /// feeds.
     pub const fn gutter_glyph(self) -> char {
         match self {
             BranchScope::Local => '/',
@@ -242,7 +237,7 @@ impl BranchScope {
 pub struct ListItem {
     /// Canonical Git subject captured when the row kind is established. It is
     /// the source of truth for identity, HEAD, branch, and worktree path.
-    /// List tasks and picker caches share this snapshot instead of rebuilding
+    /// List tasks share this snapshot instead of rebuilding
     /// any of those facts downstream.
     branch_ref: BranchRef,
     /// Abbreviated form of `head`, honoring `core.abbrev` and auto-extending
@@ -442,17 +437,6 @@ impl ListItem {
         self.branch().unwrap_or("(detached)")
     }
 
-    /// Stable identity for this row's Git item.
-    ///
-    /// Kept separate from [`Self::branch_name`] and [`Self::display_name`]:
-    /// both are presentation fallbacks and can collapse distinct rows. The
-    /// identity follows [`GitItemId`]'s canonical rules — worktree path for a
-    /// worktree, full ref for a branch-only row. It is captured when the row
-    /// kind is established, so this accessor performs no filesystem work.
-    pub fn id(&self) -> &GitItemId {
-        self.branch_ref.id()
-    }
-
     /// Git snapshot shared with list tasks.
     pub(crate) fn branch_ref(&self) -> &BranchRef {
         &self.branch_ref
@@ -463,9 +447,8 @@ impl ListItem {
     }
 
     /// Replace this row's kind and branch while preserving the identity
-    /// invariant. The picker's removal morph reclassifies a throwaway clone
-    /// (`build_morph_branch_row`), so the live row's `PickerRowId` is
-    /// unaffected: a morphed row's previews stay under its worktree key.
+    /// invariant.
+    #[cfg(test)]
     pub(crate) fn reclassify_as_branch(&mut self, scope: BranchScope, branch: String) {
         let head = self.head().to_string();
         self.branch_ref = match scope {
@@ -1072,15 +1055,9 @@ mod tests {
             ci_status: CiStatus::Passed,
             source: CiSource::PullRequest,
             is_stale: false,
-            is_priming: false,
             url: Some("https://github.com/owner/repo/pull/123".to_string()),
             number: Some(PrRef::pr(123)),
             review_state: None,
-            title: None,
-            body: None,
-            author: None,
-            comment_count: None,
-            updated_at: None,
         }));
 
         let ci = item
@@ -1137,15 +1114,9 @@ mod tests {
             ci_status: CiStatus::Passed,
             source: CiSource::PullRequest,
             is_stale: false,
-            is_priming: false,
             url: Some("https://github.com/owner/repo/pull/123".to_string()),
             number: Some(PrRef::pr(123)),
             review_state: None,
-            title: None,
-            body: None,
-            author: None,
-            comment_count: None,
-            updated_at: None,
         }));
 
         let line = item.format_statusline();
@@ -1175,21 +1146,6 @@ mod tests {
         let counts = item.counts.unwrap();
         assert_eq!(counts.ahead, 5);
         assert_eq!(counts.behind, 3);
-    }
-
-    #[test]
-    fn construction_and_reclassification_update_list_item_identity() {
-        let root = tempfile::tempdir().unwrap();
-        let worktree_ref = WorktreeRef::new(root.path(), Some("feature"), "abc123");
-        let worktree_id = worktree_ref.clone().into_branch_ref().id().clone();
-        let mut item = ListItem::new_worktree(worktree_ref, WorktreeData::default());
-        assert_eq!(item.id(), &worktree_id);
-
-        item.reclassify_as_branch(BranchScope::Remote, "feature".into());
-        assert_eq!(
-            item.id(),
-            BranchRef::remote_branch("feature", "abc123").id()
-        );
     }
 
     #[test]

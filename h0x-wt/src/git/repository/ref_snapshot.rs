@@ -478,8 +478,8 @@ fn scan_remotes(repo: &Repository) -> anyhow::Result<Vec<RemoteBranch>> {
     let branches = repo.scan_remote_branch_records()?;
 
     // Populate the remote-branch inventory cache as a side-effect so that
-    // subsequent `repo.remote_branches()` callers (e.g., picker preview
-    // sizing, `Branch::upstream`, `branches_for_completion`) hit memory
+    // subsequent `repo.remote_branches()` callers (e.g.,
+    // `Branch::upstream`, `branches_for_completion`) hit memory
     // instead of re-running the same `for-each-ref refs/remotes/` scan.
     // Mirrors the side-effect in `scan_locals`: `set()` is a no-op when
     // the cache is already populated, preserving the first-scan-wins

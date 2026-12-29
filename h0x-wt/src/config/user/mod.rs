@@ -70,7 +70,7 @@ pub use resolved::ResolvedConfig;
 pub use schema::valid_user_config_keys;
 pub use sections::{
     CommitConfig, CommitGenerationConfig, CopyIgnoredConfig, ListColumnConfig, ListConfig,
-    MergeConfig, RemoveConfig, StageMode, StepConfig, SwitchConfig, SwitchPickerConfig,
+    MergeConfig, RemoveConfig, StageMode, StepConfig, SwitchConfig,
     UserProjectOverrides,
 };
 

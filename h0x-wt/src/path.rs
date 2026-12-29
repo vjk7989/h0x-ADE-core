@@ -1,8 +1,7 @@
 use dunce::canonicalize;
-use path_slash::PathExt as _;
 use shell_escape::unix::escape;
 use std::borrow::Cow;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use sanitize_filename::{Options as SanitizeOptions, sanitize_with_options};
 
@@ -78,12 +77,57 @@ fn find_cygpath_from_shell(shell: &crate::shell_exec::ShellConfig) -> Option<Pat
     None
 }
 
-/// Get the user's home directory.
-///
-/// Uses the `home` crate which handles platform-specific detection:
-/// - Unix: `$HOME` environment variable
-/// - Windows: `USERPROFILE` or `HOMEDRIVE`/`HOMEPATH`
-pub use home::home_dir;
+/// The user's home directory: `$HOME` on Unix, `USERPROFILE` on Windows,
+/// each with the system's user profile as the fallback.
+pub use std::env::home_dir;
+
+/// A path as text with `/` as the separator.
+pub trait PathExt {
+    fn to_slash_lossy(&self) -> Cow<'_, str>;
+}
+
+impl PathExt for Path {
+    fn to_slash_lossy(&self) -> Cow<'_, str> {
+        // Elsewhere `/` is the only separator, and `\` is part of a name.
+        if !cfg!(windows) {
+            return self.to_string_lossy();
+        }
+        let mut out = String::new();
+        for component in self.components() {
+            match component {
+                // Kept as written (`C:`, `\\server\share`, `\\?\C:`); the
+                // separator after it comes from the root that follows.
+                Component::Prefix(prefix) => {
+                    out.push_str(&prefix.as_os_str().to_string_lossy());
+                    continue;
+                }
+                Component::RootDir => {}
+                other => out.push_str(&other.as_os_str().to_string_lossy()),
+            }
+            out.push('/');
+        }
+        // A trailing `/` stays only for a root or a path that ends in `\`.
+        if !self.as_os_str().as_encoded_bytes().ends_with(b"\\") && out != "/" && out.ends_with('/') {
+            out.pop();
+        }
+        out.into()
+    }
+}
+
+/// Remove `.` and resolve `..` by name, without looking at the disk.
+pub fn normalize_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
 
 /// Check if a string needs shell escaping (contains characters outside the safe set).
 fn needs_shell_escaping(s: &str) -> bool {

@@ -212,15 +212,9 @@ pub(super) fn detect_gitlab(
             ci_status: CiStatus::Error,
             source: CiSource::PullRequest,
             is_stale: mr_entry.sha != local_head,
-            is_priming: false,
             url: mr_entry.web_url.clone(),
             number: Some(PrRef::mr(mr_entry.iid)),
             review_state: mr_entry.review_state(),
-            title: mr_entry.title.clone(),
-            body: mr_entry.description.clone(),
-            author: mr_entry.author.as_ref().map(|a| a.username.clone()),
-            comment_count: mr_entry.comment_count(),
-            updated_at: None,
         });
     };
 
@@ -230,15 +224,9 @@ pub(super) fn detect_gitlab(
         ci_status,
         source: CiSource::PullRequest,
         is_stale,
-        is_priming: false,
         url: mr_entry.web_url.clone(),
         number: Some(PrRef::mr(mr_entry.iid)),
         review_state: mr_entry.review_state(),
-        title: mr_entry.title.clone(),
-        body: mr_entry.description.clone(),
-        author: mr_entry.author.as_ref().map(|a| a.username.clone()),
-        comment_count: mr_entry.comment_count(),
-        updated_at: None,
     })
 }
 
@@ -300,23 +288,10 @@ pub(super) fn detect_gitlab_pipeline(
         ci_status,
         source: CiSource::Branch,
         is_stale,
-        is_priming: false,
         url: pipeline.web_url.clone(),
         number: None,
         review_state: None,
-        title: None,
-        body: None,
-        author: None,
-        comment_count: None,
-        updated_at: None,
     })
-}
-
-/// The `author` object nested in a `glab mr list` entry.
-#[derive(Debug, Default, Deserialize)]
-struct GitLabMrAuthor {
-    #[serde(default)]
-    username: String,
 }
 
 /// Basic MR info from `glab mr list --output json`.
@@ -339,20 +314,6 @@ struct GitLabMrListEntry {
     pub web_url: Option<String>,
     /// Draft/WIP flag (absent in older glab versions)
     pub draft: Option<bool>,
-    /// MR title; shown in the picker's `pr` preview pane. Rides this call.
-    #[serde(default)]
-    pub title: Option<String>,
-    /// MR author; folded into the row's matcher text. Rides this call.
-    #[serde(default)]
-    pub author: Option<GitLabMrAuthor>,
-    /// MR description; rendered as markdown in the `pr` preview pane.
-    #[serde(default)]
-    pub description: Option<String>,
-    /// Count of user (non-system) notes on the MR. GitLab's MR-list response
-    /// carries this directly, so the `comments` line in the `pr` pane rides the
-    /// same call with no extra round-trip.
-    #[serde(default)]
-    pub user_notes_count: Option<u32>,
 }
 
 impl GitLabMrListEntry {
@@ -372,11 +333,6 @@ impl GitLabMrListEntry {
         None
     }
 
-    /// Comment count for [`PrStatus::comment_count`], zero flattened to `None`
-    /// so an MR with no notes shows nothing in the `pr` pane.
-    fn comment_count(&self) -> Option<u32> {
-        self.user_notes_count.filter(|&n| n > 0)
-    }
 }
 
 /// Full MR info from `glab mr view <iid> --output json`.
@@ -479,14 +435,10 @@ mod tests {
             iid: 1,
             sha: "abc".into(),
             has_conflicts: false,
-            author: None,
             detailed_merge_status: status.map(Into::into),
             source_project_id: None,
             web_url: None,
             draft,
-            title: None,
-            description: None,
-            user_notes_count: None,
         };
 
         // Draft wins over the approval gap
@@ -501,29 +453,6 @@ mod tests {
         // Other merge statuses carry no review signal
         assert_eq!(entry(Some(false), Some("mergeable")).review_state(), None);
         assert_eq!(entry(None, None).review_state(), None);
-    }
-
-    #[test]
-    fn test_mr_list_entry_comment_count() {
-        let entry = |count: Option<u32>| GitLabMrListEntry {
-            iid: 1,
-            sha: "abc".into(),
-            has_conflicts: false,
-            author: None,
-            detailed_merge_status: None,
-            source_project_id: None,
-            web_url: None,
-            draft: None,
-            title: None,
-            description: None,
-            user_notes_count: count,
-        };
-
-        // Zero (or a missing count) flattens to None so an MR with no notes
-        // shows nothing in the `pr` pane; a positive count carries through.
-        assert_eq!(entry(Some(0)).comment_count(), None);
-        assert_eq!(entry(None).comment_count(), None);
-        assert_eq!(entry(Some(3)).comment_count(), Some(3));
     }
 
     #[test]

@@ -440,7 +440,7 @@ pub fn build_remove_command(
 #[cfg(test)]
 mod tests {
     use insta::assert_snapshot;
-    use path_slash::PathExt as _;
+    use h0x_wt::path::PathExt as _;
 
     use super::*;
 

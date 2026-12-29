@@ -37,15 +37,6 @@ fn help_table_skin() -> MadSkin {
     skin
 }
 
-/// How fenced code blocks render: quoted in the house gutter (the default, for
-/// help pages and the summary tab) or flush and dim with no gutter. The picker's
-/// `pr` description pane renders the whole body gutter-free, so it picks `Flush`.
-#[derive(Clone, Copy, PartialEq)]
-enum CodeBlocks {
-    Gutter,
-    Flush,
-}
-
 /// Render markdown in help text to ANSI: green headers, inline formatting,
 /// dimmed rules, colored status symbols, and fenced code quoted in the house
 /// gutter.
@@ -53,17 +44,10 @@ enum CodeBlocks {
 /// If `width` is provided, prose and tables wrap to that width. Headers are
 /// never wrapped.
 pub(crate) fn render_markdown_in_help_with_width(help: &str, width: Option<usize>) -> String {
-    render_markdown(help, width, CodeBlocks::Gutter)
+    render_markdown(help, width)
 }
 
-/// Like [`render_markdown_in_help_with_width`], but renders fenced code blocks
-/// flush and dim rather than quoted in the house gutter — for the picker's `pr`
-/// description pane, which renders the whole body gutter-free and flush-left.
-pub(crate) fn render_markdown_flush(help: &str, width: Option<usize>) -> String {
-    render_markdown(help, width, CodeBlocks::Flush)
-}
-
-fn render_markdown(help: &str, width: Option<usize>, code_blocks: CodeBlocks) -> String {
+fn render_markdown(help: &str, width: Option<usize>) -> String {
     let green = Style::new().fg_color(Some(Color::Ansi(AnsiColor::Green)));
 
     let mut result = String::new();
@@ -87,7 +71,7 @@ fn render_markdown(help: &str, width: Option<usize>, code_blocks: CodeBlocks) ->
         // don't render. A `<!-- wt list … -->` marker tags the captured `h0x-wt list`
         // output that immediately follows, so the next code block is chopped (below).
         // Only outside a fence: inside one the same text is content the block is
-        // showing, and the picker's `pr`/comments panes render arbitrary forge
+        // showing, and summaries render arbitrary
         // markdown, where a fenced HTML sample would otherwise lose the line.
         if !in_code_block && trimmed.starts_with("<!--") && trimmed.ends_with("-->") {
             let inner = trimmed
@@ -114,8 +98,6 @@ fn render_markdown(help: &str, width: Option<usize>, code_blocks: CodeBlocks) ->
                     &code_block_lines,
                     &code_block_lang,
                     chop_next_block,
-                    width,
-                    code_blocks,
                 ));
                 result.push('\n');
                 in_code_block = false;
@@ -210,16 +192,14 @@ fn render_markdown(help: &str, width: Option<usize>, code_blocks: CodeBlocks) ->
     }
 
     // An opening fence with no closing one: render what it collected rather
-    // than dropping it. Help pages are authored and balanced, but the picker's
-    // `pr` and comments panes render arbitrary forge markdown, where an
+    // than dropping it. Help pages are authored and balanced, but summaries
+    // render arbitrary markdown, where an
     // unterminated fence would otherwise take the rest of the body with it.
     if in_code_block {
         result.push_str(&render_code_block(
             &code_block_lines,
             &code_block_lang,
             chop_next_block,
-            width,
-            code_blocks,
         ));
         result.push('\n');
     }
@@ -230,34 +210,15 @@ fn render_markdown(help: &str, width: Option<usize>, code_blocks: CodeBlocks) ->
 
 /// Render one fenced code block's collected lines.
 ///
-/// Flush mode dims each line with no gutter and no language-specific
-/// highlighting, so the description pane stays gutter-free and flush-left; the
-/// gutter mode quotes it in the house bar. Shared by the closing fence and by
+/// Quotes the block in the house gutter. Shared by the closing fence and by
 /// the end-of-input flush, so an unterminated block renders exactly as the
 /// same lines would with a closing fence.
 fn render_code_block(
     code_block_lines: &[&str],
     code_block_lang: &str,
     chop_block: bool,
-    width: Option<usize>,
-    code_blocks: CodeBlocks,
 ) -> String {
     let content = code_block_lines.join("\n");
-    if code_blocks == CodeBlocks::Flush {
-        // Flush code feeds the gutter-free `pr`/comments panes. Wrap each
-        // line to width (word-wrap, preserving indent) and dim every
-        // resulting piece, so a long line doesn't overflow the pane — and,
-        // when the comments pane re-quotes this in the house gutter, every
-        // wrapped piece already fits, keeping the gutter's own wrap a no-op
-        // and the dim consistent rather than landing only on the first line.
-        let dim = Style::new().dimmed();
-        return code_block_lines
-            .iter()
-            .flat_map(|l| width.map_or_else(|| vec![l.to_string()], |w| wrap_styled_text(l, w)))
-            .map(|piece| format!("{dim}{piece}{dim:#}"))
-            .collect::<Vec<_>>()
-            .join("\n");
-    }
     match code_block_lang {
         "toml" => format_toml(&content),
         "console" => {
@@ -737,9 +698,9 @@ mod tests {
 
     #[test]
     fn test_html_comment_inside_a_code_block_is_content() {
-        // Forge markdown can contain fenced HTML samples. A comment inside the
-        // fence is content even when it matches a docs expansion marker.
-        let result = render_markdown_flush("```html\n<!-- wt list -->\n<p>body</p>\n```", None);
+        // A fenced HTML sample: a comment inside the fence is content even when
+        // it matches a docs expansion marker.
+        let result = render_markdown_in_help("```html\n<!-- wt list -->\n<p>body</p>\n```");
         assert_snapshot!(result, @"
         [2m<!-- wt list -->[0m
         [2m<p>body</p>[0m
@@ -748,15 +709,16 @@ mod tests {
 
     #[test]
     fn test_unterminated_fence_still_renders_its_content() {
-        // A PR description or comment can open a fence and never close it. The
-        // panes render that markdown verbatim from the forge, so the block is
-        // flushed at end of input rather than swallowing the rest of the body.
-        let result = render_markdown_flush("before\n```sh\nwt list\nwt merge", None);
-        assert_snapshot!(result, @"
-        before
-        [2mwt list[0m
-        [2mwt merge[0m
-        ");
+        // A summary can open a fence and never close it: the block is flushed
+        // at end of input rather than swallowing the rest of the body.
+        let unclosed = render_markdown_in_help("before\n```sh\nwt list\nwt merge");
+        assert_eq!(
+            unclosed,
+            render_markdown_in_help("before\n```sh\nwt list\nwt merge\n```")
+        );
+        for text in ["before", "list", "merge"] {
+            assert!(unclosed.contains(text), "{unclosed}");
+        }
     }
 
     #[test]
@@ -913,9 +875,8 @@ mod tests {
         // index when a *ragged* table — a row with more cells than the header —
         // was rendered at a narrow width: its column fitter (`Table::fix_columns`
         // in termimad's src/tbl.rs) took an error path that skipped cell padding,
-        // then indexed past the shorter row. PR-comment markdown is untrusted and
-        // can contain such a table, and the picker renders comment bodies through
-        // here, so this used to abort `h0x-wt switch`. Fixed upstream in termimad
+        // then indexed past the shorter row. Rendered markdown is untrusted and
+        // can contain such a table. Fixed upstream in termimad
         // 0.35.1 (Canop/termimad#77); this guards against a regression or an
         // accidental downgrade — the render must complete rather than panicking.
         let lines = vec![

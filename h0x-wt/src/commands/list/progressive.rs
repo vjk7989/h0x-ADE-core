@@ -11,7 +11,7 @@ use crate::OutputFormat;
 /// `progressive: false` because the in-place updates can't reach the user.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RenderTarget {
-    /// Caller serializes data themselves (JSON output, picker UI). `collect`
+    /// Caller serializes data themselves (JSON output). `collect`
     /// returns data without writing to stdout.
     Json,
     /// Render a table to stdout. `progressive` controls whether intermediate

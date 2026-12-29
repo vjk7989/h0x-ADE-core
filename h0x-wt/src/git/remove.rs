@@ -15,7 +15,7 @@
 //! a detached [`drain_trash`] so the command returns as soon as the workspace
 //! is clear. They build that tail themselves rather than calling
 //! [`remove_worktree_with_cleanup`]. The callers that run to completion —
-//! `--foreground` removals, the TUI picker, and external tooling (e.g.
+//! `--foreground` removals and external tooling (e.g.
 //! `worktrunk-sync`) — call it and get the fallback and integration-checked
 //! branch deletion for free.
 //!
@@ -346,8 +346,8 @@ pub struct RemoveOptions {
 /// `branch_result` is `None` when deletion was skipped (no branch supplied, or
 /// `deletion_mode.should_keep()`). Otherwise it carries the raw result so
 /// callers can decide how to surface branch-deletion failures — the
-/// foreground removal path reports them to the user, the TUI picker ignores
-/// them (best-effort), and external tools can do whatever fits.
+/// foreground removal path reports them to the user, and external tools can do
+/// whatever fits.
 ///
 /// `staged_path` is `Some` only on the fast path. Callers are responsible for
 /// cleaning up the staged directory; `wt remove` does this with a detached

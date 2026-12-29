@@ -210,9 +210,9 @@ mod tests {
         let url = "https://github.com/user/repo/pull/123";
         let hyperlinked = format!(
             "{}{}{}",
-            osc8::Hyperlink::new(url),
+            crate::styling::osc8(url),
             "●",
-            osc8::Hyperlink::END
+            crate::styling::osc8("")
         );
         assert_eq!(StyledString::raw(&hyperlinked).width(), 1);
 
@@ -227,8 +227,8 @@ mod tests {
         let combined = format!(
             "{}{}● passed{}{}",
             yellow.render(),
-            osc8::Hyperlink::new("https://example.com"),
-            osc8::Hyperlink::END,
+            crate::styling::osc8("https://example.com"),
+            crate::styling::osc8(""),
             yellow.render_reset()
         );
         assert_eq!(StyledString::raw(&combined).width(), 8); // "● passed"

@@ -24,7 +24,7 @@
 //! | 1 | `git rev-parse --git-common-dir --is-inside-work-tree --show-toplevel --git-dir --symbolic-full-name HEAD` | [`Repository::prewarm`] (`prewarm_rev_parse`) | Five facts in one fork: shared `.git`, in-worktree gate, worktree root, per-worktree `.git/worktrees/<name>`, current branch. Populates process-global caches. Parallel with #2 at process startup. |
 //! | 2 | `git config --list -z` (cwd = discovery path) | [`Repository::prewarm`] (`prewarm_git_config`) | Whole merged config (system + global + local) in one shot, NUL-delimited so values containing `\n` or `=` parse unambiguously. Stashed in `GIT_CONFIG_PRELOAD` keyed by discovery path; every later `config_last("…")` reads from memory. Parallel with #1. |
 //! | 3 | `git config --list -z` (cwd = `git_common_dir`) | [`Repository::prewarm`] post-pass (`prewarm_git_config_from_common_dir`) | **Conditional.** [`Repository::at`] consumes #2's preload into `cache.all_config`, so `all_config()` is a memory hit on a normal repo. In `extensions.worktreeConfig=true` repos, #2's read is declined — `--list` from a linked worktree misses the main-worktree `config.worktree` overrides (most importantly `core.bare = true` for the `myproject/.git + sibling worktrees` layout) — and prewarm re-forks from the common dir after its threads join, preloading the full merged set. [`Repository::all_config`] forks the same command on demand only when prewarm never ran for the path (a non-base `Repository::at`, tests). See `prewarm_git_config` for the full reasoning. |
-//! | 4 | `git worktree list --porcelain` | [`Repository::list_worktrees`] | Path, HEAD SHA, branch, and flags per worktree — the row source for the skeleton. The picker prelude triggers this once for `num_items_estimate`; collect's rayon scope then hits the cache. **Plus one `git rev-parse --git-dir` per live detached worktree**, run inside the same cache initializer (`finalize_worktrees`): git lists a mid-rebase worktree only as detached, so each detached worktree's git dir is resolved (a stale one's is its registration, read without a fork) and its `rebase-{merge,apply}/head-name` read to recover the branch. These are the one O(N) fork group before the skeleton — O(detached worktrees), forked together through `Cmd::run_concurrently`. |
+//! | 4 | `git worktree list --porcelain` | [`Repository::list_worktrees`] | Path, HEAD SHA, branch, and flags per worktree — the row source for the skeleton. **Plus one `git rev-parse --git-dir` per live detached worktree**, run inside the same cache initializer (`finalize_worktrees`): git lists a mid-rebase worktree only as detached, so each detached worktree's git dir is resolved (a stale one's is its registration, read without a fork) and its `rebase-{merge,apply}/head-name` read to recover the branch. These are the one O(N) fork group before the skeleton — O(detached worktrees), forked together through `Cmd::run_concurrently`. |
 //! | 5 | `git for-each-ref --format=… refs/heads/` | [`Repository::local_branches`] inside collect's `rayon::scope` | Local branch tips (name, SHA, committer date, upstream) for branch-only rows (`branches=true`), the stale-default-branch check, and the post-skeleton ref snapshot. `remotes=true` adds a sibling `refs/remotes/` fork; otherwise the snapshot runs that scan after the skeleton. Runs beside #4, which is the longer of the two on a repo with many worktrees. |
 //! | 6 | `git log --no-walk --no-show-signature --format=… SHA₁ … SHA_N` | collect, after the scope | Batched commit metadata for every worktree HEAD + branch tip. See breakdown below. |
 //!
@@ -49,8 +49,8 @@
 //!
 //! **Stale default branch warning:** before the skeleton, `warn_stale_default`
 //! compares the persisted `default_branch()` against #5's local branch
-//! inventory. #5 always runs, in `wt list` and the picker alike, so the check
-//! never adds a fork.
+//! inventory. #5 always runs, so the check never
+//! adds a fork.
 //!
 //! ### #6 — the batched commit-details fork
 //!
@@ -128,11 +128,9 @@
 //!
 //! Every step from `collect()`'s entry to the first task result, with the
 //! thread each runs on and every point where one thread blocks on another.
-//! `wt list` runs `collect()` on the main thread; the picker runs it on its
-//! `picker-collect` thread after a prelude on the main thread (below). Both
-//! phase scopes are `rayon::scope` calls made from outside any pool, so they
-//! run on the **global** rayon pool — the pool skim's matcher uses — while
-//! the task pool and the picker's previews run on [`COLLECT_POOL`].
+//! `wt list` runs `collect()` on the main thread. Both phase scopes are
+//! `rayon::scope` calls made from outside any pool, so they run on the
+//! **global** rayon pool, while the task pool runs on [`COLLECT_POOL`].
 //!
 //! ```text
 //! collect() thread                         rayon workers
@@ -151,12 +149,7 @@
 //! commit_details_many                      git log --no-walk (1 fork, serial)
 //! sort; build rows                         CPU + is_worktree_at_expected_path × worktrees
 //! custom columns, task plan                CPU
-//! [picker] ci_status::populate_from_cache  one ci-status/<branch>.json read per row (serial)
-//! layout; render skeleton ─────────────────── FIRST PAINT (wt list)
-//! [picker] on_skeleton: rows → skim ───────── FIRST PAINT (picker)
-//!          then spawn preview precompute onto COLLECT_POOL (first row: every mode;
-//!          branch-only rows: default mode), then maybe_spawn_comments (its job
-//!          resolves the forge, which may fork `git remote get-url`)
+//! layout; render skeleton ─────────────────── FIRST PAINT
 //! J2 rayon::scope ───────────────────────┬─ switch_previous
 //!    (global pool)                       ├─ inventory_snapshot    J1's branch inventories
 //!                                        │     for-each-ref refs/remotes/ unless J1 ran it
@@ -177,27 +170,11 @@
 //! ```
 //!
 //! Nothing between J1's join and the skeleton overlaps with anything else:
-//! the commit-details fork, row building, and (picker) the CI-cache reads run
+//! the commit-details fork and row building run
 //! one after another on the collect thread. Nothing between the skeleton and
 //! J3 overlaps with the task pool either: the pool opens only after J2 joins.
 //! The snapshot reuses J1's inventories, so on a warm ahead-behind cache it
-//! forks at most the `refs/remotes/` scan J1 skipped (none in the picker,
-//! whose prelude already ran it); cold, it adds an `%(ahead-behind)` walk.
-//!
-//! ### Picker prelude
-//!
-//! Before `collect()` starts, the picker's main thread runs, in order:
-//! `prewarm_info` (one `rev-parse`), `head_sha` (one `rev-parse HEAD`), a
-//! speculative `UnifiedDiff` preview for the current worktree on
-//! [`COLLECT_POOL`] (not joined), and the `num_items_estimate` — which calls
-//! `list_worktrees` (worktree list + rebase backfill) and, with branches or
-//! remotes shown, `local_branches` / `remote_branches`. The estimate only
-//! counts rows, so it does not need the backfill, but it pays for it on the
-//! main thread before skim starts. The speculative preview resolves its
-//! comparison base through `inventory_snapshot`, which reads the same
-//! `local_branches` / `remote_branches` cells, so the estimate may block on a
-//! cell that preview job is initializing. `collect()`'s J1 then finds every
-//! inventory cached.
+//! forks at most the `refs/remotes/` scan J1 skipped; cold, it adds an `%(ahead-behind)` walk.
 //!
 //! ### Blocking waits
 //!
@@ -249,8 +226,7 @@
 //! Those two columns carry no task — their data is the `ListItem.commit`
 //! populated after J2 — so without an explicit repaint they'd sit on the
 //! skeleton placeholder until the row's first *task* result happened to
-//! redraw it, lagging behind the slower task-driven columns (and a cache-warm
-//! Summary preview). The paint runs *after* the worker pool is spawned — so
+//! redraw it, lagging behind the slower task-driven columns. The paint runs *after* the worker pool is spawned — so
 //! the slow git subprocesses (the long pole) aren't delayed by it — but
 //! *before* the drain renders any result, so Age/Message still reach the
 //! screen ahead of every task-driven column. Reading `all_items` here is
@@ -284,20 +260,15 @@
 //! branches, 5 worktrees whose socket path exceeds the limit), warm caches,
 //! release build, `-vv` tracing. Milliseconds from process start.
 //!
-//! | Milestone | `wt list --progressive` | picker (`H0X_WT_PICKER_DRY_RUN`) |
-//! |-----------|------:|------:|
-//! | `List collect started` | 41 | 161 (after an ~85ms prelude) |
-//! | worktree list returns (runs beside `refs/heads/` scan) | 82 | 127 (prelude) |
-//! | rebase backfill returns | 95 | 156 (prelude) |
-//! | commit-details `git log` returns | 123 | 222 |
-//! | skeleton / rows sent to skim | ~130 | ~294 |
-//! | `Spawning worker thread` (J2 joined) | 171 | 494 |
-//! | `All results drained` | 984 | — |
-//!
-//! In the picker, the preview precompute spawned at the skeleton (one
-//! `diff-tree` per branch-only row) competes with J2 and the work that
-//! precedes it for CPU, which is why its skeleton-to-pool gap is 200ms
-//! against `wt list`'s 46ms.
+//! | Milestone | `wt list --progressive` |
+//! |-----------|------:|
+//! | `List collect started` | 41 |
+//! | worktree list returns (runs beside `refs/heads/` scan) | 82 |
+//! | rebase backfill returns | 95 |
+//! | commit-details `git log` returns | 123 |
+//! | skeleton | ~130 |
+//! | `Spawning worker thread` (J2 joined) | 171 |
+//! | `All results drained` | 984 |
 //!
 //! Reproduce end-to-end via
 //! `cargo bench --bench time_to_first_output -- list`; for a per-phase
@@ -455,23 +426,11 @@ use results::drain_results;
 use types::DrainOutcome;
 use types::{MissingResult, TaskError, TaskResult};
 
-/// Dedicated rayon pool for git-heavy worktree collection and preview
-/// pre-compute, kept off the global pool.
+/// Dedicated rayon pool for git-heavy worktree collection, kept off the global
+/// pool.
 ///
-/// The picker (skim) runs its per-keystroke fuzzy matcher and result sort on
-/// the **global** rayon pool. Worktrunk's collection floods that same pool with
-/// blocking git subprocess tasks (status, diff, rev-list, merge-base…), one
-/// batch per worktree, plus the preview orchestrator's per-mode `git diff` /
-/// `git log` tasks. With only `2× CPU` global workers, all blocked on
-/// subprocesses, skim's matcher queues behind the flood and the picker freezes
-/// for seconds on the first keystroke, scaling with worktree count.
-///
-/// Routing collection and preview work through this pool leaves the global pool
-/// free for skim. Same isolation pattern as `copy::COPY_POOL` and
-/// `remove_dir::REMOVE_POOL`, but sized like the global pool
-/// ([`collect_pool_num_threads`], i.e. `2× CPU`, honoring `RAYON_NUM_THREADS`)
-/// so collection throughput is unchanged. The goal is separation, not a
-/// smaller pool.
+/// Sized like the global pool ([`collect_pool_num_threads`], i.e. `2× CPU`,
+/// honoring `RAYON_NUM_THREADS`), since its tasks block on git subprocesses.
 pub(crate) static COLLECT_POOL: LazyLock<rayon::ThreadPool> = LazyLock::new(|| {
     let num_threads = collect_pool_num_threads(std::env::var_os("RAYON_NUM_THREADS").is_some());
     rayon::ThreadPoolBuilder::new()
@@ -624,105 +583,14 @@ fn worktree_branch_set(worktrees: &[WorktreeInfo]) -> HashSet<&str> {
         .collect()
 }
 
-/// Progressive callback used by the picker to mirror `wt list`'s skeleton-first
-/// rendering into the skim TUI.
-///
-/// `collect()` owns the layout and re-renders each row as task results land.
-/// The handler receives pre-rendered strings so it doesn't need to share the
-/// layout across threads (`LayoutConfig` is `!Sync` via an interior
-/// `Cell<&'static str>`).
-pub trait PickerProgressHandler: Send + Sync {
-    /// Fired once after items are initialized and layout is computed, but
-    /// before any task results arrive. `rendered` is one entry per item,
-    /// with fast fields (branch, path, head) populated and blank
-    /// placeholders for slow cells. `header` is the column-header line;
-    /// the handler calls `render()` / `plain_text()` as needed. `grid` is
-    /// the layout's column geometry, for rows rendered outside collect
-    /// (the picker's `--prs` rows align their cells to it).
-    fn on_skeleton(
-        &self,
-        items: Vec<super::model::ListItem>,
-        rendered: Vec<String>,
-        header: h0x_wt::styling::StyledLine,
-        grid: super::layout::ColumnGrid,
-    );
-
-    /// Fired after a single task result updates row `idx`. `rendered` is the
-    /// new line — write it through the item's shared state and wake the picker
-    /// to repaint (skim 4.x renders on demand, not on a timer). `item` is the
-    /// row's current model carrying the just-updated fields; the picker reads
-    /// `pr_status` from it to feed the live `pr` preview tab, which cannot see
-    /// the frozen skeleton snapshot.
-    fn on_update(&self, idx: usize, rendered: String, item: &super::model::ListItem);
-
-    /// Rewrite every row's rendered line from `rendered` and repaint. The
-    /// handler writes one slot per row — slot writes are idempotent — then
-    /// pokes skim. Two callers, both handing over a full set of freshly
-    /// rendered rows:
-    /// - the post-skeleton commit paint (Age/Message filled from the
-    ///   pre-skeleton batch, every task column still on its placeholder),
-    /// - the 200ms reveal (placeholder promoted from blank to `·`: rows that
-    ///   have data use `format_list_item_line`, rows still at skeleton state
-    ///   use the skeleton renderer).
-    fn repaint_rows(&self, rendered: Vec<String>);
-
-    /// Stash a pre-formatted warning line. Skim owns the terminal while
-    /// collect runs on the picker's bg thread, so eprintln from collect
-    /// would corrupt the rendered frame. The picker drains stashed lines
-    /// after `Skim::run_with` returns, when stderr is safe again.
-    fn stash_warning(&self, line: String);
-
-    /// Fired once before `collect` returns `Ok(Some(_))`. Lets the picker
-    /// kick off the deferred tier of background work — secondary preview
-    /// modes for items 1..N, and LLM summaries for items 1..N.
-    /// `COLLECT_POOL` serves both pipelines. Deferring this tier
-    /// until drain-end keeps low-priority preview submissions out of
-    /// the injector while row tasks dominate worker deques.
-    ///
-    /// Not fired on the `H0X_WT_SKELETON_ONLY` / `H0X_WT_FIRST_OUTPUT`
-    /// benchmark early-exit, nor on the empty-listing return, which carries an
-    /// empty `ListData` but exits before `on_skeleton`. Default: no-op.
-    fn on_collect_complete(&self) {}
-
-    /// Hand the picker a clone of the collect layout, right after `on_skeleton`.
-    /// `LayoutConfig` is `!Sync`, so the handler stows it behind a lock for the
-    /// collector to read at `alt-x` time, where it renders a `/ branch` row on
-    /// the same grid as the worktree rows (the in-place morph). Default: no-op —
-    /// only the picker needs it. Column geometry is stable after skeleton (the
-    /// `--prs` rows already rely on that via `grid`), so one clone here suffices.
-    fn provide_layout(&self, _layout: &super::layout::LayoutConfig) {}
-}
-
-/// Controls how show flags (branches/remotes/full) are determined in [`collect`].
-pub enum ShowConfig {
-    /// Flags already resolved by the caller (used by the picker).
-    ///
-    /// The picker is always `wt list --full` (`show_full` is implicit): it
-    /// fetches every field for its preview tabs, so it has no skip set to pass —
-    /// `collect` derives the task set from the columns like every other caller.
-    Resolved {
-        show_branches: bool,
-        show_remotes: bool,
-        /// Wall-clock deadline for the collect phase. `None` uses the default
-        /// [`DRAIN_TIMEOUT`](results::DRAIN_TIMEOUT) and shows a warning on timeout.
-        collect_deadline: Option<std::time::Instant>,
-        /// Width used when computing the layout. `None` falls back to the
-        /// terminal width; the picker passes an explicit width because the
-        /// list only gets part of the terminal (the rest is preview).
-        list_width: Option<usize>,
-        /// Progressive callback for the picker. When set, `collect` emits
-        /// skeleton + per-update events through it. Results still flow into
-        /// the returned `ListData` as usual.
-        progressive_handler: Option<std::sync::Arc<dyn PickerProgressHandler>>,
-    },
-    /// Raw CLI flags; config resolution deferred to collect's parallel phase
-    /// so project_identifier runs concurrently with other git operations.
-    /// The collect deadline is resolved from config internally.
-    DeferredToParallel {
-        cli_branches: bool,
-        cli_remotes: bool,
-        cli_full: bool,
-    },
+/// The CLI flags that decide which rows and columns [`collect`] shows. Config
+/// is resolved in collect's parallel phase so project_identifier runs
+/// concurrently with other git operations, and the collect deadline comes from
+/// config too.
+pub struct ShowConfig {
+    pub cli_branches: bool,
+    pub cli_remotes: bool,
+    pub cli_full: bool,
 }
 
 /// On the reveal tick, every row is re-rendered. Rows that have already
@@ -850,8 +718,7 @@ fn handle_drain_timeout(
 
 /// Build the drain-timeout diagnostic shown when the default 120s
 /// `DRAIN_TIMEOUT` is hit. Returns the pre-formatted warning text — the
-/// caller wraps it in `warning_message` and routes through the picker stash
-/// or stderr. Pure so tests can exercise it without spinning up a 120s drain.
+/// caller wraps it in `warning_message` and prints it. Pure so tests can exercise it without spinning up a 120s drain.
 fn format_drain_timeout_diag(
     received_count: usize,
     items_with_missing: &[MissingResult],
@@ -899,8 +766,7 @@ fn format_drain_timeout_diag(
 /// - [`RenderTarget::Table { progressive: false }`]: collects silently, then
 ///   prints the final table once.
 /// - [`RenderTarget::Json`]: collects silently and returns data without
-///   writing to stdout. Used by `--format=json` and the picker (which has its
-///   own progressive UI driven via `ShowConfig::Resolved::progressive_handler`).
+///   writing to stdout. Used by `--format=json`.
 pub fn collect(
     repo: &Repository,
     show_config: ShowConfig,
@@ -917,10 +783,7 @@ pub fn collect(
     h0x_wt::trace::instant("List collect started");
 
     // Remote rows requested up front; config can still add them after phase 1.
-    let fetch_remotes = match &show_config {
-        ShowConfig::Resolved { show_remotes, .. } => *show_remotes,
-        ShowConfig::DeferredToParallel { cli_remotes, .. } => *cli_remotes,
-    };
+    let fetch_remotes = show_config.cli_remotes;
 
     // Phase 1: Parallel fetch of ALL independent git data
     //
@@ -994,62 +857,18 @@ pub fn collect(
     let url_template = url_template_cell.into_inner().flatten();
 
     // Resolve show flags: merge CLI overrides with config (warmed in parallel phase)
-    let (show_branches, show_remotes, show_full, collect_deadline, list_width, progressive_handler) =
-        match show_config {
-            ShowConfig::Resolved {
-                show_branches,
-                show_remotes,
-                collect_deadline,
-                list_width,
-                progressive_handler,
-            } => (
-                show_branches,
-                show_remotes,
-                // Picker is the only `Resolved` caller and fetches every field for
-                // its preview tabs regardless of which columns render.
-                true,
-                collect_deadline,
-                list_width,
-                progressive_handler,
-            ),
-            ShowConfig::DeferredToParallel {
-                cli_branches,
-                cli_remotes,
-                cli_full,
-            } => {
-                let config = repo.config();
-                let show_branches = cli_branches || config.list.branches();
-                let show_remotes = cli_remotes || config.list.remotes();
-                let show_full = cli_full || config.list.full();
-                // Resolve the collect budget from merged config (--full disables it)
-                let collect_deadline = if show_full {
-                    None
-                } else {
-                    config.list.timeout().map(|d| std::time::Instant::now() + d)
-                };
-                (
-                    show_branches,
-                    show_remotes,
-                    show_full,
-                    collect_deadline,
-                    None,
-                    None,
-                )
-            }
-        };
-
-    // The picker (`wt switch`) drives a skim TUI that owns the terminal while
-    // collect runs on a background thread. Any stderr write from collect
-    // would overlay the picker's rendered frame and corrupt skim's clear
-    // math, so warnings go through the handler's stash instead — picker
-    // drains and emits them after `Skim::run_with` returns.
-    let emit_warning = |line: String| {
-        if let Some(h) = progressive_handler.as_ref() {
-            h.stash_warning(line);
-        } else {
-            eprintln!("{line}");
-        }
+    let config = repo.config();
+    let show_branches = show_config.cli_branches || config.list.branches();
+    let show_remotes = show_config.cli_remotes || config.list.remotes();
+    let show_full = show_config.cli_full || config.list.full();
+    // Resolve the collect budget from merged config (--full disables it)
+    let collect_deadline = if show_full {
+        None
+    } else {
+        config.list.timeout().map(|d| std::time::Instant::now() + d)
     };
+
+    let emit_warning = |line: String| eprintln!("{line}");
 
     // Opportunistic stale-default-branch check: `default_branch` above is
     // the persisted value, now trusted without validation on the hot path.
@@ -1305,19 +1124,9 @@ pub fn collect(
     // column widths are measured from content like Branch/Path. Pure CPU — no
     // subprocess.
     //
-    // A broken column definition aborts `wt list` with the error. The picker
-    // shares this path but runs collect on a background thread while skim
-    // owns the terminal, so it can't surface an abort — it stashes a warning
-    // (drained after the picker closes) and renders without custom columns.
+    // A broken column definition aborts `wt list` with the error.
     let custom_columns =
-        match super::custom_columns::resolve_custom_columns(&config.list.custom_columns, repo) {
-            Ok(columns) => columns,
-            Err(e) if progressive_handler.is_some() => {
-                emit_warning(warning_message(format!("Custom columns disabled: {e}")).to_string());
-                Vec::new()
-            }
-            Err(e) => return Err(e),
-        };
+        super::custom_columns::resolve_custom_columns(&config.list.custom_columns, repo)?;
     if !custom_columns.is_empty() {
         let all_vars = repo.all_vars_from_snapshot()?;
         let all_branch_config = repo.all_branch_config_from_snapshot()?;
@@ -1333,19 +1142,10 @@ pub fn collect(
     // `[list] columns` selects/reorders the columns to render. Names address
     // built-ins or custom columns (by header → resolved index), so the custom
     // names are passed in resolution order. Like custom columns, a bad name
-    // aborts `wt list` but only degrades the picker (which can't surface an
-    // abort mid-render), so the same `progressive_handler` fork applies. An
-    // empty selection means "use the default column set".
+    // aborts `wt list`. An empty selection means "use the default column set".
     let custom_names: Vec<&str> = custom_columns.iter().map(|c| c.name.as_str()).collect();
     let selected_columns =
-        match super::columns::parse_selected_columns(&config.list.columns, &custom_names) {
-            Ok(columns) => columns,
-            Err(e) if progressive_handler.is_some() => {
-                emit_warning(warning_message(format!("Column selection ignored: {e}")).to_string());
-                Vec::new()
-            }
-            Err(e) => return Err(e),
-        };
+        super::columns::parse_selected_columns(&config.list.columns, &custom_names)?;
 
     // Decide, in one place, which background tasks to run: the union of the
     // tasks every column the rendered table needs. This is the canonical "what
@@ -1358,11 +1158,6 @@ pub fn collect(
     //   `[list] summary`): listing `ci` runs its task without `--full`. The
     //   data-source gates (`[commit.generation]`, a url template) still drop a
     //   column whose data can't be produced, however it was requested.
-    // - picker → `all_columns` for its preview tabs, unioned with the selection's
-    //   forced-on columns so its table matches `wt list`'s. The union matters for
-    //   a listed `summary` that `Default` alone wouldn't plan (LLM command set,
-    //   `[list] summary` off): without it the picker would hide a column `wt list`
-    //   shows. CI is already covered — the picker is always `show_full`.
     // - `--format json` → `all_columns` alone (source `Default`), so the
     //   selection reaches it in neither direction: the every-field contract
     //   (`src/cli/mod.rs`) rules out narrowing, and a display setting must not
@@ -1392,15 +1187,7 @@ pub fn collect(
             &gates,
         )
     };
-    // The picker runs `collect` with a handler and no table render; JSON is the
-    // remaining handler-less non-table shape.
-    let tasks = if progressive_handler.is_some() {
-        // Picker: the full set plus the selection's forced-on columns (a no-op
-        // when nothing is selected).
-        let mut tasks = full_plan();
-        tasks.extend(listed_plan());
-        tasks
-    } else if render_table && !selected_columns.is_empty() {
+    let tasks = if render_table && !selected_columns.is_empty() {
         listed_plan()
     } else {
         // `wt list` with no selection, and every `--format json` run.
@@ -1424,7 +1211,7 @@ pub fn collect(
     // `--format json` still owes its consumer a payload, so the empty
     // `ListData` returns either way; the caller prints `[]` or an envelope with
     // `items: []`. The narration is table-only: JSON says the same thing on
-    // stdout, and the picker owns the terminal while collect runs.
+    // stdout.
     if all_items.is_empty() {
         if render_table {
             eprintln!("{}", info_message("No worktrees"));
@@ -1446,16 +1233,6 @@ pub fn collect(
         }));
     }
 
-    // The picker primes its CI cells from the local cache so the column paints
-    // instantly, then the live `CiStatus` task (which the picker keeps — see
-    // `handle_picker`) overwrites each cell as results stream in. Uncached rows
-    // stay pending until the fetch reports, exactly like the other progressive
-    // columns. `wt list` drives its progressive render through `progressive_state`,
-    // not a handler, so the prime is picker-only.
-    if progressive_handler.is_some() {
-        super::ci_status::populate_from_cache(repo, &mut all_items);
-    }
-
     // CI column width hint: the largest PR/MR number any previous fetch saw
     // (one small file read — cheap enough for the pre-skeleton budget, and
     // the skeleton can't size the column without it). Whatever fetch wrote a
@@ -1467,15 +1244,7 @@ pub fn collect(
         .flatten();
 
     // Calculate layout from items (worktrees, local branches, and remote branches).
-    // The picker passes an explicit width because the list only gets part of the
-    // terminal — the rest belongs to the preview pane — and takes its rows
-    // link-free (see `LinkStyle::Unlinked`).
-    let width = list_width.or_else(terminal_width).unwrap_or(usize::MAX);
-    let destination = if progressive_handler.is_some() {
-        super::layout::Destination::picker(width)
-    } else {
-        super::layout::Destination::terminal(width)
-    };
+    let destination = super::layout::Destination::terminal(terminal_width().unwrap_or(usize::MAX));
     let layout = super::layout::calculate_layout_with_width(
         &all_items,
         &tasks,
@@ -1519,13 +1288,12 @@ pub fn collect(
         .join(", ");
 
     // Track which placeholder rendering currently uses. Progressive renderers
-    // (table or picker) start blank so commands that finish under
+    // start blank so commands that finish under
     // `PLACEHOLDER_REVEAL_DELAY` never flash the `·` loading indicator; the
     // reveal event below promotes it to [`super::render::PLACEHOLDER`].
     // Non-progressive callers (e.g. JSON, buffered table) render once at the
     // end and use the dot directly.
-    let progressive_active = show_progress || progressive_handler.is_some();
-    let mut placeholder: &'static str = if progressive_active {
+    let mut placeholder: &'static str = if show_progress {
         super::render::PLACEHOLDER_BLANK
     } else {
         super::render::PLACEHOLDER
@@ -1562,28 +1330,6 @@ pub fn collect(
         None
     };
 
-    // Deliver the skeleton to the picker handler. Rendered strings use the
-    // blank placeholder so skim's initial render mirrors the `wt list`
-    // pre-reveal look.
-    if let Some(handler) = progressive_handler.as_ref() {
-        let skeletons: Vec<String> = all_items
-            .iter()
-            .map(|item| layout.render_skeleton_row(item, placeholder).render())
-            .collect();
-        handler.on_skeleton(
-            all_items.clone(),
-            skeletons,
-            layout.render_header_line(),
-            layout.column_grid(),
-        );
-        // Hand the picker the layout so `alt-x` can render a `/ branch` row on
-        // this same grid without re-collecting. No-op for non-picker handlers.
-        handler.provide_layout(&layout);
-        // Mirror the `wt list` progressive-table marker so `wt-perf phases`
-        // sees the same boundary across both commands.
-        h0x_wt::trace::instant("Skeleton rendered");
-    }
-
     /// Delay before the `·` loading indicator replaces blank placeholders.
     /// Tuned so commands that finish promptly never flash the dots.
     /// Overridable at runtime via `H0X_WT_PLACEHOLDER_REVEAL_MS` (milliseconds)
@@ -1602,7 +1348,7 @@ pub fn collect(
     // table write below, because there is no skeleton output in that mode.
     if std::env::var_os("H0X_WT_SKELETON_ONLY").is_some()
         || (std::env::var_os("H0X_WT_FIRST_OUTPUT").is_some()
-            && (show_progress || progressive_handler.is_some()))
+            && show_progress)
     {
         return Ok(None);
     }
@@ -1730,9 +1476,7 @@ pub fn collect(
         .and_then(|s| repo.integration_targets(s));
 
     // Seed the repo-wide comparison-base cache from this snapshot so the
-    // diff/summary preview panes reuse this ref scan instead of capturing their
-    // own. They run on `repo` (`wt list --full`'s summary column) or a clone of
-    // it (the picker's panes), both sharing this `Arc<RepoCache>`.
+    // summary column reuses this ref scan instead of capturing its own.
     if let Some(s) = snapshot.as_deref() {
         repo.prime_comparison_base(s);
     }
@@ -1860,8 +1604,7 @@ pub fn collect(
     std::thread::spawn(move || {
         h0x_wt::trace::instant("Parallel execution started");
         // Run on the dedicated `COLLECT_POOL` so the blocking git subprocess
-        // tasks leave the global pool free for skim's per-keystroke matcher
-        // when the picker is open. See `COLLECT_POOL`. `par_bridge` hands
+        // tasks stay off the global pool. See `COLLECT_POOL`. `par_bridge` hands
         // items out in queue order (see "Task ordering" above).
         COLLECT_POOL.install(|| {
             all_work_items.into_iter().par_bridge().for_each(|item| {
@@ -1878,7 +1621,7 @@ pub fn collect(
     // Message) while the git subprocesses spin up. They carry no task, so
     // without this they'd sit on the skeleton placeholder until the row's
     // first task result happened to redraw it, lagging behind the slower
-    // task-driven columns (and the cache-warm Summary preview, the symptom
+    // task-driven columns (and the cache-warm Summary column, the symptom
     // this addresses). Spawning the workers first means the slow git work (the
     // long pole) isn't delayed by this paint, and reading `all_items` here is
     // race-free: the worker thread only sends results through the channel —
@@ -1887,7 +1630,7 @@ pub fn collect(
     // reach the screen ahead of every task-driven column. `render_skeleton_row`
     // fills them from `item.commit` while each task column keeps its blank
     // placeholder.
-    if progressive_table.is_some() || progressive_handler.is_some() {
+    if progressive_table.is_some() {
         let commit_rows: Vec<String> = all_items
             .iter()
             .map(|item| layout.render_skeleton_row(item, placeholder).render())
@@ -1899,9 +1642,6 @@ pub fn collect(
             if let Err(e) = table.flush() {
                 tracing::debug!(error = %e, "Progressive table commit-column paint flush failed: {}", e);
             }
-        }
-        if let Some(handler) = progressive_handler.as_ref() {
-            handler.repaint_rows(commit_rows);
         }
     }
 
@@ -1937,7 +1677,8 @@ pub fn collect(
         collect_deadline.unwrap_or_else(|| std::time::Instant::now() + results::DRAIN_TIMEOUT);
 
     // Reveal fires only when a downstream consumer is listening.
-    let reveal_at = (progressive_state.is_some() || progressive_handler.is_some())
+    let reveal_at = progressive_state
+        .is_some()
         .then_some(placeholder_reveal_at);
 
     let primary_target = options
@@ -1961,14 +1702,13 @@ pub fn collect(
 
                     // JSON and buffered-table modes render once at the end,
                     // not per-result.
-                    if progressive_state.is_none() && progressive_handler.is_none() {
+                    if progressive_state.is_none() {
                         return;
                     }
 
-                    // `update_row` and the picker handler both write through
-                    // an idempotent slot (terminal line / `Mutex<String>`),
-                    // so forwarding every result without dedup is safe; the
-                    // table dedups internally against its previous render.
+                    // `update_row` writes an idempotent terminal line, so
+                    // forwarding every result without dedup is safe; the table
+                    // dedups internally against its previous render.
                     let rendered = layout.format_list_item_line(item, placeholder);
 
                     if let Some(state_cell) = progressive_state.as_ref() {
@@ -1991,15 +1731,11 @@ pub fn collect(
 
                         let footer_msg = format_loading_footer(&footer_base);
                         s.table.update_footer(footer_msg);
-                        s.table.update_row(item_idx, rendered.clone());
+                        s.table.update_row(item_idx, rendered);
 
                         if let Err(e) = s.table.flush() {
                             tracing::debug!(error = %e, "Progressive table flush failed: {}", e);
                         }
-                    }
-
-                    if let Some(handler) = progressive_handler.as_ref() {
-                        handler.on_update(item_idx, rendered, item);
                     }
                 }
                 results::DrainEvent::Reveal { items } => {
@@ -2014,10 +1750,6 @@ pub fn collect(
                         if let Err(e) = s.table.flush() {
                             tracing::debug!(error = %e, "Progressive table reveal flush failed: {}", e);
                         }
-                    }
-
-                    if let Some(handler) = progressive_handler.as_ref() {
-                        handler.repaint_rows(updates);
                     }
                 }
                 results::DrainEvent::Stall {
@@ -2043,8 +1775,6 @@ pub fn collect(
                             tracing::debug!(error = %e, "Progressive table flush failed: {}", e);
                         }
                     }
-                    // Picker has no stall UI; per-update repaints keep it
-                    // responsive without a stall message.
                 }
             }
         },
@@ -2161,17 +1891,8 @@ pub fn collect(
     //   footer became summary
     // - `RenderTarget::Table { progressive: false }`: rendered final table
     // - `RenderTarget::Json`: no stdout rendering; data returned for the
-    //   caller to serialize (`wt list --format=json`) or feed into its own
-    //   UI (picker via `progressive_handler`)
+    //   caller to serialize (`wt list --format=json`)
     h0x_wt::trace::instant("List collect complete");
-
-    // Fire `on_collect_complete` after the row pipeline has fully torn
-    // down. The picker handler uses this to spawn bulk preview pre-compute
-    // for items 1..N without contending with row tasks. No-op for
-    // non-picker callers (default trait impl).
-    if let Some(handler) = progressive_handler.as_ref() {
-        handler.on_collect_complete();
-    }
 
     Ok(Some(super::model::ListData {
         items,
@@ -2675,7 +2396,7 @@ remove the file manually to continue.";
 
     /// `render_reveal` picks `format_list_item_line` for rows with data and
     /// `render_skeleton_row` for rows without — the choice is load-bearing
-    /// for the picker's partial-row reveal correctness, since the
+    /// for partial-row reveal correctness, since the
     /// post-reveal placeholder swap has to reach pending cells without
     /// surfacing seeded defaults like "55y" on rows that haven't received
     /// any task results.

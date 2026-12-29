@@ -77,7 +77,7 @@ static WARNED_DEPRECATED_PATHS: LazyLock<Mutex<HashSet<PathBuf>>> =
 static DEPRECATION_HINT_EMITTED: OnceLock<()> = OnceLock::new();
 
 /// Latch that silences config deprecation/unknown-field warnings for the rest
-/// of the process. Set by shell completion, picker, statusline, and help paths
+/// of the process. Set by shell completion, statusline, and help paths
 /// — surfaces where stderr output would appear above the user's prompt or TUI.
 static SUPPRESS_WARNINGS: OnceLock<()> = OnceLock::new();
 
@@ -158,11 +158,6 @@ pub const DEPRECATED_SECTION_KEYS: &[DeprecatedSection] = &[
         key: "commit-generation",
         canonical_top_key: "commit",
         canonical_display: "[commit.generation]",
-    },
-    DeprecatedSection {
-        key: "select",
-        canonical_top_key: "switch",
-        canonical_display: "[switch.picker]",
     },
     DeprecatedSection {
         key: "ci",
@@ -311,7 +306,7 @@ fn migrate_template_vars_doc(doc: &mut toml_edit::DocumentMut) -> Deprecations {
 /// level, and/or named `[projects."<id>"]` entries.
 ///
 /// A section rename warns once per scope so the line names a path the reader
-/// actually has — `[projects."<id>".select]` rather than a bare `[select]`
+/// actually has — `[projects."<id>".commit-generation]` rather than a bare `[commit-generation]`
 /// they never wrote.
 #[derive(Debug, Default, Clone)]
 pub struct ScopedSections {
@@ -352,13 +347,10 @@ pub enum DeprecationKind {
     CommitGeneration(ScopedSections),
     /// `approved-commands` under `[projects."..."]` (moved to approvals.toml).
     ApprovedCommands,
-    /// `[select]` sections → `[switch.picker]`, one warning line per scope
-    /// that was migrated.
-    Select(ScopedSections),
     /// A key in a deprecated section that its replacement has no field for,
     /// so the migration removes it instead of carrying it over. `section` is
-    /// the deprecated section's display form in its own scope (`[select]`,
-    /// `[projects."<id>".commit-generation]`); `key` is the key.
+    /// the deprecated section's display form in its own scope
+    /// (`[commit-generation]`, `[projects."<id>".commit-generation]`); `key` is the key.
     UnsupportedKey { section: String, key: String },
     /// `[ci]` section (moved to `[forge]`).
     CiSection,
@@ -470,8 +462,6 @@ const DEPRECATION_RULES: &[DeprecationRule] = &[
     // removes; `wt config update` copies the entries to approvals.toml first
     // (see `copy_approved_commands_to_approvals_file`).
     DeprecationRule::UpdateOnly(remove_approved_commands_doc),
-    // [select] → [switch.picker].
-    DeprecationRule::Structural(migrate_select_doc),
     // pre-create/post-create → pre-start/post-start. Silent: the creation
     // hook rename is paused (see #2838) — both names load via serde aliases,
     // but in-memory migration to canonical keeps round-trip analysis
@@ -615,13 +605,6 @@ where
     true
 }
 
-/// Keys `[switch.picker]` accepts — the destination of the `[select]` rename.
-/// One schema, because only user config has a picker section; were a project
-/// one added, this would need the union too, for the reason
-/// [`COMMIT_GENERATION_KEYS`] gives.
-static SWITCH_PICKER_KEYS: LazyLock<Vec<String>> =
-    LazyLock::new(crate::config::schema_property_names::<crate::config::SwitchPickerConfig>);
-
 /// Keys `[commit.generation]` accepts, across both config files: the user
 /// schema plus the project one (a subset — `template-append` only). The union,
 /// rather than the schema of the file being migrated, is what keeps a
@@ -663,8 +646,8 @@ impl SectionMigration {
     }
 }
 
-/// Display form of a deprecated section within its scope: `[select]` at the
-/// top level, `[projects."<id>".select]` under a project entry.
+/// Display form of a deprecated section within its scope: `[commit-generation]`
+/// at the top level, `[projects."<id>".commit-generation]` under a project entry.
 fn section_display(scope: Option<&str>, section: &str) -> String {
     match scope {
         None => format!("[{section}]"),
@@ -677,7 +660,7 @@ fn section_display(scope: Option<&str>, section: &str) -> String {
 ///
 /// A rename that moves its table wholesale would otherwise carry a key with no
 /// destination field to a path the user never typed. The unknown-field check
-/// then names that path (`switch.picker.height` for a `[select] height`) on
+/// then names that path (`commit.generation.height` for a `[commit-generation] height`) on
 /// every command, and `wt config update` — the command the deprecation hint
 /// points at — writes the key there rather than clearing it, so the warning
 /// outlives every fix available to the user. Removing the key closes the loop:
@@ -754,11 +737,6 @@ fn migrate_commit_generation_doc(doc: &mut toml_edit::DocumentMut) -> Deprecatio
         migrate_commit_generation_in,
         DeprecationKind::CommitGeneration,
     )
-}
-
-/// Migrate `[select]` → `[switch.picker]` in every scope.
-fn migrate_select_doc(doc: &mut toml_edit::DocumentMut) -> Deprecations {
-    migrate_section_doc(doc, migrate_select_table, DeprecationKind::Select)
 }
 
 /// Whether a TOML item is a table or inline table (can be migrated as a section).
@@ -983,57 +961,6 @@ fn remove_approved_commands_doc(doc: &mut toml_edit::DocumentMut) -> Deprecation
         vec![DeprecationKind::ApprovedCommands]
     } else {
         Vec::new()
-    }
-}
-
-/// Migrate a non-empty `select` key to `switch.picker` within a table.
-/// Skips when `[switch.picker]` already exists.
-///
-/// Leaves a malformed `select` (e.g., a string) in place rather than removing
-/// it — silently dropping it would lose user config when a sibling migration
-/// also rewrites the document. An empty section is likewise left alone — it
-/// contributes no config, so rewriting it isn't worth a warning.
-///
-/// Keys `[switch.picker]` has no field for are dropped and reported (see
-/// [`drop_unsupported_keys`]) rather than moved into a section that would
-/// reject them. A `[select]` left empty by those drops writes no
-/// `[switch.picker]` at all — removing the source is the whole change.
-fn migrate_select_table(table: &mut toml_edit::Table, scope: Option<&str>) -> SectionMigration {
-    let has_new_section = has_table_like_child(table.get("switch"), "picker");
-
-    if has_new_section {
-        return SectionMigration::none();
-    }
-
-    if !table.get("select").is_some_and(is_nonempty_table_like) {
-        return SectionMigration::none();
-    }
-
-    // A scalar `switch = "x"` blocks insertion of `[switch.picker]`; removing
-    // `select` then would silently drop the user's picker config.
-    if !can_host_subtable(table.get("switch")) {
-        return SectionMigration::none();
-    }
-
-    let mut select_table =
-        into_table(table.remove("select").unwrap()).expect("checked is_nonempty_table_like above");
-
-    let dropped = drop_unsupported_keys(
-        &mut select_table,
-        &SWITCH_PICKER_KEYS,
-        &section_display(scope, "select"),
-    );
-    if select_table.is_empty() {
-        return SectionMigration::dropped_only(dropped);
-    }
-
-    if let Some(switch_table) = ensure_standard_table_parent(table, "switch") {
-        switch_table.insert("picker", toml_edit::Item::Table(select_table));
-    }
-
-    SectionMigration {
-        moved: true,
-        dropped,
     }
 }
 
@@ -1770,26 +1697,6 @@ fn format_warning_lines<'a>(
                     ))
                 );
             }
-            DeprecationKind::Select(scopes) => {
-                if scopes.has_top_level {
-                    let _ = writeln!(
-                        out,
-                        "{}",
-                        warning_message(cformat!(
-                            "{label}: <bold>[select]</> is deprecated in favor of <bold>[switch.picker]</>"
-                        ))
-                    );
-                }
-                for k in &scopes.project_keys {
-                    let _ = writeln!(
-                        out,
-                        "{}",
-                        warning_message(cformat!(
-                            "{label}: <bold>[projects.\"{k}\".select]</> is deprecated in favor of <bold>[projects.\"{k}\".switch.picker]</>"
-                        ))
-                    );
-                }
-            }
             DeprecationKind::UnsupportedKey { section, key } => {
                 let _ = writeln!(
                     out,
@@ -1876,18 +1783,6 @@ pub(crate) fn format_applied_lines<'a>(
             DeprecationKind::ApprovedCommands => line(cformat!(
                 "Moved <bold>approved-commands</> under <bold>[projects]</> to <bold>approvals.toml</>"
             )),
-            DeprecationKind::Select(scopes) => {
-                if scopes.has_top_level {
-                    line(cformat!(
-                        "Moved <bold>[select]</> to <bold>[switch.picker]</>"
-                    ));
-                }
-                for k in &scopes.project_keys {
-                    line(cformat!(
-                        "Moved <bold>[projects.\"{k}\".select]</> to <bold>[projects.\"{k}\".switch.picker]</>"
-                    ));
-                }
-            }
             DeprecationKind::UnsupportedKey { section, key } => line(cformat!(
                 "Removed <bold>{section} {key}</>, which its replacement has no field for"
             )),
@@ -2250,12 +2145,6 @@ mod tests {
     fn find_approved_commands_deprecation(content: &str) -> bool {
         has_kind(&detect_deprecations(content), |k| {
             matches!(k, DeprecationKind::ApprovedCommands)
-        })
-    }
-
-    fn find_select_deprecation(content: &str) -> bool {
-        has_kind(&detect_deprecations(content), |k| {
-            matches!(k, DeprecationKind::Select(_))
         })
     }
 
@@ -3100,8 +2989,8 @@ approved-commands = [
     #[test]
     fn test_check_and_migrate_returns_migrated_content() {
         let content = r#"
-[select]
-pager = "delta"
+[commit-generation]
+command = "llm"
 "#;
 
         let result = check_and_migrate(
@@ -3547,19 +3436,19 @@ no-ff = true
         );
     }
 
-    /// Same shape for [select]: a malformed select value next to a valid
-    /// sibling migration must be preserved.
+    /// Same shape for a malformed `commit-generation` value next to a valid
+    /// sibling migration: it must be preserved.
     #[test]
-    fn test_malformed_select_preserved_with_sibling_migration() {
-        let content = r#"select = "not a table"
+    fn test_malformed_commit_generation_preserved_with_sibling_migration() {
+        let content = r#"commit-generation = "not a table"
 
 [merge]
 no-ff = true
 "#;
         let result = migrate_content(content);
         assert!(
-            result.contains(r#"select = "not a table""#),
-            "Malformed select must survive sibling migrations; got:\n{result}"
+            result.contains(r#"commit-generation = "not a table""#),
+            "Malformed commit-generation must survive sibling migrations; got:\n{result}"
         );
         assert!(
             result.contains("ff = false"),
@@ -3650,32 +3539,6 @@ commit-generation = { command = "llm" }
         assert!(
             project.get("commit-generation").is_none(),
             "old project section should be removed after migration: {result}"
-        );
-    }
-
-    /// Same shape for `[select]` when `switch = "x"` is scalar.
-    #[test]
-    fn test_select_preserved_when_switch_is_scalar() {
-        let content = r#"switch = "x"
-
-[select]
-preview = "p"
-
-[merge]
-no-ff = true
-"#;
-        let result = migrate_content(content);
-        assert!(
-            result.contains("[select]") && result.contains(r#"preview = "p""#),
-            "[select] must survive when scalar `switch` blocks the new key; got:\n{result}"
-        );
-        assert!(
-            result.contains(r#"switch = "x""#),
-            "scalar `switch` must be preserved unchanged; got:\n{result}"
-        );
-        assert!(
-            result.contains("ff = false"),
-            "merge.no-ff should have migrated; got:\n{result}"
         );
     }
 
@@ -3858,20 +3721,16 @@ hostname = "forge.example"
             "forge = { hostname = \"ghe.example\" }\n\n[ci]\nplatform = \"github\"\n",
             // empty deprecated sections contribute no config
             "[commit-generation]\n",
-            "[select]\n",
             // a scalar occupant blocks the destination
-            "switch = \"x\"\n\n[select]\npreview = \"p\"\n",
             "commit = \"x\"\n\n[commit-generation]\ncommand = \"llm\"\n",
             // non-bool negated key is left for the unknown-field warning,
             // whether or not the new key is present (section or inline form)
             "[merge]\nno-ff = \"yes\"\n",
             "[merge]\nff = true\nno-ff = \"yes\"\n",
             "merge = { no-ff = \"yes\" }\n",
-            // retired deprecations are left for generic unknown-field handling
-            "switch = { picker = { timeout-ms = 500 } }\n",
             // a scalar destination blocks the whole rule, unsupported keys
             // included — nothing is dropped from a section that can't move
-            "switch = \"x\"\n\n[select]\nheight = \"50%\"\n",
+            "commit = \"x\"\n\n[commit-generation]\nheight = \"50%\"\n",
             // empty approved-commands is not deprecated
             "[projects.\"github.com/u/r\"]\napproved-commands = []\n",
             // a retired name a block binds is not the global, so the
@@ -3921,14 +3780,13 @@ hostname = "forge.example"
             // like the section form
             "merge = { no-ff = true }\n",
             "switch = { no-cd = true }\n",
-            "[select]\ntimeout-ms = 500\n",
             // a key the destination has no field for is dropped, not
             // relocated: on its own (the section goes away entirely), and
             // alongside a supported one
-            "[select]\nheight = \"50%\"\n",
-            "[select]\npager = \"delta\"\nheight = \"50%\"\n",
+            "[commit-generation]\nheight = \"50%\"\n",
+            "[commit-generation]\ncommand = \"llm\"\nheight = \"50%\"\n",
             "[commit-generation]\ncommand = \"llm\"\nmodel = \"haiku\"\n",
-            "[projects.\"github.com/u/r\".select]\nheight = \"50%\"\n",
+            "[projects.\"github.com/u/r\".commit-generation]\nheight = \"50%\"\n",
             // an `args` that can't be merged into `command` has nowhere to go
             "[commit-generation]\nargs = [\"-m\", \"haiku\"]\n",
             // list.task-timeout-ms, section and inline forms
@@ -3939,7 +3797,7 @@ hostname = "forge.example"
             // both, so the shape doesn't decide whether a rule fires
             "[projects]\n\"github.com/u/r\" = { merge = { no-ff = true } }\n",
             "[projects]\n\"github.com/u/r\" = { list = { task-timeout-ms = 500 } }\n",
-            "[projects]\n\"github.com/u/r\" = { select = { timeout-ms = 500 } }\n",
+            "[projects]\n\"github.com/u/r\" = { commit-generation = { height = 5 } }\n",
             "projects = { \"github.com/u/r\" = { switch = { no-cd = true } } }\n",
             // Retired template variables, rewritten on load as well as by
             // update. `main_worktree_path` is the near-miss of the row above
@@ -3995,59 +3853,59 @@ hostname = "forge.example"
         }
     }
 
-    /// A retired `timeout-ms` key under `[select]` is removed instead of
-    /// being carried into `[switch.picker]`, and reported after the section
-    /// rename: the rename lines first, then one line per unsupported key.
+    /// A key the replacement section has no field for is removed instead of
+    /// being carried into it, and reported after the section rename: the
+    /// rename lines first, then one line per unsupported key.
     #[test]
-    fn test_select_timeout_ms_removed_alongside_rename() {
-        let content = "[select]\npager = \"delta\"\ntimeout-ms = 500\n";
+    fn test_unsupported_key_removed_alongside_rename() {
+        let content = "[commit-generation]\ncommand = \"llm\"\nheight = 5\n";
         let deprecations = detect_deprecations(content);
         assert!(matches!(
             deprecations.as_slice(),
             [
-                DeprecationKind::Select(scopes),
+                DeprecationKind::CommitGeneration(scopes),
                 DeprecationKind::UnsupportedKey { section, key }
             ] if scopes.has_top_level
                 && scopes.project_keys.is_empty()
-                && section == "[select]"
-                && key == "timeout-ms"
+                && section == "[commit-generation]"
+                && key == "height"
         ));
         insta::assert_snapshot!(migrate_content(content), @r#"
-        [switch.picker]
-        pager = "delta"
+        [commit.generation]
+        command = "llm"
         "#);
     }
 
-    /// A `[select]` whose every key is unsupported writes no `[switch.picker]`
-    /// at all, since an empty section would just be noise. Only the key is
-    /// reported; a rename that didn't happen is not.
+    /// A deprecated section whose every key is unsupported writes no
+    /// replacement at all, since an empty section would just be noise. Only the
+    /// key is reported; a rename that didn't happen is not.
     #[test]
-    fn test_select_with_only_unsupported_keys_leaves_no_section() {
-        let content = "[select]\nheight = \"50%\"\n";
+    fn test_only_unsupported_keys_leave_no_section() {
+        let content = "[commit-generation]\nheight = \"50%\"\n";
         let deprecations = detect_deprecations(content);
         assert!(matches!(
             deprecations.as_slice(),
             [DeprecationKind::UnsupportedKey { section, key }]
-                if section == "[select]" && key == "height"
+                if section == "[commit-generation]" && key == "height"
         ));
         assert_eq!(migrate_content(content), "");
     }
 
-    /// Both lines name the scope they came from, so a project-scoped
-    /// `[select]` never reports a top-level `[select]` the user doesn't have.
+    /// Both lines name the scope they came from, so a project-scoped section
+    /// never reports a top-level one the user doesn't have.
     #[test]
-    fn test_select_warnings_name_the_project_scope() {
+    fn test_section_warnings_name_the_project_scope() {
         let info = DeprecationInfo {
             config_path: std::path::PathBuf::from("/tmp/test-config.toml"),
             deprecations: detect_deprecations(
-                "[projects.\"github.com/u/r\".select]\npager = \"delta\"\nheight = \"50%\"\n",
+                "[projects.\"github.com/u/r\".commit-generation]\ncommand = \"llm\"\nheight = 5\n",
             ),
             kind: ConfigFileKind::User,
             main_worktree_path: None,
         };
         assert_snapshot!(format_deprecation_warnings(&info).ansi_strip(), @r#"
-        ▲ User config: [projects."github.com/u/r".select] is deprecated in favor of [projects."github.com/u/r".switch.picker]
-        ▲ User config: [projects."github.com/u/r".select] height is no longer supported and will be removed
+        ▲ User config: [projects."github.com/u/r".commit-generation] is deprecated in favor of [projects."github.com/u/r".commit.generation]
+        ▲ User config: [projects."github.com/u/r".commit-generation] height is no longer supported and will be removed
         "#);
     }
 
@@ -4585,84 +4443,6 @@ approved-commands = ["npm install"]
         );
     }
 
-    // Tests for [select] → [switch.picker] deprecation
-
-    #[test]
-    fn test_find_select_deprecation_none() {
-        let content = r#"
-[switch.picker]
-pager = "delta --paging=never"
-"#;
-        assert!(!find_select_deprecation(content));
-    }
-
-    #[test]
-    fn test_find_select_deprecation_present() {
-        let content = r#"
-[select]
-pager = "delta --paging=never"
-"#;
-        assert!(find_select_deprecation(content));
-    }
-
-    #[test]
-    fn test_find_select_deprecation_empty_not_flagged() {
-        let content = r#"
-[select]
-"#;
-        assert!(!find_select_deprecation(content));
-    }
-
-    #[test]
-    fn test_find_select_deprecation_skips_when_new_exists() {
-        // When both [select] and [switch.picker] exist, don't flag
-        let content = r#"
-[select]
-pager = "old"
-
-[switch.picker]
-pager = "new"
-"#;
-        assert!(!find_select_deprecation(content));
-    }
-
-    #[test]
-    fn test_find_select_deprecation_inline_table() {
-        let content = r#"
-select = { pager = "delta" }
-"#;
-        assert!(find_select_deprecation(content));
-    }
-
-    #[test]
-    fn test_find_select_deprecation_empty_inline_table() {
-        let content = r#"
-select = {}
-"#;
-        assert!(!find_select_deprecation(content));
-    }
-
-    #[test]
-    fn test_migrate_select_simple() {
-        let content = r#"
-[select]
-pager = "delta --paging=never"
-"#;
-        let result = migrate_content(content);
-        assert!(
-            result.contains("[switch.picker]"),
-            "Should have [switch.picker]: {result}"
-        );
-        assert!(
-            result.contains("pager = \"delta --paging=never\""),
-            "Should preserve pager: {result}"
-        );
-        assert!(
-            !result.contains("[select]"),
-            "Should remove [select]: {result}"
-        );
-    }
-
     #[test]
     fn test_migrate_commented_inline_parent_keeps_the_config_loadable() {
         // The parent has to become a standard table before `[commit.generation]`
@@ -4700,151 +4480,21 @@ commit-generation = { command = "llm" }
         // first line of the file a candidate.
         let content = r#"skip-shell-integration-prompt = true
 
-switch = { cd = false }
+commit = { stage = "tracked" }
 
-[select]
-pager = "delta"
+[commit-generation]
+command = "llm"
 "#;
         let config = crate::config::UserConfig::load_from_str(content)
             .unwrap_or_else(|e| panic!("config must still load: {e}"));
-        assert_eq!(config.switch.cd, Some(false));
+        assert_eq!(config.commit.stage, Some(crate::config::StageMode::Tracked));
         assert_eq!(
             config
-                .switch
-                .picker
-                .and_then(|picker| picker.pager)
+                .commit
+                .generation
+                .and_then(|generation| generation.command)
                 .as_deref(),
-            Some("delta"),
-        );
-    }
-
-    #[test]
-    fn test_migrate_select_when_switch_parent_is_inline_table() {
-        let content = r#"switch = { cd = false }
-
-[select]
-pager = "delta"
-"#;
-        let result = migrate_content(content);
-        let doc: toml_edit::DocumentMut = result.parse().unwrap();
-        let switch = doc["switch"].as_table().expect("switch table");
-        assert_eq!(
-            switch["cd"].as_bool(),
-            Some(false),
-            "inline switch fields must survive: {result}"
-        );
-        assert_eq!(
-            switch["picker"]["pager"].as_str(),
-            Some("delta"),
-            "select should move under switch.picker: {result}"
-        );
-        assert!(
-            doc.get("select").is_none(),
-            "old select section should be removed after migration: {result}"
-        );
-    }
-
-    #[test]
-    fn test_migrate_select_skips_when_new_exists() {
-        let content = r#"
-[select]
-pager = "old"
-
-[switch.picker]
-pager = "new"
-"#;
-        let result = migrate_content(content);
-        assert_eq!(
-            result, content,
-            "Should not migrate when new section exists"
-        );
-    }
-
-    #[test]
-    fn test_migrate_select_invalid_toml() {
-        let content = "this is { not valid toml";
-        let result = migrate_content(content);
-        assert_eq!(result, content, "Invalid TOML should be returned unchanged");
-    }
-
-    #[test]
-    fn test_migrate_select_no_select_section() {
-        let content = r#"
-[list]
-full = true
-"#;
-        let result = migrate_content(content);
-        assert_eq!(result, content, "No [select] section means no migration");
-    }
-
-    #[test]
-    fn test_detect_deprecations_includes_select() {
-        let content = r#"
-[select]
-pager = "delta"
-"#;
-        let deprecations = detect_deprecations(content);
-        assert!(has_kind(&deprecations, |k| matches!(
-            k,
-            DeprecationKind::Select(_)
-        )));
-        assert!(!deprecations.is_empty());
-    }
-
-    #[test]
-    fn snapshot_migrate_select_to_switch_picker() {
-        let content = r#"worktree-path = "../{{ repo }}.{{ branch | sanitize }}"
-
-[select]
-pager = "delta --paging=never"
-
-[list]
-branches = true
-"#;
-        let result = migrate_content(content);
-        insta::assert_snapshot!(migration_diff(content, &result));
-    }
-
-    #[test]
-    fn test_format_deprecation_details_select() {
-        let content = r#"[select]
-pager = "delta --paging=never"
-"#;
-        let info = DeprecationInfo {
-            config_path: std::path::PathBuf::from("/tmp/test-config.toml"),
-            deprecations: vec![DeprecationKind::Select(ScopedSections {
-                has_top_level: true,
-                project_keys: Vec::new(),
-            })],
-            kind: ConfigFileKind::User,
-            main_worktree_path: None,
-        };
-        let output = format_deprecation_details(&info, content);
-        assert!(
-            output.contains("[select]"),
-            "Should mention [select] in output: {output}"
-        );
-        assert!(
-            output.contains("[switch.picker]"),
-            "Should mention [switch.picker]: {output}"
-        );
-    }
-
-    #[test]
-    fn test_compute_migrated_content_renames_select() {
-        let content = r#"worktree-path = "../{{ repo }}.{{ branch | sanitize }}"
-
-[select]
-pager = "delta --paging=never"
-"#;
-        let migrated = compute_migrated_content(content);
-        assert!(
-            migrated.contains("[switch.picker]"),
-            "Migrated content should have [switch.picker]: {migrated}"
-        );
-        assert!(
-            !migrated.contains("[select]"),
-            "Migrated content should not have [select]: {migrated}"
+            Some("llm"),
         );
     }
 
@@ -4946,20 +4596,6 @@ json-schema = 1
     }
 
     #[test]
-    fn test_switch_picker_timeout_is_left_for_unknown_field_handling() {
-        let content = r#"
-[switch.picker]
-pager = "delta"
-timeout-ms = 500
-
-[list]
-json-schema = 1
-"#;
-        assert!(detect_deprecations(content).is_empty());
-        assert_eq!(compute_migrated_content(content), content);
-    }
-
-    #[test]
     fn test_detect_list_task_timeout_top_level() {
         let content = r#"
 [list]
@@ -5058,12 +4694,8 @@ timeout-ms = 500
                     project_keys: vec!["github.com/user/repo".to_string()],
                 }),
                 DeprecationKind::ApprovedCommands,
-                DeprecationKind::Select(ScopedSections {
-                    has_top_level: true,
-                    project_keys: vec!["github.com/user/repo".to_string()],
-                }),
                 DeprecationKind::UnsupportedKey {
-                    section: "[select]".to_string(),
+                    section: "[commit-generation]".to_string(),
                     key: "height".to_string(),
                 },
                 DeprecationKind::CiSection,
@@ -5079,9 +4711,7 @@ timeout-ms = 500
         ▲ User config: [commit-generation] is deprecated in favor of [commit.generation]
         ▲ User config: [projects."github.com/user/repo".commit-generation] is deprecated in favor of [projects."github.com/user/repo".commit.generation]
         ▲ User config: approved-commands under [projects] is deprecated in favor of approvals.toml
-        ▲ User config: [select] is deprecated in favor of [switch.picker]
-        ▲ User config: [projects."github.com/user/repo".select] is deprecated in favor of [projects."github.com/user/repo".switch.picker]
-        ▲ User config: [select] height is no longer supported and will be removed
+        ▲ User config: [commit-generation] height is no longer supported and will be removed
         ▲ User config: [ci] is deprecated in favor of [forge]
         ▲ User config: merge.no-ff is deprecated in favor of merge.ff (inverted)
         ▲ User config: switch.no-cd is deprecated in favor of switch.cd (inverted)
@@ -5103,12 +4733,8 @@ timeout-ms = 500
                 project_keys: vec!["github.com/user/repo".to_string()],
             }),
             DeprecationKind::ApprovedCommands,
-            DeprecationKind::Select(ScopedSections {
-                has_top_level: true,
-                project_keys: vec!["github.com/user/repo".to_string()],
-            }),
             DeprecationKind::UnsupportedKey {
-                section: "[select]".to_string(),
+                section: "[commit-generation]".to_string(),
                 key: "height".to_string(),
             },
             DeprecationKind::CiSection,
@@ -5121,9 +4747,7 @@ timeout-ms = 500
         ▲ Moved [commit-generation] to [commit.generation]
         ▲ Moved [projects."github.com/user/repo".commit-generation] to [projects."github.com/user/repo".commit.generation]
         ▲ Moved approved-commands under [projects] to approvals.toml
-        ▲ Moved [select] to [switch.picker]
-        ▲ Moved [projects."github.com/user/repo".select] to [projects."github.com/user/repo".switch.picker]
-        ▲ Removed [select] height, which its replacement has no field for
+        ▲ Removed [commit-generation] height, which its replacement has no field for
         ▲ Moved [ci] to [forge]
         ▲ Replaced merge.no-ff with merge.ff (inverted)
         ▲ Replaced switch.no-cd with switch.cd (inverted)
@@ -5310,38 +4934,6 @@ no-ff = true
         );
     }
 
-    // ==================== project-level select migration tests ====================
-
-    #[test]
-    fn test_detect_select_project_level() {
-        let content = r#"
-[projects."github.com/user/repo".select]
-pager = "bat"
-"#;
-        let deprecations = detect_deprecations(content);
-        assert!(has_kind(&deprecations, |k| matches!(
-            k,
-            DeprecationKind::Select(_)
-        )));
-    }
-
-    #[test]
-    fn test_migrate_select_project_level() {
-        let content = r#"
-[projects."github.com/user/repo".select]
-pager = "bat"
-"#;
-        let result = migrate_content(content);
-        assert!(
-            result.contains("[projects.\"github.com/user/repo\".switch.picker]"),
-            "Should migrate project select: {result}"
-        );
-        assert!(
-            !result.contains("[projects.\"github.com/user/repo\".select]"),
-            "Should remove project select: {result}"
-        );
-    }
-
     // ==================== migrate_content tests ====================
 
     #[test]
@@ -5349,9 +4941,6 @@ pager = "bat"
         let content = r#"
 [commit-generation]
 command = "llm"
-
-[select]
-pager = "delta"
 
 [merge]
 no-ff = true
@@ -5363,10 +4952,6 @@ no-cd = true
         assert!(
             result.contains("[commit.generation]"),
             "commit-generation: {result}"
-        );
-        assert!(
-            result.contains("[switch.picker]"),
-            "select to switch.picker: {result}"
         );
         assert!(result.contains("ff = false"), "no-ff to ff: {result}");
         assert!(result.contains("cd = false"), "no-cd to cd: {result}");
@@ -5430,56 +5015,47 @@ ff = true
     fn test_unmigrated_deprecated_section_warns_as_unknown() {
         use crate::config::{UnknownWarning, UserConfig, collect_unknown_warnings};
 
-        // Malformed: `select` is a scalar, so `migrate_select_table` leaves it
-        // alone rather than dropping the user's value.
-        let warnings = collect_unknown_warnings::<UserConfig>("select = \"not a table\"\n");
-        assert!(
-            matches!(
-                warnings.as_slice(),
-                [UnknownWarning::TopLevelUnknown { key }] if key == "select"
-            ),
-            "expected select → unknown field, got {warnings:?}"
-        );
-
         // Destination already occupied: the rewrite is skipped so it cannot
-        // clobber the live `[switch.picker]`, leaving `[select]` read by
-        // nobody.
+        // clobber the live `[commit.generation]`, leaving `[commit-generation]`
+        // read by nobody.
         let warnings = collect_unknown_warnings::<UserConfig>(
-            "[switch.picker]\npager = \"delta\"\n\n[select]\npreview = \"p\"\n",
+            "[commit.generation]\ncommand = \"llm\"\n\n[commit-generation]\ntemplate = \"p\"\n",
         );
         assert!(
             matches!(
                 warnings.as_slice(),
-                [UnknownWarning::TopLevelUnknown { key }] if key == "select"
+                [UnknownWarning::TopLevelUnknown { key }] if key == "commit-generation"
             ),
-            "expected occupied-destination select → unknown field, got {warnings:?}"
+            "expected occupied-destination commit-generation → unknown field, got {warnings:?}"
         );
 
-        // A scalar occupant (`switch = "x"`) is a *type* error for a known
+        // A scalar occupant (`commit = "x"`) is a *type* error for a known
         // field, so the round-trip analysis is unreliable and serde's own
         // message is the diagnostic — this channel stays out of it.
         assert!(
-            collect_unknown_warnings::<UserConfig>("switch = \"x\"\n\n[select]\npreview = \"p\"\n")
-                .is_empty(),
+            collect_unknown_warnings::<UserConfig>(
+                "commit = \"x\"\n\n[commit-generation]\ncommand = \"llm\"\n"
+            )
+            .is_empty(),
             "a type error belongs to serde, not the unknown-field channel"
         );
 
         // An empty deprecated section contributes no config; it stays silent.
         assert!(
-            collect_unknown_warnings::<UserConfig>("[select]\n").is_empty(),
-            "empty [select] must stay silent"
+            collect_unknown_warnings::<UserConfig>("[commit-generation]\n").is_empty(),
+            "empty [commit-generation] must stay silent"
         );
 
         // A section the migration did rewrite is handled — no second warning
         // from this channel.
         assert!(
-            collect_unknown_warnings::<UserConfig>("[select]\npager = \"delta\"\n").is_empty(),
-            "migrated [select] must not warn"
+            collect_unknown_warnings::<UserConfig>("[commit-generation]\ncommand = \"llm\"\n")
+                .is_empty(),
+            "migrated [commit-generation] must not warn"
         );
 
-        // The rule is the registry's, not `select`'s: a malformed
-        // `commit-generation` is skipped by its own migration and needs the
-        // same fallback. (`ci` is exempt — it is still a live
+        // Malformed: a scalar `commit-generation` is skipped by its own
+        // migration and needs the same fallback. (`ci` is exempt — it is still a live
         // `ProjectConfig` field, so its leftovers already warn per key.)
         let warnings = collect_unknown_warnings::<UserConfig>("commit-generation = \"keep me\"\n");
         assert!(
@@ -5602,8 +5178,7 @@ ff = true
     /// cross-rule interactions the per-rule tests can't see — in particular
     /// the inserted `[forge]` staying in the mid-file spot where the user
     /// wrote `[ci]` (it would render at the end without an explicit position;
-    /// see [`migrate_ci_doc`]) and a `timeout-ms` under `[select]` being
-    /// moved into `[switch.picker]` and then stripped.
+    /// see [`migrate_ci_doc`]).
     #[test]
     fn snapshot_migrate_all_rules_combined() {
         let content = r#"worktree-path = "../{{ repo_root }}.{{ branch }}"
@@ -5615,10 +5190,6 @@ args = ["-m", "haiku"]
 
 [ci]
 platform = "github"
-
-[select]
-pager = "delta"
-timeout-ms = 500
 
 [merge]
 no-ff = true
@@ -5644,5 +5215,61 @@ approved-commands = ["npm test"]
             "applying the update must silence every warning; got {remaining:?}"
         );
         insta::assert_snapshot!(migration_diff(content, &migrated));
+    }
+
+    /// The picker is gone, so nothing takes over its settings: no migration
+    /// touches them, and `config update` leaves the user's text as it is.
+    #[test]
+    fn old_picker_sections_are_never_rewritten() {
+        for content in [
+            "[select]\npager = \"delta\"  # mine\ntimeout-ms = 500\n",
+            "[select]\n",
+            "select = { pager = \"delta\" }\n",
+            "select = \"not a table\"\n",
+            "[switch.picker]\npager = \"delta\"\ntimeout-ms = 500\n",
+            "switch = { cd = false, picker = { pager = \"delta\" } }\n",
+            "[projects.\"github.com/u/r\".select]\npager = \"bat\"\n",
+        ] {
+            assert!(detect_deprecations(content).is_empty(), "{content:?}");
+            assert_eq!(migrate_content(content), content);
+            assert_eq!(compute_migrated_content(content), content);
+        }
+
+        // Beside a migration that does run, inline siblings included.
+        let migrated = compute_migrated_content(
+            "switch = { no-cd = true, picker = { pager = \"delta\" } }\n\n[select]\npreview = \"p\"\n",
+        );
+        let doc: toml_edit::DocumentMut = migrated.parse().unwrap();
+        assert_eq!(doc["switch"]["cd"].as_bool(), Some(false), "{migrated}");
+        assert_eq!(
+            doc["switch"]["picker"]["pager"].as_str(),
+            Some("delta"),
+            "{migrated}"
+        );
+        assert_eq!(doc["select"]["preview"].as_str(), Some("p"), "{migrated}");
+    }
+
+    #[test]
+    fn old_picker_sections_warn_as_unknown_fields() {
+        use crate::config::{UnknownWarning, UserConfig, collect_unknown_warnings};
+
+        let warnings = collect_unknown_warnings::<UserConfig>("[select]\npager = \"delta\"\n");
+        assert!(
+            matches!(
+                warnings.as_slice(),
+                [UnknownWarning::TopLevelUnknown { key }] if key == "select"
+            ),
+            "{warnings:?}"
+        );
+
+        let warnings =
+            collect_unknown_warnings::<UserConfig>("[switch.picker]\npager = \"delta\"\n");
+        assert!(
+            matches!(
+                warnings.as_slice(),
+                [UnknownWarning::NestedUnknown { path }] if path == "switch.picker"
+            ),
+            "{warnings:?}"
+        );
     }
 }

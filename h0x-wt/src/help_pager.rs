@@ -2,21 +2,6 @@
 //!
 //! Provides pager support for `--help` output using Git's pager selection.
 //!
-//! # Difference from the diff preview pager
-//!
-//! This pager is INTERACTIVE (spawned with TTY access) so users can scroll
-//! `--help` output. The diff preview pager in `src/commands/picker/pager.rs`
-//! runs inside the picker's preview window — a non-TTY context — so it spawns
-//! differently:
-//!
-//! - Help pager: top-level user command, needs a TTY for interactive scrolling
-//! - Diff preview pager: supplies the diff on stdin, appends `--paging=never`
-//!   for pagers that would otherwise launch their own `less` (delta, bat), and
-//!   is bounded by `PAGER_TIMEOUT` — it is never given a
-//!   TTY, so it can't hang the picker's event loop
-//!
-//! Both follow git's pager detection but spawn differently based on their usage context.
-//!
 //! # Cross-Platform Support
 //!
 //! On Windows, Git Bash enables standard pagers like `less`. If the configured

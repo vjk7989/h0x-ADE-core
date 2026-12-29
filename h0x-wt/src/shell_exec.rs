@@ -34,13 +34,6 @@
 //! Detached background commands and timeout-bounded captures have separate
 //! ownership: those commands may create a private group for tree cancellation.
 //!
-//! ## Cancelling background children
-//!
-//! `wt` exiting ends its own threads but not the children they spawned, which
-//! keep running as orphans. [`cancel_background_commands`] lets the foreground
-//! thread stop that work — both what is running and what has yet to start —
-//! once nobody is left to read its results.
-//!
 //! ## Timed waits
 //!
 //! [`wait_shared_child`] is the canonical wait for shared child handles. macOS
@@ -68,7 +61,6 @@
 //! retries the canonical wait; if that wait also fails, it retires the child
 //! before joining output readers and returns the underlying error.
 
-use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::fs::Metadata;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Seek, Write};
@@ -163,9 +155,7 @@ pub fn stream_socket(domain: socket2::Domain) -> std::io::Result<socket2::Socket
 /// Only background threads consume permits. The foreground thread runs
 /// commands one at a time, so it can't contribute to fan-out — and it is what
 /// the user is waiting on: were it to queue here, background work that
-/// saturates the permits (per-row preview diffs in the picker, each holding a
-/// permit for seconds on a large repo) would stall the accept path of
-/// `wt switch` until the pool drained. The cap is deliberately approximate:
+/// saturates the permits would stall it until the pool drained. The cap is deliberately approximate:
 /// a work-stealing pool (rayon) can run a capped closure on the foreground
 /// thread, briefly exceeding the limit.
 static CMD_SEMAPHORE: OnceLock<Semaphore> = OnceLock::new();
@@ -177,96 +167,6 @@ static FOREGROUND_THREAD: OnceLock<std::thread::ThreadId> = OnceLock::new();
 
 fn is_foreground_thread() -> bool {
     FOREGROUND_THREAD.get() == Some(&std::thread::current().id())
-}
-
-/// PIDs of capture-mode commands currently running on background threads, so
-/// the foreground thread can cancel them once nobody will read their results.
-///
-/// A background thread dies with the process, but the `git` child it spawned
-/// does not — it keeps running, orphaned, against a repo `wt` has already
-/// left. The picker is where this bites: accepting a row abandons one preview
-/// diff per worktree, each able to churn disk for seconds on a large repo,
-/// filling an in-memory cache that no longer exists.
-///
-/// Only cancellable threads register ([`is_cancellable_thread`]): the
-/// foreground thread is the one that cancels, and is never itself inside a
-/// tracked command while doing so, so the work the user is actually waiting
-/// on is never a target; an [`uninterruptible`] thread finishes what it
-/// started. A command marked [`Cmd::finish_once_started`] doesn't register
-/// either, so it runs to completion once spawned.
-static BACKGROUND_PIDS: Mutex<BTreeSet<u32>> = Mutex::new(BTreeSet::new());
-
-/// Deregisters a background command's PID however the command finishes.
-///
-/// The child is reaped inside the `wait` this guard outlives, so for the few
-/// instructions between that reap and this `drop` a freed PID is still listed,
-/// and a sweep landing in that window would signal whatever the kernel handed
-/// the number to next. Signalling by PID can't close this — the reap and the
-/// deregistration are not one operation — and deregistering before the wait
-/// instead is not a fix but a removal: the wait *is* the command's lifetime,
-/// so nothing would ever be cancellable. Accepted rather than mitigated:
-/// PID allocation is incremental up to `pid_max`, which makes reuse inside a
-/// microsecond window require wrapping the entire PID space first.
-struct BackgroundPid(u32);
-
-impl Drop for BackgroundPid {
-    fn drop(&mut self) {
-        BACKGROUND_PIDS.lock().unwrap().remove(&self.0);
-    }
-}
-
-std::thread_local! {
-    /// Whether this thread is running work cancellation must not touch. See
-    /// [`uninterruptible`].
-    static UNINTERRUPTIBLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// Run `f` with this thread's commands exempt from cancellation, for work the
-/// user has already asked for rather than work done on spec.
-///
-/// Cancelling is safe for a preview because its only effect is a cache entry
-/// nobody will read. It is not safe for a mutation: the picker runs an `alt-x`
-/// worktree removal on a background thread so the UI stays live, and a SIGTERM
-/// landing between `git worktree remove` and the branch delete would leave the
-/// user half-removed. Such a thread finishes what it started; only its result
-/// is discardable, not its effects.
-pub fn uninterruptible<T>(f: impl FnOnce() -> T) -> T {
-    struct Restore(bool);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            UNINTERRUPTIBLE.with(|flag| flag.set(self.0));
-        }
-    }
-
-    let _restore = Restore(UNINTERRUPTIBLE.with(|flag| flag.replace(true)));
-    f()
-}
-
-/// Whether this thread's commands are subject to cancellation: background (the
-/// foreground thread is the one doing the cancelling, and goes on to run the
-/// switch itself) and not marked [`uninterruptible`].
-fn is_cancellable_thread() -> bool {
-    !is_foreground_thread() && !UNINTERRUPTIBLE.with(std::cell::Cell::get)
-}
-
-/// Register a freshly spawned child as cancellable for as long as the returned
-/// guard lives. Returns `None` when this thread's commands aren't subject to
-/// cancellation (see [`is_cancellable_thread`]).
-fn track_if_cancellable(pid: u32) -> Option<BackgroundPid> {
-    is_cancellable_thread().then(|| {
-        BACKGROUND_PIDS.lock().unwrap().insert(pid);
-        let guard = BackgroundPid(pid);
-        // Re-read after publishing the PID, closing the window between this
-        // command's pre-spawn check and its registration. Either the sweep
-        // takes the set lock after the insert and signals this PID itself, or
-        // it ran first — in which case the store it followed is visible here
-        // and the signal it couldn't deliver is delivered now. A child spawned
-        // into that window is exactly the orphan the sweep exists to prevent.
-        if BACKGROUND_CANCELLED.load(Ordering::SeqCst) {
-            signal_background_pid(pid);
-        }
-        guard
-    })
 }
 
 /// What a terminal Ctrl-C that wt itself receives means while a foreground
@@ -283,58 +183,6 @@ pub enum TerminalInterrupt {
     /// The key is that child's input, and its own exit status stands.
     ChildInput,
 }
-
-/// Whether a cancellation would signal `pid` right now.
-#[cfg(all(test, unix))]
-pub(crate) fn is_cancellable_pid(pid: u32) -> bool {
-    BACKGROUND_PIDS.lock().unwrap().contains(&pid)
-}
-
-/// Set once the foreground thread has cancelled background work, so commands
-/// that haven't spawned yet never do.
-///
-/// Cancellation has to be a state, not a one-shot sweep over
-/// [`BACKGROUND_PIDS`]. A task that already cleared its caller's own
-/// supersede check and then parked on [`CMD_SEMAPHORE`] holds no PID for a
-/// sweep to find, and would spawn the moment a permit frees — precisely the
-/// permits the sweep just freed by signalling everything holding one.
-static BACKGROUND_CANCELLED: AtomicBool = AtomicBool::new(false);
-
-/// Whether the calling thread's commands have been cancelled.
-fn background_cancelled() -> bool {
-    is_cancellable_thread() && BACKGROUND_CANCELLED.load(Ordering::SeqCst)
-}
-
-fn cancelled_error() -> std::io::Error {
-    std::io::Error::new(ErrorKind::Interrupted, "background command cancelled")
-}
-
-/// Abandon background work: nothing further spawns, and whatever is already
-/// running is signalled rather than left to finish as an orphan — except
-/// commands marked [`Cmd::finish_once_started`], which run to completion.
-///
-/// Callers see either as an ordinary command failure, which every background
-/// caller already treats as "no result".
-pub fn cancel_background_commands() {
-    BACKGROUND_CANCELLED.store(true, Ordering::SeqCst);
-    for &pid in BACKGROUND_PIDS.lock().unwrap().iter() {
-        signal_background_pid(pid);
-    }
-}
-
-/// SIGTERM rather than SIGKILL: git's lockfile handlers run on the former, so
-/// a diff interrupted mid-index-refresh cleans up after itself instead of
-/// stranding an `index.lock` in a worktree the user is about to work in.
-#[cfg(unix)]
-fn signal_background_pid(pid: u32) {
-    terminate_pid(pid as i32);
-}
-
-/// Windows has no signal to deliver to an unrelated PID, so a command already
-/// running there runs to completion; the latch still stops everything that
-/// hasn't spawned, which is the bulk of a large fan-out.
-#[cfg(windows)]
-fn signal_background_pid(_pid: u32) {}
 
 /// The working directory at `wt` startup. Captured once so relative `GIT_*`
 /// path variables inherited from a parent `git` process can be resolved to
@@ -658,7 +506,7 @@ fn shell_cwd_from(inherited: Option<OsString>, fallback: Option<&PathBuf>) -> Op
 ///
 /// Prevents child processes from writing to the parent shell's directive
 /// files. Called by every code path that spawns external commands (Cmd,
-/// help pager, picker pager, background hooks, git credential helpers).
+/// help pager, background hooks, git credential helpers).
 ///
 /// `H0X_WT_SHELL_CWD` goes with them: it is meaningful only to a child that
 /// can act on the shell's position, and those children get it back from
@@ -1005,7 +853,6 @@ fn format_stream_bounded(bytes: &[u8], prefix: &str) -> Vec<String> {
 fn run_with_timeout_impl(
     cmd: &mut Command,
     timeout: std::time::Duration,
-    cancellable: bool,
 ) -> std::io::Result<std::process::Output> {
     #[cfg(unix)]
     {
@@ -1014,10 +861,6 @@ fn run_with_timeout_impl(
     }
 
     let child = spawn_shared_child(cmd)?;
-    let _tracked = cancellable
-        .then(|| track_if_cancellable(child.id()))
-        .flatten();
-
     let deadline = Instant::now() + timeout;
     let child_stdout = child.take_stdout();
     let child_stderr = child.take_stderr();
@@ -1267,9 +1110,6 @@ pub struct Cmd {
     /// shell bodies may emit cd directives (the file holds a raw path, no shell
     /// injection surface).
     directive_cd_file: Option<std::path::PathBuf>,
-    /// If true, cancellation stops this command from spawning but never
-    /// signals it once running. Set via [`Cmd::finish_once_started`].
-    finish_once_started: bool,
 }
 
 struct ExternalCommandLog {
@@ -1323,7 +1163,6 @@ fn record_captured(
 struct CapturedChild {
     child: std::process::Child,
     trace: CommandTrace,
-    _tracked: Option<BackgroundPid>,
 }
 
 impl CapturedChild {
@@ -1331,7 +1170,6 @@ impl CapturedChild {
         let CapturedChild {
             child,
             mut trace,
-            _tracked,
         } = self;
         let result = child.wait_with_output();
         record_captured(&mut trace, None, &result);
@@ -1572,7 +1410,6 @@ impl Cmd {
             ignore_sigpipe: true,
             external_label: None,
             directive_cd_file: None,
-            finish_once_started: false,
         }
     }
 
@@ -1620,17 +1457,6 @@ impl Cmd {
         let mut cmd = Command::new(&self.program);
         cmd.args(&self.args);
         cmd
-    }
-
-    /// [`Self::check_spawn_preconditions`], after checking that this thread's
-    /// commands haven't been cancelled. Background callers check after taking
-    /// their semaphore permit: a command can be cancelled while parked on the
-    /// semaphore, and that is the common case in a large fan-out.
-    fn check_before_spawn(&self, command: &Command) -> std::io::Result<()> {
-        if background_cancelled() {
-            return Err(cancelled_error());
-        }
-        self.check_spawn_preconditions(command)
     }
 
     fn check_spawn_preconditions(&self, command: &Command) -> std::io::Result<()> {
@@ -1755,28 +1581,6 @@ impl Cmd {
     pub fn timeout(mut self, duration: std::time::Duration) -> Self {
         self.timeout = Some(duration);
         self
-    }
-
-    /// Let this command run to completion once spawned, even if background
-    /// work is cancelled meanwhile ([`cancel_background_commands`]). A
-    /// cancelled command that hasn't spawned yet still never does.
-    ///
-    /// For commands whose interruption leaves debris SIGTERM doesn't clean:
-    /// `git merge-tree` writes its external merge driver's inputs as
-    /// `.merge_file_XXXXXX` files in its cwd and removes them only on a normal
-    /// return, so a signal mid-driver strands them in the user's worktree.
-    ///
-    /// Only affects `.run()`.
-    pub fn finish_once_started(mut self) -> Self {
-        self.finish_once_started = true;
-        self
-    }
-
-    /// [`track_if_cancellable`], unless [`Cmd::finish_once_started`] opted out.
-    fn track_if_cancellable(&self, pid: u32) -> Option<BackgroundPid> {
-        (!self.finish_once_started)
-            .then(|| track_if_cancellable(pid))
-            .flatten()
     }
 
     /// Set an environment variable.
@@ -1936,7 +1740,7 @@ impl Cmd {
         let mut cmd = self.direct_command();
         self.apply_common_settings(&mut cmd);
 
-        if let Err(e) = self.check_before_spawn(&cmd) {
+        if let Err(e) = self.check_spawn_preconditions(&cmd) {
             trace.fail(&e);
             external_log.record(None);
             return Err(e);
@@ -1954,10 +1758,9 @@ impl Cmd {
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
             if let Some(timeout) = self.timeout {
-                run_with_timeout_impl(&mut cmd, timeout, !self.finish_once_started)
+                run_with_timeout_impl(&mut cmd, timeout)
             } else {
                 let child = spawn(&mut cmd)?;
-                let _tracked = self.track_if_cancellable(child.id());
                 child.wait_with_output()
             }
         })();
@@ -2023,7 +1826,7 @@ impl Cmd {
         let mut cmd = self.direct_command();
         self.apply_common_settings(&mut cmd);
 
-        if let Err(e) = self.check_before_spawn(&cmd) {
+        if let Err(e) = self.check_spawn_preconditions(&cmd) {
             trace.fail(&e);
             return Err(e);
         }
@@ -2033,12 +1836,7 @@ impl Cmd {
             .stderr(Stdio::piped());
         match spawn(&mut cmd) {
             Ok(child) => {
-                let tracked = self.track_if_cancellable(child.id());
-                Ok(CapturedChild {
-                    child,
-                    trace,
-                    _tracked: tracked,
-                })
+                Ok(CapturedChild { child, trace })
             }
             Err(e) => {
                 trace.fail(&e);
@@ -2110,10 +1908,10 @@ impl Cmd {
         next.apply_common_settings(&mut second);
 
         // Validate both commands before spawning either. Nothing has spawned
-        // yet, so a cancellation or precondition failure emits a one-shot
+        // yet, so a precondition failure emits a one-shot
         // failed record rather than holding a guard across an execution that
         // never happens.
-        if let Err(e) = self.check_before_spawn(&first) {
+        if let Err(e) = self.check_spawn_preconditions(&first) {
             // stdin_data is still owned here (taken below), so it reflects
             // whether the source would have read a buffer; the sink always reads
             // the upstream pipe.
@@ -2153,7 +1951,6 @@ impl Cmd {
                 return Err(e);
             }
         };
-        let _first_tracked = track_if_cancellable(first_child.id());
         let first_stdout = first_child
             .stdout
             .take()
@@ -2181,7 +1978,6 @@ impl Cmd {
                 return Err(e);
             }
         };
-        let _second_tracked = track_if_cancellable(second_child.id());
 
         // `first`'s stderr must be drained concurrently with `second`'s
         // execution; otherwise pathological stderr volume (~64 KiB pipe
@@ -3874,22 +3670,6 @@ print(*counts)
             .env_remove("SOME_NONEXISTENT_VAR")
             .stream();
         assert!(result.is_ok());
-    }
-
-    #[test]
-    fn test_background_pid_deregisters_on_drop() {
-        // Not a live PID: this exercises the registry bookkeeping only, and
-        // nothing in this test signals anything.
-        let pid = u32::MAX;
-        {
-            BACKGROUND_PIDS.lock().unwrap().insert(pid);
-            let _guard = BackgroundPid(pid);
-            assert!(BACKGROUND_PIDS.lock().unwrap().contains(&pid));
-        }
-        assert!(
-            !BACKGROUND_PIDS.lock().unwrap().contains(&pid),
-            "the guard should deregister its PID once the command finishes"
-        );
     }
 
     #[test]

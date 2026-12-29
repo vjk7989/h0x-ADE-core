@@ -2,7 +2,7 @@
 //!
 //! Copies directory trees file-by-file using `reflink_or_copy` which uses
 //! copy-on-write clones where the filesystem supports them (APFS, btrfs, XFS),
-//! falling back to regular copies otherwise.
+//! falling back to regular copies otherwise. Windows always copies in full.
 //!
 //! All copy I/O runs on a dedicated 4-thread pool rather than the global rayon
 //! pool (which is sized at 2× CPU cores for network I/O) to avoid saturating
@@ -92,10 +92,21 @@ fn classify_copy(fallback: Option<u64>) -> DataCopy {
 /// removes a destination it created before returning the error, so the retry
 /// goes through [`copy_to_new_file`] rather than `fs::copy`, which would
 /// overwrite a file another process put there in between.
+#[cfg(unix)]
 fn reflink_or_copy(src: &Path, dest: &Path) -> io::Result<Option<u64>> {
     fall_back_on_rejected_reflink(reflink_copy::reflink_or_copy(src, dest), || {
         copy_to_new_file(src, dest)
     })
+}
+
+/// Windows copies in full (NTFS has no block cloning), leaving an existing
+/// `dest` alone with `AlreadyExists`, as the Unix path does.
+#[cfg(not(unix))]
+fn reflink_or_copy(src: &Path, dest: &Path) -> io::Result<Option<u64>> {
+    if dest.symlink_metadata().is_ok() {
+        return Err(ErrorKind::AlreadyExists.into());
+    }
+    fs::copy(src, dest).map(Some)
 }
 
 /// Byte-copy `src` to `dest` without ever replacing something already there,
@@ -107,6 +118,7 @@ fn reflink_or_copy(src: &Path, dest: &Path) -> io::Result<Option<u64>> {
 /// cleans up only that temp file — never `dest`, which another process may
 /// have created meanwhile — and a cleanup that fails is reported rather than
 /// leaving a stray file behind silently.
+#[cfg(any(unix, test))]
 fn copy_to_new_file(src: &Path, dest: &Path) -> io::Result<u64> {
     let mut reader = fs::File::open(src)?;
     let permissions = reader.metadata()?.permissions();
@@ -132,6 +144,7 @@ fn copy_to_new_file(src: &Path, dest: &Path) -> io::Result<u64> {
 
 /// Remove a temp file after `err`, returning `err` — or, if the removal itself
 /// fails, an error naming the file left behind.
+#[cfg(any(unix, test))]
 fn discard_temp(temp: tempfile::NamedTempFile, err: io::Error) -> io::Error {
     let path = temp.path().to_path_buf();
     match temp.close() {
@@ -145,6 +158,7 @@ fn discard_temp(temp: tempfile::NamedTempFile, err: io::Error) -> io::Error {
 
 /// The decision half of [`reflink_or_copy`], split out because no CI
 /// filesystem rejects a clone with `EPERM`.
+#[cfg(any(unix, test))]
 fn fall_back_on_rejected_reflink(
     result: io::Result<Option<u64>>,
     copy: impl FnOnce() -> io::Result<u64>,
@@ -920,5 +934,70 @@ mod tests {
             "error should name the failing operation and path, got: {err:#}"
         );
         assert!(!dest.exists());
+    }
+
+    #[test]
+    fn reflink_or_copy_leaves_an_occupied_destination_alone() {
+        // `copy_leaf` checks first; this is the later check, for a destination
+        // another process put there in between.
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        fs::write(&src, b"source content").unwrap();
+        let file = dir.path().join("file");
+        fs::write(&file, b"theirs").unwrap();
+        let folder = dir.path().join("folder");
+        fs::create_dir(&folder).unwrap();
+
+        for dest in [&file, &folder] {
+            let err = reflink_or_copy(&src, dest).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::AlreadyExists, "{}", dest.display());
+        }
+        assert_eq!(fs::read(&file).unwrap(), b"theirs");
+        assert!(folder.is_dir());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_copies_a_read_only_file_in_full_at_a_long_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut deep = dir.path().join("node_modules");
+        while deep.as_os_str().len() < 320 {
+            deep.push("nested-dependency-directory");
+        }
+        fs::create_dir_all(&deep).unwrap();
+        let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_500_000_000);
+
+        for (name, content) in [("empty", &b""[..]), ("full", &b"content"[..])] {
+            let src = deep.join(name);
+            let dest = deep.join(format!("{name}.copy"));
+            fs::write(&src, content).unwrap();
+            fs::File::options()
+                .write(true)
+                .open(&src)
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+            let mut permissions = fs::metadata(&src).unwrap().permissions();
+            permissions.set_readonly(true);
+            fs::set_permissions(&src, permissions).unwrap();
+
+            assert_eq!(
+                reflink_or_copy(&src, &deep.join(format!("{name}.raw"))).unwrap(),
+                Some(content.len() as u64),
+                "written in full, never reported as a reflink"
+            );
+            let copied = copy_leaf(&src, &dest, Some(dir.path()), false).unwrap();
+            assert_eq!(copied.map(|(bytes, _)| bytes), Some(content.len() as u64));
+            assert_eq!(fs::read(&dest).unwrap(), content);
+            let meta = fs::metadata(&dest).unwrap();
+            assert!(meta.permissions().readonly());
+            assert_eq!(meta.modified().unwrap(), old);
+
+            // A second run skips the read-only copy instead of failing on it.
+            assert_eq!(
+                copy_leaf(&src, &dest, Some(dir.path()), false).unwrap(),
+                None
+            );
+        }
     }
 }

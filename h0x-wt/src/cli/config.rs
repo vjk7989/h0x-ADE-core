@@ -952,8 +952,8 @@ pub enum StateCommand {
 - **Branch markers**: User-defined branch notes
 - **Vars**: Custom variables per branch
 - **CI status**: Cached forge CI status per branch (30-60s TTL)
-- **Summaries**: Cached LLM-generated branch summaries (shown in `h0x-wt list --full` and `h0x-wt switch` preview)
-- **Git commands cache**: Cached merge-tree, ancestry, diff-stat, and `h0x-wt switch` preview results
+- **Summaries**: Cached LLM-generated branch summaries (shown in `h0x-wt list --full`)
+- **Git commands cache**: Cached merge-tree, ancestry, and diff-stat results
 - **Hints**: One-time hints that have been shown
 - **Log files**: Operation and debug logs
 - **Trash**: Staged worktree directories awaiting background deletion
@@ -995,8 +995,8 @@ untouched."#)]
 ## What's cached
 
 - **CI status** — forge CI per branch (30–60s TTL), shown in [`h0x-wt list`](/list/#ci-status)
-- **Summaries** — LLM-generated branch summaries (`h0x-wt list --full`, `h0x-wt switch` preview)
-- **Git commands** — cached merge-tree, ancestry, diff-stat, and `h0x-wt switch` preview results
+- **Summaries** — LLM-generated branch summaries (`h0x-wt list --full`)
+- **Git commands** — cached merge-tree, ancestry, and diff-stat results
 - **Hints** — one-time hints already shown in this repo
 - **Previous branch** — the `h0x-wt switch -` target, re-recorded on the next switch
 

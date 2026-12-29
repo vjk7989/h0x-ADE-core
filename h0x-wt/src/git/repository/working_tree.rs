@@ -6,9 +6,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
 use dashmap::mapref::entry::Entry;
-use path_slash::PathExt;
-
-use crate::path::canonicalize_with_parents;
+use crate::path::{PathExt, canonicalize_with_parents};
 use crate::shell_exec::Cmd;
 use dunce::canonicalize;
 
@@ -1251,8 +1249,8 @@ impl<'a> WorkingTree<'a> {
 /// the working-tree conflict task (write-tree of tracked changes, for
 /// merge-conflict probing), `wt step diff` (diff vs target merge-base with
 /// untracked), `wt step commit --dry-run` (mirror its `--stage` mode without
-/// changing the user's index), `wt merge` (check whether its `--stage` mode
-/// would produce a commit), and the `wt switch` unified/working preview tabs.
+/// changing the user's index), and `wt merge` (check whether its `--stage` mode
+/// would produce a commit).
 pub struct TempIndex {
     temp: tempfile::TempPath,
     worktree_root: PathBuf,

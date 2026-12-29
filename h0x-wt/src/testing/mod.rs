@@ -62,7 +62,7 @@ use std::process::Command;
 use crate::config::sanitize_branch_name;
 use crate::git::Repository;
 use crate::shell_exec::{self, Cmd, INHERITED_GIT_PATH_VARS};
-use path_slash::PathExt;
+use crate::path::PathExt;
 
 use self::mock_commands::{MockConfig, MockResponse, TEA_TEST_LOGINS, tea_api_include_stderr};
 
@@ -216,7 +216,7 @@ fn standard_fixture_template() -> PathBuf {
 
 /// Get-or-create the standard fixture's main-only topology.
 ///
-/// Picker tests build every linked-worktree topology themselves. Copying this
+/// Some tests build every linked-worktree topology themselves. Copying this
 /// template avoids immediately tearing down the standard fixture's three
 /// linked worktrees with six serial Git subprocesses in every test.
 fn standard_main_only_fixture_template() -> PathBuf {
@@ -542,7 +542,7 @@ pub fn allow_network_transports(cmd: &mut Command) {
 /// `TERM` is transport-level rather than baseline, which is why it's absent
 /// here: a piped child gets `TERM=alacritty` so hyperlink detection has
 /// something to key on, while a PTY child needs a `TERM` with real terminfo —
-/// macOS CI carries no alacritty entry, and skim fails without one.
+/// macOS CI carries no alacritty entry.
 pub const STATIC_TEST_ENV_VARS: &[(&str, &str)] = &[
     ("CLICOLOR_FORCE", "1"),
     // Deny network git transports (see GIT_ALLOWED_PROTOCOLS)
@@ -965,7 +965,7 @@ pub fn configure_completion_invocation_for_shell(cmd: &mut Command, words: &[&st
 /// share common variables via `STATIC_TEST_ENV_VARS`. Key differences:
 /// - This function uses COLUMNS=500 (wider for long macOS paths in error messages)
 /// - `test_env_vars()` uses COLUMNS=150 (narrower for PTY snapshot consistency)
-/// - This function sets TERM=alacritty; PTY tests don't (skim needs valid terminfo)
+/// - This function sets TERM=alacritty; PTY tests don't (they need valid terminfo)
 /// - This function clears host GIT_*/H0X_WT_* vars; PTY tests start with clean env
 pub fn configure_cli_command(cmd: &mut Command) {
     // Strip host context and set baseline `H0X_WT_*_PATH` defaults
@@ -3629,7 +3629,7 @@ mod tests {
                 .unwrap()
         };
 
-        let local = ls_remote(&path_slash::PathExt::to_slash_lossy(repo.root_path()));
+        let local = ls_remote(&repo.root_path().to_slash_lossy());
         let local_stderr = String::from_utf8_lossy(&local.stderr);
         assert!(
             local.status.success(),
@@ -3681,7 +3681,7 @@ mod tests {
 
         // `protocol.allow = never` would take local remotes down with the
         // network ones without the `file` exception beside it.
-        let local = ls_remote(&path_slash::PathExt::to_slash_lossy(repo.root_path()));
+        let local = ls_remote(&repo.root_path().to_slash_lossy());
         let local_stderr = String::from_utf8_lossy(&local.stderr);
         assert!(
             local.status.success(),

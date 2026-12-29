@@ -33,7 +33,7 @@ fn azure_context(repo: &Repository, branch: &CiBranchName) -> Option<AzureContex
         // Clone URLs percent-encode the name (`My%20Repo`), and `az` encodes
         // `--repository` again when building the REST path.
         let repository =
-            String::from_utf8_lossy(&urlencoding::decode_binary(parsed.repo().as_bytes()))
+            String::from_utf8_lossy(&h0x_wt::git::percent_decode(parsed.repo()))
                 .into_owned();
         let org_url = az_url::az_org_url(&host, &organization);
         Some(AzureContext {
@@ -150,17 +150,9 @@ pub(super) fn detect_azure_pr(
         ci_status,
         source: CiSource::PullRequest,
         is_stale,
-        is_priming: false,
         url,
         number: Some(PrRef::pr(u64::from(pr.pull_request_id))),
         review_state: None,
-        title: pr.title.clone(),
-        body: pr.description.clone(),
-        // `az repos pr list` carries no comment/thread count; surfacing one
-        // would need a separate per-PR threads call, which this fetch avoids.
-        author: None,
-        comment_count: None,
-        updated_at: None,
     })
 }
 
@@ -240,15 +232,9 @@ pub(super) fn detect_azure_pipeline(
         ci_status,
         source: CiSource::Branch,
         is_stale,
-        is_priming: false,
         url: web_url,
         number: None,
         review_state: None,
-        title: None,
-        body: None,
-        author: None,
-        comment_count: None,
-        updated_at: None,
     })
 }
 
@@ -290,12 +276,6 @@ struct AzPrListEntry {
     #[serde(default)]
     last_merge_source_commit: Option<AzCommitRef>,
     repository: AzPrRepository,
-    /// PR title; shown in the picker's `pr` preview pane. Rides this call.
-    #[serde(default)]
-    title: Option<String>,
-    /// PR description; rendered as markdown in the `pr` preview pane.
-    #[serde(default)]
-    description: Option<String>,
 }
 
 impl AzPrListEntry {

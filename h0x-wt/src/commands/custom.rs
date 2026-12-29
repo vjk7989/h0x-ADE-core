@@ -234,10 +234,12 @@ mod tests {
 
     #[test]
     fn similar_subcommands_skips_hidden() {
-        // `select` is hidden (deprecated); it should not be suggested even
+        // `_drain-trash` is hidden (internal); it should not be suggested even
         // though an exact-match candidate exists.
         let cmd = build_command();
-        assert!(!similar_subcommands("select", &cmd, &[]).contains(&"select".to_string()));
+        assert!(
+            !similar_subcommands("_drain-trash", &cmd, &[]).contains(&"_drain-trash".to_string())
+        );
     }
 
     #[test]

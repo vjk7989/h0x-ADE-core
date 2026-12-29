@@ -130,9 +130,43 @@ fn split_namespace_repo(path: &str) -> Option<(String, String)> {
     Some((namespace, repo.to_string()))
 }
 
+/// Percent-encode everything but the unreserved characters of RFC 3986.
+pub fn percent_encode(data: &[u8]) -> String {
+    data.iter()
+        .map(|&b| match b {
+            b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z' | b'-' | b'.' | b'_' | b'~' => {
+                char::from(b).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+/// Decode `%XX`; a `%` without two hex digits after it stays as it is.
+pub fn percent_decode(text: &str) -> Vec<u8> {
+    let hex = |b: Option<&u8>| char::from(*b?).to_digit(16);
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match (bytes[i], hex(bytes.get(i + 1)), hex(bytes.get(i + 2))) {
+            (b'%', Some(high), Some(low)) => {
+                out.push((high * 16 + low) as u8);
+                i += 3;
+            }
+            (b, ..) => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
 pub(crate) fn canonical_url_path_segment(segment: &str) -> String {
-    let decoded = urlencoding::decode(segment).unwrap_or(std::borrow::Cow::Borrowed(segment));
-    urlencoding::encode(decoded.as_ref()).into_owned()
+    // A segment that does not decode to UTF-8 is encoded as written.
+    let decoded = String::from_utf8(percent_decode(segment)).unwrap_or_else(|_| segment.to_string());
+    percent_encode(decoded.as_bytes())
 }
 
 pub(crate) fn url_path_segments_eq(left: &str, right: &str) -> bool {

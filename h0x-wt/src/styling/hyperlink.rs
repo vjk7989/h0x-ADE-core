@@ -1,10 +1,24 @@
 //! OSC 8 hyperlink support for terminal output.
 
 use color_print::cformat;
-use osc8::Hyperlink;
 
 // Re-export for direct use
 pub use supports_hyperlinks::{Stream, on as supports_hyperlinks};
+
+/// The OSC 8 sequence that opens a link to `url`; an empty `url` closes it.
+pub fn osc8(url: &str) -> String {
+    format!("\x1b]8;;{url}\x1b\\")
+}
+
+/// Where the first OSC 8 sequence of `s` starts and ends, `None` when there is
+/// no complete one.
+fn find_osc8(s: &str) -> Option<std::ops::Range<usize>> {
+    let start = s.find("\x1b]8;")?;
+    let params = start + "\x1b]8;".len();
+    let url = params + s[params..].find(';')? + 1;
+    let end = url + s[url..].find("\x1b\\")? + 2;
+    Some(start..end)
+}
 
 /// Render `text` as an underlined OSC 8 hyperlink to `url`.
 ///
@@ -19,11 +33,7 @@ pub use supports_hyperlinks::{Stream, on as supports_hyperlinks};
 /// dim intact, so a caller can wrap the result in either without the link
 /// punching a hole in it.
 pub fn hyperlink(url: &str, text: &str) -> String {
-    cformat!(
-        "<underline>{}{text}{}</>",
-        Hyperlink::new(url),
-        Hyperlink::END
-    )
+    cformat!("<underline>{}{text}{}</>", osc8(url), osc8(""))
 }
 
 /// Strip OSC 8 hyperlinks while preserving other ANSI sequences (colors).
@@ -43,7 +53,7 @@ pub fn hyperlink(url: &str, text: &str) -> String {
 /// `FORCE_HYPERLINK`, `NO_COLOR`, and `TERM=dumb` have no effect because hyperlink
 /// generation is separate from `supports-hyperlinks` and `anstyle-query`.
 ///
-/// Uses the `osc8` crate's parser to find hyperlinks and extract just the visible text.
+/// Finds each link's two sequences and keeps the text between them.
 pub fn strip_osc8_hyperlinks(s: &str) -> String {
     // Fast path — callers routinely pass strings with no hyperlinks (skeleton
     // rows, plain log output). Skip the parse-and-rebuild work entirely.
@@ -52,12 +62,12 @@ pub fn strip_osc8_hyperlinks(s: &str) -> String {
     }
     let mut result = s.to_string();
     // Keep parsing and removing hyperlinks until none remain
-    while let Ok(Some((_, range))) = Hyperlink::parse(&result) {
+    while let Some(range) = find_osc8(&result) {
         // The range covers the opening escape sequence only.
         // We need to find and remove the closing sequence too.
         let after_open = range.end;
         // Find the closing sequence (empty hyperlink that ends the link)
-        if let Ok(Some((_, close_range))) = Hyperlink::parse(&result[after_open..]) {
+        if let Some(close_range) = find_osc8(&result[after_open..]) {
             // Extract the text between opening and closing sequences
             let text_between = result[after_open..after_open + close_range.start].to_string();
             // Replace the entire hyperlink (open + text + close) with just the text
@@ -86,8 +96,8 @@ mod tests {
             linked,
             format!(
                 "\u{1b}[4m{}#123{}\u{1b}[24m",
-                Hyperlink::new("https://example.com"),
-                Hyperlink::END
+                osc8("https://example.com"),
+                osc8("")
             )
         );
         assert_eq!(
@@ -105,9 +115,9 @@ mod tests {
         let text = "link text";
         let input = format!(
             "before {}{}{}after",
-            Hyperlink::new(url),
+            osc8(url),
             text,
-            Hyperlink::END
+            osc8("")
         );
 
         let result = strip_osc8_hyperlinks(&input);
@@ -121,9 +131,9 @@ mod tests {
         let text = "link";
         let input = format!(
             "\u{1b}[1m{}{}{}bold\u{1b}[0m",
-            Hyperlink::new(url),
+            osc8(url),
             text,
-            Hyperlink::END
+            osc8("")
         );
 
         let result = strip_osc8_hyperlinks(&input);
@@ -141,10 +151,10 @@ mod tests {
     fn test_strip_osc8_hyperlinks_handles_multiple() {
         let input = format!(
             "{}first{} and {}second{}",
-            Hyperlink::new("url1"),
-            Hyperlink::END,
-            Hyperlink::new("url2"),
-            Hyperlink::END
+            osc8("url1"),
+            osc8(""),
+            osc8("url2"),
+            osc8("")
         );
 
         let result = strip_osc8_hyperlinks(&input);

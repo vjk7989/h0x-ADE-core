@@ -174,17 +174,9 @@ fn apply_help_template_recursive(mut cmd: Command, path: &str) -> Command {
 }
 
 /// Get the version string for display.
-///
-/// Returns the git describe version if available (e.g., "v0.8.5-3-gabcdef"),
-/// otherwise falls back to the cargo package version (e.g., "0.8.5").
 pub(crate) fn version_str() -> &'static str {
     static VERSION: OnceLock<String> = OnceLock::new();
     VERSION.get_or_init(|| {
-        // `option_env!`, not `env!`: when building from the crates.io package
-        // archive there is no git worktree, so the build script can't set
-        // `VERGEN_GIT_DESCRIBE` and the variable is undefined at compile time.
-        // `env!` fails to compile in that case (see #3123); `option_env!`
-        // yields `None` and we fall back to the cargo package version.
         format!(
             "{} (Hyper-0x Worktrees, from worktrunk 0.81.0)",
             resolve_version(None, env!("CARGO_PKG_VERSION"))
@@ -344,22 +336,10 @@ impl HookFlags {
 pub(crate) struct SwitchArgs {
     /// Branch, worktree path, shortcut, or PR/MR URL
     ///
-    /// Opens interactive picker if omitted.
+    /// Required: [`h0x-wt list`](/list/) shows the worktrees.
     /// Shortcuts: `^` (default branch), `-` (previous), `@` (current), `pr:{N}` (GitHub PR), `mr:{N}` (GitLab MR)
     #[arg(add = crate::completion::worktree_branch_completer(), value_parser = crate::cli::non_empty_branch)]
     pub(crate) branch: Option<String>,
-
-    /// Include branches without worktrees
-    #[arg(long, help_heading = "Picker Options", conflicts_with_all = ["create", "base", "clobber"])]
-    pub(crate) branches: bool,
-
-    /// Include remote branches
-    #[arg(long, help_heading = "Picker Options", conflicts_with_all = ["create", "base", "clobber"])]
-    pub(crate) remotes: bool,
-
-    /// Include open PRs/MRs
-    #[arg(long, help_heading = "Picker Options", conflicts_with_all = ["create", "base", "clobber"])]
-    pub(crate) prs: bool,
 
     /// Create a new branch
     #[arg(short = 'c', long, requires = "branch")]
@@ -378,7 +358,7 @@ pub(crate) struct SwitchArgs {
     /// paths resolve from the current directory, as with `git worktree add`.
     /// The branch keeps its own name; afterwards, switch by branch or by
     /// path.
-    #[arg(long, requires = "branch", value_hint = clap::ValueHint::DirPath, conflicts_with_all = ["branches", "remotes", "prs"])]
+    #[arg(long, requires = "branch", value_hint = clap::ValueHint::DirPath)]
     pub(crate) path: Option<std::path::PathBuf>,
 
     /// Program to run after switch
@@ -390,10 +370,6 @@ pub(crate) struct SwitchArgs {
     /// `-x sh -- -c 'npm install && npm test'`. On Windows, shell shims need
     /// their extension (`-x code.cmd`) or an explicit shell such as
     /// `-x cmd.exe -- /C code`.
-    ///
-    /// Without a branch argument, the interactive picker opens and the
-    /// command runs against the selected worktree — so `h0x-wt switch -x claude`
-    /// picks a worktree, then launches Claude Code there.
     ///
     /// The program starts in the worktree the switch selected, whether or not
     /// your shell follows it there: `--no-cd` governs only the shell.
@@ -715,58 +691,6 @@ $ h0x-wt switch mr:101                      # MR !101's branch
 
 Shortcuts also apply to `--base`.
 
-## Interactive picker
-
-When called without arguments, `h0x-wt switch` opens an interactive picker to browse and select worktrees with live preview. The candidate set widens with `--branches` (local branches without worktrees), `--remotes` (remote branches), and `--prs` (open PRs/MRs — see below).
-
-The CI column shows each row's PR/MR CI and review status, the same as [`h0x-wt list --full`](/list/).
-
-<!-- demo: wt-switch-picker.gif 1600x900 | Alt-p to reveal the CI and summary columns as they fill in, then paging a diff, a PR's comment thread, and the PR itself -->
-**Keybindings:**
-
-| Key | Action |
-|-----|--------|
-| `↑`/`↓` | Navigate worktree list |
-| (type) | Filter worktrees |
-| `Enter` | Switch to selected worktree |
-| `Alt-c` | Create new worktree named as entered text |
-| `Alt-x` | Remove selected worktree/branch (never forces; not the current worktree) |
-| `Alt-y` | Copy selected branch name to the clipboard |
-| `Alt-o` | Open the selected row's PR/MR URL in the browser |
-| `Alt-r` | Refresh the list (pick up worktrees created elsewhere) |
-| `Esc` | Cancel |
-| `Alt-1`–`Alt-8` | Jump to a preview tab |
-| `Tab`/`Shift-Tab` | Cycle available preview tabs forward/backward |
-| `Alt-p` | Toggle preview panel |
-| `Ctrl-u`/`Ctrl-d` | Scroll preview up/down |
-
-On macOS, `Alt` is the Option key; the terminal needs to send it as Meta (e.g. Terminal.app's [Use Option as Meta key](https://support.apple.com/guide/terminal/change-profiles-keyboard-settings-trmlkbrd/mac)).
-
-The filter matches each row's branch, path, and — when it has a PR/MR — the PR/MR's number, title, and author. Typing `+` narrows to linked worktrees, and `@` to the current worktree.
-
-**Preview tabs:**
-
-1. **diff** — One net diff from the comparison base through the current worktree: committed, staged, unstaged, and untracked changes
-2. **working** — Staged, unstaged, and untracked changes against `HEAD`
-3. **committed** — Committed changes since the comparison base
-4. **log** — Recent commits; commits already on the default branch have dimmed hashes
-5. **remote⇅** — Ahead/behind diff vs upstream tracking branch
-6. **summary** — LLM-generated branch summary; requires `[list] summary = true` and [`commit.generation`](/config/#commit)
-7. **pr** — The selected row's PR/MR, for any row whose branch has one
-8. **comments** — The PR/MR's comment thread, fetched from the forge for any row whose branch has one
-
-The comparison base is the merge-base with the default branch, or with its upstream when the local default branch lags. The picker opens on **diff** for local rows and **pr** for a PR/MR listed by `--prs` but not available locally. A tab with no content for the selected row has a dimmed label, and the active tab's label is underlined. `Tab` and `Shift-Tab` skip the dimmed tabs; `Alt-1` through `Alt-8` open any tab directly. After you choose a tab, that choice stays active while you navigate.
-
-**Pager configuration:** The preview panel pipes diff output through git's pager. Override in user config:
-
-```toml
-# ~/.config/h0x-wt/config.toml
-[switch.picker]
-pager = "delta --paging=never --width=$COLUMNS"
-```
-
-**Hiding the preview:** Set `preview = false` under `[switch.picker]` to open the picker with the preview hidden; `Alt-p` still shows it.
-
 ## Pull requests and merge requests
 
 The `pr:<number>` / `mr:<number>` shortcut and the PR/MR's web URL both resolve to its branch. For same-repo PRs/MRs, worktrunk switches to the branch directly. For fork PRs/MRs, it fetches the ref (`refs/pull/N/head` or `refs/merge-requests/N/head`) and configures `pushRemote` to the fork URL.
@@ -776,14 +700,11 @@ $ h0x-wt switch pr:101                                  # GitHub PR #101
 $ h0x-wt switch https://github.com/owner/repo/pull/101  # ...the same PR, by URL
 $ h0x-wt switch mr:101                                  # GitLab MR !101
 $ h0x-wt switch https://gitlab.com/owner/repo/-/merge_requests/101  # ...the same MR, by URL
-$ h0x-wt switch --prs                                   # Browse open PRs/MRs in the picker
 ```
 
 Both work anywhere a branch is accepted, including `--base`. The `--create` flag cannot be used with a PR/MR reference since the branch already exists.
 
 If the PR or MR is on a fork, the local branch uses its branch name directly, so `git push` works normally. A pre-existing local branch with that name tracking something else requires renaming first.
-
-The `--prs` flag adds the repository's open PRs (GitHub) or MRs (GitLab) that aren't already in the interactive picker. Selecting one switches to it as `pr:<number>` / `mr:<number>` would.
 
 Requires `gh` (GitHub), `glab` (GitLab), or an equivalent CLI installed and authenticated; see [forge platform](/config/#forge-platform) for Gitea, Azure DevOps, and other supported platforms.
 
@@ -1300,7 +1221,7 @@ Missing a field that would be generally useful? Open an issue at https://github.
 
 ## See also
 
-- [`h0x-wt switch`](/switch/) — Switch worktrees or open interactive picker
+- [`h0x-wt switch`](/switch/) — Switch worktrees
 <!-- subdoc: statusline -->"#
     )]
     // TODO: `args_conflicts_with_subcommands` causes confusing errors for unknown
@@ -1549,20 +1470,6 @@ lint = "cargo clippy"
 "#
     )]
     Merge(MergeArgs),
-    /// Deprecated: use `h0x-wt switch` instead
-    ///
-    /// Interactive worktree picker (now integrated into `h0x-wt switch`).
-    #[command(hide = true)]
-    Select {
-        /// Include branches without worktrees
-        #[arg(long)]
-        branches: bool,
-
-        /// Include remote branches
-        #[arg(long)]
-        remotes: bool,
-    },
-
     /// Run individual operations
     ///
     /// The building blocks of `h0x-wt merge` — commit, squash, rebase, push — plus standalone utilities.
@@ -2202,8 +2109,7 @@ columns = ["branch", "status", "ci", "path"]   # Columns to show, in order — b
 timeout-ms = 0     # Wall-clock budget for the entire collect phase; 0 disables
 ```
 
-`columns` selects and orders the columns the `h0x-wt list` table and the `h0x-wt switch`
-picker render; `--format json` ignores it and always emits every field. Omit it
+`columns` selects and orders the columns the `h0x-wt list` table renders; `--format json` ignores it and always emits every field. Omit it
 for the default set. It is meant to drive a per-invocation
 [alias](/extending/#aliases) (`h0x-wt --config-set 'list.columns=[…]' list`),
 giving a named view without disturbing the default `h0x-wt list`. A static setting
@@ -2314,10 +2220,6 @@ delete-branch = true   # Delete branch after removal (--no-delete-branch to keep
 ```toml
 [switch]
 cd = true          # Change directory after switching (--no-cd to skip)
-
-[switch.picker]
-pager = "delta --paging=never"   # Example: override git's core.pager for diff preview
-preview = true                   # Show the preview panel on open (Alt-p toggles)
 ```
 
 ### Step
@@ -2733,7 +2635,9 @@ Hooks, aliases and `step.copy-ignored.exclude` accumulate rather than replace, s
 
 #[cfg(test)]
 mod tests {
-    use super::{non_empty_branch, resolve_version};
+    use super::{Cli, Commands, non_empty_branch, resolve_version};
+    use clap::Parser;
+    use clap::error::ErrorKind;
 
     #[test]
     fn non_empty_branch_rejects_blank() {
@@ -2764,5 +2668,58 @@ mod tests {
         // Building from the crates.io package archive: no git worktree, so the
         // build script never sets VERGEN_GIT_DESCRIBE (#3123).
         assert_eq!(resolve_version(None, "0.59.0"), "0.59.0");
+    }
+
+    #[test]
+    fn the_picker_options_are_unknown_arguments() {
+        for option in ["--branches", "--remotes", "--prs"] {
+            for args in [
+                vec!["h0x-wt", "switch", option],
+                vec!["h0x-wt", "switch", option, "feature"],
+            ] {
+                let err = Cli::try_parse_from(&args).map(|_| ()).unwrap_err();
+                assert_eq!(err.kind(), ErrorKind::UnknownArgument, "{args:?}");
+                assert_eq!(err.exit_code(), 2);
+            }
+        }
+        // `list` keeps its own two.
+        assert!(Cli::try_parse_from(["h0x-wt", "list", "--branches", "--remotes"]).is_ok());
+    }
+
+    /// `select` is no command any more, so it reaches the lookup every unknown
+    /// name does (an alias or an `h0x-wt-select` on PATH, else the error).
+    #[test]
+    fn select_is_an_unknown_command() {
+        let cli = Cli::try_parse_from(["h0x-wt", "select", "--branches"]).unwrap();
+        assert!(
+            matches!(&cli.command, Some(Commands::Custom(args)) if args == &["select", "--branches"])
+        );
+    }
+
+    #[test]
+    fn switch_still_takes_a_branch_a_shortcut_and_create() {
+        let switch = |rest: &[&str]| {
+            let args = ["h0x-wt", "switch"].iter().chain(rest);
+            match Cli::try_parse_from(args).unwrap().command {
+                Some(Commands::Switch(args)) => args,
+                _ => panic!("{rest:?} is not a switch"),
+            }
+        };
+        for branch in ["feature/x", "-", "@", "^", "pr:7"] {
+            let args = switch(&[branch]);
+            assert_eq!(args.branch.as_deref(), Some(branch));
+            assert!(!args.create);
+        }
+        let args = switch(&["--create", "new", "--base", "main"]);
+        assert_eq!(args.branch.as_deref(), Some("new"));
+        assert!(args.create);
+        assert_eq!(args.base.as_deref(), Some("main"));
+
+        for args in [
+            vec!["h0x-wt", "switch", "--create"],
+            vec!["h0x-wt", "switch", ""],
+        ] {
+            assert!(Cli::try_parse_from(&args).is_err(), "{args:?}");
+        }
     }
 }

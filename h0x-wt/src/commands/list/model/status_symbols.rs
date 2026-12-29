@@ -184,8 +184,7 @@
 //!
 //! # Timeout behavior
 //!
-//! When the drain deadline fires (`wt switch` picker budget,
-//! `[list].timeout-ms`):
+//! When the drain deadline fires (`[list].timeout-ms`):
 //!
 //! 1. Each position's last-known state is displayed: resolved positions show
 //!    their symbol; unresolved positions show `·`.
@@ -240,7 +239,7 @@
 //!   can be ruled out. Atomicity *within* a gate is preserved; only *between*
 //!   gates are decisions independent.
 //! - **Retrying timed-out or errored tasks.** Separate concern.
-//! - **Tuning picker budgets or task skip lists.** This spec only defines
+//! - **Tuning collect budgets or task skip lists.** This spec only defines
 //!   what happens when data does or does not arrive in time.
 
 use super::state::{Divergence, MainState, OperationState, WorktreeState};

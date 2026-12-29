@@ -1635,8 +1635,8 @@ fn render_shell_status(out: &mut String) -> anyhow::Result<()> {
         );
         let issue_url = format!(
             "https://github.com/hyper-0x/h0x-ADE-Core-Releases/issues/new?title={}&body={}",
-            urlencoding::encode("Shell integration detection false negative"),
-            urlencoding::encode(&body)
+            h0x_wt::git::percent_encode(b"Shell integration detection false negative"),
+            h0x_wt::git::percent_encode(body.as_bytes())
         );
 
         // Quote a short version of the unmatched content in the hint
