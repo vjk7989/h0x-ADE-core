@@ -52,7 +52,7 @@ pub fn sessions_hint(record: &Value) -> Option<&'static str> {
     }
     match record.get("parent")? {
         Value::Null => Some(SESSIONS_HINT),
-        Value::String(_) => Some(CHILD_SESSIONS_HINT),
+        Value::String(parent) if !parent.is_empty() => Some(CHILD_SESSIONS_HINT),
         _ => None,
     }
 }
