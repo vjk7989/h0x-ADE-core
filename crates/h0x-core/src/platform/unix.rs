@@ -247,6 +247,17 @@ mod nofile_tests {
     }
 }
 
+/// On macOS std's pipes get close-on-exec in a second step, so a process started meanwhile inherits them and their
+/// reader waits for ever. Runs between fork and exec; marks rather than closes: std's exec-error pipe lives until exec.
+#[cfg(target_os = "macos")]
+fn cloexec_from_3() {
+    unsafe {
+        for fd in 3..libc::getdtablesize() {
+            libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+        }
+    }
+}
+
 /// Starts `cmd` in its own session (ending the terminal it was started from
 /// won't end it), stdin/stdout to /dev/null, stderr to `log`.
 pub fn spawn_detached(mut cmd: Command, log: std::fs::File) -> io::Result<()> {
@@ -255,6 +266,8 @@ pub fn spawn_detached(mut cmd: Command, log: std::fs::File) -> io::Result<()> {
     unsafe {
         cmd.pre_exec(|| {
             libc::setsid();
+            #[cfg(target_os = "macos")]
+            cloexec_from_3();
             Ok(())
         });
     }
@@ -702,6 +715,163 @@ mod tests {
         }
         std::fs::remove_dir_all(&runtime).unwrap();
     }
+
+    /// Ends the process when the test is over, also after a failed assertion. Every program started
+    /// below ends in a long sleep, so the pid is still its own by then.
+    struct Ends(u32);
+
+    impl Drop for Ends {
+        fn drop(&mut self) {
+            unsafe { libc::kill(self.0 as i32, libc::SIGKILL) };
+        }
+    }
+
+    /// The first `count` lines of a log, waiting for them.
+    fn log_lines(log: &Path, count: usize) -> Vec<String> {
+        let start = std::time::Instant::now();
+        loop {
+            let text = std::fs::read_to_string(log).unwrap();
+            if text.matches('\n').count() >= count {
+                return text.lines().take(count).map(String::from).collect();
+            }
+            assert!(start.elapsed() < std::time::Duration::from_secs(10), "the log has only {text:?}");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    /// Runs `script` with `spawn_detached`; its first log line is its pid.
+    fn detached(script: &str, log: &Path) -> Ends {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", &format!("echo $$ >&2; {script}")]);
+        spawn_detached(cmd, File::create(log).unwrap()).unwrap();
+        Ends(log_lines(log, 1)[0].parse().unwrap())
+    }
+
+    /// Runs `test` in a process of its own, where no other test can start a program that inherits
+    /// its open pipes (or whose pipes its programs inherit).
+    #[cfg(target_os = "macos")]
+    fn in_own_process(name: &str, test: impl FnOnce()) {
+        const OWN: &str = "H0X_TEST_OWN_PROCESS";
+        // Not 0: that is also what a filter that matches no test gives.
+        const PASSED: i32 = 42;
+        if std::env::var_os(OWN).is_some() {
+            test();
+            std::process::exit(PASSED);
+        }
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("platform::unix::tests::{name}"), "--test-threads", "1"])
+            .env(OWN, "1")
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(PASSED), "{name} failed in its own process");
+    }
+
+    #[cfg(target_os = "macos")]
+    fn at_end_of_file(pipe: &mut File, timeout_ms: i32) -> bool {
+        let mut poll = libc::pollfd { fd: pipe.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        // Nobody writes to it, so an event is its end and the read does not block.
+        let ready = unsafe { libc::poll(&raw mut poll, 1, timeout_ms) };
+        ready == 1 && io::Read::read(pipe, &mut [0]).unwrap() == 0
+    }
+
+    /// Opens two pipes without close-on-exec, one with its write end at 200 or above, starts a
+    /// program, and closes our write ends: both readers must see the end while the program lives.
+    #[cfg(target_os = "macos")]
+    fn assert_keeps_no_pipe(start: impl FnOnce() -> Ends) {
+        let pipe = || {
+            let mut ends = [0; 2];
+            assert_eq!(unsafe { libc::pipe(ends.as_mut_ptr()) }, 0);
+            unsafe { (File::from_raw_fd(ends[0]), File::from_raw_fd(ends[1])) }
+        };
+        let (mut low_reader, low_writer) = pipe();
+        let (mut high_reader, writer) = pipe();
+        let high = unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_DUPFD, 200) };
+        assert!(high >= 200, "{}", io::Error::last_os_error());
+        let high_writer = unsafe { File::from_raw_fd(high) };
+        drop(writer);
+        assert!(!at_end_of_file(&mut low_reader, 0) && !at_end_of_file(&mut high_reader, 0), "still open here");
+
+        let program = start();
+        drop(low_writer);
+        drop(high_writer);
+        assert!(at_end_of_file(&mut low_reader, 5000), "the program kept a pipe");
+        assert!(at_end_of_file(&mut high_reader, 5000), "the program kept a pipe with a high number");
+        // Unlike `pid_alive`, this does not count a program that ended and is not reaped yet.
+        assert_eq!(parent_of(program.0), Some(std::process::id()), "the program must still live");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_detached_program_keeps_no_inherited_pipe() {
+        in_own_process("a_detached_program_keeps_no_inherited_pipe", || {
+            let dir = dir("detached-pipe");
+            assert_keeps_no_pipe(|| detached("exec /bin/sleep 60", &dir.join("log")));
+            std::fs::remove_dir_all(&dir).unwrap();
+        });
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_terminal_program_keeps_no_inherited_pipe() {
+        in_own_process("a_terminal_program_keeps_no_inherited_pipe", || {
+            let mut terminal = None;
+            assert_keeps_no_pipe(|| {
+                let argv = ["/bin/sleep", "60"].map(String::from);
+                let (pty, child) = spawn_pty(&argv, &Default::default(), "/", 80, 24).unwrap();
+                terminal = Some(pty);
+                Ends(child.id())
+            });
+            // Not sooner: closing the terminal hangs the program up.
+            drop(terminal);
+        });
+    }
+
+    #[test]
+    fn a_program_that_cannot_start_is_an_error_of_the_right_kind() {
+        let dir = dir("no-program");
+        for (program, kind) in
+            [("/nonexistent/program", io::ErrorKind::NotFound), ("/", io::ErrorKind::PermissionDenied)]
+        {
+            let log = File::create(dir.join("log")).unwrap();
+            let started = spawn_detached(Command::new(program), log);
+            assert_eq!(started.map_err(|e| e.kind()), Err(kind), "spawn_detached {program}");
+            let started = spawn_pty(&[program.into()], &Default::default(), "/", 80, 24);
+            assert_eq!(started.map(drop).map_err(|e| e.kind()), Err(kind), "spawn_pty {program}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_detached_program_reads_nothing_and_writes_only_its_errors_to_the_log() {
+        let dir = dir("detached-stdio");
+        let log = dir.join("log");
+        let _program = detached("cat; echo out; echo err >&2; exec /bin/sleep 60", &log);
+        assert_eq!(log_lines(&log, 2)[1], "err");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_terminal_program_reads_and_writes_its_terminal() {
+        let script = r#"[ -t 0 ] && [ -t 1 ] && [ -t 2 ] && read line && echo "got $line"; exec /bin/sleep 60"#;
+        let argv = ["/bin/sh", "-c", script].map(String::from);
+        let (pty, child) = spawn_pty(&argv, &Default::default(), "/", 80, 24).unwrap();
+        let _program = Ends(child.id());
+        pty.writer().unwrap().write_all(b"hi\n").unwrap();
+        let mut reader = pty.reader().unwrap();
+        let (send, output) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut text, mut buf) = (Vec::new(), [0; 256]);
+            while !String::from_utf8_lossy(&text).contains("got hi") {
+                match io::Read::read(&mut reader, &mut buf) {
+                    Ok(n) if n > 0 => text.extend_from_slice(&buf[..n]),
+                    _ => break,
+                }
+            }
+            let _ = send.send(String::from_utf8_lossy(&text).into_owned());
+        });
+        let text = output.recv_timeout(std::time::Duration::from_secs(10)).expect("no answer on the terminal");
+        assert!(text.contains("got hi"), "{text:?}");
+    }
 }
 
 /// Returns once the child exited, leaving it unreaped: until it is reaped
@@ -863,6 +1033,8 @@ pub fn spawn_pty(
             if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
                 return Err(io::Error::last_os_error());
             }
+            #[cfg(target_os = "macos")]
+            cloexec_from_3();
             Ok(())
         });
     }
