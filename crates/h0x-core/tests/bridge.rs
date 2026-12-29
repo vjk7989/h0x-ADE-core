@@ -69,6 +69,13 @@ fn a_paired_account_drives_real_terminals() {
     let agent =
         run(&s, &["sh", "-c", &script(&s, "r state=blocked:kind=permission; read -r l; echo answered:$l; sleep 100")]);
     wait_until("the agent blocks", || get(&s, &agent)["status"]["state"] == "blocked");
+    // The program in front is read twice a second, and macOS's `sh` turns into `bash`: a name
+    // learnt between the question and its confirmation would rightly refuse the approve.
+    wait_until("the agent's program is known", || {
+        let t = get(&s, &agent);
+        let now = t["pid"].as_i64().and_then(|pid| h0x_core::foreground::about(pid as i32));
+        now.is_some_and(|now| t["foreground"]["name"] == now.name)
+    });
     let call = core(&s);
     let mut ask = |command| b.execute(&call, &me(), command, now_ms());
 
@@ -91,7 +98,8 @@ fn a_paired_account_drives_real_terminals() {
         panic!()
     };
     assert!(!text(&s, &agent).contains("answered:"), "not before the confirmation");
-    assert!(matches!(ask(Command::Confirm { token }), Reply::Done(_)));
+    let approved = ask(Command::Confirm { token });
+    assert!(matches!(approved, Reply::Done(_)), "{approved:?}");
     wait_until("the agent got its answer", || text(&s, &agent).contains("answered:"));
 
     let Reply::NeedsConfirm { token, what } = ask(Command::Kill { terminal: shell.clone() }) else { panic!() };
