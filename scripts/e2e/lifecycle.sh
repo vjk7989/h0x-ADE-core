@@ -32,7 +32,7 @@ if [ "$os" = macos ] && [ "${GITHUB_ACTIONS:-}" != true ]; then
   # A person's Mac: a clean environment, so none of their variables reaches the app, core or
   # installers, and none of their programs is found on PATH.
   [ -n "${LC_CLEAN:-}" ] || exec env -i LC_CLEAN=1 PATH=/usr/bin:/bin:/usr/sbin:/sbin E2E_ROOT="$E2E_ROOT" \
-    U_ARCHIVE="${U_ARCHIVE:-}" APP_NEW="${APP_NEW:-}" CORE_NEW="${CORE_NEW:-}" RT_NEW="${RT_NEW:-}" /bin/bash "$0"
+    U_ARCHIVE="${U_ARCHIVE:-}" U_ONLY="${U_ONLY:-}" U_CASES="${U_CASES:-}" APP_NEW="${APP_NEW:-}" CORE_NEW="${CORE_NEW:-}" RT_NEW="${RT_NEW:-}" /bin/bash "$0"
   local_mac=1
 fi
 # One display for the whole run.
