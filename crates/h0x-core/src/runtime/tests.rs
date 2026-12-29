@@ -482,6 +482,9 @@ const GARBAGE: [u8; 9] = [proto::OUTPUT, 1, 0, 0, 0, 0xff, 0xff, 0xff, 0xff];
 /// A core with one live terminal on a fake holder. Each connection's hello is
 /// answered as told ("welcome", "garbage", or both), and the fake reports
 /// what it saw: connection number, then "hello", "no hello" or "closed".
+/// "old": of another build, "empty": its program has exited. With "close" its
+/// side of the link ends when told to (`close_link`), with "gone" at once, and
+/// then nobody can connect any more.
 #[cfg(unix)]
 fn on_fake_holder(root: &std::path::Path, answers: &[&str]) -> (Arc<Core>, u32, mpsc::Receiver<String>) {
     let paths = Paths {
@@ -499,33 +502,38 @@ fn on_fake_holder(root: &std::path::Path, answers: &[&str]) -> (Arc<Core>, u32, 
         st.reg.terminals.get_mut(&id).unwrap().holder = Some("fake".into());
         id
     };
-    let held = proto::HeldTerminal { id, pid: 0, cols: 80, rows: 24, exit: None };
-    let welcome = proto::Welcome {
-        version: proto::VERSION,
-        instance: "fake".into(),
-        pid: 0,
-        build: crate::client::build_id(),
-        previous: "crash".into(),
-        terminals: vec![held],
+    let welcome = |answer: &str| {
+        let exit = answer.contains("empty").then_some(Exit { code: Some(0), signal: None });
+        let held = proto::HeldTerminal { id, pid: 0, cols: 80, rows: 24, exit, raw_offset: 0, saved_offset: 0 };
+        let welcome = proto::Welcome {
+            version: proto::VERSION,
+            instance: "fake".into(),
+            pid: 0,
+            build: if answer.contains("old") { "old".into() } else { crate::client::build_id() },
+            previous: "crash".into(),
+            terminals: vec![held],
+        };
+        let mut frames = proto::json_frame(proto::WELCOME, 0, &welcome);
+        frames.extend(proto::frame(proto::TAIL, id, b""));
+        frames
     };
-    let mut welcome = proto::json_frame(proto::WELCOME, 0, &welcome);
-    welcome.extend(proto::frame(proto::TAIL, id, b""));
     let socket = root.join("run/core.holder.fake.sock");
     let listener = platform::listen(&socket).unwrap();
-    let answers: Vec<Vec<u8>> = answers
+    let answers: Vec<(Vec<u8>, bool, bool)> = answers
         .iter()
         .map(|a| {
-            let mut frames = if a.contains("welcome") { welcome.clone() } else { vec![] };
+            let mut frames = if a.contains("welcome") { welcome(a) } else { vec![] };
             if a.contains("garbage") {
                 frames.extend(GARBAGE);
             }
-            frames
+            (frames, a.contains("close"), a.contains("gone"))
         })
         .collect();
     let (heard, reports) = mpsc::channel();
+    let endpoint = socket.clone();
     std::thread::spawn(move || {
-        for (n, (stream, answer)) in listener.incoming().zip(answers).enumerate() {
-            let (mut stream, heard) = (stream.unwrap(), heard.clone());
+        for (n, (stream, (answer, close, gone))) in listener.incoming().zip(answers).enumerate() {
+            let (mut stream, heard, endpoint) = (stream.unwrap(), heard.clone(), endpoint.clone());
             std::thread::spawn(move || {
                 let Ok(Some(_)) = proto::read(&mut stream) else {
                     return heard.send(format!("{n} no hello")).unwrap();
@@ -533,7 +541,16 @@ fn on_fake_holder(root: &std::path::Path, answers: &[&str]) -> (Arc<Core>, u32, 
                 heard.send(format!("{n} hello")).unwrap();
                 std::thread::sleep(Duration::from_millis(50)); // time for the test to act, well within RELINK_WAIT
                 let _ = io::Write::write_all(&mut stream, &answer);
-                while let Ok(Some(_)) = proto::read(&mut stream) {} // the core's frames, until it closes
+                if gone {
+                    platform::remove_endpoint(&endpoint);
+                    let _ = stream.shutdown(std::net::Shutdown::Write);
+                }
+                // The core's frames, until it closes.
+                while let Ok(Some((kind, ..))) = proto::read(&mut stream) {
+                    if close && kind == proto::INPUT {
+                        let _ = stream.shutdown(std::net::Shutdown::Write);
+                    }
+                }
                 let _ = heard.send(format!("{n} closed"));
             });
         }
@@ -617,6 +634,162 @@ fn a_reconnect_that_fails_leaves_the_holders_terminals_live() {
     assert_eq!(reported(&reports, 4), ["0 closed", "0 hello", "1 closed", "1 hello"]);
     assert!(core.lock().holders.is_empty());
     assert!(still_live(&core, id), "its holder still answers: nothing ends");
+    drop(core);
+    remove_root(&root);
+}
+
+/// Lets the fake holder close the link it has now (its answer says `close`).
+#[cfg(unix)]
+fn close_link(core: &Core) {
+    let start = Instant::now();
+    loop {
+        if let Some(link) = core.lock().holders.first() {
+            return link.input(1, b"close");
+        }
+        assert!(start.elapsed() < Duration::from_secs(5), "no holder to close the link of");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_that_only_closes_reconnects_once_and_never_ends_programs() {
+    let root = PathBuf::from(format!("/var/tmp/h0x-core-holder-relink-{}", platform::random_hex()));
+    let (core, id, reports) = on_fake_holder(&root, &["welcome close", "welcome close", "", ""]);
+    close_link(&core);
+    assert_eq!(reported(&reports, 3), ["0 closed", "0 hello", "1 hello"]);
+    close_link(&core); // the new link works, and closes soon after too
+    assert_eq!(
+        reported(&reports, 3),
+        ["1 closed", "2 no hello", "3 no hello"],
+        "no second takeover so soon, only a look whether the holder is still there"
+    );
+    assert!(core.lock().holders.is_empty());
+    assert!(still_live(&core, id), "its holder still answers: nothing ends");
+    assert!(core.lock().disconnected.contains_key("fake"), "a stop can still reach it");
+    drop(core);
+    remove_root(&root);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_closed_link_to_a_holder_that_is_gone_loses_its_terminals() {
+    // Gone at once, or still taking one connection on its way out.
+    for answers in [&["welcome gone"][..], &["welcome close", "gone"]] {
+        let root = PathBuf::from(format!("/var/tmp/h0x-core-holder-relink-{}", platform::random_hex()));
+        let (core, id, _reports) = on_fake_holder(&root, answers);
+        if answers.len() == 2 {
+            close_link(&core);
+        }
+        let start = Instant::now();
+        while still_live(&core, id) && start.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let st = core.lock();
+        let t = &st.reg.terminals[&id];
+        assert_eq!((t.is_live(), t.reason.as_deref()), (false, Some("holder_lost")), "{answers:?}");
+        assert!(st.holders.is_empty() && st.disconnected.is_empty(), "{answers:?}");
+        drop(st);
+        drop(core);
+        remove_root(&root);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_draining_holder_is_taken_back_only_while_it_runs_something() {
+    for (answers, back) in
+        [(["old empty welcome close", "welcome"], false), (["old welcome close", "old welcome"], true)]
+    {
+        let root = PathBuf::from(format!("/var/tmp/h0x-core-holder-relink-{}", platform::random_hex()));
+        let (core, id, reports) = on_fake_holder(&root, &answers);
+        close_link(&core);
+        if back {
+            assert_eq!(reported(&reports, 3), ["0 closed", "0 hello", "1 hello"]);
+            assert!(still_live(&core, id));
+        } else {
+            assert_eq!(reported(&reports, 2), ["0 closed", "0 hello"]);
+            assert!(reports.recv_timeout(Duration::from_millis(300)).is_err(), "nothing to go back for");
+            assert!(core.lock().holders.is_empty());
+            assert_eq!(core.lock().reg.terminals[&id].reason.as_deref(), Some("exited"));
+        }
+        drop(core);
+        remove_root(&root);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_that_closes_while_stopping_or_restarting_is_not_taken_back() {
+    for restart in [false, true] {
+        let root = PathBuf::from(format!("/var/tmp/h0x-core-holder-relink-{}", platform::random_hex()));
+        let (core, _, reports) = on_fake_holder(&root, &["welcome close", "welcome"]);
+        if restart {
+            core.restart.store(true, std::sync::atomic::Ordering::SeqCst);
+        } else {
+            core.lock().stopping = true;
+        }
+        close_link(&core);
+        assert_eq!(reported(&reports, 2), ["0 closed", "0 hello"]);
+        assert!(reports.recv_timeout(Duration::from_millis(300)).is_err(), "restart: {restart}");
+        assert!(core.lock().holders.is_empty());
+        drop(core);
+        remove_root(&root);
+    }
+}
+
+#[test]
+fn adopting_shows_each_output_once_whatever_the_saved_screen_and_offsets() {
+    let (core, root) = test_core();
+    let mut screen = Screen::new(80, 24, core.history_bytes());
+    screen.write(b"one\r\n");
+    let one = screen.snapshot().unwrap();
+    let all = b"one\r\ntwo\r\n";
+    // (how the last core left, its saved screen, raw and saved offset, tail, shown, exact)
+    type Case<'a> = (&'a str, Option<&'a [u8]>, Option<(u64, u64)>, &'a [u8], &'a [&'a str], bool);
+    let cases: [Case; 11] = [
+        ("handover", Some(&one), Some((0, 5)), all, &["one", "two"], true),
+        ("handover", Some(&one), Some((0, 5)), b"one\r\n", &["one"], true),
+        // The tail starts inside what the screen holds, right behind it, or later.
+        ("handover", Some(&one), Some((3, 5)), b"\r\ntwo\r\n", &["one", "two"], true),
+        ("handover", Some(&one), Some((5, 5)), b"two\r\n", &["one", "two"], true),
+        ("handover", Some(&one), Some((9, 5)), b"two\r\n", &["one", "two"], true),
+        ("handover", Some(&one), Some((0, u64::MAX)), b"one\r\n", &["one"], true),
+        // An older holder says no offsets and sends only what is new.
+        ("handover", Some(&one), None, b"two\r\n", &["one", "two"], true),
+        // No usable screen: the whole tail.
+        ("handover", None, Some((0, 5)), all, &["one", "two"], false),
+        ("handover", Some(b""), Some((0, 5)), all, &["one", "two"], false),
+        ("handover", Some(&one[..one.len() / 2]), Some((0, 5)), all, &["one", "two"], false),
+        // The screen saved at the handover before a crash is not used.
+        ("crash", Some(&one), Some((0, 5)), all, &["one", "two"], false),
+    ];
+    for (n, (previous, saved, offsets, tail, shown, exact)) in cases.into_iter().enumerate() {
+        let mut st = core.lock();
+        let new = crate::terminals::NewTerminal { argv: vec!["sh".into()], ..Default::default() };
+        let id = st.reg.create(new, now_ms()).unwrap();
+        st.reg.terminals.get_mut(&id).unwrap().holder = Some("fake".into());
+        if let Some(bytes) = saved {
+            std::fs::write(core.snapshot_path(id), bytes).unwrap();
+        }
+        let mut held = json!({"id": id, "pid": 1, "cols": 80, "rows": 24, "exit": null});
+        if let Some((raw, saved)) = offsets {
+            held["raw_offset"] = raw.into();
+            held["saved_offset"] = saved.into();
+        }
+        let welcome = proto::Welcome {
+            version: proto::VERSION,
+            instance: "fake".into(),
+            pid: 0,
+            build: crate::client::build_id(),
+            previous: previous.into(),
+            terminals: vec![proto::parse(held.to_string().as_bytes()).unwrap()],
+        };
+        core.adopt(&mut st, &welcome, HashMap::from([(id, tail.to_vec())]));
+        let text = core.screen_text(&st, id).unwrap();
+        assert_eq!(text.split_whitespace().collect::<Vec<_>>(), shown, "case {n}");
+        assert_eq!(st.reg.terminals[&id].screen, if exact { "exact" } else { "inexact" }, "case {n}");
+    }
     drop(core);
     remove_root(&root);
 }
@@ -1270,7 +1443,15 @@ fn status_events_on_crash_adoption(tail: &[u8]) -> Vec<serde_json::Value> {
         pid: 0,
         build: crate::client::build_id(),
         previous: "crash".into(),
-        terminals: vec![proto::HeldTerminal { id, pid: 1, cols: 80, rows: 24, exit: None }],
+        terminals: vec![proto::HeldTerminal {
+            id,
+            pid: 1,
+            cols: 80,
+            rows: 24,
+            exit: None,
+            raw_offset: 0,
+            saved_offset: 0,
+        }],
     };
     {
         let mut st = core.lock();

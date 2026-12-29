@@ -340,6 +340,66 @@ fn planned_restart_restores_the_exact_screen() {
     std::fs::remove_dir(blocked).unwrap();
 }
 
+/// The words a terminal shows, history included.
+fn words(s: &Session, t: &str) -> Vec<String> {
+    text(s, t).split_whitespace().map(String::from).collect()
+}
+
+#[test]
+fn a_crash_or_a_bad_saved_screen_after_restarts_loses_no_output_and_repeats_none() {
+    let mut s = Session::new();
+    // Only the calls here start a core.
+    s.env.push(("H0X_CORE_HOLDER_GRACE_MS".into(), "60000".into()));
+    let body = script(&s, "echo one; w a; echo two; w b; echo three; w c; echo four; sleep 100");
+    let t = run(&s, &["sh", "-c", &body]);
+    wait_text(&s, &t, "one");
+    let pid = get(&s, &t)["pid"].clone();
+    s.json(&["server", "restart"]);
+    touch(&s, "a");
+    wait_text(&s, &t, "two");
+    s.json(&["server", "restart"]);
+    assert_eq!(get(&s, &t)["screen"], "exact");
+    touch(&s, "b");
+    wait_text(&s, &t, "three");
+
+    kill9(status(&s)["pid"].as_i64().unwrap());
+    touch(&s, "c");
+    wait_text(&s, &t, "four");
+    let all = ["one", "two", "three", "four"];
+    assert_eq!(words(&s, &t), all);
+    assert_eq!(get(&s, &t)["screen"], "inexact");
+
+    let snapshot = s.root.join(format!("state/h0x-core/test/screens/{t}.snap"));
+    for broken in [Some("not a screen"), None] {
+        let core = status(&s)["pid"].as_i64().unwrap();
+        unsafe { libc::kill(core as i32, libc::SIGTERM) }; // hands over, and nothing starts the next core yet
+        wait_until("core exit", || !pid_alive(core));
+        assert!(snapshot.exists(), "the handover saved the screen");
+        match broken {
+            Some(bytes) => std::fs::write(&snapshot, bytes).unwrap(),
+            None => std::fs::remove_file(&snapshot).unwrap(),
+        }
+        assert_eq!(words(&s, &t), all, "saved screen: {broken:?}");
+        assert_eq!(get(&s, &t)["screen"], "inexact", "saved screen: {broken:?}");
+    }
+    assert_eq!(get(&s, &t)["pid"], pid);
+}
+
+/// The disk is full, say: the screen of the restart before must not pass for this one's.
+#[test]
+fn a_screen_that_cannot_be_saved_at_a_restart_loses_no_output() {
+    let s = Session::new();
+    let t = run(&s, &["sh", "-c", &script(&s, "echo one; w a; echo two; sleep 100")]);
+    wait_text(&s, &t, "one");
+    s.json(&["server", "restart"]);
+    // A folder in place of the temporary file fails the write, also for root.
+    std::fs::create_dir(s.root.join(format!("state/h0x-core/test/screens/{t}.tmp"))).unwrap();
+    touch(&s, "a");
+    wait_text(&s, &t, "two");
+    s.json(&["server", "restart"]);
+    assert_eq!(words(&s, &t), ["one", "two"]);
+}
+
 #[test]
 fn restarting_waits_for_the_old_cores_lock_after_its_connection_closes() {
     use std::io::{BufRead, BufReader, Write};
@@ -613,7 +673,10 @@ fn a_replaced_cores_late_goodbye_does_not_end_the_new_one() {
         let (mut old, _) = raw_hello(&socket);
         let mut new = std::os::unix::net::UnixStream::connect(&socket).unwrap();
         std::thread::sleep(Duration::from_millis(10));
-        raw_send(&mut new, proto::json_frame(proto::HELLO, 0, &proto::Hello { version: proto::VERSION }));
+        raw_send(
+            &mut new,
+            proto::json_frame(proto::HELLO, 0, &proto::Hello { version: proto::VERSION, tail_offsets: true }),
+        );
         // Fails when the holder already cut the old core off: then there is nothing to read late.
         let goodbye = proto::json_frame(proto::GOODBYE, 0, &proto::Goodbye::Handover);
         let _ = std::io::Write::write_all(&mut old, &goodbye);
@@ -644,7 +707,10 @@ fn raw_holder(s: &Session, name: &str) -> (RawHolder, std::path::PathBuf) {
 fn raw_hello(socket: &std::path::Path) -> (std::os::unix::net::UnixStream, proto::Welcome) {
     let mut core = std::os::unix::net::UnixStream::connect(socket).unwrap();
     core.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
-    raw_send(&mut core, proto::json_frame(proto::HELLO, 0, &proto::Hello { version: proto::VERSION }));
+    raw_send(
+        &mut core,
+        proto::json_frame(proto::HELLO, 0, &proto::Hello { version: proto::VERSION, tail_offsets: true }),
+    );
     let (kind, _, payload) = proto::read(&mut core).expect("a welcome within a second").unwrap();
     assert_eq!(kind, proto::WELCOME);
     (core, proto::parse(&payload).unwrap())
