@@ -287,18 +287,22 @@ fn half_closed_callers_keep_their_waits() {
     let callers = [json!({"terminal": kid}), json!({"terminal": parent, "children": "any"})].map(|mut params| {
         params["timeout"] = json!(20);
         let mut caller = UnixStream::connect(s.socket()).unwrap();
+        // Now: macOS refuses it once core has answered and closed.
+        caller.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         writeln!(caller, "{}", json!({"jsonrpc": "2.0", "id": 1, "method": "terminal.wait", "params": params}))
             .unwrap();
         caller.shutdown(std::net::Shutdown::Write).unwrap();
-        // No answer yet, and not hung up on either.
-        caller.set_read_timeout(Some(Duration::from_millis(300))).unwrap();
+        // No answer yet, and not hung up on either. Not a read timeout: on macOS core's
+        // probe of the reply side starts it over each time.
+        std::thread::sleep(Duration::from_millis(300));
+        caller.set_nonblocking(true).unwrap();
         let early = caller.read(&mut [0]).map_err(|e| e.kind());
-        assert!(matches!(early, Err(ErrorKind::WouldBlock | ErrorKind::TimedOut)), "{params}: {early:?}");
+        assert_eq!(early, Err(ErrorKind::WouldBlock), "{params}");
+        caller.set_nonblocking(false).unwrap();
         (params, caller)
     });
     s.json(&["send", &kid, "go"]);
     for (params, caller) in callers {
-        caller.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let mut reply = String::new();
         BufReader::new(caller).read_line(&mut reply).unwrap();
         let reply: Value = serde_json::from_str(&reply).unwrap();
