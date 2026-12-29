@@ -382,6 +382,27 @@ fn stopped_kept_terminal_returns_at_next_start() {
 }
 
 #[test]
+fn a_server_stop_and_the_next_start_count_as_one_loss() {
+    let s = Session::new();
+    let t = run(&s, &["--keep", "sleep", "100"]);
+    s.json(&["server", "stop"]);
+    let saved = || {
+        let state: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(s.root.join("state/h0x-core/test/terminals.json")).unwrap()).unwrap();
+        state["terminals"]["1"].clone()
+    };
+    let stopped = saved();
+    assert_eq!(stopped["reason"], "server_stop", "{stopped}");
+    assert!(stopped["pid"].is_null(), "{stopped}");
+    assert_eq!(stopped["restart_delay_ms"], 1500, "{stopped}");
+    get(&s, &t); // Starts the next core.
+    wait_until("new shell saved", || saved()["pid"].is_number());
+    let restarted = saved();
+    assert_eq!(restarted["restart_delay_ms"], 1500, "{restarted}");
+    assert_eq!(restarted["restart_after_ms"], stopped["restart_after_ms"], "{restarted}");
+}
+
+#[test]
 fn a_terminal_running_h0x_core_runs_this_core_even_without_it_on_path() {
     let mut s = Session::new();
     s.env.push(("PATH".into(), "/usr/bin:/bin".into()));

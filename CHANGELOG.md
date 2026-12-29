@@ -17,6 +17,7 @@
 
 ### Fixed
 - `h0x-core run --rm` prints the program's output when the terminal has no parent that runs it; before, it could print an empty line. The terminal is removed once everyone who waits for it has read it.
+- A kept terminal gets its new shell back sooner after its program was lost: one loss counted several times and made the wait longer each time.
 
 ## [0.1.31] - 2026-12-28
 

@@ -429,7 +429,10 @@ impl Registry {
                 t.last_cwd = Some(f.cwd.clone());
             }
             if pending {
-                t.schedule_restart(now_ms);
+                // A pending terminal stays live, so finish sees one loss again (server stop, next start).
+                if t.holder.is_some() || t.pid.is_some() {
+                    t.schedule_restart(now_ms);
+                }
                 t.pid = None;
                 t.holder = None;
             }
