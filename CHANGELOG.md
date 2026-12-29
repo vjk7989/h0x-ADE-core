@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Fixed
+- OpenCode 2 is now told how to open sessions also when its background service was already running.
+
 ## [0.1.32] - 2026-12-29
 
 Sessions that open more sessions, fewer libraries, and a rare wait on the Mac fixed.
