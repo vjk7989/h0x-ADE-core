@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## [0.1.32] - 2026-12-29
+
+Sessions that open more sessions, fewer libraries, and a rare wait on the Mac fixed.
+
 ### Added
 - Claude Code, Codex and OpenCode sessions in a Hyper-0x terminal are told how to open more sessions, each with its own worktree, for when you ask for them. Sessions started by a session are told too, and open more only when a person asks them. `H0X_SESSIONS_HINT=0` in the terminal's environment switches this off.
 - `h0x-core run ... opencode|gemini|agy 'TASK'` starts the agent with that first task, like `claude` and `codex`.
@@ -15,8 +19,8 @@
 - Own server (`--via`): when `X-Forwarded-For` and `X-Real-IP` name different addresses, neither is used and password login is refused.
 - Linux: when a secret is kept in the keyring and `secret-tool` is missing or finds nothing, core reports an error.
 - The installers stop when the installed h0x-core does not answer in time.
-- `h0x-wt switch` needs a branch: the interactive picker is gone. `h0x-wt list` shows the worktrees.
-- Help and errors of `h0x-core` commands are plain text, with no colours and no "did you mean" suggestion.
+- `h0x-wt switch` needs a branch: the interactive picker and the old `h0x-wt select` are gone. `h0x-wt list` shows the worktrees. A `[switch.picker]` or `[select]` section left in your settings gets a warning and can be deleted.
+- Help and errors of `h0x-core` commands are plain text, with no colours and no "did you mean" suggestion. Shell commands in `h0x-wt` output are no longer coloured.
 
 ### Fixed
 - A report for a session on the same machine whose agent has ended is kept and no longer typed at its command line.
