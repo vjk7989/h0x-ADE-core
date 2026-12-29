@@ -27,7 +27,7 @@ pub(super) async fn terminal_run(core: Ctx<'_>, mut p: RunParams) -> Result<RunR
             p.env.insert(pager.into(), "cat".into());
         }
     }
-    let started = start(core, p, template).await?;
+    let (started, hold) = start(core, p, template).await?;
     let id = started.id();
     let first_message = match first.filter(|text| !text.is_empty()) {
         Some(text) => Some(core.first_message(id, quiet_ready, &text, caller.as_deref()).await),
@@ -45,18 +45,21 @@ pub(super) async fn terminal_run(core: Ctx<'_>, mut p: RunParams) -> Result<RunR
         Some(timeout) => {
             // A template's task: wait for the turn it started, not the idle before it.
             let after_turn = first_message.as_ref().and_then(|f| f.turn);
-            let r = watch(core, caller.clone(), id, WaitSpec { output: None, timeout, after_turn }).await;
+            let r = watched(core, caller.clone(), id, WaitSpec { output: None, timeout, after_turn }).await;
             let full_screen = core.lock().screens.get(&id).is_some_and(|s| s.alt_screen());
             let read = ReadParams {
                 terminal: crate::terminals::address(id),
                 caller: None,
                 lines: if full_screen { 0 } else { FINISHED_LINES },
             };
-            let text = tail(terminal_read(core, read).await.map(|r| r.text).unwrap_or_default(), id);
-            has_seen(core, caller.as_deref(), id);
+            let text = terminal_read(core, read).await.map(|r| r.text).unwrap_or_default();
+            // A finished `--rm` terminal can't be read again: name no command.
+            let gone = core.lock().reg.terminals.get(&id).is_some_and(|t| t.rm && !t.is_live());
+            let text = if gone { cut(text, "") } else { tail(text, id) };
             (Some(r), Some(text))
         }
     };
+    drop(hold); // read: a finished `--rm` terminal goes before the reply
     core.flush_saved().await?;
     Ok(RunResult { terminal: Public(started), first_message, wait, output })
 }
@@ -64,6 +67,11 @@ pub(super) async fn terminal_run(core: Ctx<'_>, mut p: RunParams) -> Result<RunR
 /// Output a run hands back: at most `RUN_OUTPUT` bytes, whole lines from the
 /// end (errors are at the end), saying where the rest is.
 pub(crate) fn tail(text: String, id: u32) -> String {
+    cut(text, &format!(": h0x-core read {} --lines {FINISHED_LINES}", crate::terminals::address(id)))
+}
+
+/// `tail` with `rest` naming where the rest is.
+fn cut(text: String, rest: &str) -> String {
     const RUN_OUTPUT: usize = 50_000;
     if text.len() <= RUN_OUTPUT {
         return text;
@@ -73,11 +81,7 @@ pub(crate) fn tail(text: String, id: u32) -> String {
         from += 1;
     }
     let from = text[from..].find('\n').map_or(from, |at| from + at + 1);
-    format!(
-        "[h0x-core] earlier output cut: h0x-core read {} --lines {FINISHED_LINES}\n{}",
-        crate::terminals::address(id),
-        &text[from..]
-    )
+    format!("[h0x-core] earlier output cut{rest}\n{}", &text[from..])
 }
 
 /// A stopping core starts nothing: whatever it started now would outlive the stop.
@@ -162,7 +166,7 @@ pub(super) async fn start(
     core: &Arc<Core>,
     mut p: RunParams,
     template: Option<crate::templates::Template>,
-) -> Result<Terminal, RpcError> {
+) -> Result<(Terminal, Option<Watching>), RpcError> {
     not_stopping(&core.lock())?;
     check_levels(&core.lock().reg, p.caller.as_deref())?;
     core.ensure_holder().await.map_err(|e| {
@@ -204,7 +208,7 @@ pub(super) async fn start(
     };
     check_levels(&core.lock().reg, parent.as_deref())?; // `--parent` may name a deeper one than the caller
     let child = parent.is_some();
-    let (id, rx) = {
+    let (id, rx, hold) = {
         let mut st = core.lock();
         not_stopping(&st)?;
         let instance = st
@@ -234,6 +238,8 @@ pub(super) async fn start(
             identity: identity.clone(),
         };
         let id = st.reg.create(new, now_ms())?;
+        // Held from here: a short program ends before the wait for it begins.
+        let hold = p.wait.then(|| Watching::new(core, &mut st, p.caller.as_deref(), id));
         let mut screen = ghostty_vt::Terminal::new(cols, rows, settings.history_bytes());
         screen.set_xtversion(&identity);
         if let Some(display) = &p.display {
@@ -254,14 +260,14 @@ pub(super) async fn start(
         // Queue the snapshot before spawning; the next start kills any unrecorded spawn.
         core.save(&st);
         st.link(id).expect("assigned holder").send(&proto::json_frame(proto::SPAWN, id, &spawn));
-        (id, rx)
+        (id, rx, hold)
     };
     let spawn_ms = std::env::var("H0X_CORE_SPAWN_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(10_000);
     let spawned = tokio::time::timeout(Duration::from_millis(spawn_ms), rx).await;
     let mut st = core.lock();
     match spawned {
         // As it was when it started: with --rm it may already be gone.
-        Ok(Ok(Ok(started))) => Ok(started),
+        Ok(Ok(Ok(started))) => Ok((started, hold)),
         other => {
             st.pending.remove(&id);
             let keep = st.reg.terminals.get(&id).is_some_and(|t| {

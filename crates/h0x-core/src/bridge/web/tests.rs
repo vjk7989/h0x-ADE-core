@@ -2775,7 +2775,7 @@ fn an_address_and_a_user_name_are_locked_independently() {
     assert_eq!(code_of(&attempt(&f, "10.0.0.1", "ana", PASSWORD, &recovery[0], T + 1)), "login_locked");
     assert_eq!(names(&attempt(&f, "10.0.0.2", "ana", PASSWORD, &recovery[0], T + 1)), ["paired", "snapshot"]);
     // One name, many addresses: the name locks, a fresh name from a fresh address is fine.
-    for n in 0..5 {
+    for n in 0..LOGIN_NAME_STRIKES {
         attempt(&f, &format!("10.0.1.{n}"), "bob", "x", "0", T);
     }
     let locked = attempt(&f, "10.0.2.1", "bob", "x", "0", T + 1);
@@ -2970,12 +2970,151 @@ fn a_success_clears_only_its_own_address_and_name_and_never_another_lock() {
     for n in 0..5 {
         attempt(&f, "10.0.0.1", "bob", "x", "0", T + n);
     }
+    // The rest of the name's count, from other addresses.
+    for n in 5..LOGIN_NAME_STRIKES {
+        attempt(&f, &format!("10.0.5.{n}"), "bob", "x", "0", T + 4);
+    }
     assert_eq!(names(&attempt(&f, "10.0.0.2", "ana", PASSWORD, &recovery[0], T + 5)), ["paired", "snapshot"]);
     let still = attempt(&f, "10.0.0.1", "ana", PASSWORD, &recovery[1], T + 6);
     assert_eq!(code_of(&still), "login_locked", "ana's success elsewhere does not unlock 10.0.0.1");
     assert_eq!(still.out[0]["data"]["retry_ms"], LOGIN_LOCK_MS - 2, "nor shorten its lock");
     assert_eq!(code_of(&attempt(&f, "10.0.0.3", "bob", "x", "0", T + 6)), "login_locked", "nor bob's");
     assert_eq!(recovery_left(&f), 9, "the locked try spent nothing");
+}
+
+#[test]
+fn a_user_name_locks_on_the_twentieth_wrong_login_within_an_hour_of_the_first() {
+    let hour = LOGIN_NAME_WINDOW_MS;
+    let locks = Lockouts::<&str, LOGIN_NAME_STRIKES, LOGIN_NAME_WINDOW_MS>::default();
+    // The first, then all but one of the rest late in the hour.
+    let nearly = |name: &'static str| {
+        locks.add(name, T);
+        for _ in 2..LOGIN_NAME_STRIKES {
+            assert!(!locks.add(name, T + hour - 2));
+        }
+        assert_eq!(locks.left(&name, T + hour - 2), None, "nineteen do not lock");
+    };
+    nearly("in time");
+    assert!(locks.add("in time", T + hour - 1));
+    assert_eq!(locks.left(&"in time", T + hour - 1), Some(LOGIN_LOCK_MS));
+    // Once the hour is over the count starts again, with an hour of its own.
+    nearly("late");
+    for _ in 1..LOGIN_NAME_STRIKES {
+        assert!(!locks.add("late", T + hour));
+    }
+    assert!(locks.add("late", T + 2 * hour - 1));
+    // After a lock it takes as many again, and the next lock is twice as long.
+    let after = T + hour - 1 + LOGIN_LOCK_MS;
+    for _ in 1..LOGIN_NAME_STRIKES {
+        assert!(!locks.add("in time", after));
+    }
+    assert!(locks.add("in time", after));
+    assert_eq!(locks.left(&"in time", after), Some(2 * LOGIN_LOCK_MS));
+    // An address has no such hour: its fifth counts however late it comes.
+    let ips = Lockouts::<u8>::default();
+    for _ in 1..LOGIN_STRIKES {
+        ips.add(1, T);
+    }
+    assert!(ips.add(1, T + 365 * DAY));
+}
+
+#[test]
+fn one_address_that_keeps_trying_never_locks_the_name_for_others() {
+    let (f, recovery) = login_fixture();
+    let ip: IpAddr = "10.0.0.1".parse().unwrap();
+    let mut now = T;
+    // As fast as its own locks let it, for more wrong logins in all than lock a name.
+    for _ in 0..5 {
+        for _ in 0..LOGIN_STRIKES {
+            assert_eq!(code_of(&attempt(&f, "10.0.0.1", "ana", "x", "0", now)), "login_failed");
+            assert_eq!(f.web.login_users.left(&"ana".to_string(), now), None);
+        }
+        assert_eq!(code_of(&attempt(&f, "10.0.0.1", "ana", "x", "0", now)), "login_locked");
+        now += f.web.login_ips.left(&ip, now).unwrap();
+    }
+    assert_eq!(names(&attempt(&f, "10.0.0.2", "ana", PASSWORD, &recovery[0], now)), ["paired", "snapshot"]);
+}
+
+#[test]
+fn a_try_that_meets_a_lock_counts_for_neither_the_address_nor_the_name() {
+    let (f, recovery) = login_fixture();
+    let (_, paired) = f.paired();
+    let login = attempt(&f, "10.0.0.8", "ana", PASSWORD, &recovery[0], T);
+    let session = login.out[0]["data"]["session"].as_str().unwrap().to_string();
+    let ana = "ana".to_string();
+    let counted = || f.web.login_users.0.lock().unwrap().get("ana").map_or(0, |s| s.0);
+    for _ in 0..LOGIN_STRIKES {
+        attempt(&f, "10.0.0.1", "ana", "x", "0", T);
+    }
+    // The address is locked: the name's count stays where it is.
+    for _ in 0..LOGIN_NAME_STRIKES {
+        assert_eq!(code_of(&attempt(&f, "10.0.0.1", "ana", "x", "0", T + 1)), "login_locked");
+    }
+    assert_eq!(counted(), LOGIN_STRIKES);
+    // The name is locked: an address that tries it is not counted.
+    while !f.web.login_users.add(ana.clone(), T + 1) {}
+    for _ in 0..=LOGIN_STRIKES {
+        let step = attempt(&f, "10.0.0.2", "ana", PASSWORD, &recovery[1], T + 2);
+        assert_eq!(code_of(&step), "login_locked");
+        assert_eq!(step.out[0]["data"]["retry_ms"], LOGIN_LOCK_MS - 1, "nor does it make the lock longer");
+    }
+    assert!(!f.web.login_ips.0.lock().unwrap().contains_key(&"10.0.0.2".parse::<IpAddr>().unwrap()));
+    assert_eq!(recovery_left(&f), 9, "nor is a code spent");
+    // Who was signed in or paired before stays so, from the locked address too.
+    for session in [&session, &paired] {
+        assert!(authenticates(&f, session, T + 2));
+        let back = f.say(&mut from("10.0.0.1"), "auth", json!({"session": session}), T + 2);
+        assert_eq!(names(&back), ["hello", "snapshot"]);
+    }
+    // The lock ends on time.
+    let end = T + 1 + LOGIN_LOCK_MS;
+    assert_eq!(code_of(&attempt(&f, "10.0.0.2", "ana", PASSWORD, &recovery[1], end - 1)), "login_locked");
+    assert_eq!(names(&attempt(&f, "10.0.0.2", "ana", PASSWORD, &recovery[1], end)), ["paired", "snapshot"]);
+}
+
+#[test]
+fn a_success_starts_the_count_of_its_user_name_over() {
+    let (f, recovery) = login_fixture();
+    let ana = "ana".to_string();
+    let nearly = |now: u64| (1..LOGIN_NAME_STRIKES).for_each(|_| assert!(!f.web.login_users.add(ana.clone(), now)));
+    nearly(T);
+    assert_eq!(names(&attempt(&f, "10.0.0.1", "ana", PASSWORD, &recovery[0], T + 1)), ["paired", "snapshot"]);
+    nearly(T + 2);
+    assert_eq!(code_of(&attempt(&f, "10.0.0.2", "ana", "x", "0", T + 3)), "login_failed", "the twentieth since");
+    assert_eq!(f.web.login_users.left(&ana, T + 3), Some(LOGIN_LOCK_MS));
+}
+
+#[test]
+fn a_login_behind_the_proxy_needs_two_headers_that_agree_on_a_private_address() {
+    let (f, addr) = start_via();
+    let recovery = f.web.bridge.lock().unwrap().login_set("ana", Some(PASSWORD), T).unwrap().recovery;
+    // From the request's headers to the first answer to a login over that connection.
+    let login = |forwarded: &str, real: &str, password: &str, code: &str| {
+        let (head, stream) = ws_via(addr, &format!("{forwarded}\r\nX-Real-IP: {real}"));
+        assert!(head.starts_with("HTTP/1.1 101 "), "{head}");
+        let mut client = Client { stream, chan: None };
+        client.secure(&f, &PHONE);
+        client.send("login", json!({"user": "ana", "password": password, "code": code}));
+        client.recv().unwrap()
+    };
+    for (forwarded, real, password) in [
+        ("10.0.0.7", "10.0.0.8", PASSWORD),
+        ("10.0.0.7", "10.0.0.8", "x"),
+        ("198.51.100.7", "127.0.0.1", PASSWORD),
+        ("198.51.100.7", "198.51.100.7", PASSWORD), // they agree, on a public address
+    ] {
+        let refused = login(forwarded, real, password, &recovery[0]);
+        assert_eq!(refused["data"]["code"], "login_insecure", "{forwarded} {real}: {refused}");
+    }
+    assert!(f.web.login_ips.0.lock().unwrap().is_empty(), "no address was counted");
+    assert!(f.web.login_users.0.lock().unwrap().is_empty(), "nor the name");
+    assert_eq!(recovery_left(&f), 10);
+    for (n, (forwarded, real)) in
+        [("10.0.0.7", "10.0.0.7"), ("10.0.0.7", "::ffff:10.0.0.7"), ("::ffff:10.0.0.7", "10.0.0.7")].iter().enumerate()
+    {
+        let paired = login(forwarded, real, PASSWORD, &recovery[n]);
+        assert_eq!(paired["name"], "paired", "{forwarded} {real}: {paired}");
+    }
 }
 
 #[test]

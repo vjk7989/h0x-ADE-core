@@ -652,6 +652,19 @@ fn run_waits_and_returns_the_output_and_exit_code() {
 }
 
 #[test]
+fn a_waited_rm_run_returns_the_output_and_exit_code_and_is_gone() {
+    let s = Session::new();
+    for (line, code, shown) in [("echo hello & exit 3", 3, "hello"), ("exit 0", 0, "")] {
+        let plain = s.out(&["run", "--timeout", "20", "cmd", "/c", line]);
+        let rm = s.out(&["run", "--rm", "--timeout", "20", "cmd", "/c", line]);
+        assert_eq!((rm.0, plain.0), (code, code), "{rm:?} {plain:?}");
+        assert!(rm.1.contains(shown) && plain.1.contains(shown), "{rm:?} {plain:?}");
+    }
+    let all = s.json(&["ls", "--all"]);
+    assert_eq!(all["terminals"].as_array().unwrap().len(), 2, "only the two without --rm: {all}");
+}
+
+#[test]
 fn exec_returns_exact_bytes_and_ends_what_it_started_at_its_timeout() {
     let s = Session::new();
     let out = cmd(&s.name, &s.root).args(["exec", "echo a\tb& exit 3"]).output().unwrap();

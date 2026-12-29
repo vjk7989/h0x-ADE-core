@@ -895,3 +895,13 @@ fn the_limit_on_levels_holds_for_a_run_on_another_machine() {
     assert!(started.status.success(), "{}", String::from_utf8_lossy(&started.stderr));
     assert_eq!(get(&rohan, "t1")["state"], "live");
 }
+
+#[test]
+fn a_waited_rm_run_on_another_machine_brings_its_output_back_and_leaves_nothing_there() {
+    let (rohan, s) = with_rohan();
+    let out = s.core(&["run", "--on", "rohan", "--rm", "sh", "-c", "echo from afar; exit 6"]);
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(6), "{said}");
+    assert!(said.starts_with("from afar"), "{said}");
+    assert_eq!(rohan.json(&["ls", "--all"])["terminals"], json!([]));
+}

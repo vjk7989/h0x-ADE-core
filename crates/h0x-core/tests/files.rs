@@ -96,3 +96,21 @@ fn a_write_swaps_the_file_in_whole_and_keeps_what_it_was() {
     let big = s.hc_input(&["--json", "file", "write", "--cwd", &cwd, "big"], &vec![b'x'; (8 << 20) + 1]);
     assert!(String::from_utf8_lossy(&big.stderr).contains("invalid_params"), "8 MB at most");
 }
+
+/// Each of these takes 8 MB raw, which must fit in one message once encoded.
+#[test]
+fn a_write_a_put_and_an_exec_input_of_8_mb_all_arrive_whole() {
+    let s = Session::new();
+    let most = vec![0u8; 8 << 20];
+    let to = s.root.join("written");
+    let out = s.hc_input(&["--json", "file", "write", to.to_str().unwrap()], &most);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(std::fs::read(&to).unwrap() == most);
+
+    let t = run(&s, &["sleep", "100"]);
+    let put = s.json(&["put", &t, to.to_str().unwrap()]);
+    assert!(std::fs::read(put["path"].as_str().unwrap()).unwrap() == most);
+
+    let out = s.hc_input(&["exec", "-i", "wc", "-c"], &most);
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), most.len().to_string());
+}
