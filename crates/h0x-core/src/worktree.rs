@@ -526,6 +526,10 @@ pub fn create(home: &Path, folder: &str, branch: &str, base: Option<&str>) -> Re
     if !dir.is_dir() {
         return Err(Error::NotGit(format!("{folder} is not a folder")));
     }
+    // Without a commit the tool makes a folder that merge and remove cannot read.
+    if git(dir, &["rev-parse", "--git-dir"]).is_some() && git(dir, &["rev-parse", "--verify", "HEAD"]).is_none() {
+        return Err(Error::Invalid("this repository has no commit yet: make a first commit, then try again".into()));
+    }
     let root = slashes(&home.display().to_string());
     let place = format!("{root}/.h0x/worktrees/{{{{ repo }}}}/{{{{ branch | sanitize }}}}");
     let env = [("H0X_WT__WORKTREE_PATH", place)];

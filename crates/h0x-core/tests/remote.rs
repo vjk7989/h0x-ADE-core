@@ -878,6 +878,25 @@ fn a_machine_that_drops_off_is_shown_not_waited_on_and_comes_back() {
 }
 
 #[test]
+fn the_limit_on_levels_holds_for_a_run_on_another_machine() {
+    let (rohan, s) = with_rohan();
+    let mut chain = vec![run(&s, &["sleep", "100"])];
+    for level in 0..3 {
+        chain.push(run(&s, &["--parent", &chain[level], "sleep", "100"]));
+    }
+    let from = |t: &str| {
+        s.cmd().env("H0X_TERMINAL_ID", t).args(["run", "--bg", "--on", "rohan", "sleep", "100"]).output().unwrap()
+    };
+    let refused = from(&chain[3]);
+    let said = String::from_utf8_lossy(&refused.stderr);
+    assert!(!refused.status.success() && said.contains("3 levels below"), "{said}");
+    assert_eq!(rohan.json(&["ls"])["terminals"], json!([]), "nothing started there");
+    let started = from(&chain[2]);
+    assert!(started.status.success(), "{}", String::from_utf8_lossy(&started.stderr));
+    assert_eq!(get(&rohan, "t1")["state"], "live");
+}
+
+#[test]
 fn a_waited_rm_run_on_another_machine_brings_its_output_back_and_leaves_nothing_there() {
     let (rohan, s) = with_rohan();
     let out = s.core(&["run", "--on", "rohan", "--rm", "sh", "-c", "echo from afar; exit 6"]);

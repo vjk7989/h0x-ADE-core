@@ -884,6 +884,32 @@
         ],
         "type": "object"
       },
+      "Report": {
+        "description": "What a child sent to its parent, to show: known secret shapes redacted (a\npattern list, not a guarantee), no escape sequences, one line, at most 300\ncharacters.",
+        "properties": {
+          "ms": {
+            "description": "When it was sent, ms since the epoch.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "text": {
+            "type": "string"
+          },
+          "turn": {
+            "default": 0,
+            "description": "The sender's `turn` when it was sent.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "text",
+          "ms"
+        ],
+        "type": "object"
+      },
       "RestartAgentResult": {
         "properties": {
           "agent": {
@@ -1030,6 +1056,17 @@
               "type": "string"
             },
             "type": "object"
+          },
+          "last_report": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Report"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What it last sent to its parent."
           },
           "name": {
             "type": [
@@ -1630,6 +1667,17 @@
               "type": "string"
             },
             "type": "object"
+          },
+          "last_report": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Report"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What it last sent to its parent."
           },
           "name": {
             "type": [
@@ -5061,7 +5109,7 @@
       }
     },
     {
-      "description": "Snapshot of matching terminals, then every fact change in order (created, lost, restarted, keep, finished, removed, status, turn, title, labels, size, doc) as `event` notifications, `heartbeat` every 15 s, and `missed` + fresh snapshot for a subscriber that fell behind.",
+      "description": "Snapshot of matching terminals, then every fact change in order (created, lost, restarted, keep, finished, removed, status, turn, title, labels, report, size, doc) as `event` notifications, `heartbeat` every 15 s, and `missed` + fresh snapshot for a subscriber that fell behind.",
       "errors": [
         {
           "code": -32000,

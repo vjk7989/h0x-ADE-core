@@ -118,6 +118,20 @@ fn lines(out: &Output) -> Vec<String> {
     String::from_utf8_lossy(&out.stdout).lines().map(|l| l.trim_end().to_owned()).collect()
 }
 
+/// What a top-level Codex without `developer_instructions` of its own gets, then `rest` in brackets.
+#[cfg(unix)]
+fn hinted(rest: &[&str]) -> Vec<String> {
+    hinted_by(h0x_core::session_hook::SESSIONS_HINT, rest)
+}
+
+/// `hinted`, with the text for a top-level session or a child's.
+#[cfg(unix)]
+fn hinted_by(hint: &str, rest: &[&str]) -> Vec<String> {
+    let hint = serde_json::json!(hint);
+    let pair = ["[-c]".to_owned(), format!("[developer_instructions={hint}]")];
+    pair.into_iter().chain(rest.iter().map(|a| format!("[{a}]"))).collect()
+}
+
 /// Arguments with a space, an empty word, `=`, a quote and a flag-like word.
 #[cfg(unix)]
 const ARGS: [&str; 5] = ["a b", "", "--model=x", "q\"uote", "-p"];
@@ -632,7 +646,7 @@ fn codex_edge_inside_a_terminal_the_notify_hook_is_added_only_without_the_person
     };
 
     let got = inside(&["exec", "hi there"]);
-    assert_eq!(got.len(), 4, "{got:?}");
+    assert_eq!(got.len(), 6, "{got:?}");
     assert_eq!(got[0], "[-c]");
     let value = got[1].strip_prefix('[').and_then(|v| v.strip_suffix(']')).unwrap();
     let table: toml::Table = value.parse().unwrap_or_else(|e| panic!("{value}: {e}"));
@@ -640,16 +654,16 @@ fn codex_edge_inside_a_terminal_the_notify_hook_is_added_only_without_the_person
     assert_eq!(notify.len(), 5, "{notify:?}");
     assert!(notify[0].as_str().is_some_and(|exe| !exe.is_empty()), "{notify:?}");
     assert_eq!(notify[1..], ["hook", "session", "--agent", "codex"].map(toml::Value::from));
-    assert_eq!(got[2..], ["[exec]", "[hi there]"]);
+    assert_eq!(got[2..], hinted(&["exec", "hi there"]));
     assert!(!config.exists(), "the config is only read, never written");
 
     // A commented-out notify is not theirs.
     std::fs::write(&config, "# notify = [\"/usr/bin/mine\"]\n").unwrap();
-    assert_eq!(inside(&["x"]).len(), 3);
+    assert_eq!(inside(&["x"]).len(), 5);
     // Theirs, as a key or a table: passed through untouched, and the file is unchanged.
     for own in ["notify = [\"/usr/bin/mine\"]\n", "[notify]\nprogram = \"mine\"\n"] {
         std::fs::write(&config, own).unwrap();
-        assert_eq!(inside(&["x"]), ["[x]"], "{own:?}");
+        assert_eq!(inside(&["x"]), hinted(&["x"]), "{own:?}");
         assert_eq!(std::fs::read_to_string(&config).unwrap(), own);
     }
     // A config that does not parse: theirs may be in it, so nothing is added.
@@ -658,8 +672,7 @@ fn codex_edge_inside_a_terminal_the_notify_hook_is_added_only_without_the_person
     std::fs::remove_file(&config).unwrap();
     let owns: [&[&str]; 3] = [&["-c", "notify=[]", "x"], &["--config", "notify=[]"], &["--config=notify=[]"]];
     for own in owns {
-        let want: Vec<String> = own.iter().map(|a| format!("[{a}]")).collect();
-        assert_eq!(inside(own), want, "{own:?}");
+        assert_eq!(inside(own), hinted(own), "{own:?}");
     }
 
     // Outside a terminal: unchanged, even with no config at all.
@@ -2410,7 +2423,7 @@ fn a_codex_with_a_settings_word_is_no_claude() {
     let home = h.rig.root.join("codex-home");
     // `-c notify=[]`: their own notify, so nothing of ours is due.
     let (got, err) = h.run_with(&["-c", "notify=[]", "--settings", "{}"], &[("CODEX_HOME", home.to_str().unwrap())]);
-    assert_eq!((got, err.as_str()), (["[-c]", "[notify=[]]", "[--settings]", "[{}]"].map(str::to_owned).to_vec(), ""));
+    assert_eq!((got, err.as_str()), (hinted(&["-c", "notify=[]", "--settings", "{}"]), ""));
     assert_eq!(h.asked(), 0);
 }
 
@@ -2534,7 +2547,7 @@ fn a_codex_leaves_the_marker_for_the_next_claude_whose_exit_code_stays() {
     let run_codex = || {
         let out = in_session(&h.rig, &h.s, &codex, &["-c", "notify=[]", "a b"], &home);
         assert_eq!((out.status.code(), stderr_of(&out)), (Some(3), String::new()));
-        assert_eq!(lines(&out), ["[-c]", "[notify=[]]", "[a b]"]);
+        assert_eq!(lines(&out), hinted(&["-c", "notify=[]", "a b"]));
     };
     run_codex();
     assert!(!seen.exists(), "a codex says nothing about the guard");
@@ -2578,4 +2591,438 @@ fn a_state_folder_that_cannot_be_written_says_nothing_of_a_switch() {
         assert_eq!(h.run_with(&["x"], &env), (want.clone(), String::new()));
     }
     rights(0o700); // or the rig can't be cleared
+}
+
+// --- the sessions hint and the terminal's own h0x-core (TEAM-2 test writer) --------------------
+
+/// A rig with a `codex` shim, a fake `codex` that prints its words, and a home for it.
+#[cfg(unix)]
+fn codex_rig(name: &str) -> (Rig, PathBuf, String) {
+    let rig = Rig::new(name);
+    let codex = rig.root.join("shim").join("codex");
+    std::os::unix::fs::symlink(BIN, &codex).unwrap();
+    rig.fake();
+    std::fs::rename(rig.real.join("claude"), rig.real.join("codex")).unwrap();
+    let home = rig.root.join("codex home");
+    std::fs::create_dir_all(&home).unwrap();
+    let home = home.to_str().unwrap().to_owned();
+    (rig, codex, home)
+}
+
+/// A child gets our `notify` and the child's text; with a top-level terminal beside it as the control.
+#[cfg(unix)]
+#[test]
+fn a_child_codex_is_told_the_childs_text() {
+    let (rig, codex, home) = codex_rig("codex-child");
+    let s = common::Session::new();
+    let extra = [("CODEX_HOME", home.as_str())];
+    let top = lines(&in_session(&rig, &s, &codex, &["hi"], &extra));
+    assert_eq!(top[2..], hinted(&["hi"]), "{top:?}");
+
+    let parent = common::run(&s, &["sleep", "100"]);
+    let out = s.root.join("child.out");
+    let body = format!(
+        "export PATH='{}' CODEX_HOME='{home}'; '{}' hi > '{}'; : > '{}'; sleep 100",
+        rig.path(),
+        codex.display(),
+        out.display(),
+        s.root.join("child.done").display()
+    );
+    common::run(&s, &["--parent", &parent, "sh", "-c", &body]);
+    common::wait_until("the child", || s.root.join("child.done").exists());
+    let child: Vec<String> = std::fs::read_to_string(out).unwrap().lines().map(str::to_owned).collect();
+    assert_eq!(child[0], "[-c]", "{child:?}");
+    assert!(child[1].starts_with("[notify="), "{child:?}");
+    assert_eq!(child[2..], hinted_by(h0x_core::session_hook::CHILD_SESSIONS_HINT, &["hi"]), "{child:?}");
+}
+
+/// `H0X_SESSIONS_HINT` as `terminal.run` sets it for a terminal: exactly `0` switches the hint off,
+/// for both agents, also in a child, which has its own text. The Token Saver text follows only its own switch.
+#[cfg(unix)]
+#[test]
+fn only_a_zero_switches_the_hint_off_and_the_token_saver_text_never_depends_on_it() {
+    let (rig, codex, home) = codex_rig("hint-switch");
+    // As Claude does: its words, then its SessionStart hook, whose output is what Claude is told.
+    write_fake(
+        &rig.real.join("claude"),
+        "#!/bin/sh\nfor a; do printf '[%s]\\n' \"$a\"; done\n\
+         echo '{\"session_id\":\"0b1c2d3e-4f50-4a6b-8c7d-9e0f1a2b3c4d\",\"source\":\"startup\"}' | \
+         \"$H0X_CORE_EXE\" hook session --agent claude\n",
+    );
+    let s = common::Session::new();
+    let parent = common::run(&s, &["sleep", "100"]);
+    let mut n = 0;
+    for value in [None, Some(""), Some("1"), Some("00"), Some("false"), Some("0")] {
+        for child in [false, true] {
+            n += 1;
+            let what = format!("{value:?}, child: {child}");
+            let out = |name: &str| s.root.join(format!("switch-{n}-{name}"));
+            let body = format!(
+                "export PATH='{}'; for i in 0 1; do H0X_TOKEN_SAVER=$i '{}' hi > '{}'$i; done; '{}' hi > '{}'; \
+                 : > '{}'; sleep 100",
+                rig.path(),
+                rig.shim.display(),
+                out("claude").display(),
+                codex.display(),
+                out("codex").display(),
+                out("done").display()
+            );
+            let mut env = serde_json::json!({"CODEX_HOME": home});
+            if let Some(value) = value {
+                env["H0X_SESSIONS_HINT"] = value.into();
+            }
+            let params =
+                serde_json::json!({"argv": ["sh", "-c", body], "env": env, "parent": child.then_some(&parent)});
+            let started = s.connect().call(1, "terminal.run", params);
+            assert!(started["error"].is_null(), "{what}: {started}");
+            common::wait_until(&what, || out("done").exists());
+
+            let hint = value != Some("0");
+            let words = match child {
+                true => h0x_core::session_hook::CHILD_SESSIONS_HINT,
+                false => h0x_core::session_hook::SESSIONS_HINT,
+            };
+            let told = serde_json::json!({"hookSpecificOutput": {
+                "hookEventName": "SessionStart", "additionalContext": words}});
+            let read = |name: &str| -> Vec<String> {
+                std::fs::read_to_string(out(name)).unwrap().lines().map(str::to_owned).collect()
+            };
+            for (name, saver) in [("claude0", false), ("claude1", true)] {
+                let mut want =
+                    vec!["[--settings]".to_owned(), format!("[{}]", claude_settings(saver)), "[hi]".to_owned()];
+                want.extend(hint.then(|| told.to_string()));
+                assert_eq!(read(name), want, "{what}, Token Saver: {saver}");
+            }
+            let got = read("codex");
+            assert!(got[1].starts_with("[notify="), "{what}: {got:?}");
+            assert_eq!(got[2..], if hint { hinted_by(words, &["hi"]) } else { vec!["[hi]".to_owned()] }, "{what}");
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_core_that_is_late_broken_or_gone_starts_codex_soon_and_without_the_hint() {
+    let (rig, codex, home) = codex_rig("codex-core");
+    let s = common::Session::new();
+    let limit = std::time::Duration::from_secs(3);
+    let start = |what: &str, env: &[(&str, String)]| {
+        let mut cmd = s.program(&codex);
+        cmd.args(["a b", "-p"]).env("PATH", rig.path()).env("CODEX_HOME", &home);
+        cmd.envs(env.iter().map(|(k, v)| (*k, v.as_str())));
+        let begun = std::time::Instant::now();
+        let out = cmd.output().unwrap();
+        assert!(begun.elapsed() < limit, "{what}: {:?}", begun.elapsed());
+        assert_eq!((out.status.code(), stderr_of(&out).as_str()), (Some(0), ""), "{what}");
+        lines(&out)
+    };
+    let answers = |name: &str, get: Option<(u64, String)>, vouch: Option<(u64, String)>| {
+        let env = common::fake_core(&s.root.join(name), move |method| match method {
+            "terminal.vouch" => vouch.clone(),
+            "terminal.get" => get.clone(),
+            other => panic!("asked {other}"),
+        });
+        start(name, &env)
+    };
+    let vouched = || Some((0, common::VOUCHED.to_owned()));
+    let good = Some((0, format!("{}\n", common::TOP_LEVEL)));
+    assert_eq!(answers("good", good.clone(), vouched()), hinted(&["a b", "-p"]), "the stand-in works");
+
+    let bare = ["[a b]", "[-p]"];
+    for (n, (what, get)) in common::no_answers().into_iter().enumerate() {
+        assert_eq!(answers(&format!("bad-{n}"), get, vouched()), bare, "{what}");
+    }
+    assert_eq!(answers("mute", good, None), bare, "a core that never answers at all");
+    let gone = s.root.join("gone").display().to_string();
+    let env = [("H0X_TERMINAL_ID", "t1".into()), ("H0X_SCOPE", "secret".into()), ("H0X_TERMINAL_SOCKET", gone)];
+    assert_eq!(start("gone", &env), bare, "a stopped core");
+}
+
+/// Everything below `dir`: when it was changed and what it holds.
+#[cfg(unix)]
+fn snapshot(dir: &Path) -> std::collections::BTreeMap<PathBuf, (std::time::SystemTime, Vec<u8>)> {
+    let mut all = std::collections::BTreeMap::new();
+    let mut open = vec![dir.to_path_buf()];
+    while let Some(path) = open.pop() {
+        let meta = std::fs::symlink_metadata(&path).unwrap();
+        let mut text = Vec::new();
+        if meta.is_dir() {
+            open.extend(std::fs::read_dir(&path).unwrap().map(|e| e.unwrap().path()));
+        } else {
+            text = std::fs::read(&path).unwrap();
+        }
+        all.insert(path, (meta.modified().unwrap(), text));
+    }
+    all
+}
+
+/// Both agents get the hint, and the person's own folders keep every file and date.
+#[cfg(unix)]
+#[test]
+fn telling_claude_and_codex_writes_nothing_into_the_persons_folders() {
+    let (rig, codex, _) = codex_rig("untouched");
+    // As Claude does: its SessionStart hook is run, and what it prints is what Claude is told.
+    write_fake(
+        &rig.real.join("claude"),
+        "#!/bin/sh\necho '{\"session_id\":\"0b1c2d3e-4f50-4a6b-8c7d-9e0f1a2b3c4d\",\"source\":\"startup\"}' | \
+         \"$H0X_CORE_EXE\" hook session --agent claude\n",
+    );
+    let s = common::Session::new();
+    let person = s.root.join("person");
+    for (file, text) in [
+        (".claude/settings.json", "{\"model\":\"opus\"}"),
+        (".claude/CLAUDE.md", "mine\n"),
+        (".claude/projects/p/s.jsonl", "{}\n"),
+        (".claude.json", "{}"),
+        (".codex/config.toml", "model = \"o3\"\n"),
+        (".codex/AGENTS.md", "mine\n"),
+        (".codex/hooks.json", "{}"),
+        ("work/.codex/config.toml", "model = \"o3\"\n"),
+        ("work/.claude/settings.json", "{}"),
+        ("work/AGENTS.md", "mine\n"),
+    ] {
+        let file = person.join(file);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, text).unwrap();
+    }
+    let before = snapshot(&person);
+    // So that a rewrite of the same text shows in the date.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+
+    let path = rig.path();
+    let env = [("PATH", path.as_str()), ("HOME", person.to_str().unwrap()), ("FAKE_EXIT", "0")];
+    let work = person.join("work");
+    for (program, word) in [(&rig.shim, "additionalContext"), (&codex, "developer_instructions=")] {
+        let out = common::in_terminal_as(&s, program.to_str().unwrap(), &["hi"], b"", Some(&work), &env);
+        let said = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert!(out.status.success() && said.contains(word) && said.contains("Hyper-0x: only when"), "{out:?}");
+    }
+    assert_eq!(snapshot(&person), before);
+}
+
+/// The rig's shim folder with the core's program in it as `h0x-core`, as the core makes it.
+fn core_shim(rig: &Rig) -> PathBuf {
+    let shim = rig.shim.with_file_name(format!("h0x-core{}", std::env::consts::EXE_SUFFIX));
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(BIN, &shim).unwrap();
+    #[cfg(windows)]
+    std::fs::copy(BIN, &shim).unwrap();
+    shim
+}
+
+/// `<shim folder>/h0x-core --version` with `H0X_CORE_EXE` as given: its exit code and output.
+fn core_version(rig: &Rig, shim: &Path, exe: Option<&std::ffi::OsStr>) -> (Option<i32>, String) {
+    let said = rig.root.join("said");
+    let mut cmd = Command::new(shim);
+    cmd.arg("--version").env("PATH", rig.path()).stdout(std::fs::File::create(&said).unwrap());
+    cmd.env_remove("H0X_TERMINAL_ID").env_remove("H0X_CORE_EXE");
+    if let Some(exe) = exe {
+        cmd.env("H0X_CORE_EXE", exe);
+    }
+    (bounded(cmd), std::fs::read_to_string(said).unwrap())
+}
+
+#[test]
+fn the_h0x_core_of_a_shim_folder_runs_itself_when_the_core_to_hand_over_to_is_no_good() {
+    let rig = Rig::new("core-exe");
+    let shim = core_shim(&rig);
+    let own = (Some(0), String::from_utf8(Command::new(BIN).arg("--version").output().unwrap().stdout).unwrap());
+    assert!(own.1.contains("h0x-core"), "{own:?}");
+    assert_eq!(core_version(&rig, &shim, None), own, "unset");
+    let other = rig.root.join("bait").join(shim.file_name().unwrap());
+    std::fs::copy(BIN, &other).unwrap();
+    for (what, exe) in [
+        ("empty", PathBuf::new()),
+        ("gone", rig.root.join("no such").join("h0x-core")),
+        ("a folder", rig.real.clone()),
+        ("this shim", shim.clone()),
+        ("another core's shim", other),
+        ("the core itself", PathBuf::from(BIN)),
+    ] {
+        assert_eq!(core_version(&rig, &shim, Some(exe.as_os_str())), own, "{what}");
+    }
+}
+
+/// A program in `H0X_CORE_EXE` that starts `h0x-core` from PATH again must come to an end.
+#[test]
+fn a_core_to_hand_over_to_that_calls_h0x_core_again_does_not_run_for_ever() {
+    let rig = Rig::new("core-loop");
+    let shim = core_shim(&rig);
+    let wrapper = rig.real.join(if cfg!(windows) { "wrapper.cmd" } else { "wrapper" });
+    let text = if cfg!(windows) { "@h0x-core %*\r\n" } else { "#!/bin/sh\nexec h0x-core \"$@\"\n" };
+    write_fake(&wrapper, text);
+    assert!(core_version(&rig, &shim, Some(wrapper.as_os_str())).0.is_some(), "it went round and round");
+}
+
+/// Handing over keeps every word and the exit code. (Linux finds the real program behind the link
+/// by itself, so nothing is handed over there.)
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn the_h0x_core_of_a_shim_folder_hands_its_words_to_the_core_of_the_terminal() {
+    let rig = Rig::new("core-words");
+    let shim = core_shim(&rig);
+    rig.fake();
+    let core = rig.real.join(if cfg!(windows) { "claude.cmd" } else { "claude" });
+    let out = Command::new(shim).args(ARGS).env("H0X_CORE_EXE", core).env("FAKE_EXIT", "7").output().unwrap();
+    assert_eq!(out.status.code(), Some(7), "{}", String::from_utf8_lossy(&out.stderr));
+    #[cfg(unix)]
+    assert_eq!(lines(&out), ARGS.map(|a| format!("[{a}]")));
+    #[cfg(windows)]
+    assert_eq!(lines(&out), ["[a b][y z]"]);
+}
+
+/// Whether PATH has no `h0x-core` or an old one first: a terminal finds its own core's, and the rest
+/// of the person's PATH keeps its order.
+#[cfg(unix)]
+#[test]
+fn a_terminal_finds_its_own_cores_h0x_core_and_the_persons_path_keeps_its_order() {
+    let rig = Rig::new("core-path");
+    let old = rig.root.join("old");
+    std::fs::create_dir_all(&old).unwrap();
+    write_fake(&old.join("h0x-core"), "#!/bin/sh\necho OLD\n");
+    let own = String::from_utf8(Command::new(BIN).arg("--version").output().unwrap().stdout).unwrap();
+    for person in ["/usr/bin:/bin".to_owned(), format!("{}:/usr/bin:/bin:/usr/sbin", old.display())] {
+        let mut s = common::Session::new();
+        s.env.push(("PATH".into(), person.clone()));
+        let script = "h0x-core --version; h0x-core --skill | head -1; printf '%s\\n' \"$PATH\"";
+        let out = common::in_terminal_as(&s, "/bin/sh", &["-c", script], b"", None, &[]);
+        let said = String::from_utf8_lossy(&out.stdout).into_owned();
+        let said: Vec<&str> = said.lines().collect();
+        assert_eq!(said[0], own.trim_end(), "{person}: {out:?}");
+        assert!(!said[1].is_empty() && said[1] != "OLD", "{said:?}");
+        let bin = s.root.join("state/h0x-core/test/bin");
+        assert_eq!(said[2], format!("{}:{person}", bin.display()));
+    }
+}
+
+/// A person whose `H0X_CORE_EXE` no longer names a program starts the stopped core through the shim:
+/// the folder it refreshes is the one it was started from.
+#[cfg(unix)]
+#[test]
+fn a_core_started_through_its_own_shim_folder_leaves_every_shim_working() {
+    let mut s = common::Session::new();
+    s.json(&["server", "status"]); // starts the core
+    let bin = s.root.join("state/h0x-core/test/bin");
+    assert!(s.core(&["server", "stop"]).status.success());
+    s.bin = bin.join("h0x-core");
+    let started = s.core(&["server", "status"]);
+    s.bin = BIN.into();
+    assert!(started.status.success(), "{}", stderr_of(&started));
+    for name in ["h0x-core", "claude", "codex"] {
+        let target = std::fs::canonicalize(bin.join(name));
+        assert!(target.is_ok(), "{name}: {target:?}, links to {:?}", std::fs::read_link(bin.join(name)));
+    }
+}
+
+/// A Codex that is a program, or (npm on Windows) a `.cmd`, in a folder with a space and `&`.
+fn native_codex(name: &str, batch: bool) -> Native {
+    let mut h = Native::new(name, None, batch);
+    let suffix = std::env::consts::EXE_SUFFIX;
+    if batch {
+        std::fs::rename(h.rig.real.join("claude.cmd"), h.rig.real.join("codex.cmd")).unwrap();
+    } else {
+        let program = |name: &str| h.rig.real.join(format!("{name}{suffix}"));
+        std::fs::rename(program("claude"), program("codex")).unwrap();
+    }
+    let real = h.rig.root.join("R&D tools");
+    std::fs::rename(&h.rig.real, &real).unwrap();
+    h.rig.real = real;
+    let shim = h.rig.shim.with_file_name(format!("codex{suffix}"));
+    std::fs::rename(&h.rig.shim, &shim).unwrap();
+    h.rig.shim = shim;
+    h
+}
+
+/// The hint arrives as one word next to the person's; where Windows limits the line (cmd: 8,191
+/// characters, a program: 32,767) the hint is what goes, and Codex still starts.
+#[test]
+fn a_codex_gets_the_hint_as_one_word_and_a_very_long_line_drops_only_the_hint() {
+    for &batch in installs() {
+        let h = native_codex("native-codex", batch);
+        let (home, data) = (h.s.root.join("codex-home"), h.s.root.join("data"));
+        let extra = [("CODEX_HOME", home.to_str().unwrap()), ("ProgramData", data.to_str().unwrap())];
+        let hint = format!("developer_instructions=\"{}\"", h0x_core::session_hook::SESSIONS_HINT);
+        let theirs = ["--cd", "R&D files", "say \"hi\" & 100%"];
+
+        let (got, err) = h.run(&theirs, &extra);
+        assert_eq!((got.len(), err.as_str()), (7, ""), "{got:?}");
+        assert!(got[0] == "-c" && got[1].starts_with("notify=[") && got[2] == "-c", "{got:?}");
+        assert_eq!(got[3], hint);
+        assert_eq!(got[4..], theirs);
+
+        let (fits, too_long) = if batch { (5_000, 7_100) } else { (30_000, 32_000) };
+        let (got, err) = h.run(&["exec", &"x".repeat(fits)], &extra);
+        assert_eq!((got.len(), got[3].as_str(), got[5].len(), err.as_str()), (6, hint.as_str(), fits, ""));
+        let (got, err) = h.run(&["exec", &"x".repeat(too_long)], &extra);
+        let hinted = usize::from(!cfg!(windows)) * 2;
+        assert_eq!((got.len(), err.as_str()), (4 + hinted, ""), "batch: {batch}");
+        assert!(got[1].starts_with("notify=["), "ours that fits stays");
+        assert_eq!((got[2 + hinted].as_str(), got[3 + hinted].len()), ("exec", too_long));
+    }
+}
+
+/// npm puts a `codex` for Unix shells beside `codex.cmd`; PATHEXT may be short, in small letters, or unset.
+#[cfg(windows)]
+#[test]
+fn on_windows_codex_is_found_by_pathext_and_never_as_the_file_without_an_ending() {
+    let h = native_codex("codex-pathext", true);
+    std::fs::write(h.rig.real.join("codex"), "#!/bin/sh\n").unwrap();
+    let home = h.s.root.join("codex-home");
+    let (home, data) = (home.to_str().unwrap(), h.s.root.join("data"));
+    for exts in [".CMD", ".cmd", ".COM;.EXE;.BAT;.CMD", ";;.CMD;"] {
+        let extra = [("CODEX_HOME", home), ("ProgramData", data.to_str().unwrap()), ("PATHEXT", exts)];
+        let (got, err) = h.run(&["hi"], &extra);
+        assert_eq!((got.len(), got[4].as_str(), err.as_str()), (5, "hi", ""), "{exts}: {got:?}");
+    }
+    let unset = |cmd: &mut Command| {
+        cmd.arg("hi").env("PATH", h.rig.path()).env_remove("PATHEXT").env_remove("H0X_TERMINAL_ID");
+        cmd.output().unwrap()
+    };
+    let out = unset(&mut Command::new(&h.rig.shim));
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+}
+
+/// Windows: `h0x-core` in a terminal is the core's own, before an old one on the person's PATH, whose
+/// order stays. A terminal's PATH comes from the registry, not from whoever started the core, so the
+/// person's goes with the request, as a client's own settings do; the batch file only looks at it.
+#[cfg(windows)]
+#[test]
+fn on_windows_a_terminal_finds_its_own_cores_h0x_core_before_an_old_one() {
+    let rig = Rig::new("core-path");
+    let old = rig.root.join("R&D old");
+    std::fs::create_dir_all(&old).unwrap();
+    std::fs::write(old.join("h0x-core.exe"), "old").unwrap();
+    let person = [old.display().to_string(), rig.real.display().to_string(), std::env::var("PATH").unwrap()].join(";");
+    let s = inside::Session::new();
+    let started = s.cmd(&["server", "start"]).output().unwrap();
+    assert!(started.status.success(), "{}", String::from_utf8_lossy(&started.stderr));
+
+    let script = s.root.join("look.cmd");
+    let text = r#"@echo off
+"%SystemRoot%\System32\where.exe" h0x-core > "%~dp0found"
+path > "%~dp0path"
+type nul > "%~dp0done"
+"#;
+    std::fs::write(&script, text.replace('\n', "\r\n")).unwrap();
+    let state = s.root.join("state").join("h0x-core").join(&s.name);
+    let (dir, prefix) = h0x_core::platform::endpoints(&state);
+    let core = h0x_core::platform::connect(&dir.join(format!("{prefix}{}.sock", s.name))).unwrap();
+    let run = serde_json::json!({"argv": ["cmd", "/d", "/c", &script], "cwd": &s.root, "env": {"PATH": person}});
+    h0x_core::client::call(&core, "terminal.run", run).unwrap();
+    let limit = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !s.root.join("done").exists() {
+        assert!(std::time::Instant::now() < limit, "the terminal never finished");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+
+    let norm = |p: &str| p.replace('/', "\\").to_ascii_lowercase();
+    let said = |name: &str| norm(&String::from_utf8_lossy(&std::fs::read(s.root.join(name)).unwrap()));
+    let bin = state.join("bin");
+    let found = said("found");
+    let found: Vec<&str> = found.lines().collect();
+    let want = [bin.join("h0x-core.exe"), old.join("h0x-core.exe")].map(|p| norm(&p.display().to_string()));
+    assert!(found.len() >= 2 && found[..2] == want, "{found:?}, not {want:?} first");
+    let ordered = norm(&format!("path={};{};{}", bin.display(), old.display(), rig.real.display()));
+    let path = said("path");
+    assert!(path.starts_with(&ordered), "{path}, not {ordered}");
 }

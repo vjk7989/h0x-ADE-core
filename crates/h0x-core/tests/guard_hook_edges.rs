@@ -1072,7 +1072,9 @@ mod unix {
             let mut cmd = Command::new("/bin/sh");
             cmd.args(["-c", script, BIN]).env_clear().env("HOME", &h.root).current_dir(&h.root);
             let env: Vec<_> = h.command().get_envs().map(|(k, v)| (k.to_owned(), v.unwrap().to_owned())).collect();
-            finish(cmd.envs(env).stdout(Stdio::piped()), &h.event("Bash", &json!({"command": command})))
+            // Without a command nothing is written: a closed input would break the writer's pipe.
+            let input = if command.is_empty() { Vec::new() } else { h.event("Bash", &json!({"command": command})) };
+            finish(cmd.envs(env).stdout(Stdio::piped()), &input)
         };
         let (code, _, err) = run(r#"exec "$0" guard claude >&-"#, "cat ~/.ssh/id_rsa");
         assert_eq!(code, Some(2), "{err}");

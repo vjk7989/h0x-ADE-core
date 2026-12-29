@@ -33,13 +33,16 @@ impl Terminal {
 impl Core {
     pub(crate) fn spawn_failed(&self, st: &mut crate::runtime::State, id: u32) {
         let t = st.reg.terminals.get_mut(&id).expect("failed spawn");
-        t.holder = None;
-        t.pid = None;
         if st.killing.contains(&id) || !t.keep || t.reason.as_deref().is_none_or(|r| r == "spawn_pending") {
             let reason = t.reason.clone().filter(|r| r != "spawn_pending").unwrap_or_else(|| "holder_lost".into());
             self.record_finish(st, id, proto::Exit { code: None, signal: None }, &reason);
         } else {
             t.schedule_restart(now_ms());
+        }
+        // Only now: finish counts a loss by the holder or pid; `--rm` may have removed the record.
+        if let Some(t) = st.reg.terminals.get_mut(&id) {
+            t.holder = None;
+            t.pid = None;
         }
         self.save(st);
         self.changed.notify_waiters();
@@ -100,7 +103,7 @@ impl Core {
                 .unwrap_or_else(|| {
                     env.get("HOME").or_else(|| env.get("USERPROFILE")).cloned().unwrap_or_else(|| "/".into())
                 });
-            let (env, scope) = crate::api::terminal_env(&self, id, &cwd, env);
+            let (env, scope) = crate::api::terminal_env(&self, id, &cwd, env, t.parent.is_some());
             t.scope = Some(scope);
             t.holder = Some(instance);
             t.argv = shell.clone();
@@ -372,6 +375,70 @@ mod tests {
         t.schedule_restart(100_000);
         assert_eq!(t.restart_delay_ms, 3000);
         assert!(t.is_live());
+    }
+
+    fn running(reg: &mut Registry, keep: bool, holder: Option<&str>, pid: Option<u32>) -> u32 {
+        let id = reg.create(NewTerminal { argv: vec!["sh".into()], keep, ..Default::default() }, 0).unwrap();
+        respawned(reg, id, holder, pid, None);
+        id
+    }
+
+    fn respawned(reg: &mut Registry, id: u32, holder: Option<&str>, pid: Option<u32>, started: Option<u64>) {
+        let t = reg.terminals.get_mut(&id).unwrap();
+        t.holder = holder.map(Into::into);
+        t.pid = pid;
+        t.program_started_ms = started;
+    }
+
+    /// Loses the terminal; its restart delay, and when it may restart.
+    fn lose(reg: &mut Registry, id: u32, reason: &str, now: u64) -> (u64, u64) {
+        reg.finish(id, None, None, reason, now);
+        let t = &reg.terminals[&id];
+        assert_eq!((t.is_live(), t.reason.as_deref()), (true, Some(reason)));
+        assert_eq!((t.holder.as_deref(), t.pid, t.finished_ms), (None, None, None), "{reason}");
+        (t.restart_delay_ms, t.restart_after_ms)
+    }
+
+    #[test]
+    fn one_loss_reported_three_times_counts_once_and_keeps_the_last_reason() {
+        let mut reg = Registry::default();
+        let id = running(&mut reg, true, Some("h1"), Some(7));
+        for (reason, now) in [("signaled", 100_000), ("server_stop", 100_500), ("stopped_by_restart", 200_000)] {
+            assert_eq!(lose(&mut reg, id, reason, now), (1500, 101_500), "{reason}");
+        }
+    }
+
+    #[test]
+    fn a_loss_counts_with_only_a_holder_or_only_a_pid() {
+        for (holder, pid) in [(Some("h1"), None), (None, Some(7))] {
+            for reason in ["holder_lost", "stopped_by_restart", "server_stop", "host_shutdown", "signaled"] {
+                let mut reg = Registry::default();
+                let id = running(&mut reg, true, holder, pid);
+                assert_eq!(lose(&mut reg, id, reason, 100_000), (1500, 101_500), "{reason}, {holder:?}, {pid:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn each_new_program_lost_counts_again_until_one_ran_ten_seconds() {
+        let mut reg = Registry::default();
+        let id = running(&mut reg, true, Some("h1"), Some(7));
+        assert_eq!(lose(&mut reg, id, "holder_lost", 100_000), (1500, 101_500));
+        respawned(&mut reg, id, Some("h2"), Some(8), Some(102_000));
+        assert_eq!(lose(&mut reg, id, "holder_lost", 111_999), (3000, 114_999), "ran just under 10 s");
+        assert_eq!(lose(&mut reg, id, "server_stop", 112_000), (3000, 114_999), "the same loss");
+        respawned(&mut reg, id, Some("h3"), Some(9), Some(115_000));
+        assert_eq!(lose(&mut reg, id, "holder_lost", 125_000), (1500, 126_500), "ran 10 s");
+    }
+
+    #[test]
+    fn a_terminal_without_keep_finishes_and_schedules_nothing() {
+        let mut reg = Registry::default();
+        let id = running(&mut reg, false, Some("h1"), Some(7));
+        reg.finish(id, None, None, "holder_lost", 100_000);
+        let t = &reg.terminals[&id];
+        assert_eq!((t.state.as_str(), t.reason.as_deref()), ("finished", Some("holder_lost")));
+        assert_eq!((t.finished_ms, t.restart_delay_ms, t.restart_after_ms), (Some(100_000), 0, 0));
     }
 
     const UUID: &str = "123e4567-e89b-42d3-a456-426614174000";

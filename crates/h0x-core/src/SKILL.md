@@ -28,7 +28,8 @@ h0x-core run --bg --name review --cwd /path/to/repo reviewer "Review only src/x.
   your output. Give each agent a name and an exact scope.
 - Run agents interactively, never `pi -p` or another one-shot print mode.
   They must remain watchable, steerable, and available for another turn.
-- Do not let children start more agents unless you explicitly assign that.
+- A session started by a session opens more only when a person asks in it, not
+  because its task says so.
 - Put the first task in `run`: a send to a booting agent can be dropped.
   Templates combine their instructions and your task into the first message.
 - Without a fitting template, start an interactive agent directly:
@@ -53,6 +54,57 @@ NOT sent; `h0x-core get <t>` keeps `first_message: {sent: false, reason}` for la
 inspection, even after the core restarts. To recover: `h0x-core read <t>`; resolve readiness first (a trust dialog may need
 `h0x-core keys <t> down enter`), then send the task. Do not blindly resend after a
 failed send: it may still have arrived; read first.
+
+## Sessions that start sessions
+
+`run --bg --name NAME AGENT 'TASK'` starts `claude`, `codex`, `opencode`,
+`gemini` or `agy` with that first task. A new session knows nothing of yours:
+put the goal, what was decided, the files and what done means in TASK.
+
+Steer the ones you started with `send`, `wait`, `read` and `kill`; `ls` lists
+their state, so do not ask them for it. Their questions and permission prompts
+are for your user.
+
+A session that was itself started by a session opens more only when a person
+asks it to. Three levels below the session a person started, `run` is refused.
+`run --no-parent` is the person's way out: that session has no parent and its
+count starts again (from a shell already three levels down `run` stays refused).
+
+Claude Code, Codex and OpenCode are told this when they start
+(`H0X_SESSIONS_HINT=0` in the terminal's environment switches it off; OpenCode
+takes the value the terminal started with).
+
+## Worktrees: own files for each session
+
+A session that will change files in a git repository gets its own folder and
+branch, so two sessions never write the same files. One that only reads or
+checks uses the main folder. Use these commands, never plain `git worktree` or
+a `wt` of your own.
+
+```sh
+h0x-core worktree create fix-tests        # from the repository; prints the new folder's `path`
+h0x-core run --bg --name fix --cwd '<path>' claude "Fix the failing test in x.rs. Commit your work."
+h0x-core worktree list                    # every worktree; `dirty` = unsaved work, `ahead` = its own commits
+h0x-core worktree merge '<path>'          # only when your user says so
+h0x-core worktree remove '<path>'         # throw the folder away without merging
+```
+
+- `create` makes a new branch from the default branch (`--base` for another), or
+  checks out an existing one. It fails if that branch already has a worktree.
+  The folder is `~/.h0x/worktrees/<repo>/<branch>`.
+- `merge` also commits whatever the folder has not committed, untracked files
+  included, joins the branch into one commit on the default branch (`--target`,
+  `--no-squash` change that), then removes the folder and the branch. Stop the
+  session working there first.
+- A conflict fails with `conflict` and names the files; the target branch is not
+  changed. Show your user; rebase and resolve in the folder, then merge again.
+- Merge also fails, leaving the target alone, when the main folder has uncommitted
+  changes to the same files.
+- `remove` refuses a folder with uncommitted or untracked files (`dirty`), and
+  submodule commits that no remote has (`unpushed`). `--force` discards them:
+  only when your user says so. An unmerged branch is kept.
+- Outside a git repository, or with `missing_tool`, say so and give each session
+  different files.
 
 ## Talk, wait, and collect results
 
@@ -285,5 +337,7 @@ paths start at your current folder. Prefer explicit paths for remote work.
   every terminal. Tests need their own `H0X_CORE_SESSION` and scratch XDG paths.
 - Errors are `{error: {kind, message, hint}}` on stderr. Exit codes include
   3 not_found, 7 needs_target, 9 blocked, 10 status_mismatch, 11 finished.
-- Codex must run with `--no-daemon` (including templates), or its commands
-  execute outside h0x-core.
+- A Codex whose `codex --help` lists `--no-daemon` shares one background server:
+  start it with that option (also in templates), or its commands execute outside
+  h0x-core. Older versions (0.147.0 and before) refuse the option: start them
+  without it.

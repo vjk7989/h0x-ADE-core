@@ -580,6 +580,17 @@ async fn a_batch_of_status_reports_reaches_a_mirror_with_the_whole_record_set() 
 }
 
 #[test]
+fn a_mirror_takes_each_report_whole_and_changes_nothing_else() {
+    // From a core too old to have sent one: no such field yet.
+    let mut record = json!({"address": "rohan/t2", "state": "live", "turn": 4});
+    for (text, turn) in [("first", 3), ("second", 4)] {
+        let report = json!({"text": text, "ms": 7, "turn": turn});
+        apply(&mut record, "report", &json!({"last_report": report}));
+        assert_eq!(record, json!({"address": "rohan/t2", "state": "live", "turn": 4, "last_report": report}));
+    }
+}
+
+#[test]
 fn the_line_lost_notice_shows_even_if_the_line_dropped_mid_sequence() {
     let mut screen = ghostty_vt::Terminal::new(80, 24, 0);
     screen.write(b"\x1b_Gm=1;AAAA");

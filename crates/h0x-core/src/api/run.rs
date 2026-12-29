@@ -92,12 +92,83 @@ pub(crate) fn not_stopping(st: &crate::runtime::State) -> Result<(), RpcError> {
     }
 }
 
+/// Sessions start sessions down to this many levels below the one a person started.
+const MAX_LEVELS: usize = 3;
+
+/// Refuses a run asked from a terminal here that is already `MAX_LEVELS` parents down. A parent on
+/// another machine counts as one level: its own chain is not known here.
+pub(crate) fn check_levels(reg: &crate::terminals::Registry, caller: Option<&str>) -> Result<(), RpcError> {
+    let here = |name: &str| reg.terminals.get(&crate::terminals::parse_id(name)?);
+    let up = std::iter::successors(caller.and_then(here), |t| here(t.parent.as_deref()?));
+    if up.take(MAX_LEVELS).filter(|t| t.parent.is_some()).count() < MAX_LEVELS {
+        return Ok(());
+    }
+    Err(RpcError::invalid_params(format!(
+        "not started: this session is already {MAX_LEVELS} levels below the one a person started"
+    ))
+    .with_hint("do the work here, or report back with h0x-core send and ask for it there"))
+}
+
+/// `AGENT 'TASK'` in the form each agent takes a first task. Only a name and one task: a word with a
+/// space that is no option and no folder under `cwd` (OpenCode opens a folder given so).
+fn first_task(argv: &mut Vec<String>, cwd: &str) {
+    let [agent, task] = argv.as_slice() else { return };
+    let flag = match agent.as_str() {
+        "opencode" => "--prompt",
+        "gemini" | "agy" => "-i",
+        _ => return,
+    };
+    let folder = std::path::Path::new(cwd).join(task).is_dir();
+    if !task.starts_with('-') && !task.trim().is_empty() && task.contains(char::is_whitespace) && !folder {
+        argv.insert(1, flag.into());
+    }
+}
+
+/// OpenCode's per-run config, merged with the person's own.
+const OPENCODE_CONFIG: &str = "OPENCODE_CONFIG_CONTENT";
+
+/// Gives an OpenCode started in this terminal the sessions hint, as a file of the state folder named
+/// in `OPENCODE_CONFIG`. A value of the person's own stays; `H0X_SESSIONS_HINT=0` sets none.
+fn opencode_hint(env: &mut BTreeMap<String, String>, state: &std::path::Path, child: bool) {
+    use crate::session_hook::{CHILD_SESSIONS_HINT, SESSIONS_HINT};
+    let files = [("sessions-hint.md", SESSIONS_HINT), ("sessions-hint-child.md", CHILD_SESSIONS_HINT)];
+    let config = |name: &str| serde_json::json!({"instructions": [state.join(name).to_string_lossy()]}).to_string();
+    // Ours, from any core (one started inside another's terminal inherits it), is not the person's.
+    let ours = |value: &str| {
+        let Ok(serde_json::Value::Object(map)) = serde_json::from_str(value) else { return false };
+        let list = map.get("instructions").and_then(serde_json::Value::as_array);
+        let Some([serde_json::Value::String(path)]) = list.map(Vec::as_slice) else { return false };
+        let name = std::path::Path::new(path).file_name();
+        map.len() == 1 && files.iter().any(|(file, _)| name.is_some_and(|name| name == *file))
+    };
+    // Windows takes a variable's name in any case.
+    let key = |name: &str| env.keys().find(|k| *k == name || (cfg!(windows) && k.eq_ignore_ascii_case(name))).cloned();
+    let (set, switch) = (key(OPENCODE_CONFIG), key("H0X_SESSIONS_HINT"));
+    if let Some(set) = set {
+        if !ours(&env[&set]) {
+            return;
+        }
+        env.remove(&set);
+    }
+    if switch.is_some_and(|switch| env[&switch] == "0") {
+        return;
+    }
+    let (name, text) = files[usize::from(child)];
+    let file = state.join(name);
+    if std::fs::read_to_string(&file).is_ok_and(|old| old == text)
+        || crate::paths::write_atomic_unique(&file, text.as_bytes()).is_ok()
+    {
+        env.insert(OPENCODE_CONFIG.into(), config(name));
+    }
+}
+
 pub(super) async fn start(
     core: &Arc<Core>,
-    p: RunParams,
+    mut p: RunParams,
     template: Option<crate::templates::Template>,
 ) -> Result<(Terminal, Option<Watching>), RpcError> {
     not_stopping(&core.lock())?;
+    check_levels(&core.lock().reg, p.caller.as_deref())?;
     core.ensure_holder().await.map_err(|e| {
         RpcError::new(
             "unavailable",
@@ -114,6 +185,7 @@ pub(super) async fn start(
     // A caller on another machine has no folder here: home, then.
     let from_afar = p.caller.as_deref().is_some_and(|c| c.contains('/'));
     let cwd = crate::exec::folder(p.cwd.as_deref(), from_afar);
+    first_task(&mut p.argv, &cwd);
     let env = child_env(crate::platform::program_env().await, p.env.clone());
     let identity = format!(
         "{} {}",
@@ -134,6 +206,8 @@ pub(super) async fn start(
             .map(crate::terminals::address),
         _ => None,
     };
+    check_levels(&core.lock().reg, parent.as_deref())?; // `--parent` may name a deeper one than the caller
+    let child = parent.is_some();
     let (id, rx, hold) = {
         let mut st = core.lock();
         not_stopping(&st)?;
@@ -172,7 +246,7 @@ pub(super) async fn start(
             display.apply(&mut screen);
         }
         st.screens.insert(id, screen);
-        let (env, scope) = terminal_env(core, id, &cwd, env);
+        let (env, scope) = terminal_env(core, id, &cwd, env, child);
         st.reg.terminals.get_mut(&id).expect("just created").scope = Some(scope);
         let (tx, rx) = tokio::sync::oneshot::channel();
         st.pending.insert(id, tx);
@@ -237,10 +311,12 @@ pub(crate) fn terminal_env(
     id: u32,
     cwd: &str,
     mut env: BTreeMap<String, String>,
+    child: bool,
 ) -> (BTreeMap<String, String>, String) {
     let address = crate::terminals::address(id);
     claude_telemetry_env(&mut env, crate::telemetry::port(), &address);
     env.insert("H0X_TERMINAL_ID".into(), address);
+    opencode_hint(&mut env, &core.paths.state, child);
     if let Some(exe) = crate::client::own_exe() {
         env.insert("H0X_CORE_EXE".into(), exe.to_string_lossy().into_owned()); // the Token Saver hook's command
     }
@@ -489,5 +565,168 @@ mod tests {
         assert_eq!(env["term"], "vt100");
         // Windows keys ignore case: one TERM, the client's. Unix keys are distinct.
         assert_eq!(env.get("TERM").map(String::as_str), if cfg!(windows) { None } else { Some("xterm-256color") });
+    }
+    #[test]
+    fn a_first_task_gets_its_flag_only_as_the_one_word_after_a_plain_agent_name() {
+        let root = std::env::temp_dir().join(format!("h0x-core-first-task-{}", crate::platform::random_hex()));
+        let folder = root.join("my app");
+        std::fs::create_dir_all(&folder).unwrap();
+        let cwd = root.to_str().unwrap();
+        let after = |argv: &[&str]| {
+            let mut argv: Vec<String> = argv.iter().map(|a| a.to_string()).collect();
+            super::first_task(&mut argv, cwd);
+            argv
+        };
+        let long = "fix it ".repeat(20_000);
+        for task in [
+            "fix the typo",
+            "first\nsecond\r\nthird",
+            "say \"hi\" & 'bye' %PATH% \\",
+            "a\tb",
+            "fix é 文",
+            long.as_str(),
+        ] {
+            assert_eq!(after(&["opencode", task]), ["opencode", "--prompt", task]);
+            assert_eq!(after(&["gemini", task]), ["gemini", "-i", task]);
+            assert_eq!(after(&["agy", task]), ["agy", "-i", task]);
+        }
+        for argv in [
+            &["claude", "fix the typo"][..],
+            &["codex", "fix the typo"],
+            &["sh", "fix the typo"],
+            &["opencode"],
+            &["opencode", ""],
+            &["opencode", "serve"],
+            &["opencode", "--prompt=fix the typo"],
+            &["gemini", "-p fix the typo"],
+            &["opencode", "--prompt", "fix the typo"],
+            &["opencode", "fix the typo", "--model", "x"],
+            &["opencode", "my app"],
+            &["opencode", folder.to_str().unwrap()],
+            // Only the bare name: these take what they are given.
+            &["/usr/bin/opencode", "fix the typo"],
+            &["opencode.cmd", "fix the typo"],
+            &["gemini.exe", "fix the typo"],
+            &["C:\\Tools\\opencode.exe", "fix the typo"],
+            &[],
+        ] {
+            assert_eq!(after(argv), argv, "stays as given");
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_session_three_levels_down_starts_none_and_a_circle_of_parents_ends() {
+        let mut reg = crate::terminals::Registry::default();
+        let mut start = |parent: Option<&str>| {
+            let new = crate::terminals::NewTerminal {
+                argv: vec!["sh".into()],
+                parent: parent.map(Into::into),
+                ..Default::default()
+            };
+            crate::terminals::address(reg.create(new, 1).unwrap())
+        };
+        let top = start(None);
+        let one = start(Some(&top));
+        let two = start(Some(&one));
+        let three = start(Some(&two));
+        let four = start(Some(&three)); // from before there was a limit
+        let from_afar = start(Some("desktop/t9"));
+        let below = start(Some(&from_afar));
+        let deepest = start(Some(&below));
+        let own = start(None);
+        let (a, b) = (start(None), start(None));
+        let id = |t: &str| crate::terminals::parse_id(t).unwrap();
+        reg.terminals.get_mut(&id(&own)).unwrap().parent = Some(own.clone());
+        reg.terminals.get_mut(&id(&a)).unwrap().parent = Some(b.clone());
+        reg.terminals.get_mut(&id(&b)).unwrap().parent = Some(a.clone());
+        reg.finish(id(&two), Some(0), None, "exited", 2); // ended, still in the chain
+
+        // A person's shell (`ppid:…`), nobody, and names that are no terminal here have no level.
+        for caller in [None, Some(""), Some("ppid:42"), Some("t999"), Some("desktop/t1"), Some("no such")] {
+            assert!(super::check_levels(&reg, caller).is_ok(), "{caller:?}");
+        }
+        for caller in [&top, &one, &two, &from_afar, &below] {
+            assert!(super::check_levels(&reg, Some(caller)).is_ok(), "{caller}");
+        }
+        for caller in [&three, &four, &deepest, &own, &a, &b] {
+            let refused = super::check_levels(&reg, Some(caller)).unwrap_err().message;
+            assert!(refused.contains("not started") && refused.contains("3 levels below"), "{caller}: {refused}");
+        }
+    }
+
+    /// OpenCode reads the value as JSON and the file by the absolute path in it.
+    #[test]
+    fn opencode_gets_the_right_text_by_an_absolute_path_and_a_persons_own_value_stays() {
+        use crate::session_hook::{CHILD_SESSIONS_HINT, SESSIONS_HINT};
+        const KEY: &str = super::OPENCODE_CONFIG;
+        let odd = if cfg!(windows) { "it's a é 文 {x} %y%" } else { "a \"q\" 'r' b\\c é 文 $x *" };
+        let root = std::env::temp_dir().join(format!("h0x-core-opencode-{}", crate::platform::random_hex()));
+        let state = root.join(odd);
+        std::fs::create_dir_all(&state).unwrap();
+        let after = |state: &std::path::Path, pairs: &[(&str, &str)], child: bool| {
+            let mut env = pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            super::opencode_hint(&mut env, state, child);
+            env
+        };
+        let named = |value: &str| -> std::path::PathBuf {
+            let config: serde_json::Value = serde_json::from_str(value).unwrap_or_else(|e| panic!("{e}: {value}"));
+            assert_eq!((config.as_object().unwrap().len(), config["instructions"].as_array().unwrap().len()), (1, 1));
+            config["instructions"][0].as_str().unwrap().into()
+        };
+        let mut ours = Vec::new();
+        for (child, text) in [(false, SESSIONS_HINT), (true, CHILD_SESSIONS_HINT)] {
+            let value = after(&state, &[("A", "1")], child)[KEY].clone();
+            let file = named(&value);
+            assert!(file.is_absolute() && file.parent() == Some(state.as_path()), "{file:?}");
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+            for old in ["", "an older text"] {
+                std::fs::write(&file, old).unwrap();
+                assert_eq!(after(&state, &[], child)[KEY], value);
+                assert_eq!(std::fs::read_to_string(&file).unwrap(), text, "written again over {old:?}");
+            }
+            ours.push(value);
+        }
+        assert_eq!(std::fs::read_dir(&state).unwrap().count(), 2, "one file each, nothing left beside them");
+
+        // Ours, from a core started inside one of its terminals: this terminal's own kind counts.
+        for from in ours.iter().map(String::as_str) {
+            for (child, want) in [(false, &ours[0]), (true, &ours[1])] {
+                assert_eq!(&after(&state, &[(KEY, from)], child)[KEY], want);
+            }
+            assert!(!after(&state, &[(KEY, from), ("H0X_SESSIONS_HINT", "0")], true).contains_key(KEY));
+        }
+        // The person's own, whatever it holds.
+        for own in ["", " ", "{}", "not json", "{ \"instructions\": [\"C:\\\\mine.md\"] }\n", "{\"theme\":\"é\"}"] {
+            for switch in ["0", "1"] {
+                assert_eq!(after(&state, &[(KEY, own), ("H0X_SESSIONS_HINT", switch)], true)[KEY], own);
+            }
+        }
+        for on in ["", "1", "00", "false"] {
+            assert_eq!(after(&state, &[("H0X_SESSIONS_HINT", on)], false)[KEY], ours[0], "{on:?}");
+        }
+        assert!(!after(&state, &[("H0X_SESSIONS_HINT", "0")], false).contains_key(KEY));
+
+        // No text to point at: no value, and the rest of the environment stays.
+        let missing = root.join("missing");
+        let file = root.join("a file");
+        std::fs::write(&file, "x").unwrap();
+        let taken = root.join("taken");
+        std::fs::create_dir_all(taken.join("sessions-hint.md").join("in it")).unwrap();
+        for state in [&missing, &file, &taken] {
+            let env = after(state, &[("A", "1")], false);
+            assert_eq!((env.len(), env["A"].as_str()), (1, "1"), "{state:?}: {env:?}");
+        }
+        assert_eq!(std::fs::read_dir(&taken).unwrap().count(), 1, "no half-written file stays");
+        // A folder that takes no writes, but holds the text already.
+        #[cfg(unix)]
+        {
+            let mode = |m| std::fs::set_permissions(&state, std::os::unix::fs::PermissionsExt::from_mode(m)).unwrap();
+            mode(0o500);
+            let kept = after(&state, &[], false);
+            mode(0o700);
+            assert_eq!(kept[KEY], ours[0]);
+        }
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

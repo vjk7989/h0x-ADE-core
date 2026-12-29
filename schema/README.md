@@ -136,8 +136,16 @@ Each event's `data`, and how to apply it to a snapshot:
 | `turn` | `{turn, state}`: the turn counter after a turn ended, and the word it ended on | set `turn` |
 | `title` | `{title}` | set `title` |
 | `labels` | `{labels}`: all labels now; plus `record` (the whole `Terminal`) when it newly matches your filter | replace `labels`; with `record`, add it; with a label filter, a terminal that no longer matches leaves your view (you still get this event) |
+| `report` | `{last_report}`: `{text, ms, turn}`, what it last sent to its parent | set `last_report` |
 | `size` | `{cols, rows}` | set both |
 | `foreground` | `{pid, name, argv, cwd}`, or null: what runs in it now (the foreground process group's leader) and its folder; read about twice a second | set `foreground` |
+
+`last_report` in a `Terminal` record is what a terminal last sent to its own
+parent with `terminal.send` on the same machine: known secret shapes redacted, escape
+sequences and control characters removed, on one line, at most 300 characters.
+It is kept until the next one or the terminal's removal. Its `turn` is the
+sender's `turn` at that moment, so a turn that just ended was reported during it
+if the terminal's `turn` is `last_report.turn + 1`.
 
 Terminals on machines this core added are in the same stream, addressed as
 seen from here (`rohan/t7`), in the same order and filters (`terminal`,

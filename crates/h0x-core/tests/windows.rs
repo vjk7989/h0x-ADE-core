@@ -1163,3 +1163,28 @@ fn a_running_core_sees_machines_added_and_removed_while_it_runs() {
     assert!(back.status.success(), "{}", String::from_utf8_lossy(&back.stderr));
     assert_eq!(names(), ["vps"]);
 }
+
+/// `opencode` as npm installs it, a `.cmd` found by its bare name, gets the task and a config it can read.
+#[test]
+fn opencode_through_its_cmd_file_gets_the_task_and_the_sessions_text() {
+    let s = Session::new();
+    s.file(
+        "opencode.cmd",
+        "@echo off\r\n>\"%~dp0args\" echo %~1 [%~2]\r\n>\"%~dp0config\" set OPENCODE_CONFIG_CONTENT\r\n\
+         >\"%~dp0done\" echo x\r\nping -n 60 127.0.0.1 >nul\r\n",
+    );
+    let path = format!("{};{}", s.root.display(), std::env::var("PATH").unwrap());
+    // PATH in the request: the core takes its own from the registry.
+    let request = json!({"jsonrpc": "2.0", "id": 1, "method": "terminal.run",
+        "params": {"argv": ["opencode", "fix the typo"], "env": {"PATH": path}}});
+    let out = connect_once(&s, std::process::Stdio::piped(), Some(&format!("{request}\n")));
+    assert!(out.contains("\"result\""), "{out}");
+    wait_until("opencode", || s.root.join("done").exists());
+    let read = |name: &str| std::fs::read_to_string(s.root.join(name)).unwrap();
+    assert_eq!(read("args").trim(), "--prompt [fix the typo]");
+    let config = read("config");
+    let config: Value = serde_json::from_str(config.trim().split_once('=').unwrap().1).unwrap();
+    let file = PathBuf::from(config["instructions"][0].as_str().unwrap());
+    assert!(file.is_absolute() && file.starts_with(&s.root), "{file:?}");
+    assert_eq!(std::fs::read_to_string(file).unwrap(), h0x_core::session_hook::SESSIONS_HINT);
+}

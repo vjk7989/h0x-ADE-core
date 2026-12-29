@@ -581,6 +581,7 @@ fn apply(record: &mut Value, kind: &str, data: &Value) {
         "turn" => set(record, &["turn"]),
         "title" => set(record, &["title"]),
         "labels" => set(record, &["labels"]),
+        "report" => set(record, &["last_report"]),
         "keep" => set(record, &["keep"]),
         "size" => set(record, &["cols", "rows"]),
         "foreground" => record["foreground"] = data.clone(),
@@ -888,6 +889,9 @@ pub fn route(core: &Core, method: &str, params: &Value) -> Result<Option<(To, Va
     // Our callers travel by our id (the machine names them; see `from_peer`);
     // a peer names callers from here itself.
     if let (To::Machine(_), Some(caller)) = (&to, params["caller"].as_str()) {
+        if method == "terminal.run" {
+            crate::api::check_levels(&st.reg, Some(caller))?; // the machine cannot see this chain
+        }
         params["caller"] = format!("{}/{caller}", core.info.id).into();
     }
     Ok(Some((to, params)))

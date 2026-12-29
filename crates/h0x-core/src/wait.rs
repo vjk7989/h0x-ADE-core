@@ -69,18 +69,24 @@ fn text_of(held: &mut Vec<u8>, bytes: &[u8]) -> String {
 }
 
 /// Output without escape sequences, for matching what a person would read.
-fn strip(bytes: &[u8]) -> String {
+pub(crate) fn strip(bytes: &[u8]) -> String {
     let text = String::from_utf8_lossy(bytes);
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
-        if c != '\x1b' {
-            if !c.is_control() || c == '\n' {
-                out.push(c);
+        let next = match c {
+            // A second ESC is not taken here: it starts its own sequence.
+            '\x1b' => chars.next_if(|c| *c != '\x1b'),
+            // `ESC [` as one character.
+            '\u{9b}' => Some('['),
+            _ => {
+                if !c.is_control() || c == '\n' {
+                    out.push(c);
+                }
+                continue;
             }
-            continue;
-        }
-        match chars.next() {
+        };
+        match next {
             Some('[') => while chars.next().is_some_and(|c| !('@'..='~').contains(&c)) {},
             Some(']') | Some('P') | Some('_') => {
                 while let Some(c) = chars.next() {
@@ -93,6 +99,8 @@ fn strip(bytes: &[u8]) -> String {
                     }
                 }
             }
+            // A character set choice, `ESC ( B`: one more byte.
+            Some('(' | ')') => drop(chars.next()),
             _ => {}
         }
     }

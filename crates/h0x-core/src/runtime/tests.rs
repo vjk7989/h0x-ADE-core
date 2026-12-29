@@ -1425,6 +1425,39 @@ async fn keep_off_finishes_only_a_terminal_without_a_holder() {
     }
 }
 
+#[tokio::test]
+async fn a_late_first_spawn_failure_backs_off_when_kept_and_finishes_when_not() {
+    for keep in [true, false] {
+        let (core, root) = test_core();
+        // Kept: the first failure, then the failed replacement.
+        let delays: &[u64] = if keep { &[1500, 3000] } else { &[0] };
+        {
+            let mut st = core.lock();
+            let new = crate::terminals::NewTerminal { argv: vec!["sh".into()], keep, ..Default::default() };
+            let id = st.reg.create(new, now_ms()).unwrap();
+            st.reg.terminals.get_mut(&id).unwrap().reason = Some("spawn_pending".into());
+            for &delay in delays {
+                st.reg.terminals.get_mut(&id).unwrap().holder = Some("h1".into());
+                let before = now_ms();
+                core.spawn_failed(&mut st, id);
+                let t = &st.reg.terminals[&id];
+                assert_eq!((t.is_live(), t.reason.as_deref()), (keep, Some("holder_lost")));
+                assert_eq!((t.holder.as_deref(), t.pid), (None, None), "keep={keep}");
+                assert_eq!(t.finished_ms.is_none(), keep);
+                assert_eq!(t.restart_delay_ms, delay, "keep={keep}");
+                if keep {
+                    assert!(t.restart_after_ms >= before + delay, "{} < {before} + {delay}", t.restart_after_ms);
+                } else {
+                    assert_eq!(t.restart_after_ms, 0);
+                }
+            }
+        }
+        core.flush_saved().await.unwrap();
+        drop(core);
+        remove_root(&root);
+    }
+}
+
 #[test]
 fn an_observer_never_sets_the_size_and_its_leaving_resizes_nothing() {
     use crate::viewers::AttachRequest;
