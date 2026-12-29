@@ -349,10 +349,7 @@ impl LayoutConfig {
                     return col.render_text_cell(text, None);
                 }
                 ColumnKind::CiStatus if item.pr_status.is_some() => {
-                    // Set before the skeleton only by the picker's cache prime —
-                    // render it now for an instant first paint; the live CiStatus
-                    // task repaints the cell as it lands. `wt list` never sets
-                    // pr_status this early and keeps the placeholder arm below.
+                    // Already known before the skeleton: render it for the first paint.
                     return match &item.pr_status {
                         Some(Some(pr_status)) => {
                             let mut ci = StyledLine::new();
@@ -491,17 +488,9 @@ impl ColumnLayout {
                 // (`/` local, `|` remote) and rendered dim to match those same
                 // glyphs in the Status column (WORKTREE_STATE `/`, upstream `|`
                 // are both dim) — bright worktree vs dim ref reinforces the
-                // presence gradient, glyph still primary. All single-width
-                // ASCII — the gutter must dodge skim's `width_cjk` clipping.
-                //
-                // PR rows (open PRs with no local branch, `wt switch --prs`)
-                // also carry a gutter sigil — a dim `#` — but they're a picker
-                // row built without a `ListItem`, so they render their gutter in
-                // `commands::picker::prs` (`PR_GUTTER_SIGIL`) rather than through
-                // this `ItemKind` match.
+                // presence gradient, glyph still primary.
                 let mut cell = StyledLine::new();
-                // `glyph` + trailing space = the two-cell sigil; the bare glyph
-                // also feeds the picker's fuzzy-search text (`gutter_glyph`).
+                // `glyph` + trailing space = the two-cell sigil.
                 let sigil = format!("{} ", item.kind().gutter_glyph());
                 match item.kind() {
                     // Worktree rows are materialized on disk — render bright.
@@ -1443,9 +1432,8 @@ mod tests {
 
     /// A row's link markup is a property of the render, not of the cell that
     /// happens to emit it: the CI reference and the dev-server port either both
-    /// carry an underlined OSC 8 link or neither does. The picker renders
-    /// `Unlinked` (`layout::LinkStyle::Unlinked` has the reason), and an
-    /// underline there would mark text with nothing behind it.
+    /// carry an underlined OSC 8 link or neither does. Under `Unlinked` an
+    /// underline would mark text with nothing behind it.
     #[test]
     fn test_link_markup_is_uniform_across_a_row() {
         use super::super::ci_status::{CiSource, CiStatus, PrRef, PrStatus};
@@ -1482,15 +1470,9 @@ mod tests {
             ci_status: CiStatus::Passed,
             source: CiSource::PullRequest,
             is_stale: false,
-            is_priming: false,
             url: Some("https://github.com/owner/repo/pull/123".into()),
             number: Some(PrRef::pr(123)),
             review_state: None,
-            title: None,
-            body: None,
-            author: None,
-            comment_count: None,
-            updated_at: None,
         }));
 
         let linked = layout(LinkStyle::Linked)

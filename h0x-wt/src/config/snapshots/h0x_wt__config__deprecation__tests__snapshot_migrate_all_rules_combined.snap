@@ -17,11 +17,6 @@ expression: "migration_diff(content, &migrated)"
 +[forge]
  platform = "github"
  
--[select]
-+[switch.picker]
- pager = "delta"
--timeout-ms = 500
- 
  [merge]
 -no-ff = true
 +ff = false

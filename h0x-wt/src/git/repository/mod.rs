@@ -127,8 +127,6 @@
 //!   Keyed like a cache but holding no git data, so nothing in it goes stale;
 //!   see the static's own doc comment for the ordering rules.
 //!
-//! The picker also maintains a `PreviewCache` (`Arc<DashMap>` in `commands/picker/items.rs`)
-//! for rendered preview output, scoped to a single picker session.
 
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
@@ -251,7 +249,7 @@ pub(super) struct RepoCache {
     pub(super) repo_path: OnceCell<PathBuf>,
     /// Default branch (main, master, etc.)
     pub(super) default_branch: OnceCell<Option<String>>,
-    /// Upstream-aware comparison base for the diff/summary preview panes —
+    /// Upstream-aware comparison base for the diff summaries —
     /// [`integration::IntegrationTargets::primary`], resolved once. Repo-wide
     /// like `default_branch`; builds a [`RefSnapshot`] from the branch
     /// inventories on first access via
@@ -331,10 +329,7 @@ pub(super) struct RepoCache {
     pub(super) remote_branches: OnceCell<Vec<RemoteBranch>>,
     /// Worktree inventory: one `git worktree list --porcelain` scan, cached
     /// for the lifetime of the repository. Populated lazily via
-    /// [`Repository::list_worktrees`]. The picker warms this on the main
-    /// thread (for its preview-window sizing estimate) so the background
-    /// `collect::collect` pass hits memory instead of respawning the
-    /// subprocess on the critical path to skeleton.
+    /// [`Repository::list_worktrees`].
     pub(super) worktrees: OnceCell<Vec<WorktreeInfo>>,
     /// In-memory branch diff stats cache: (base_sha, head_sha) -> LineDiff.
     /// Sits in front of the persistent `sha_cache` to prevent parallel tasks

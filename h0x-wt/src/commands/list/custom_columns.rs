@@ -49,8 +49,7 @@ pub struct ResolvedCustomColumn {
 /// Validates each definition and orders the result by (priority, name),
 /// which is also the display order among custom columns. Errors abort
 /// `wt list` — column config is consumed only here, so a broken template
-/// can't affect other commands. (The picker degrades instead; see the
-/// resolution site in `collect()`.)
+/// can't affect other commands.
 pub fn resolve_custom_columns(
     columns: &BTreeMap<String, ListColumnConfig>,
     repo: &Repository,

@@ -4,9 +4,9 @@
 //! - Relative time formatting
 //! - Path manipulation and shortening
 
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
-use path_slash::PathExt as _;
+use h0x_wt::path::PathExt as _;
 use h0x_wt::path::format_path_for_display;
 use h0x_wt::utils::epoch_now;
 
@@ -53,6 +53,24 @@ fn format_relative_time_impl(timestamp: i64, now: i64) -> String {
     "now".to_string()
 }
 
+/// `path` as seen from `base`, with `..` where needed. A `path` that is absolute
+/// while `base` is not comes back unchanged.
+fn relative_path(path: &Path, base: &Path) -> Option<PathBuf> {
+    if path.is_absolute() != base.is_absolute() {
+        return path.is_absolute().then(|| path.to_path_buf());
+    }
+    let mut rest = path.components().peekable();
+    let mut up = base.components().peekable();
+    while rest.peek().is_some() && rest.peek() == up.peek() {
+        rest.next();
+        up.next();
+    }
+    // A `..` left in `base` has no name to step back into.
+    up.map(|c| (c != Component::ParentDir).then_some(Component::ParentDir))
+        .chain(rest.map(Some))
+        .collect()
+}
+
 /// Shorten a path relative to the main worktree.
 ///
 /// Returns paths relative to main worktree using `..` components where needed:
@@ -67,7 +85,7 @@ pub(crate) fn shorten_path(path: &Path, main_worktree_path: &Path) -> String {
     }
 
     // Try to compute relative path
-    if let Some(relative) = pathdiff::diff_paths(path, main_worktree_path) {
+    if let Some(relative) = relative_path(path, main_worktree_path) {
         // Use forward slashes on all platforms (worktrunk's display convention).
         let rendered = relative.to_slash_lossy();
         // If relative path starts with "..", it's a sibling/ancestor
@@ -86,7 +104,6 @@ pub(crate) fn shorten_path(path: &Path, main_worktree_path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
 
     #[test]
     fn test_format_relative_time_short() {

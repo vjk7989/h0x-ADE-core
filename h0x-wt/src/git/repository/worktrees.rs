@@ -704,7 +704,7 @@ impl Repository {
     /// The path is reported as the selector spells it, resolved against `-C`
     /// but not otherwise tidied — so a `-C` base and a `./`-prefixed selector
     /// join to a visible `/./`. Cosmetic, and Unix-only: rendering runs through
-    /// `format_path_for_display` and so through `path_slash`'s
+    /// `format_path_for_display` and so through `PathExt`'s
     /// `to_slash_lossy`, which is `to_string_lossy` verbatim there but rebuilds
     /// the string from `Path::components()` on Windows, collapsing an interior
     /// `/./`.
@@ -880,7 +880,7 @@ pub fn duplicated_branches(worktrees: &[WorktreeInfo]) -> HashSet<&str> {
 /// branch to the first worktree git lists, leaving the others reachable only by
 /// path. The warning surfaces that otherwise-silent choice — naming every
 /// path — without changing which worktree is used. Deduplicated per branch so
-/// a command that resolves the same branch repeatedly (the picker, `wt list`)
+/// a command that resolves the same branch repeatedly (`wt list`)
 /// warns only once.
 ///
 /// Called only from `worktree_for_branch` with `paths.len() > 1`, so `paths[1..]`

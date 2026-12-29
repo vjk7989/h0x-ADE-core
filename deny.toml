@@ -6,8 +6,9 @@
 all-features = true
 
 [advisories]
-# Unmaintained crates warn; known vulnerabilities fail.
+# Unmaintained crates warn; known vulnerabilities and withdrawn versions fail.
 unmaintained = "workspace"
+yanked = "deny"
 
 [licenses]
 allow = [

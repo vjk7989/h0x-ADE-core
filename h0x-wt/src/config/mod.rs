@@ -233,7 +233,7 @@ pub(crate) use user::project_match::matching_keys as matching_project_keys;
 pub use user::{
     CommitConfig, CommitGenerationConfig, CopyIgnoredConfig, ListColumnConfig, ListConfig,
     MergeConfig, RemoveConfig, ResolvedConfig, StageMode, StepConfig, SwitchConfig,
-    SwitchPickerConfig, UserConfig, UserProjectOverrides, config_path, config_path_for_display,
+    UserConfig, UserProjectOverrides, config_path, config_path_for_display,
     default_config_path, require_config_path, set_config_overrides, set_config_path,
     system_config_path, valid_user_config_keys,
 };

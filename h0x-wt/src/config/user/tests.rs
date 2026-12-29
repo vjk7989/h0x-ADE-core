@@ -1113,95 +1113,6 @@ fn test_commit_config_accessor_methods() {
     assert_eq!(config.stage(), StageMode::Tracked);
 }
 
-// =========================================================================
-// SwitchPickerConfig tests
-// =========================================================================
-
-#[test]
-fn test_switch_picker_config_accessor_methods() {
-    use crate::config::user::SwitchPickerConfig;
-
-    let config = SwitchPickerConfig::default();
-    assert!(config.pager().is_none());
-    assert!(config.preview());
-
-    let config = SwitchPickerConfig {
-        pager: Some("delta --paging=never".to_string()),
-        preview: Some(false),
-    };
-    assert_eq!(config.pager(), Some("delta --paging=never"));
-    assert!(!config.preview());
-}
-
-#[test]
-fn test_switch_picker_config_parse_toml() {
-    let content = r#"
-[switch.picker]
-pager = "delta --paging=never"
-preview = false
-"#;
-    let config: UserConfig = toml::from_str(content).unwrap();
-    let picker = config.switch.picker.as_ref().unwrap();
-    assert_eq!(picker.pager.as_deref(), Some("delta --paging=never"));
-    assert_eq!(picker.preview, Some(false));
-}
-
-#[test]
-fn test_switch_picker_merge() {
-    use crate::config::user::{Merge, SwitchPickerConfig};
-
-    let base = SwitchPickerConfig {
-        pager: Some("delta".to_string()),
-        preview: Some(false),
-    };
-    let override_config = SwitchPickerConfig {
-        pager: None, // Fall back to base
-        preview: Some(true),
-    };
-
-    let merged = base.merge_with(&override_config);
-    assert_eq!(merged.pager.as_deref(), Some("delta"));
-    assert_eq!(merged.preview, Some(true));
-}
-
-#[test]
-fn test_switch_config_merge() {
-    use crate::config::user::{Merge, SwitchConfig, SwitchPickerConfig};
-
-    // Both have picker
-    let base = SwitchConfig {
-        picker: Some(SwitchPickerConfig {
-            pager: Some("delta".to_string()),
-            ..Default::default()
-        }),
-        ..Default::default()
-    };
-    let other = SwitchConfig {
-        picker: Some(SwitchPickerConfig {
-            pager: None,
-            ..Default::default()
-        }),
-        ..Default::default()
-    };
-    let merged = base.merge_with(&other);
-    assert_eq!(
-        merged.picker.as_ref().unwrap().pager.as_deref(),
-        Some("delta")
-    );
-
-    // Base has picker, other doesn't
-    let other_none = SwitchConfig::default();
-    let merged = base.merge_with(&other_none);
-    assert_eq!(
-        merged.picker.as_ref().unwrap().pager.as_deref(),
-        Some("delta")
-    );
-
-    // Neither has picker
-    let merged = SwitchConfig::default().merge_with(&other_none);
-    assert!(merged.picker.is_none());
-}
-
 #[test]
 fn test_switch_config_cd_accessor() {
     use crate::config::user::SwitchConfig;
@@ -1213,14 +1124,12 @@ fn test_switch_config_cd_accessor() {
     // Explicit true
     let config = SwitchConfig {
         cd: Some(true),
-        ..Default::default()
     };
     assert!(config.cd());
 
     // Explicit false
     let config = SwitchConfig {
         cd: Some(false),
-        ..Default::default()
     };
     assert!(!config.cd());
 }
@@ -1232,11 +1141,9 @@ fn test_switch_config_cd_merge() {
     // Other overrides base
     let base = SwitchConfig {
         cd: Some(true),
-        ..Default::default()
     };
     let other = SwitchConfig {
         cd: Some(false),
-        ..Default::default()
     };
     let merged = base.merge_with(&other);
     assert!(!merged.cd());
@@ -1244,7 +1151,6 @@ fn test_switch_config_cd_merge() {
     // Base preserved when other is None
     let base = SwitchConfig {
         cd: Some(false),
-        ..Default::default()
     };
     let merged = base.merge_with(&SwitchConfig::default());
     assert!(!merged.cd());
@@ -1289,112 +1195,8 @@ fn test_deprecated_no_cd_does_not_override_explicit_cd() {
 }
 
 #[test]
-fn test_switch_picker_fallback_from_select() {
-    let config = UserConfig::load_from_str(
-        r#"
-[select]
-pager = "bat"
-"#,
-    )
-    .unwrap();
-
-    let picker = config.switch_picker(None);
-    assert_eq!(picker.pager.as_deref(), Some("bat"));
-    // [select] is migrated to [switch.picker] at the TOML level before parsing
-    assert_eq!(
-        config
-            .switch
-            .picker
-            .as_ref()
-            .and_then(|picker| picker.pager.as_deref()),
-        Some("bat")
-    );
-}
-
-#[test]
-fn test_switch_picker_prefers_new_over_select() {
-    let config = UserConfig::load_from_str(
-        r#"
-[switch.picker]
-pager = "delta"
-
-[select]
-pager = "bat"
-"#,
-    )
-    .unwrap();
-
-    let picker = config.switch_picker(None);
-    assert_eq!(picker.pager.as_deref(), Some("delta"));
-}
-
-#[test]
-fn test_switch_picker_project_override() {
-    use crate::config::user::{SwitchConfig, SwitchPickerConfig};
-
-    let mut config = UserConfig {
-        switch: SwitchConfig {
-            picker: Some(SwitchPickerConfig {
-                pager: Some("delta".to_string()),
-                ..Default::default()
-            }),
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-
-    config.projects.insert(
-        "github.com/user/repo".to_string(),
-        UserProjectOverrides {
-            switch: SwitchConfig {
-                picker: Some(SwitchPickerConfig {
-                    pager: Some("bat".to_string()),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            },
-            ..Default::default()
-        },
-    );
-
-    let picker = config.switch_picker(Some(&ProjectId::from("github.com/user/repo")));
-    assert_eq!(picker.pager.as_deref(), Some("bat")); // From project
-}
-
-#[test]
-fn test_switch_picker_project_fallback_from_select() {
-    let config = UserConfig::load_from_str(
-        r#"
-[switch.picker]
-pager = "delta"
-
-[projects."github.com/user/repo".select]
-pager = "bat"
-"#,
-    )
-    .unwrap();
-
-    let picker = config.switch_picker(Some(&ProjectId::from("github.com/user/repo")));
-    assert_eq!(picker.pager.as_deref(), Some("bat"));
-    // [select] is migrated to [switch.picker] at the TOML level before parsing,
-    // so it ends up in the switch.picker field, not select
-    assert!(
-        config
-            .projects
-            .get("github.com/user/repo")
-            .unwrap()
-            .switch
-            .picker
-            .as_ref()
-            .and_then(|p| p.pager.as_deref())
-            == Some("bat")
-    );
-}
-
-#[test]
 fn test_resolved_config_for_project() {
     use crate::config::user::SwitchConfig;
-    use crate::config::user::SwitchPickerConfig;
 
     let config = UserConfig {
         list: ListConfig {
@@ -1409,13 +1211,7 @@ fn test_resolved_config_for_project() {
             stage: Some(StageMode::None),
             ..Default::default()
         },
-        switch: SwitchConfig {
-            picker: Some(SwitchPickerConfig {
-                pager: Some("less".to_string()),
-                ..Default::default()
-            }),
-            ..Default::default()
-        },
+        switch: SwitchConfig { cd: Some(false) },
         ..Default::default()
     };
 
@@ -1427,8 +1223,7 @@ fn test_resolved_config_for_project() {
     assert!(!resolved.merge.squash()); // Overridden to false
     assert!(resolved.merge.commit()); // Default true
     assert_eq!(resolved.commit.stage(), StageMode::None);
-    assert_eq!(resolved.switch_picker.pager(), Some("less"));
-    assert!(resolved.switch.cd()); // Default true
+    assert!(!resolved.switch.cd()); // Overridden to false
 }
 
 // =========================================================================
@@ -1852,7 +1647,7 @@ fn test_valid_user_config_keys_all_deserialize() {
             "worktree-path" => {
                 scalar_lines.push(format!("{key} = \"test-value\""));
             }
-            "list" | "commit" | "merge" | "remove" | "switch" | "step" | "select"
+            "list" | "commit" | "merge" | "remove" | "switch" | "step"
             | "commit-generation" | "aliases" => {
                 // Table sections with minimal content
                 table_lines.push(format!("[{key}]"));
@@ -2848,7 +2643,7 @@ fn test_edit_takes_the_migrations_when_one_lands_on_its_path() {
     let config_path = dir.path().join("config.toml");
     std::fs::write(
         &config_path,
-        "[commit-generation]\ntemplate = \"MINE\"\n\n[select]\npager = \"delta\"\nheight = 5\n",
+        "[commit-generation]\ntemplate = \"MINE\"\nheight = 5\n\n[merge]\nno-ff = true\n",
     )
     .unwrap();
 
@@ -2870,25 +2665,25 @@ fn test_edit_takes_the_migrations_when_one_lands_on_its_path() {
     else {
         panic!("the edit should have taken the migrations with it");
     };
-    // `[switch.picker]` has no `height`, so the migration drops it. Every
+    // `[commit.generation]` has no `height`, so the migration drops it. Every
     // change is reported, which is what the caller's warning prints.
     insta::assert_snapshot!(
         ansi_str::AnsiStr::ansi_strip(&crate::config::deprecation::format_applied_lines(&changes)),
         @r"
     ▲ Moved [commit-generation] to [commit.generation]
-    ▲ Moved [select] to [switch.picker]
-    ▲ Removed [select] height, which its replacement has no field for
+    ▲ Removed [commit-generation] height, which its replacement has no field for
+    ▲ Replaced merge.no-ff with merge.ff (inverted)
     "
     );
     // The migrated file carries every load-path migration, so the unrelated
-    // `[select]` moves too — what the caller's warning tells the user about.
+    // `no-ff` moves too — what the caller's warning tells the user about.
     insta::assert_snapshot!(content, @r#"
     [commit.generation]
     template = "MINE"
     command = "llm"
 
-    [switch.picker]
-    pager = "delta"
+    [merge]
+    ff = false
     "#);
 
     // An edit no migration lands on leaves the file's own spelling alone.
@@ -3337,11 +3132,11 @@ fn test_env_failure_keeps_other_overrides() {
         env_var("H0X_WT__LIST__COLUMNS", &["list", "columns"], "oops"),
         env_var("H0X_WT__LIST__FULL", &["list", "full"], "true"),
         env_var("H0X_WT_WORKTREE_PATH", &["worktree-path"], "/tmp/zzz"),
-        // The old select section drops unsupported fields completely. An
+        // The old commit-generation section drops unsupported fields completely. An
         // empty migrated overlay must not become a spurious validation unit.
         env_var(
-            "H0X_WT__SELECT__OBSOLETE",
-            &["select", "obsolete"],
+            "H0X_WT__COMMIT_GENERATION__OBSOLETE",
+            &["commit-generation", "obsolete"],
             "old",
         ),
     ];
@@ -3350,7 +3145,7 @@ fn test_env_failure_keeps_other_overrides() {
         .unwrap();
     let mut warnings = Vec::new();
     UserConfig::apply_env_vars(&vars, &mut table, &mut warnings).unwrap();
-    assert!(!table.contains_key("select"));
+    assert!(!table.contains_key("commit-generation"));
     let config = loaded(table);
     assert_eq!(config.list.full, Some(true));
     assert_eq!(config.worktree_path.as_deref(), Some("/tmp/zzz"));
@@ -3444,4 +3239,147 @@ fn test_env_layer_reports_malformed_lower_table() {
     assert!(err.contains("boolean"), "{err}");
     assert_eq!(table, original);
     assert!(warnings.is_empty());
+}
+
+// =========================================================================
+// Settings of the removed picker: `[select]` and `[switch.picker]`
+// =========================================================================
+
+#[test]
+fn a_config_with_the_old_picker_settings_keeps_every_other_setting() {
+    let config = UserConfig::load_from_str(
+        r#"
+worktree-path = "../{{ repo }}.{{ branch }}"
+
+[select]
+pager = "delta --paging=never"
+timeout-ms = 500
+
+[switch]
+cd = false
+
+[switch.picker]
+pager = "bat"
+preview = false
+
+[list]
+full = true
+
+[projects."github.com/user/repo"]
+worktree-path = "../mine/{{ branch }}"
+
+[projects."github.com/user/repo".select]
+pager = "less"
+
+[projects."github.com/user/repo".switch.picker]
+preview = false
+"#,
+    )
+    .unwrap();
+
+    assert_eq!(
+        config.worktree_path.as_deref(),
+        Some("../{{ repo }}.{{ branch }}")
+    );
+    assert_eq!(config.switch.cd, Some(false));
+    assert_eq!(config.list.full, Some(true));
+    let project = ProjectId::from("github.com/user/repo");
+    assert_eq!(
+        config.worktree_path_for_project(&project),
+        "../mine/{{ branch }}"
+    );
+    assert!(!config.switch(Some(&project)).cd());
+}
+
+#[test]
+fn old_picker_settings_of_any_shape_never_fail_the_load() {
+    for old in [
+        "[select]\n",
+        "select = {}\n",
+        "select = \"not a table\"\n",
+        "[switch.picker]\n",
+        "switch = { picker = { timeout-ms = 500 } }\n",
+        "switch = { picker = \"not a table\" }\n",
+        "[switch.picker]\npager = 5\npreview = \"yes\"\n",
+    ] {
+        // Before the table, so the scalar stays at the top level.
+        let content = format!("worktree-path = \"kept\"\n{old}");
+        let config = UserConfig::load_from_str(&content)
+            .unwrap_or_else(|e| panic!("{content:?} must still load: {e}"));
+        assert_eq!(config.worktree_path.as_deref(), Some("kept"), "{content:?}");
+        assert!(config.switch.cd(), "{content:?}");
+    }
+}
+
+#[test]
+fn writing_a_setting_leaves_the_old_picker_settings_in_the_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("config.toml");
+    let picker = "[select]\npager = \"delta\"  # mine\nheight = \"50%\"\n\n\
+                  [switch.picker]\npreview = false\n";
+
+    // Written into the file as it is.
+    std::fs::write(&config_path, format!("{picker}\n[merge]\nno-ff = true\n")).unwrap();
+    UserConfig::default()
+        .set_skip_shell_integration_prompt(&config_path)
+        .unwrap();
+    let after = std::fs::read_to_string(&config_path).unwrap();
+    assert!(after.contains(picker), "{after}");
+    assert!(after.contains("no-ff = true"), "{after}");
+    assert!(
+        UserConfig::load_from_str(&after)
+            .unwrap()
+            .skip_shell_integration_prompt
+    );
+
+    // Written into the migrated file: the other deprecated section moves, the
+    // picker's sections stay.
+    std::fs::write(
+        &config_path,
+        format!("{picker}\n[commit-generation]\ntemplate = \"MINE\"\n"),
+    )
+    .unwrap();
+    UserConfig::default()
+        .set_commit_generation_command("llm".to_string(), &config_path)
+        .unwrap();
+    let after = std::fs::read_to_string(&config_path).unwrap();
+    assert!(after.contains(picker), "{after}");
+    let generation = UserConfig::load_from_str(&after)
+        .unwrap()
+        .commit
+        .generation
+        .unwrap();
+    assert_eq!(generation.command.as_deref(), Some("llm"));
+    assert_eq!(generation.template.as_deref(), Some("MINE"));
+}
+
+#[test]
+fn old_picker_overrides_do_not_cost_the_other_overrides() {
+    let var = |name: &str, path: &[&str], value: &str| super::EnvVar {
+        name: name.into(),
+        segments: path.iter().map(|s| s.to_string()).collect(),
+        typed_value: super::try_parse_value(value),
+        raw_value: value.into(),
+    };
+    let vars = [
+        var(
+            "H0X_WT__SWITCH__PICKER__PAGER",
+            &["switch", "picker", "pager"],
+            "delta",
+        ),
+        var("H0X_WT__SELECT__PAGER", &["select", "pager"], "delta"),
+        var("H0X_WT__SWITCH__CD", &["switch", "cd"], "false"),
+    ];
+    let mut table = toml::Table::new();
+    let mut warnings = Vec::new();
+    UserConfig::apply_env_vars(&vars, &mut table, &mut warnings).unwrap();
+    assert!(warnings.is_empty());
+    assert_eq!(loaded(table).switch.cd, Some(false));
+
+    let (table, warnings) = apply_overrides(
+        toml::Table::new(),
+        &["switch.picker.pager = \"delta\"", "switch.cd = false"],
+    );
+    assert!(warnings.is_empty());
+    assert_eq!(loaded(table).switch.cd, Some(false));
 }

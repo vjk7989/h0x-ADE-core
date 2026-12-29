@@ -104,7 +104,7 @@ pub(crate) fn is_bare_repo_dir(dir: &Path) -> bool {
 // Re-exports from submodules
 pub use ci_platform::ForgeKind;
 pub(crate) use diff::DiffStats;
-pub use diff::{LineDiff, PlumbingDiff, parse_numstat_line};
+pub use diff::{LineDiff, PlumbingDiff};
 pub use error::{
     // Typed leaf error for buffered command-runner failures (downcast target)
     CommandError,
@@ -150,7 +150,7 @@ pub use repository::{
     set_base_path,
 };
 pub use url::parse_owner_repo;
-pub use url::{GitRemoteUrl, GitRepoInfo, GitRepoProvider};
+pub use url::{GitRemoteUrl, GitRepoInfo, GitRepoProvider, percent_decode, percent_encode};
 pub(crate) use url::{canonical_url_path_segment, legacy_project_identifier, url_path_segments_eq};
 pub use version::{git_version, require_minimum_git};
 

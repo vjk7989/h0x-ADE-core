@@ -365,8 +365,8 @@ pub enum RemovalPlan {
         /// The command fills this rather than the planner, which has no
         /// [`UserConfig`](h0x_wt::config::UserConfig) to expand the
         /// `worktree-path` template with. `None` everywhere else, which is also
-        /// what `wt step prune` and the picker want — neither has a user's typed
-        /// branch name to explain.
+        /// what `wt step prune` wants — it has no user's typed branch name to
+        /// explain.
         detached_worktree: Option<PathBuf>,
     },
 }

@@ -254,7 +254,7 @@ impl DiagnosticReport {
         // same in bug reports regardless of where it was produced.
         let subprocess_log_path = crate::log_files::SUBPROCESS
             .path()
-            .map(|p| path_slash::PathExt::to_slash_lossy(p.as_path()).into_owned());
+            .map(|p| h0x_wt::path::PathExt::to_slash_lossy(p.as_path()).into_owned());
 
         // Render template
         let env = Environment::new();

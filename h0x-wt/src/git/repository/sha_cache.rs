@@ -32,6 +32,8 @@ const KIND_HAS_ADDED_CHANGES: &str = "has-added-changes";
 const KIND_DIFF_STATS: &str = "diff-stats";
 const KIND_AHEAD_BEHIND: &str = "ahead-behind";
 const KIND_MERGE_BASE: &str = "merge-base";
+/// Left by versions with the picker: never written, only counted and cleared.
+const KIND_PICKER_PREVIEW: &str = "picker-preview";
 
 /// All cache kind identifiers, used by [`clear_all`].
 const ALL_KINDS: &[&str] = &[
@@ -42,6 +44,7 @@ const ALL_KINDS: &[&str] = &[
     KIND_DIFF_STATS,
     KIND_AHEAD_BEHIND,
     KIND_MERGE_BASE,
+    KIND_PICKER_PREVIEW,
 ];
 
 /// Build a symmetric filename from a SHA pair (order-independent).
@@ -892,5 +895,24 @@ mod tests {
             repo2.merge_base_by_sha(&main_sha, &feature_sha).unwrap(),
             Some("deadbeef".to_string())
         );
+    }
+
+    /// Versions with the picker kept rendered previews in a sibling directory.
+    #[test]
+    fn an_old_picker_preview_cache_does_not_disturb_the_others() {
+        let test = TestRepo::with_initial_commit();
+        let repo = Repository::at(test.root_path()).unwrap();
+        let old = cache::cache_dir(&repo, "picker-preview");
+        fs::create_dir_all(&old).unwrap();
+        fs::write(old.join("log-abc-80x24.json"), r#"{"text":"x"}"#).unwrap();
+        fs::write(old.join("comments-7.json"), "torn").unwrap();
+
+        put_merge_conflicts(&repo, "aaaa", "bbbb", true);
+        assert_eq!(merge_conflicts(&repo, "aaaa", "bbbb"), Some(true));
+        assert_eq!(count_all(&repo), 3);
+        assert_eq!(clear_all(&repo).unwrap(), 3);
+        assert_eq!(merge_conflicts(&repo, "aaaa", "bbbb"), None);
+        assert!(!old.join("log-abc-80x24.json").exists());
+        assert!(!old.join("comments-7.json").exists());
     }
 }

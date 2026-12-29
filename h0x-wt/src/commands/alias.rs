@@ -1649,7 +1649,8 @@ cmd = [
 
         for (args, builtin) in [
             (vec!["wt", "list"], true),
-            (vec!["wt", "select"], true),
+            (vec!["wt", "_drain-trash", "trash"], true),
+            (vec!["wt", "select"], false),
             (vec!["wt", "commit"], false),
             (vec!["wt", "deploy"], false),
         ] {

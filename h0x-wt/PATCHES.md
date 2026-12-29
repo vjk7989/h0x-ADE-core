@@ -36,7 +36,7 @@ Snapshot regeneration (no cargo-insta here): `INSTA_UPDATE=always cargo test --l
 inline snapshots (in `md_help.rs`, `output/shell_integration.rs`, `commands/step/prune.rs` and `git/recover.rs`) were rewritten by hand from the
 `.pending-snap` output of `INSTA_UPDATE=always cargo test --bins`. After a re-vendor, repeat both.
 Known bin-test failure: `commands::configure_shell::tests::test_aur_pkgbuild_ships_the_current_fish_completion` reads
-upstream's `.github/aur/PKGBUILD`, which is not copied. GATE-WT runs `--lib` only.
+upstream's `.github/aur/PKGBUILD`, which is not copied. CI runs `--lib --bins`, so it fails there until this is decided.
 
 ## Disabled global installers (WT-V3)
 Each exits 1 with "`<command>` is not available in Hyper-0x Worktrees" and touches nothing:
@@ -53,3 +53,11 @@ Each exits 1 with "`<command>` is not available in Hyper-0x Worktrees" and touch
 - A conflicting merge leaves a rebase half done in the worktree; core aborts it (`git rebase --abort`) and reports the files.
 - `H0X_WT__WORKTREE_PATH` overrides `worktree-path`; core sets it for `switch --create` only.
 - Squash commits need a git identity (user.name/user.email), as any commit does.
+
+## Fewer dependencies (DEPS-1a)
+- `build.rs` and `vergen-gitcl` removed (git describe was already unused, rule 10).
+- `syntax-highlighting` (tree-sitter) is no longer a default feature.
+- `reflink-copy` is a Unix dependency; on Windows `src/copy.rs` copies in full with `std::fs::copy`.
+- `urlencoding`, `path-slash`, `pathdiff`, `normalize-path`, `home` and `osc8` removed: small helpers in
+  `src/path.rs`, `src/display.rs`, `src/git/url.rs` and `src/styling/hyperlink.rs`.
+- The interactive picker is removed.

@@ -158,7 +158,7 @@ pub struct ListConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub remotes: Option<bool>,
 
-    /// Enable LLM-generated branch summaries (picker tab 5 + list Summary column).
+    /// Enable LLM-generated branch summaries (list Summary column).
     /// Requires `[commit.generation] command` to be configured.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub summary: Option<bool>,
@@ -402,59 +402,12 @@ impl Merge for RemoveConfig {
     }
 }
 
-/// Configuration for the `wt switch` interactive picker.
-///
-/// New format under `[switch.picker]`. Replaces the deprecated `[select]` section.
-#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Default, JsonSchema)]
-pub struct SwitchPickerConfig {
-    /// Pager command with flags for diff preview
-    ///
-    /// Overrides git's core.pager for the interactive picker's preview panel.
-    /// Use this to specify pager flags needed for non-TTY contexts.
-    ///
-    /// Example: `pager = "delta --paging=never"`
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub pager: Option<String>,
-
-    /// Show the preview panel when the picker opens (default: true)
-    ///
-    /// With `preview = false` the picker opens list-only; `Alt-p` still
-    /// toggles the preview.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub preview: Option<bool>,
-}
-
-impl SwitchPickerConfig {
-    /// Pager command for diff preview (default: None, uses git default)
-    pub fn pager(&self) -> Option<&str> {
-        self.pager.as_deref()
-    }
-
-    /// Show the preview panel when the picker opens (default: true)
-    pub fn preview(&self) -> bool {
-        self.preview.unwrap_or(true)
-    }
-}
-
-impl Merge for SwitchPickerConfig {
-    fn merge_with(&self, other: &Self) -> Self {
-        Self {
-            pager: other.pager.clone().or_else(|| self.pager.clone()),
-            preview: other.preview.or(self.preview),
-        }
-    }
-}
-
 /// Configuration for the `wt switch` command
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Default, JsonSchema)]
 pub struct SwitchConfig {
     /// Change directory after switch (default: true)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cd: Option<bool>,
-
-    /// Picker settings for the interactive selector
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub picker: Option<SwitchPickerConfig>,
 }
 
 impl SwitchConfig {
@@ -468,7 +421,6 @@ impl Merge for SwitchConfig {
     fn merge_with(&self, other: &Self) -> Self {
         Self {
             cd: other.cd.or(self.cd),
-            picker: merge_optional(self.picker.as_ref(), other.picker.as_ref()),
         }
     }
 }

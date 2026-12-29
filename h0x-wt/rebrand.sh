@@ -2,10 +2,10 @@
 # h0x-wt/rebrand.sh [--check]
 # Applies the HyperOx rebrand of worktrunk 0.81.0 (see PATCHES.md) to this folder, in place. Idempotent.
 # --check: apply to a scratch copy and fail if the real tree would change.
-# Re-vendor: copy upstream src/ templates/ dev/ build.rs Cargo.toml.orig(as Cargo.toml) LICENSE, then run this.
+# Re-vendor: copy upstream src/ templates/ dev/ Cargo.toml.orig(as Cargo.toml) LICENSE, then run this.
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
-PARTS=(.cargo src templates dev build.rs Cargo.toml rust-toolchain.toml)
+PARTS=(.cargo src templates dev Cargo.toml rust-toolchain.toml)
 
 apply() {
   local r=$1
@@ -18,8 +18,8 @@ apply() {
     [ -e "$d/$n" ] && { echo "snapshot name clash: $d/$n" >&2; exit 1; }
     mv "$f" "$d/$n"
   done < <(find src -name '*.snap')
-  mapfile -t RS < <(find src build.rs -name "*.rs")
-  mapfile -t ALL < <(find src templates dev build.rs -type f)
+  mapfile -t RS < <(find src -name "*.rs")
+  mapfile -t ALL < <(find src templates dev -type f)
   mapfile -t CLI < <(find src/cli -name "*.rs")
 
   # 1 manifest: package, lib, bin, dropped targets and dev-deps, MSRV and toolchain from the probe

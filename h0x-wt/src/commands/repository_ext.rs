@@ -39,12 +39,12 @@ pub trait RepositoryCliExt {
     /// removal is performed by the output handler. Planning is a pure read —
     /// every mutation, including unregistering a stale worktree entry
     /// (`RemovalPlan::BranchOnly::prune_entry`), happens at execution — so
-    /// callers may plan speculatively: on a `--dry-run` scan, before an
-    /// approval prompt, or on the picker's event loop.
+    /// callers may plan speculatively: on a `--dry-run` scan or before an
+    /// approval prompt.
     ///
     /// `current_path` is the worktree the caller started in. Callers resolve it
     /// once at their boundary so target preparation never depends on a later
-    /// process-CWD lookup (notably on picker and prune background paths).
+    /// process-CWD lookup (notably on prune background paths).
     ///
     /// `worktrees` provides a pre-fetched worktree list to avoid redundant
     /// `git worktree list` calls. Pass `None` to fetch on demand.
@@ -732,6 +732,37 @@ mod tests {
                 .is_ok(),
             "the new checkout must not be orphaned"
         );
+    }
+
+    /// Branch-only planning refuses a branch that gained a worktree since it
+    /// was selected, and names a branch that does not exist.
+    #[test]
+    fn branch_only_planning_refuses_a_checked_out_or_missing_branch() {
+        let mut test = TestRepo::with_initial_commit();
+        let worktree = test.add_worktree("feature");
+        let repo = Repository::at(test.root_path()).unwrap();
+        let current_path = test.root_path().to_path_buf();
+        let refusal = |branch: &str| {
+            repo.prepare_worktree_removal(
+                RemoveTarget::BranchOnly(branch.to_string()),
+                BranchDeletionMode::SafeDelete,
+                false,
+                &current_path,
+                None,
+                None,
+            )
+            .map(|_| ())
+            .unwrap_err()
+            .to_string()
+        };
+
+        let gained = refusal("feature");
+        assert!(
+            gained.contains("feature") && gained.contains("h0x-wt remove"),
+            "{gained}"
+        );
+        assert!(worktree.exists());
+        assert!(refusal("no-such-branch").contains("no-such-branch"));
     }
 
     /// Duplicate checkout detection excludes the worktree being removed by

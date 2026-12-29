@@ -104,7 +104,7 @@ struct BackgroundRemoval<'a> {
 #[derive(Clone, Copy)]
 pub enum BackgroundFallbackMode {
     /// Spawn the legacy detached `git worktree remove` — the default for
-    /// `wt remove`, `wt merge`, and the picker.
+    /// `wt remove` and `wt merge`.
     Detached,
     /// Run the fallback removal and branch deletion synchronously for a
     /// non-current worktree. `wt step prune` uses this so a candidate's
@@ -125,11 +125,6 @@ pub enum RemovalExecution {
     /// detached trash drain; the branch deletion still runs synchronously on the
     /// fast path. The mode says what happens when the rename-into-trash fails.
     Background(BackgroundFallbackMode),
-    /// The TUI (picker) path: the same inline removal as `Foreground` with no
-    /// terminal output, no spinner, and no `cd` directive — skim owns the
-    /// terminal. Only [`RemovalPlan::Worktree`] arrives here; the picker
-    /// deletes branch-only rows directly via `execute_branch_deletion`.
-    Silent,
 }
 
 enum BackgroundRemovalPlan {
@@ -735,14 +730,9 @@ struct BranchDeletionDisplay {
 }
 
 /// The canonical "branch retained because unmerged" info + hint lines, as an
-/// `(info, hint)` pair. [`print_retained_unmerged_branch`] prints them; the
-/// picker stashes them via `stash_retained_unmerged_branch` (it can't print
-/// mid-render) from its branch-only keep path — a `/ branch` row whose unmerged
-/// branch `SafeDelete` declines to delete stays put, so this explains the no-op.
-/// (A worktree removal that keeps its branch transforms the row to `/ branch`
-/// live instead, with no stashed message.) Shared so the emit paths can't drift
-/// in wording, flag, or styling.
-pub(crate) fn retained_unmerged_branch_messages(branch_name: &str) -> (String, String) {
+/// `(info, hint)` pair. [`print_retained_unmerged_branch`] prints them. Shared
+/// so the emit paths can't drift in wording, flag, or styling.
+fn retained_unmerged_branch_messages(branch_name: &str) -> (String, String) {
     let info = info_message(cformat!(
         "Branch <bold>{branch_name}</> retained; has unmerged changes"
     ))
@@ -1193,8 +1183,7 @@ pub fn execute_user_command(
 /// than what the plan intended — the prune summary and `--format=json` both
 /// read it. Worktree-removal failures and hard branch-deletion failures
 /// propagate as `Err`; an intentionally retained, unmerged, or moved branch
-/// is a fate. Silent worktree removal keeps its best-effort deletion contract,
-/// reporting a hard branch failure as a retained fate to the picker.
+/// is a fate.
 ///
 /// Approval is handled at the gate (command entry point), not here. The
 /// `announcer`'s `show_branch` setting (set by the caller) controls whether
@@ -1206,12 +1195,6 @@ pub fn execute_user_command(
 /// declined, or no project config) runs no project hooks. `pre-remove` /
 /// `post-remove` / `post-switch` execute only from it — the selection was
 /// frozen at the gate, never re-read.
-///
-/// [`RemovalExecution::Silent`] (the TUI picker — this runs while skim owns
-/// the terminal) removes a `Worktree` plan inline with no progress/success
-/// messages, no trash-cleanup spinner, and no `cd` directive: just the git
-/// removal plus the planned hooks. (The picker can't prompt mid-render, so its
-/// `hook_plan` comes from a read-only `Approvals` filter — see `do_removal`.)
 ///
 /// The [`BackgroundFallbackMode`] inside [`RemovalExecution::Background`]
 /// selects how a removal whose rename-into-trash fast path fails behaves:
@@ -1829,9 +1812,7 @@ impl WorktreeRemovalContext<'_> {
     fn background_fallback(&self) -> BackgroundFallbackMode {
         match self.execution {
             RemovalExecution::Background(mode) => mode,
-            RemovalExecution::Foreground | RemovalExecution::Silent => {
-                BackgroundFallbackMode::Detached
-            }
+            RemovalExecution::Foreground => BackgroundFallbackMode::Detached,
         }
     }
 }
@@ -2132,14 +2113,6 @@ fn handle_removed_worktree_output(
     // branch deletion re-decides against fresh refs (`delete_branch_if_safe`'s
     // CAS). The planning-time integration verdict is only for display.
 
-    // TUI (picker) path: the removal runs in a background thread while skim
-    // owns the terminal, so no messages, no spinner, no `cd` directive (the
-    // picker manages its own cwd). The git removal runs inline — same as the
-    // foreground path, minus the chrome.
-    if matches!(ctx.execution, RemovalExecution::Silent) {
-        return remove_removed_worktree_silently(&repo, &ctx, announcer);
-    }
-
     prepare_remove_directory_change(ctx.main_path, ctx.worktree_path, ctx.changed_directory)?;
 
     // Handle detached HEAD case (no branch known)
@@ -2152,47 +2125,6 @@ fn handle_removed_worktree_output(
     } else {
         handle_named_removed_worktree_background(&repo, &ctx, branch_name, announcer)
     }
-}
-
-/// Remove a [`RemovalPlan::Worktree`] target with no terminal output — the
-/// TUI (`wt switch` picker) path of [`handle_remove_output`].
-///
-/// `pre-remove` has already run (when it was approved — `verify`), and the
-/// caller skipped the `cd` directive (the picker manages its own process cwd).
-/// This does the synchronous git worktree removal and registers `post-remove` /
-/// `post-switch` hooks onto `announcer`, but with no progress/success message
-/// and no trash-cleanup spinner — `eprintln!` while skim owns the terminal
-/// would corrupt the frame. A removal failure propagates as-is (the picker logs
-/// it); there's no TTY to render the foreground path's nicer "remaining
-/// entries" error against.
-fn remove_removed_worktree_silently(
-    repo: &Repository,
-    ctx: &WorktreeRemovalContext<'_>,
-    announcer: &mut HookAnnouncer<'_>,
-) -> anyhow::Result<BranchFate> {
-    let snapshot = repo.capture_refs()?;
-    let options = RemoveOptions {
-        branch: ctx.branch_name.map(String::from),
-        deletion_mode: ctx.deletion_mode,
-        target_branch: ctx.target_branch.map(String::from),
-        force_worktree: ctx.force_worktree,
-    };
-    let output = remove_worktree_with_cleanup(repo, &snapshot, ctx.worktree_path, options)?;
-    if let Some(staged) = output.staged_path {
-        // Best-effort, same as the fast-path cleanup in the foreground handler
-        // but without the TTY spinner (`cleanup_staged_with_progress`).
-        let _ = std::fs::remove_dir_all(&staged);
-    }
-
-    // A best-effort deletion's failure is deliberately not narrated here
-    // (no terminal to narrate to); the fate still reports the branch as
-    // surviving.
-    let fate = BranchFate::from_result(output.branch_result.as_ref());
-
-    // Post-remove (and post-switch when the picker cd'd away) hooks — registered
-    // onto the caller's announcer, which `flush`es after this returns.
-    spawn_hooks_after_remove(repo, ctx, ctx.branch_name, announcer)?;
-    Ok(fate)
 }
 
 /// Run a shell command with streaming output, signal forwarding, and ANSI reset.
@@ -2208,7 +2140,7 @@ fn remove_removed_worktree_silently(
 ///
 /// ## Stdin
 ///
-/// Exclusive pipelines inherit stdin. Picker removals and parallel prune hooks
+/// Exclusive pipelines inherit stdin. Parallel prune hooks
 /// close it so they cannot consume another input owner's bytes. Process-group
 /// membership and signal forwarding are independent of this input policy.
 /// Hook context comes from template variables.

@@ -179,8 +179,8 @@ impl ColumnKind {
 }
 
 /// Every built-in column, in registry order — the rendered set when no
-/// `[list] columns` selection narrows it (and for the picker / JSON, which
-/// fetch every field regardless of selection). Custom columns are omitted: they
+/// `[list] columns` selection narrows it (and for JSON, which
+/// fetches every field regardless of selection). Custom columns are omitted: they
 /// consume no background task, so they never change the task set.
 pub fn all_columns() -> impl Iterator<Item = ColumnKind> {
     COLUMN_SPECS.iter().map(|spec| spec.kind)
@@ -188,7 +188,7 @@ pub fn all_columns() -> impl Iterator<Item = ColumnKind> {
 
 /// Every background task — the full plan, equivalent to rendering every column
 /// with all gates open. Test-only: it's the "render everything" plan the
-/// picker's single-row layout tests pass. Production `wt list` and statusline
+/// single-row layout tests pass. Production `wt list` and statusline
 /// derive their plan from the columns they actually show (no blanket "all").
 #[cfg(test)]
 pub fn all_tasks() -> std::collections::HashSet<TaskKind> {
@@ -222,7 +222,7 @@ pub struct ColumnGates {
 /// apply to it (see [`ColumnGates`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ColumnSource {
-    /// Part of the default set: no `[list] columns`, or the picker/JSON plan over
+    /// Part of the default set: no `[list] columns`, or the JSON plan over
     /// every column. Every gate applies.
     Default,
     /// Named explicitly in `[list] columns`. The preset gates don't apply; the

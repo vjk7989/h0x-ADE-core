@@ -31,8 +31,8 @@ pub struct IntegrationTargets {
 ///
 /// The single home for the "primary-else-default" rule shared by the `wt list`
 /// comparison columns (the list collector's `comparison_base`) and the
-/// diff/summary preview panes ([`Repository::branch_diff_spec`]) — so the
-/// dimmed column number and the pane can't drift onto different bases.
+/// diff summaries ([`Repository::branch_diff_spec`]) — so the
+/// dimmed column number and the summary can't drift onto different bases.
 pub fn select_comparison_base<'a>(
     targets: Option<&'a IntegrationTargets>,
     default_branch: Option<&'a str>,
@@ -42,7 +42,7 @@ pub fn select_comparison_base<'a>(
 
 /// Git's well-known empty-tree object in a SHA-1 repository. Diffing a commit
 /// against it yields the commit's full content as additions — the
-/// orphan-branch fallback for the diff/summary preview panes, and the staged
+/// orphan-branch fallback for the diff summaries, and the staged
 /// diff's base on an unborn branch. [`Repository::empty_tree_sha`] picks the
 /// id for the repository's object format.
 pub(super) const EMPTY_TREE_SHA1: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
@@ -51,7 +51,7 @@ pub(super) const EMPTY_TREE_SHA1: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee49
 const EMPTY_TREE_SHA256: &str = "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321";
 
 /// The upstream-aware base a branch's content is measured against in the
-/// diff/summary preview panes — [`IntegrationTargets::primary`], resolved once
+/// diff summaries — [`IntegrationTargets::primary`], resolved once
 /// per repo. Carries both the display name (for "no file changes vs X"
 /// messages) and its resolved SHA (for disk-cache keying).
 #[derive(Debug, Clone)]
@@ -65,7 +65,7 @@ pub(in crate::git) struct ComparisonBase {
 }
 
 /// How a branch's content is diffed against the mainline for the diff and
-/// summary preview panes.
+/// summaries.
 ///
 /// The base is the **upstream-aware comparison base** — the same ref the
 /// ahead/behind and branch-diff columns measure against — so a stale fork
@@ -309,15 +309,12 @@ impl Repository {
         // unresolvable args — callers pass pre-resolved commit SHAs, see
         // `run_merge_tree`), anything else = error (corrupt repo, bad usage)
         let args = ["merge-tree", "--write-tree", a, b];
-        // Not signalled on picker exit: a merge driver interrupted mid-run
-        // strands `.merge_file_*` temp files in the worktree (#4273).
         let output = self
             .with_object_store_env(
                 Cmd::new("git")
                     .args(args)
                     .current_dir(&self.discovery_path)
                     .context(self.logging_context())
-                    .finish_once_started(),
             )
             .run()
             .with_context(|| format!("Failed to execute: git {}", args.join(" ")))?;
@@ -610,16 +607,16 @@ impl Repository {
         Some(IntegrationTargets { primary, secondary })
     }
 
-    /// The upstream-aware comparison base for the diff/summary preview panes,
+    /// The upstream-aware comparison base for the diff summaries,
     /// resolved once and memoized (the base is repo-wide, like the default
     /// branch). Returns `None` when no default branch can be determined.
     ///
     /// Selects the base via the shared [`select_comparison_base`] rule
     /// ([`IntegrationTargets::primary`] else the raw local default), so the
-    /// preview panes and the `wt list` columns can't pick different bases.
+    /// summaries and the `wt list` columns can't pick different bases.
     /// Builds a [`RefSnapshot`] from the branch inventories on first call
     /// unless already primed via [`Self::prime_comparison_base`]; safe in the
-    /// read-only preview contexts that use it (wt doesn't move refs there).
+    /// read-only summary contexts that use it (wt doesn't move refs there).
     /// Fully local — no network.
     fn comparison_base(&self) -> Option<&ComparisonBase> {
         self.cache
@@ -629,10 +626,10 @@ impl Repository {
     }
 
     /// Seed the memoized comparison base from an already-captured snapshot, so
-    /// the diff/summary preview panes reuse the `wt list` collector's ref scan
+    /// the diff summaries reuse the `wt list` collector's ref scan
     /// instead of capturing their own (both share one `Arc<RepoCache>`).
     /// Idempotent — a no-op once the base is resolved; the lazy
-    /// `comparison_base` path remains the fallback for callers that preview
+    /// `comparison_base` path remains the fallback for callers that diff
     /// without collecting first.
     pub fn prime_comparison_base(&self, snapshot: &RefSnapshot) {
         self.cache
@@ -686,7 +683,7 @@ impl Repository {
     }
 
     /// Resolve how to diff a branch's content against the mainline for the
-    /// diff/summary preview panes. `head` is a resolved commit SHA. See
+    /// diff summaries. `head` is a resolved commit SHA. See
     /// [`BranchDiffSpec`]. Returns `None` when there's no comparison base (no
     /// default branch, or its ref won't resolve).
     pub fn branch_diff_spec(&self, head: &str) -> Option<BranchDiffSpec> {
@@ -1398,73 +1395,6 @@ mod merge_tree_cache_tests {
         );
     }
 
-    /// A merge-tree probe mid-merge-driver must not be signalled when the
-    /// picker cancels background work: git removes the driver's
-    /// `.merge_file_*` temp files only on a normal return, so a SIGTERM strands
-    /// them in the worktree (#4273). The driver records its parent — the
-    /// running `git merge-tree` — so the test can check that PID isn't
-    /// registered for cancellation while the driver runs.
-    #[cfg(unix)]
-    #[test]
-    fn merge_tree_probe_is_not_signalled_on_cancel() {
-        let test = TestRepo::with_initial_commit();
-        let root = test.root_path().to_path_buf();
-        std::fs::write(root.join("f.txt"), "a\nb\nc\n").unwrap();
-        test.run_git(&["add", "f.txt"]);
-        test.run_git(&["commit", "-m", "base"]);
-        test.run_git(&["checkout", "-b", "feature"]);
-        std::fs::write(root.join("f.txt"), "a\nFEAT\nc\n").unwrap();
-        test.run_git(&["commit", "-am", "feature"]);
-        test.run_git(&["checkout", "main"]);
-        std::fs::write(root.join("f.txt"), "a\nMAIN\nc\n").unwrap();
-        test.run_git(&["commit", "-am", "main"]);
-        let main_sha = test.git_output(&["rev-parse", "main"]);
-        let feature_sha = test.git_output(&["rev-parse", "feature"]);
-
-        let dir = crate::testing::test_tempdir();
-        let marker = dir.path().join("driver-parent");
-        let release = dir.path().join("release");
-        let driver = format!(
-            "echo $PPID > '{}'; while [ ! -e '{}' ]; do sleep 0.05; done; exit 1",
-            marker.display(),
-            release.display()
-        );
-        test.run_git(&["config", "merge.slow.driver", &driver]);
-        let git_dir = test.git_output(&["rev-parse", "--absolute-git-dir"]);
-        std::fs::create_dir_all(std::path::Path::new(&git_dir).join("info")).unwrap();
-        std::fs::write(
-            std::path::Path::new(&git_dir).join("info/attributes"),
-            "* merge=slow\n",
-        )
-        .unwrap();
-
-        let repo = Repository::at(&root).unwrap();
-        std::thread::scope(|s| {
-            let probe = s.spawn(|| repo.merge_tree_outcome(&main_sha, &feature_sha));
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-            let pid = loop {
-                if let Some(pid) = std::fs::read_to_string(&marker)
-                    .ok()
-                    .and_then(|s| s.trim().parse::<u32>().ok())
-                {
-                    break pid;
-                }
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "merge driver never ran"
-                );
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            };
-            let cancellable = crate::shell_exec::is_cancellable_pid(pid);
-            std::fs::write(&release, "").unwrap();
-            let outcome = probe.join().unwrap().unwrap();
-            assert!(
-                !cancellable,
-                "a running merge-tree must not be a cancellation target"
-            );
-            assert!(matches!(outcome, MergeTreeOutcome::Conflict));
-        });
-    }
 }
 
 #[cfg(test)]
@@ -1596,5 +1526,83 @@ mod read_only_object_store_tests {
                 .unwrap(),
             "the persistent path must materialize its merge tree in the real database"
         );
+    }
+}
+
+#[cfg(test)]
+mod branch_diff_spec_tests {
+    use super::*;
+    use crate::testing::TestRepo;
+
+    fn commit(test: &TestRepo, file: &str) -> String {
+        std::fs::write(test.root_path().join(file), file).unwrap();
+        test.run_git(&["add", file]);
+        test.run_git(&["commit", "-m", file]);
+        test.git_output(&["rev-parse", "HEAD"])
+    }
+
+    /// Local `main` lags its upstream: the base is the upstream tip, whether
+    /// resolved lazily or primed from the list's own ref scan.
+    #[test]
+    fn base_is_the_upstream_when_the_local_default_lags() {
+        let test = TestRepo::with_initial_commit();
+        test.run_git(&["checkout", "-b", "origin-main"]);
+        let upstream = commit(&test, "upstream.txt");
+        test.run_git(&["checkout", "-b", "feature"]);
+        let head = commit(&test, "feature.txt");
+        test.run_git(&["branch", "--set-upstream-to=origin-main", "main"]);
+
+        for primed in [false, true] {
+            let repo = Repository::at(test.root_path()).unwrap();
+            if primed {
+                repo.prime_comparison_base(&repo.capture_refs().unwrap());
+            }
+            let spec = repo.branch_diff_spec(&head).unwrap();
+            assert_eq!(spec.base_name, "origin-main", "primed: {primed}");
+            assert_eq!(spec.diff_base.as_ref(), Some(&upstream));
+        }
+    }
+
+    #[test]
+    fn an_orphan_diffs_against_the_empty_tree() {
+        let test = TestRepo::with_initial_commit();
+        test.run_git(&["checkout", "--orphan", "orphan"]);
+        let head = commit(&test, "orphan.txt");
+        let repo = Repository::at(test.root_path()).unwrap();
+
+        let spec = repo.branch_diff_spec(&head).unwrap();
+        assert_eq!(spec.diff_base.as_deref(), Some(EMPTY_TREE_SHA1));
+        let stat = repo
+            .prepare_diff(EMPTY_TREE_SHA1, &head)
+            .capture(["--stat"])
+            .unwrap();
+        assert!(stat.contains("orphan.txt"), "{stat}");
+    }
+
+    #[test]
+    fn several_merge_bases_resolve_to_one_of_them() {
+        let test = TestRepo::with_initial_commit();
+        test.run_git(&["branch", "feature"]);
+        let main_side = commit(&test, "main-side.txt");
+        test.run_git(&["checkout", "feature"]);
+        let feature_side = commit(&test, "feature-side.txt");
+        test.run_git(&["merge", "--no-edit", &main_side]);
+        let head = commit(&test, "feature-only.txt");
+        test.run_git(&["checkout", "main"]);
+        test.run_git(&["merge", "--no-edit", &feature_side]);
+        let repo = Repository::at(test.root_path()).unwrap();
+
+        let base = repo.branch_diff_spec(&head).unwrap().diff_base.unwrap();
+        assert!([main_side, feature_side].contains(&base), "{base}");
+    }
+
+    /// An unreadable head is not an orphan: no base, rather than the whole tree.
+    #[test]
+    fn an_unknown_head_has_no_diff_base() {
+        let test = TestRepo::with_initial_commit();
+        let repo = Repository::at(test.root_path()).unwrap();
+
+        let spec = repo.branch_diff_spec(&"1".repeat(40)).unwrap();
+        assert_eq!(spec.diff_base, None);
     }
 }

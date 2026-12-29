@@ -511,7 +511,6 @@ pub enum GitError {
     },
 
     // Worktree errors
-    InteractivePickerRequiresTerminal,
     /// A registered worktree git calls prunable, or whose directory is gone.
     /// Built with [`GitError::worktree_missing`].
     WorktreeMissing {
@@ -866,10 +865,6 @@ impl GitError {
                 cformat!("Default branch <bold>{branch}</> has no commits yet")
             }
 
-            GitError::InteractivePickerRequiresTerminal => {
-                "Interactive picker requires an interactive terminal".to_string()
-            }
-
             GitError::WorktreeMissing { branch, .. } => {
                 cformat!("Worktree for <bold>{branch}</> is stale; its directory or .git is gone")
             }
@@ -1217,18 +1212,6 @@ impl GitError {
                     error_message(&title),
                     hint_message(cformat!(
                         "Make an initial commit on <underline>{branch}</> first, or pass an explicit target."
-                    ))
-                )
-            }
-
-            GitError::InteractivePickerRequiresTerminal => {
-                let command = "wt switch <branch>";
-                write!(
-                    f,
-                    "{}\n{}",
-                    error_message(self.title()),
-                    hint_message(cformat!(
-                        "To switch to a branch, run <underline>{command}</>"
                     ))
                 )
             }

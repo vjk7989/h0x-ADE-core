@@ -374,14 +374,14 @@ Without `.worktreeinclude`, the command is a no-op (it reports that nothing was 
 
 ## Copy-on-write
 
-Files are reflinked where the filesystem supports it: APFS (macOS), btrfs and XFS (Linux), ReFS (Windows). A reflinked copy shares the source's disk blocks until one side writes. For a 14GB `target/` directory:
+Files are reflinked where the filesystem supports it: APFS (macOS), btrfs and XFS (Linux). On Windows every file is copied in full. A reflinked copy shares the source's disk blocks until one side writes. For a 14GB `target/` directory:
 
 | Command | Time | Disk |
 |---------|------|------|
 | `cp -R` (full copy) | 2m | 14GB |
 | `cp -Rc` / `h0x-wt step copy-ignored` | 20s | ~0 |
 
-On ext4 and NTFS, which have no reflink, every file is copied in full; the summary says `(reflinked, no extra disk)` or `(full copy)`.
+On ext4 and on Windows, where there is no reflink, every file is copied in full; the summary says `(reflinked, no extra disk)` or `(full copy)`.
 
 Reflinks are per file (like `cp -Rc`), so copy time scales with file count.
 

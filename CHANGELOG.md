@@ -14,6 +14,8 @@
 - Own server (`--via`): when `X-Forwarded-For` and `X-Real-IP` name different addresses, neither is used and password login is refused.
 - Linux: when a secret is kept in the keyring and `secret-tool` is missing or finds nothing, core reports an error.
 - The installers stop when the installed h0x-core does not answer in time.
+- `h0x-wt switch` needs a branch: the interactive picker is gone. `h0x-wt list` shows the worktrees.
+- Help and errors of `h0x-core` commands are plain text, with no colours and no "did you mean" suggestion.
 
 ### Fixed
 - On a Mac, a command that h0x-core or the app runs no longer waits for ever in rare cases, when core or a terminal started at the same moment.
