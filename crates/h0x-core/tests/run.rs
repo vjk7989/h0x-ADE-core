@@ -354,7 +354,14 @@ fn a_background_task_asks_for_a_report_only_to_a_live_session_here_that_reported
     {
         let t = run(&s, &["--parent", &parent, "--name", agent, agent, "fix the typo"]);
         wait_until(agent, || root.join(format!("{t}.done")).exists());
-        assert_eq!(std::fs::read_to_string(root.join(&t)).unwrap(), format!("{flag}[{asked}]"));
+        // Core's own options for Claude and Codex come before the task.
+        let got = std::fs::read_to_string(root.join(&t)).unwrap();
+        assert!(got.ends_with(&format!("{flag}[{asked}]")), "{agent}: {got}");
+        assert_eq!(got.matches("fix the typo").count(), 1, "{agent}: {got}");
+        assert_eq!(got.matches("report the result").count(), 1, "{agent}: {got}");
+        let argv =
+            if flag.is_empty() { json!([agent, asked]) } else { json!([agent, &flag[1..flag.len() - 1], asked]) };
+        assert_eq!(get(&s, &t)["argv"], argv);
     }
 
     let mut api = s.connect();
