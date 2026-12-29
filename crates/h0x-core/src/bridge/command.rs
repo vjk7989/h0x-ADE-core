@@ -253,19 +253,12 @@ fn program_name(t: &Value) -> &str {
         .filter_map(Value::as_str)
         .find(|s| !s.is_empty())
         .unwrap_or_default();
-    let name = program.rsplit(['/', '\\']).next().unwrap_or_default();
-    let cut = name.len().saturating_sub(4);
-    match name.get(cut..) {
-        Some(end) if end.eq_ignore_ascii_case(".exe") => &name[..cut],
-        _ => name,
-    }
+    crate::foreground::short_name(program)
 }
 
 /// Whether what runs in the terminal now is a plain shell.
 fn at_shell(t: &Value) -> bool {
-    let name = program_name(t).to_ascii_lowercase();
-    ["cmd", "powershell", "pwsh", "bash", "sh", "zsh", "fish", "nu", "dash", "ash", "ksh", "csh", "tcsh", "xonsh"]
-        .contains(&name.as_str())
+    crate::foreground::is_shell(program_name(t))
 }
 
 /// The agent of the resume table in front, going by the foreground's

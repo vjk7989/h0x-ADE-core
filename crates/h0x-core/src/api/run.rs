@@ -118,9 +118,26 @@ fn first_task(argv: &mut Vec<String>, cwd: &str) {
         "gemini" | "agy" => "-i",
         _ => return,
     };
-    let folder = std::path::Path::new(cwd).join(task).is_dir();
-    if !task.starts_with('-') && !task.trim().is_empty() && task.contains(char::is_whitespace) && !folder {
+    if is_task(task, cwd) {
         argv.insert(1, flag.into());
+    }
+}
+
+/// Whether the word after an agent's name is its first task.
+fn is_task(word: &str, cwd: &str) -> bool {
+    let folder = std::path::Path::new(cwd).join(word).is_dir();
+    !word.starts_with('-') && !word.trim().is_empty() && word.contains(char::is_whitespace) && !folder
+}
+
+/// Adds to the task of a plain `AGENT 'TASK'` how to report to `parent`: core tells a parent of a
+/// child that is stuck or gone, not of one that is done. A task that says `h0x-core send` has its own.
+fn ask_report(argv: &mut [String], cwd: &str, parent: &str) {
+    let [agent, task] = argv else { return };
+    let plain = matches!(agent.as_str(), "claude" | "codex" | "opencode" | "gemini" | "agy");
+    if plain && is_task(task, cwd) && !task.contains("h0x-core send") {
+        task.push_str(&format!(
+            " When this is done, or if you are stuck, report the result with h0x-core send {parent} 'RESULT'"
+        ));
     }
 }
 
@@ -185,7 +202,6 @@ pub(super) async fn start(
     // A caller on another machine has no folder here: home, then.
     let from_afar = p.caller.as_deref().is_some_and(|c| c.contains('/'));
     let cwd = crate::exec::folder(p.cwd.as_deref(), from_afar);
-    first_task(&mut p.argv, &cwd);
     let env = child_env(crate::platform::program_env().await, p.env.clone());
     let identity = format!(
         "{} {}",
@@ -208,6 +224,17 @@ pub(super) async fn start(
     };
     check_levels(&core.lock().reg, parent.as_deref())?; // `--parent` may name a deeper one than the caller
     let child = parent.is_some();
+    // Only a parent here that has reported a status: a shell must get nothing typed into it. A
+    // caller that waits gets the result anyway.
+    if let Some(parent) = parent.as_deref()
+        && !p.wait
+        && core.notes_on()
+        && crate::terminals::parse_id(parent)
+            .is_some_and(|id| core.lock().reg.terminals.get(&id).is_some_and(|t| t.is_live() && t.reported))
+    {
+        ask_report(&mut p.argv, &cwd, parent);
+    }
+    first_task(&mut p.argv, &cwd);
     let (id, rx, hold) = {
         let mut st = core.lock();
         not_stopping(&st)?;
@@ -726,6 +753,66 @@ mod tests {
             let kept = after(&state, &[], false);
             mode(0o700);
             assert_eq!(kept[KEY], ours[0]);
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_task_asks_once_for_a_report_and_only_as_the_one_word_after_a_plain_agent_name() {
+        let root = std::env::temp_dir().join(format!("h0x-core-ask-report-{}", crate::platform::random_hex()));
+        let folder = root.join("my app");
+        std::fs::create_dir_all(&folder).unwrap();
+        let cwd = root.to_str().unwrap();
+        let after = |argv: &[&str], parent: &str| {
+            let mut argv: Vec<String> = argv.iter().map(|a| a.to_string()).collect();
+            super::ask_report(&mut argv, cwd, parent);
+            argv
+        };
+        let added = " When this is done, or if you are stuck, report the result with h0x-core send t12 'RESULT'";
+        for task in
+            ["fix the typo", "fix the typo\n", "first\r\nsecond\r\n", "a\tb", "fix é 文", "say \"hi\" & %PATH% \\"]
+        {
+            for (agent, flag) in [
+                ("claude", None),
+                ("codex", None),
+                ("opencode", Some("--prompt")),
+                ("gemini", Some("-i")),
+                ("agy", Some("-i")),
+            ] {
+                let mut argv = after(&[agent, task], "t12");
+                assert_eq!(argv, [agent.to_string(), format!("{task}{added}")]);
+                let again: Vec<&str> = argv.iter().map(String::as_str).collect();
+                assert_eq!(after(&again, "t12"), argv, "once");
+                super::first_task(&mut argv, cwd);
+                assert_eq!(argv.len(), 2 + flag.iter().len(), "{argv:?}");
+                assert_eq!(argv[1], flag.map_or(format!("{task}{added}"), str::to_string));
+                assert_eq!(argv.last().unwrap(), &format!("{task}{added}"));
+            }
+        }
+        // It goes through a `.cmd` file's command line on Windows.
+        let whole = &after(&["claude", "fix it"], "t12")[1];
+        assert!(!whole.contains(['"', '<', '>', '&', '|', '^', '%', '!', '\r', '\n']), "{whole}");
+        for argv in [
+            &["claude", "fix it, then h0x-core send t3 'done'"][..],
+            &["claude"],
+            &["claude", ""],
+            &["claude", " \n\t"],
+            &["claude", "typo"],
+            &["claude", "--resume"],
+            &["claude", "-p fix the typo"],
+            &["claude", "my app"],
+            &["claude", folder.to_str().unwrap()],
+            &["claude", "--resume", "fix the typo"],
+            &["codex", "fix the typo", "--model"],
+            &["opencode", "--prompt", "fix the typo"],
+            &["sh", "fix the typo"],
+            &["Claude", "fix the typo"],
+            &["/usr/bin/claude", "fix the typo"],
+            &["claude.cmd", "fix the typo"],
+            &["C:\\Tools\\codex.exe", "fix the typo"],
+            &[],
+        ] {
+            assert_eq!(after(argv, "t12"), argv, "stays as given");
         }
         std::fs::remove_dir_all(&root).unwrap();
     }

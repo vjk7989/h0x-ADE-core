@@ -560,3 +560,31 @@ fn an_rm_child_that_ended_during_a_wait_that_timed_out_is_still_reported() {
         wait_until("gone once told", || s.core(&["get", t]).status.code() == Some(3));
     }
 }
+
+#[test]
+fn a_note_waits_while_the_parents_shell_is_in_front_and_reaches_its_next_agent() {
+    let mut s = session();
+    s.env.push(("H0X_CORE_FOREGROUND_MS".into(), "50".into()));
+    let body = "r state=idle; while read -r l; do echo \"parent-got:$l\"; [ \"$l\" = leave ] && exit; done";
+    let agent = executable(&s, &format!("#!/bin/sh\n{}", script(&s, body)));
+    let p = common::run(&s, &["sh", "-m"]);
+    let agent_starts = || {
+        s.json(&["send", &p, &agent]);
+        wait_until("the agent in front", || {
+            let t = get(&s, &p);
+            t["foreground"]["argv"].as_array().is_some_and(|argv| argv.contains(&json!(agent)))
+        });
+    };
+    agent_starts();
+    wait_until("its report", || get(&s, &p)["reported"] == true);
+    s.json(&["send", &p, "leave"]);
+    wait_until("the shell in front again", || get(&s, &p)["foreground"]["pid"] == get(&s, &p)["pid"]);
+
+    let kid = run(&s, &["--parent", &p], "r state=working; w news; r state=blocked; sleep 100");
+    touch(&s, "news");
+    wait_until("child blocked", || get(&s, &kid)["status"]["state"] == "blocked");
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(!text(&s, &p).contains("<h0x>"), "typed at the shell: {}", text(&s, &p));
+    agent_starts();
+    wait_until("the note", || text(&s, &p).contains(&format!("parent-got:<h0x>{kid} is blocked")));
+}

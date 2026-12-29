@@ -1188,3 +1188,85 @@ fn opencode_through_its_cmd_file_gets_the_task_and_the_sessions_text() {
     assert!(file.is_absolute() && file.starts_with(&s.root), "{file:?}");
     assert_eq!(std::fs::read_to_string(file).unwrap(), h0x_core::session_hook::SESSIONS_HINT);
 }
+
+/// PowerShell as core starts it, with an agent that ends in it: a child's report is never run as a command.
+/// A child started while the agent was there is asked for that report, through a `.cmd` file unharmed.
+#[test]
+fn a_childs_report_reaches_the_parents_agent_but_never_its_powershell_prompt() {
+    let s = Session::new();
+    let agent = s.file(
+        "agent.ps1",
+        r#"$e = [char]27
+[Console]::Out.Write("$e]7501;state=idle$e\"); [Console]::Out.Flush()
+while ($true) {
+  $line = [Console]::In.ReadLine()
+  [Console]::Out.WriteLine("got:$line")
+  if ($line -eq "leave") { exit }
+}
+"#,
+    );
+    s.file(
+        "opencode.cmd",
+        "@echo off\r\n>\"%~dp0args\" echo %~1 [%~2]\r\n>\"%~dp0done\" echo x\r\nping -n 180 127.0.0.1 >nul\r\n",
+    );
+    // Sends wait this long for a turn to start; this agent reports none.
+    cmd(&s.name, &s.root).env("H0X_CORE_STARTED_MS", "1000").args(["server", "start"]).output().unwrap();
+    let parent = s.bg(&["--keep"]);
+    let shell_in_front = || {
+        let t = s.json(&["get", &parent]);
+        t["pid"].is_u64() && t["foreground"]["pid"] == t["pid"]
+    };
+    let agent_starts = || {
+        s.json(&["send", &parent, &format!("powershell -NoProfile -File '{agent}'")]);
+        wait_until("the agent in front", || {
+            let t = s.json(&["get", &parent]);
+            let argv = t["foreground"]["argv"].as_array().cloned().unwrap_or_default();
+            t["reported"] == true && argv.iter().any(|a| a.as_str().is_some_and(|a| a.ends_with("agent.ps1")))
+        });
+    };
+    wait_until("the shell in front", shell_in_front);
+    s.shows(&parent, "PS ");
+    agent_starts();
+
+    let path = format!("{};{}", s.root.display(), std::env::var("PATH").unwrap());
+    let request = json!({"jsonrpc": "2.0", "id": 1, "method": "terminal.run",
+        "params": {"argv": ["opencode", "fix the typo"], "env": {"PATH": path}, "caller": parent}});
+    let out = connect_once(&s, std::process::Stdio::piped(), Some(&format!("{request}\n")));
+    let reply: Value = serde_json::from_str(out.trim()).unwrap_or_else(|e| panic!("{e}: {out}"));
+    let child = reply["result"]["address"].as_str().unwrap_or_else(|| panic!("{out}")).to_string();
+    wait_until("opencode", || s.root.join("done").exists());
+    assert_eq!(
+        std::fs::read_to_string(s.root.join("args")).unwrap().trim(),
+        format!(
+            "--prompt [fix the typo When this is done, or if you are stuck, \
+             report the result with h0x-core send {parent} 'RESULT']"
+        )
+    );
+
+    let send = |text: &str, force: bool| {
+        let mut send = cmd(&s.name, &s.root);
+        send.env("H0X_TERMINAL_ID", &child).arg("send").args(force.then_some("--force")).args([parent.as_str(), text]);
+        let out = send.output().unwrap();
+        (out.status.success(), String::from_utf8_lossy(&out.stderr).into_owned())
+    };
+    let sent = send("hello", false);
+    assert!(sent.0, "{}", sent.1);
+    s.shows(&parent, "got:hello");
+    s.json(&["send", &parent, "leave"]);
+    wait_until("the shell in front again", shell_in_front);
+
+    let creates = |name: &str| format!("New-Item '{}'", s.root.join(name).display());
+    let (typed, error) = send(&creates("refused"), false);
+    assert!(!typed && error.contains("at_shell"), "{error}");
+    assert_eq!(s.json(&["get", &child])["last_report"]["text"], creates("refused"));
+    // The shell runs its lines in order: this one after anything typed before it.
+    let sent = send(&creates("forced"), true);
+    assert!(sent.0, "{}", sent.1);
+    wait_until("the forced line", || s.root.join("forced").exists());
+    assert!(!s.root.join("refused").exists(), "{}", s.read(&parent));
+
+    agent_starts();
+    let sent = send("once more", false);
+    assert!(sent.0, "{}", sent.1);
+    s.shows(&parent, "got:once more");
+}

@@ -150,6 +150,45 @@ pub fn procargs(pid: i32) -> Option<(Vec<String>, Vec<u8>)> {
     Some((argv, rest.to_vec()))
 }
 
+/// The file name of a program, without `.exe`.
+pub(crate) fn short_name(program: &str) -> &str {
+    let name = program.rsplit(['/', '\\']).next().unwrap_or_default();
+    let cut = name.len().saturating_sub(4);
+    match name.get(cut..) {
+        Some(end) if end.eq_ignore_ascii_case(".exe") => &name[..cut],
+        _ => name,
+    }
+}
+
+/// Whether a program of this `short_name` is a plain shell.
+pub(crate) fn is_shell(name: &str) -> bool {
+    ["cmd", "powershell", "pwsh", "bash", "sh", "zsh", "fish", "nu", "dash", "ash", "ksh", "csh", "tcsh", "xonsh"]
+        .contains(&name.to_ascii_lowercase().as_str())
+}
+
+/// Whether terminal `t`, whose program has reported a status, now has a shell at its prompt in
+/// front: text typed there would run as a command. No when the foreground is unknown.
+pub(crate) fn at_command_line(t: &crate::terminals::Terminal) -> bool {
+    t.is_live() && t.reported && t.foreground.as_ref().is_some_and(at_prompt)
+}
+
+/// A shell that runs no script or command of its own, as the `cmd` of a `.cmd` agent or the `sh`
+/// of a wrapper script does.
+fn at_prompt(f: &Foreground) -> bool {
+    let program = if f.name.is_empty() { f.argv.first().map_or("", String::as_str) } else { &f.name };
+    let name = short_name(program);
+    let args = f.argv.get(1..).unwrap_or_default();
+    if !is_shell(name) {
+        false
+    } else if name.eq_ignore_ascii_case("cmd") {
+        !args.iter().any(|a| a.to_ascii_lowercase().starts_with("/c"))
+    } else {
+        // PowerShell as core starts it stays at its prompt after its `-Command`.
+        args.iter().any(|a| a.eq_ignore_ascii_case("-noexit"))
+            || (!crate::kept::runs_a_command(&f.argv) && args.iter().all(|a| a.starts_with(['-', '+'])))
+    }
+}
+
 fn shell_root(root: &Foreground) -> bool {
     // Command and script wrappers can share their foreground group with a live agent.
     if root.argv.iter().skip(1).any(|arg| {
@@ -743,5 +782,64 @@ mod tests {
         drop(st);
         drop(core);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_shell_is_at_its_command_line_only_without_a_script_or_command_of_its_own() {
+        let front = |name: &str, argv: &[&str]| {
+            let mut t = terminal();
+            t.reported = true;
+            t.foreground = with_argv(argv);
+            t.foreground.as_mut().unwrap().name = name.into();
+            t
+        };
+        for (name, argv) in [
+            ("sh", &["sh", "-m"][..]),
+            ("bash", &["/usr/bin/bash", "-li"]),
+            ("bash", &["bash", "--norc", "+m"]),
+            ("zsh", &["-zsh"]), // a login shell
+            ("fish", &[]),
+            ("", &["/bin/zsh", "-l"]), // no name: by its path
+            ("", &[r"C:\Program Files\PowerShell\7\pwsh.exe", "-NoLogo"]),
+            ("PwSh.EXE", &["pwsh"]),
+            ("powershell.exe", &["powershell.exe", "-NoExit", "-Command", "$x = 1; prompt"]),
+            ("pwsh.exe", &["pwsh.exe", "-noexit", "-c", "cls"]),
+            ("cmd.exe", &[r"C:\Windows\System32\cmd.exe"]),
+            ("CMD.EXE", &["cmd", "/D", "/k"]),
+        ] {
+            assert!(at_command_line(&front(name, argv)), "{name} {argv:?}");
+        }
+        for (name, argv) in [
+            ("node", &["node", "/x/bin/codex.js"][..]),
+            ("node.exe", &[r"C:\Program Files\nodejs\node.exe"]),
+            ("claude", &["claude"]),
+            ("codex.exe", &[r"C:\Tools\codex.exe", "resume"]),
+            // What an agent's own launcher runs.
+            ("cmd.exe", &["cmd", "/c", "x.cmd"]),
+            ("cmd.exe", &["cmd.exe", "/d", "/s", "/C", r#""C:\npm\claude.cmd" "fix it""#]),
+            ("sh", &["sh", "-c", "claude; true"]),
+            ("bash", &["bash", "-lic", "\"$@\"; exec \"$0\" -li", "bash", "claude"]),
+            ("bash", &["/bin/bash", "/x/bin/agent"]),
+            ("powershell.exe", &["powershell.exe", "-NoProfile", "-File", r"C:\my tools\agent.ps1"]),
+            ("pwsh", &["pwsh", "-Command", "claude"]),
+            // Names that only look like a shell's, and none at all.
+            ("bashful", &["bashful"]),
+            ("cmd.com", &["cmd.com"]),
+            ("", &["/usr/bin/bash-language-server"]),
+            ("", &[""]),
+            ("", &[]),
+        ] {
+            assert!(!at_command_line(&front(name, argv)), "{name} {argv:?}");
+        }
+
+        let mut t = front("zsh", &["-zsh"]);
+        t.foreground = None;
+        assert!(!at_command_line(&t), "what is in front is unknown");
+        let mut t = front("zsh", &["-zsh"]);
+        t.reported = false;
+        assert!(!at_command_line(&t), "never had an agent");
+        let mut t = front("zsh", &["-zsh"]);
+        t.state = "finished".into();
+        assert!(!at_command_line(&t), "ended");
     }
 }
