@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## [0.1.32] - 2026-12-29
+
+Sessions that open more sessions, fewer libraries, and a rare wait on the Mac fixed.
+
 ### Added
 - Claude Code, Codex and OpenCode sessions in a Hyper-0x terminal are told how to open more sessions, each with its own worktree, for when you ask for them. Sessions started by a session are told too, and open more only when a person asks them. `H0X_SESSIONS_HINT=0` in the terminal's environment switches this off.
 - `h0x-core run ... opencode|gemini|agy 'TASK'` starts the agent with that first task, like `claude` and `codex`.
