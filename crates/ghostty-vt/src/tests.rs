@@ -524,3 +524,60 @@ fn a_snapshot_written_by_the_previous_ghostty_pin_still_restores() {
         }
     }
 }
+
+#[test]
+fn widening_without_reflow_keeps_text_and_cursor_when_the_page_before_takes_only_some_rows() {
+    // ghostty 1b8b3f55b. An 80-column page holds 573 to 598 rows (by the system's page
+    // size). Made wider, the first page's rows leave room behind them, and rows of the
+    // second page move there until one's marks, styles or links no longer fit: soon after
+    // line 611. The cursor on a moved row was left on the page that was then freed.
+    type Rich = fn(usize) -> String;
+    let kinds: [(&str, Rich); 3] = [
+        ("grapheme clusters", |_| "e\u{301}".repeat(50)),
+        ("styles", |n| (0..12).map(|i| format!("\x1b[38;2;{};{i};1mx", n % 256)).collect::<String>() + "\x1b[0m"),
+        ("links", |n| format!("\x1b]8;;http://a.example/{n}\x1b\\link\x1b]8;;\x1b\\")),
+    ];
+    let steps: Vec<u16> = (81..=100).collect();
+    let paths: [&[u16]; 4] = [&[100], &steps, &[60, 100], &[60, 80, 100]];
+    for (kind, rich) in kinds {
+        let lines: Vec<String> =
+            (0..700).map(|n| if n < 611 { format!("line {n}") } else { format!("line {n} {}", rich(n)) }).collect();
+        // The alternate screen shows every line; the main one, not wrapping, the last 120.
+        for (enter, rows, top) in [("\x1b[?1049h", 700, 0), ("\x1b[?7l", 120, 580)] {
+            for line in [599, 611, 650] {
+                for widths in paths {
+                    let case = format!("{kind}, {rows} rows, cursor on line {line}, widths {widths:?}");
+                    let mut t = Terminal::new(80, rows, 1 << 24);
+                    t.write(enter.as_bytes());
+                    t.write(lines.join("\r\n").as_bytes());
+                    t.write(format!("\x1b[{};15H\x1b7", line - top + 1).as_bytes());
+                    let before = t.plain_text();
+                    assert_eq!(before.lines().count(), 700, "{case}");
+                    for &cols in widths {
+                        t.resize(cols, rows);
+                    }
+                    assert!(t.plain_text() == before, "{case}: the text changed");
+                    // The cursor, then the saved one.
+                    t.take_responses();
+                    t.write(b"\x1b[6n\x1b[H\x1b8\x1b[6n");
+                    let at = format!("\x1b[{};15R", line - top + 1);
+                    assert_eq!(String::from_utf8_lossy(&t.take_responses()), at.repeat(2), "{case}");
+                    // What is typed lands there and nowhere else, and output goes on.
+                    t.write(b"HERE");
+                    let after = t.plain_text();
+                    let changed: Vec<usize> = before
+                        .lines()
+                        .zip(after.lines())
+                        .enumerate()
+                        .filter(|(_, (a, b))| a != b)
+                        .map(|x| x.0)
+                        .collect();
+                    assert_eq!(changed, [line], "{case}");
+                    assert!(after.lines().nth(line).unwrap().contains("HERE"), "{case}");
+                    t.write(b"\x1b[999;1H\r\nend");
+                    assert!(t.plain_text().trim_end().ends_with("\nend"), "{case}");
+                }
+            }
+        }
+    }
+}
