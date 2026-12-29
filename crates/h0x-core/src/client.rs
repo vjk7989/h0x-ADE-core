@@ -14,7 +14,9 @@ static EXE: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new()
 /// asking the OS again would name the deleted old binary.
 pub fn remember_exe() {
     if let Ok(exe) = std::env::current_exe() {
-        let _ = EXE.set(exe);
+        // Started through a shim folder's link (macOS keeps the link's path): the real file is ours.
+        let real = exe.canonicalize().ok().filter(|_| crate::shim::shimmed(&exe));
+        let _ = EXE.set(real.unwrap_or(exe));
     }
     build_id();
 }

@@ -1,9 +1,12 @@
 //! `claude` and `codex` typed by hand inside a HyperOx terminal (ADR-129). Each core keeps a
 //! private folder (`Paths::bin_dir`, marked by `.h0x-shim`) with both names pointing at this
-//! program and puts it first on PATH for its own terminals only. Started under one of them, the
+//! program and puts it first on PATH for its own terminals only; `h0x-core` there is this core too,
+//! whatever else PATH holds (it hands over to `H0X_CORE_EXE`). Started as one of the two, the
 //! program finds the real one further down PATH and runs it. When the core vouches for the terminal,
 //! Claude gets HyperOx's hooks as `--settings`, merged into the person's own when they gave one, and
-//! Codex a `notify` program unless they have their own. With the `guard` setting on or watch,
+//! Codex a `notify` program unless they have their own, and, in a terminal without a parent, how to
+//! open more sessions as `developer_instructions` unless they have their own (Claude is told by its
+//! session hook). With the `guard` setting on or watch,
 //! Claude's `--settings` also gets the security guard's hook; the first Claude launch after that
 //! setting was switched off says so once. Anywhere else it runs the agent unchanged.
 
@@ -58,9 +61,29 @@ pub fn is_claude(argv0: &OsStr) -> bool {
     is_named(argv0, "claude")
 }
 
+/// The core's own name: in a shim folder it hands over to the core that made the terminal.
+const CORE: &str = "h0x-core";
+
 /// The program this process was started as, when it is one of the shims.
 pub fn program(argv0: &OsStr) -> Option<&'static str> {
-    SHIMS.into_iter().find(|name| is_named(argv0, name))
+    SHIMS
+        .into_iter()
+        .find(|name| is_named(argv0, name))
+        .or_else(|| (is_named(argv0, CORE) && core_behind().is_some()).then_some(CORE))
+}
+
+/// Whether `exe` lies in a shim folder.
+pub(crate) fn shimmed(exe: &Path) -> bool {
+    exe.parent().is_some_and(|d| d.join(MARKER).exists())
+}
+
+/// The core to hand over to, when this process is the `h0x-core` of a shim folder: the program in
+/// `H0X_CORE_EXE`, outside any shim folder. (Linux resolves the link itself: nothing to hand over.)
+fn core_behind() -> Option<PathBuf> {
+    if !std::env::current_exe().is_ok_and(|me| shimmed(&me)) {
+        return None;
+    }
+    std::env::var_os("H0X_CORE_EXE").map(PathBuf::from).filter(|core| core.is_file() && !shimmed(core))
 }
 
 /// Codex `-c` flags that make it run `h0x-core hook session --agent codex '<event>'` after each
@@ -69,25 +92,111 @@ pub fn program(argv0: &OsStr) -> Option<&'static str> {
 /// be read: theirs is never replaced or shadowed.
 fn codex_notify(args: &[OsString], codex_home: Option<&Path>, exe: Option<&OsStr>) -> Vec<OsString> {
     let (Some(home), Some(exe)) = (codex_home, exe.and_then(OsStr::to_str)) else { return Vec::new() };
-    let given = |a: &str| a.trim_start().starts_with("notify");
-    let mut words = args.iter().map(|a| a.to_string_lossy()).take_while(|a| a != "--");
-    while let Some(word) = words.next() {
-        let own = match &*word {
-            "-c" | "--config" => words.next().is_some_and(|v| given(&v)),
-            _ => word.strip_prefix("--config=").or_else(|| word.strip_prefix("-c")).is_some_and(given),
-        };
-        if own {
-            return Vec::new();
-        }
-    }
-    match std::fs::read_to_string(home.join("config.toml")) {
-        Ok(text) if text.parse::<toml::Table>().is_ok_and(|t| !t.contains_key("notify")) => {}
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        _ => return Vec::new(),
+    if sets(args, "notify") || !lacks(&home.join("config.toml"), "notify") {
+        return Vec::new();
     }
     let command = json!([exe, "hook", "session", "--agent", "codex"]);
     vec![OsString::from("-c"), format!("notify={command}").into()]
 }
+
+/// The values given to the option `short` / `long` before any `--`, in every spelling.
+fn option_values(args: &[OsString], short: &str, long: &str) -> Vec<String> {
+    let mut words = args.iter().map(|a| a.to_string_lossy()).take_while(|a| a != "--");
+    let mut values = Vec::new();
+    while let Some(word) = words.next() {
+        if word == short || word == long {
+            values.extend(words.next().map(|v| v.into_owned()));
+        } else if let Some(v) = word.strip_prefix(long).and_then(|v| v.strip_prefix('=')) {
+            values.push(v.to_owned());
+        } else if let Some(v) = word.strip_prefix(short) {
+            values.push(v.strip_prefix('=').unwrap_or(v).to_owned());
+        }
+    }
+    values
+}
+
+/// Whether a `-c` / `--config` of the command line sets `key`, or a part of it (`key.name=`), also
+/// for a profile (`profiles.<name>.key=`).
+fn sets(args: &[OsString], key: &str) -> bool {
+    option_values(args, "-c", "--config").iter().any(|v| {
+        let path = v.split('=').next().unwrap_or_default();
+        let mut parts = path.split('.').map(|p| p.trim().trim_matches(['"', '\'']));
+        match parts.next() {
+            Some("profiles") => parts.skip(1).any(|p| p == key),
+            first => first == Some(key),
+        }
+    })
+}
+
+/// Whether the Codex config file at `path` surely does not set `key`: it isn't there, or it parses
+/// without it, also in its `[profiles.*]` tables (older Codex).
+fn lacks(path: &Path, key: &str) -> bool {
+    let has = |t: &toml::Table| {
+        let profiles = t.get("profiles").and_then(toml::Value::as_table);
+        t.contains_key(key)
+            || profiles.is_some_and(|p| p.values().any(|v| v.as_table().is_some_and(|v| v.contains_key(key))))
+    };
+    match std::fs::read_to_string(path) {
+        Ok(text) => text.parse::<toml::Table>().is_ok_and(|t| !has(&t)),
+        Err(e) => e.kind() == io::ErrorKind::NotFound,
+    }
+}
+
+/// Codex `-c developer_instructions=…` holding `hint`. Theirs is never replaced, and `-c` would
+/// replace it wherever it stands: None on the command line, in the `system` config, in `config.toml`
+/// or a `--profile` file of `codex_home`, or in a `.codex/config.toml` at or above a folder Codex may
+/// work in (`cwd`, `--cd`); and none when one of those cannot be read.
+fn codex_hint(
+    args: &[OsString],
+    codex_home: Option<&Path>,
+    system: &Path,
+    cwd: Option<&Path>,
+    hint: &str,
+) -> Vec<OsString> {
+    const KEY: &str = "developer_instructions";
+    let (Some(home), Some(cwd)) = (codex_home, cwd) else { return Vec::new() };
+    let profiles = option_values(args, "-p", "--profile").into_iter().map(|p| home.join(format!("{p}.config.toml")));
+    // Codex resolves a `--cd` folder before it looks above it: walk the typed path and the real one.
+    let mut folders = vec![cwd.to_path_buf()];
+    for dir in option_values(args, "-C", "--cd") {
+        let typed = cwd.join(dir);
+        match typed.canonicalize() {
+            Ok(real) => folders.push(real),
+            // Nothing there: Codex cannot work in it, so no file hides behind a link.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => return Vec::new(),
+        }
+        folders.push(typed);
+    }
+    let projects = folders.iter().flat_map(|f| f.ancestors()).map(|d| d.join(".codex").join("config.toml"));
+    let mut files = [system.to_path_buf(), home.join("config.toml")].into_iter().chain(profiles).chain(projects);
+    if sets(args, KEY) || !files.all(|f| lacks(&f, KEY)) {
+        return Vec::new();
+    }
+    vec![OsString::from("-c"), format!("{KEY}={}", json!(hint)).into()]
+}
+
+/// Codex's machine-wide config file.
+fn system_codex_config() -> PathBuf {
+    if cfg!(windows) {
+        let data = std::env::var_os("ProgramData").unwrap_or_else(|| "C:/ProgramData".into());
+        PathBuf::from(data).join("OpenAI").join("Codex").join("config.toml")
+    } else {
+        PathBuf::from("/etc/codex/config.toml")
+    }
+}
+
+/// The sessions hint for a Codex started in this terminal, as Claude's session hook gives it: None
+/// when the core does not say in time, or `H0X_SESSIONS_HINT` is `0`.
+fn hint_here() -> Option<&'static str> {
+    let terminal = std::env::var("H0X_TERMINAL_ID").ok()?;
+    let params = json!({"terminal": terminal});
+    let record = crate::client::ask_local("terminal.get", params, HINT_LIMIT, HINT_LIMIT).ok()?;
+    crate::session_hook::sessions_hint(&record)
+}
+
+/// How long a Codex launch may wait to learn whether its terminal has a parent.
+const HINT_LIMIT: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// How many shims run above this one (set for the child only; Claude's own children inherit it, so
 /// nested launches are legitimate). A runaway backstop: `is_self` is the real protection.
@@ -141,6 +250,11 @@ pub fn run(name: &str, mut args: Vec<OsString>) -> i32 {
         eprintln!("{name} resolves back to Hyper-0x");
         return 127;
     };
+    if let Some(core) = core_behind().filter(|_| name == CORE) {
+        let mut cmd = std::process::Command::new(&core);
+        cmd.args(&args).env(DEPTH_VAR, depth.to_string());
+        return launch(name, &core, cmd);
+    }
     let Some(real) = find_real(&std::env::var_os("PATH").unwrap_or_default(), name) else {
         eprintln!("{name} not found on PATH");
         return 127;
@@ -158,8 +272,18 @@ pub fn run(name: &str, mut args: Vec<OsString>) -> i32 {
             guard = guard_for_claude();
         } else if name == "codex" {
             let home = crate::sessions::Roots::from_env().codex;
-            let flags = codex_notify(&args, home.as_deref(), std::env::var_os("H0X_CORE_EXE").as_deref());
-            args.splice(0..0, flags);
+            let mut flags = codex_notify(&args, home.as_deref(), std::env::var_os("H0X_CORE_EXE").as_deref());
+            let ours = flags.len();
+            if let Some(hint) = hint_here() {
+                let cwd = std::env::current_dir().ok();
+                let system = system_codex_config();
+                flags.extend(codex_hint(&args, home.as_deref(), &system, cwd.as_deref(), hint));
+            }
+            args.splice(0..0, flags.iter().cloned());
+            // Windows limits the whole line: the hint is what goes when it does not fit.
+            if cfg!(windows) && flags.len() > ours && !fits_command_line(&real, &args) {
+                args.drain(ours..flags.len());
+            }
         }
     }
     let mut cmd = std::process::Command::new(&real);
@@ -728,8 +852,8 @@ pub fn prepend_path(env: &mut BTreeMap<String, String>, bin: &Path) {
     }
 }
 
-/// Create or refresh this core's shim folder: the marker, `claude` and `codex` pointing at the
-/// running program, and `h0x-wt` pointing at the one shipped beside it (only when that exists).
+/// Create or refresh this core's shim folder: the marker, `claude`, `codex` and `h0x-core` pointing
+/// at the running program, and `h0x-wt` pointing at the one shipped beside it (only when that exists).
 /// Unix: a symlink, swapped atomically. Windows: a hardlink `claude.exe` (a copy across
 /// volumes); a shim that is still running can't be replaced but can be renamed away, and the
 /// renamed ones are removed here at the next start.
@@ -741,7 +865,12 @@ pub fn ensure(paths: &Paths) -> io::Result<()> {
         std::fs::write(marker, b"")?;
     }
     let exe = crate::client::own_exe().ok_or_else(|| io::Error::other("no path for this program"))?;
+    // A copy or hard link in a shim folder (Windows) is no target: the links there stay as they are.
+    if shimmed(&exe) {
+        return Ok(());
+    }
     SHIMS.into_iter().try_for_each(|name| link(&bin, &exe, name))?;
+    link(&bin, &exe, CORE)?;
     link_wt(&bin, &exe)
 }
 
@@ -1990,5 +2119,189 @@ mod tests {
     fn the_scan_request_never_holds_the_launch_longer_than_200_ms() {
         assert!(SCAN_LIMIT <= std::time::Duration::from_millis(200));
         assert!(SCAN_CONNECT_LIMIT <= SCAN_LIMIT);
+    }
+
+    // --- the sessions hint for Codex (TEAM-2 test writer) -----------------------------------
+
+    const KEY: &str = "developer_instructions";
+
+    /// One Codex launch from `proj/sub`, all in scratch: its home, two projects, the machine-wide file.
+    struct Launch {
+        root: PathBuf,
+    }
+
+    impl Launch {
+        fn new(name: &str) -> Launch {
+            let root = scratch(name);
+            for dir in ["home", "proj/.codex", "proj/sub/.codex", "other/.codex", "other/deep/er"] {
+                std::fs::create_dir_all(root.join(dir)).unwrap();
+            }
+            Launch { root }
+        }
+
+        /// The flags for `args`, or None; anything but no flag or one pair is an error.
+        fn flags(&self, args: &[&str]) -> Option<Vec<OsString>> {
+            let at = |name: &str| self.root.join(name);
+            let (home, cwd, hint) = (at("home"), at("proj/sub"), crate::session_hook::SESSIONS_HINT);
+            let flags = codex_hint(&os(args), Some(&home), &at("system.toml"), Some(&cwd), hint);
+            assert!(matches!(flags.len(), 0 | 2), "{flags:?}");
+            (!flags.is_empty()).then_some(flags)
+        }
+
+        /// Whether the hint is added while `file` holds `text`.
+        fn hinted_with(&self, file: &str, text: &[u8], args: &[&str]) -> bool {
+            let file = self.root.join(file);
+            std::fs::write(&file, text).unwrap();
+            let added = self.flags(args).is_some();
+            std::fs::remove_file(file).unwrap();
+            added
+        }
+    }
+
+    impl Drop for Launch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    /// Every file Codex takes the setting from, with the words that make it look there.
+    const PLACES: [(&str, &[&str]); 13] = [
+        ("system.toml", &["hi"]),
+        ("home/config.toml", &["hi"]),
+        ("home/work.config.toml", &["-p", "work"]),
+        ("home/work.config.toml", &["-pwork", "hi"]),
+        ("home/work.config.toml", &["-p=work"]),
+        ("home/work.config.toml", &["exec", "--profile", "work"]),
+        ("home/work.config.toml", &["--profile=work"]),
+        ("proj/sub/.codex/config.toml", &["hi"]),
+        ("proj/.codex/config.toml", &["hi"]),
+        ("other/.codex/config.toml", &["-C", "../../other/deep/er"]),
+        ("other/.codex/config.toml", &["-C../../other"]),
+        ("other/.codex/config.toml", &["--cd", "../../other/deep"]),
+        ("other/.codex/config.toml", &["--cd=../../other/deep"]),
+    ];
+
+    #[test]
+    fn a_codex_without_instructions_of_its_own_gets_the_hint_as_one_toml_value() {
+        let l = Launch::new("hint");
+        for args in [&[][..], &["exec", "hi"], &["-p", "none"], &["-c", "model=o3"], &["-c"]] {
+            let flags = l.flags(args).unwrap_or_else(|| panic!("no hint for {args:?}"));
+            assert_eq!(flags[0], "-c");
+            let table: toml::Table = flags[1].to_str().unwrap().parse().unwrap();
+            assert_eq!(table.len(), 1);
+            assert_eq!(table[KEY].as_str(), Some(crate::session_hook::SESSIONS_HINT));
+        }
+    }
+
+    #[test]
+    fn instructions_on_the_command_line_are_theirs_in_every_spelling() {
+        let l = Launch::new("hint-line");
+        for args in [
+            &["-c", "developer_instructions=mine"][..],
+            &["-c", "developer_instructions = \"mine\""],
+            &["-c", " developer_instructions=\"\""],
+            &["-cdeveloper_instructions=mine", "hi"],
+            &["-c=developer_instructions=mine"],
+            &["--config", "developer_instructions=mine"],
+            &["--config=developer_instructions=mine"],
+            &["-c", "\"developer_instructions\"=mine"],
+            &["exec", "--json", "-c", "developer_instructions=mine", "hi"],
+            &["-c", "model=o3", "--config", "developer_instructions=mine"],
+            &["resume", "--last", "--config=developer_instructions=mine", "--", "hi"],
+        ] {
+            assert_eq!(l.flags(args), None, "{args:?}");
+        }
+        for not_theirs in [
+            &["--", "-c", "developer_instructions=mine"][..],
+            &["developer_instructions=mine"],
+            &["--config", "model=developer_instructions"],
+        ] {
+            assert!(l.flags(not_theirs).is_some(), "{not_theirs:?}");
+        }
+    }
+
+    #[test]
+    fn instructions_given_to_a_profile_on_the_command_line_are_theirs() {
+        let l = Launch::new("hint-line-profile");
+        for value in ["profiles.work.developer_instructions=mine", "profiles.\"my work\".developer_instructions=mine"] {
+            assert_eq!(l.flags(&["-p", "work", "-c", value]), None, "{value}");
+        }
+    }
+
+    #[test]
+    fn instructions_in_any_file_codex_reads_are_theirs_and_look_alike_keys_are_not() {
+        let l = Launch::new("hint-files");
+        for (file, args) in PLACES {
+            for own in [
+                "developer_instructions = \"mine\"\n",
+                "model = \"o3\"\r\ndeveloper_instructions = \"\"\"\r\nmine\r\n\"\"\"\r\n",
+                "\"developer_instructions\" = \"\"\n",
+                "[profiles.work]\ndeveloper_instructions = \"mine\"\n",
+                "[profiles]\nwork = { developer_instructions = \"mine\" }\n",
+            ] {
+                assert!(!l.hinted_with(file, own.as_bytes(), args), "{file} {args:?}: {own:?}");
+            }
+            for other in [
+                "",
+                "# developer_instructions = \"mine\"\n",
+                "developer_instructions_x = \"mine\"\n",
+                "x_developer_instructions = \"mine\"\n",
+                "model = \"developer_instructions\"\n",
+                "[tui]\ndeveloper_instructions = \"mine\"\n",
+                "[profiles.work]\ndeveloper_instructions_x = \"mine\"\n",
+                "profiles = 7\n",
+            ] {
+                assert!(l.hinted_with(file, other.as_bytes(), args), "{file} {args:?}: {other:?}");
+            }
+        }
+        for args in [&["-c", "developer_instructions_x=mine"][..], &["--config=developer_instructions_x=mine"]] {
+            assert!(l.flags(args).is_some(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_gives_no_hint_wherever_it_stands() {
+        let l = Launch::new("hint-unreadable");
+        for (file, args) in PLACES {
+            for broken in [&b"this is [not toml"[..], b"model = ", b"\xff\xfe = 1\n"] {
+                assert!(!l.hinted_with(file, broken, args), "{file} {args:?}: {broken:?}");
+            }
+            // A folder where the file goes: an error other than "missing".
+            let path = l.root.join(file);
+            std::fs::create_dir(&path).unwrap();
+            assert_eq!(l.flags(args), None, "{file} {args:?}: a folder");
+            std::fs::remove_dir(&path).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::write(&path, "model = \"o3\"\n").unwrap();
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+                // Root reads it all the same.
+                if std::fs::read(&path).is_err() {
+                    assert_eq!(l.flags(args), None, "{file} {args:?}: no permission");
+                }
+                std::fs::remove_file(&path).unwrap();
+            }
+            assert!(l.flags(args).is_some(), "{file} {args:?}: gone again");
+        }
+    }
+
+    #[test]
+    fn without_a_codex_home_or_a_current_folder_there_is_no_hint() {
+        let l = Launch::new("hint-nowhere");
+        let (home, system) = (l.root.join("home"), l.root.join("system.toml"));
+        assert!(codex_hint(&[], None, &system, Some(&l.root), "x").is_empty());
+        assert!(codex_hint(&[], Some(&home), &system, None, "x").is_empty());
+        // A home that was never made is only missing.
+        assert_eq!(codex_hint(&[], Some(&l.root.join("no home")), &system, Some(&l.root), "x").len(), 2);
+    }
+
+    /// Codex resolves the `--cd` folder before it looks for project files above it.
+    #[cfg(unix)]
+    #[test]
+    fn a_project_reached_through_a_link_still_keeps_its_own_instructions() {
+        let l = Launch::new("hint-link");
+        std::os::unix::fs::symlink(l.root.join("other/deep/er"), l.root.join("proj/sub/link")).unwrap();
+        assert!(!l.hinted_with("other/.codex/config.toml", b"developer_instructions = \"mine\"\n", &["--cd", "link"]));
     }
 }

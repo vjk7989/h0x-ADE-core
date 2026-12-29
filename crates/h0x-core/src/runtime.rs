@@ -65,7 +65,8 @@ pub struct State {
     pub output_watch: HashMap<u32, Vec<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>>,
     /// The turn of each caller's last send to a terminal, until a bare wait reports it.
     pub last_send: HashMap<(String, u32), u64>,
-    /// Waits in progress by (caller, terminal): a parent waiting needs no note.
+    /// Waits in progress by (caller, terminal), "" for no caller: a parent
+    /// waiting needs no note, and a `--rm` terminal stays until none is left.
     pub waiting: HashMap<(String, u32), usize>,
     /// A message was typed into this agent while it worked (so it sits in its
     /// queue) and no wait of its has returned since: who sent it.
@@ -125,6 +126,24 @@ pub struct Link {
 }
 
 impl State {
+    pub(crate) fn waited(&self, id: u32) -> bool {
+        self.waiting.keys().any(|k| k.1 == id)
+    }
+
+    /// A finished `--rm` terminal nobody still has to read: no wait is on it,
+    /// and a live parent has been told how it ended.
+    pub(crate) fn done_rm(&self, id: u32) -> bool {
+        let live = |p: &str| {
+            crate::terminals::parse_id(p)
+                .and_then(|p| self.reg.terminals.get(&p))
+                .is_some_and(crate::terminals::Terminal::is_live)
+        };
+        !self.waited(id)
+            && self.reg.terminals.get(&id).is_some_and(|t| {
+                !t.is_live() && t.rm && !(t.news > t.seen.max(t.noted) && t.parent.as_deref().is_some_and(live))
+            })
+    }
+
     /// The holder that runs terminal `id`.
     pub fn link(&self, id: u32) -> Option<&Link> {
         let instance = self.reg.terminals.get(&id)?.holder.as_deref()?;
@@ -385,6 +404,8 @@ impl Core {
             .filter(|t| matches!(t.reason.as_deref(), Some("holder_lost" | "stopped_by_restart")));
         self.sweep_in_background(leftovers.filter_map(|t| t.scope.clone()).collect());
         crate::exec::sweep_leftovers(&self.paths.state);
+        let read: Vec<u32> = st.reg.terminals.keys().copied().filter(|&id| st.done_rm(id)).collect();
+        read.into_iter().for_each(|id| self.remove(&mut st, id));
         self.prune(&mut st);
         self.save(&st);
         Ok(())
@@ -801,10 +822,8 @@ impl Core {
         {
             let _ = writeln!(io::stderr(), "core: cannot save screen of {}: {e}", crate::terminals::address(id));
         }
-        // `--rm`: gone now, unless its parent is waiting for the exit code.
-        let rm = st.reg.terminals.get(&id).is_some_and(|t| {
-            !t.is_live() && t.rm && !t.parent.as_ref().is_some_and(|p| st.waiting.contains_key(&(p.clone(), id)))
-        });
+        // `--rm`: gone now, unless someone is waiting to read how it ended.
+        let rm = !st.waited(id) && st.reg.terminals.get(&id).is_some_and(|t| !t.is_live() && t.rm);
         if rm {
             self.remove(st, id);
         }

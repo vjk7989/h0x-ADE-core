@@ -804,8 +804,15 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
             Out { json: r, human }
         }
         Cmd::Put(mut p) => {
-            let bytes = std::fs::read(&p.name)
+            // No more is read than shows that the file is over the limit.
+            let max = crate::put::MAX_BYTES;
+            let mut bytes = Vec::new();
+            std::fs::File::open(&p.name)
+                .and_then(|file| file.take(max as u64 + 1).read_to_end(&mut bytes))
                 .map_err(|e| RpcError::new("usage", format!("cannot read {}: {e}", p.name), ""))?;
+            if bytes.len() > max {
+                return Err(RpcError::invalid_params(format!("at most {} MB per put", max >> 20)));
+            }
             p.data = crate::put::encode(&bytes);
             let r = call("terminal.put", to(&p))?;
             let human = r["path"].as_str().unwrap_or_default().to_string();
@@ -1802,5 +1809,115 @@ mod tests {
         let text = skills_summary(&r, std::path::Path::new("state"));
         assert!(text.contains("skillscan-report.md") && text.contains("0 skills: 0 red, 0 yellow"), "{text}");
         assert!(!text.to_lowercase().contains("safe"));
+    }
+
+    /// The words of a shell line, quotes taken off: up to a comment, `;` or `<`.
+    fn shell_words(line: &str) -> Vec<String> {
+        let (mut words, mut word, mut quote) = (vec![], None::<String>, None);
+        for c in line.chars() {
+            match quote {
+                Some(q) if c == q => quote = None,
+                Some(_) => word.get_or_insert_default().push(c),
+                None if c == '"' || c == '\'' => {
+                    quote = Some(c);
+                    word.get_or_insert_default();
+                }
+                None if c == ';' || (c == '#' && word.is_none()) => break,
+                None if c == ' ' => words.extend(word.take()),
+                None => word.get_or_insert_default().push(c),
+            }
+        }
+        assert_eq!(quote, None, "an open quote in {line:?}");
+        words.extend(word);
+        if let Some(from) = words.iter().position(|w| w == "<") {
+            words.truncate(from);
+        }
+        words
+    }
+
+    /// What the parser makes of a documented `h0x-core …` line.
+    fn documented(line: &str) -> Cmd {
+        let words = shell_words(line);
+        assert_eq!(words[0], "h0x-core", "{line}");
+        Cli::try_parse_from(&words).unwrap_or_else(|e| panic!("{line}: {e}")).cmd.unwrap()
+    }
+
+    #[test]
+    fn every_command_in_the_sessions_hint_is_understood_as_meant() {
+        for hint in [crate::session_hook::SESSIONS_HINT, crate::session_hook::CHILD_SESSIONS_HINT] {
+            let code: Vec<&str> = hint.split('`').skip(1).step_by(2).collect();
+            let [run, create, cwd, git, wt, merge, manual] = code[..] else { panic!("{code:?}") };
+            assert_eq!((git, wt, manual), ("git worktree", "wt", "h0x-core --skill"));
+
+            let Cmd::Run(p) = documented(run) else { panic!("{run}") };
+            assert_eq!((p.bg, p.name.as_deref(), p.cwd.as_deref()), (true, Some("NAME"), None));
+            assert_eq!(p.argv, ["AGENT", "TASK"]);
+            // `--cwd 'PATH'` goes before AGENT; a path and a task with spaces, `&` and Windows slashes stay whole.
+            let with_cwd = run
+                .replace("AGENT", &format!("{cwd} AGENT"))
+                .replace("PATH", r"C:\R&D files\fix-é")
+                .replace("AGENT", "codex")
+                .replace("TASK", "Fix a.rs & b.rs; run it");
+            let Cmd::Run(p) = documented(&with_cwd) else { panic!("{with_cwd}") };
+            assert_eq!((p.bg, p.cwd.as_deref()), (true, Some(r"C:\R&D files\fix-é")));
+            assert_eq!(p.argv, ["codex", "Fix a.rs & b.rs; run it"]);
+
+            let Cmd::Worktree { action: WorktreeCmd::Create(p) } = documented(create) else { panic!("{create}") };
+            assert_eq!(to(&p), json!({"branch": "BRANCH", "folder": "."}), "in the folder the agent is in");
+            let Cmd::Worktree { action: WorktreeCmd::Merge(p) } = documented(merge) else { panic!("{merge}") };
+            assert_eq!(to(&p), json!({"path": "PATH", "squash": true}));
+        }
+    }
+
+    #[test]
+    fn every_command_line_of_the_manual_is_accepted() {
+        let blocks: Vec<&str> = SKILL.split("```sh\n").skip(1).map(|b| b.split("```").next().unwrap()).collect();
+        let lines: Vec<&str> = blocks.iter().flat_map(|b| b.lines()).filter(|l| l.starts_with("h0x-core ")).collect();
+        assert!(lines.len() > 20, "{lines:?}");
+        for line in &lines {
+            // `a; b`: each on its own.
+            for part in line.split(" #").next().unwrap().split("; ").filter(|p| p.starts_with("h0x-core ")) {
+                if !part.contains('"') {
+                    documented(part);
+                }
+            }
+            if line.contains('"') {
+                documented(line);
+            }
+        }
+    }
+
+    #[test]
+    fn the_manuals_worktree_part_parses_to_what_it_says() {
+        let part = SKILL.split("\n## ").find(|p| p.starts_with("Worktrees: own files")).unwrap();
+        let block = part.split("```sh\n").nth(1).unwrap().split("```").next().unwrap();
+        let commands: Vec<Cmd> = block.lines().map(documented).collect();
+        let [
+            Cmd::Worktree { action: WorktreeCmd::Create(create) },
+            Cmd::Run(run),
+            Cmd::Worktree { action: WorktreeCmd::List(list) },
+            Cmd::Worktree { action: WorktreeCmd::Merge(merge) },
+            Cmd::Worktree { action: WorktreeCmd::Remove(remove) },
+        ] = &commands[..]
+        else {
+            panic!("{block}")
+        };
+        assert_eq!(to(create), json!({"branch": "fix-tests", "folder": "."}));
+        assert_eq!((run.bg, run.name.as_deref(), run.cwd.as_deref()), (true, Some("fix"), Some("<path>")));
+        assert_eq!(run.argv, ["claude", "Fix the failing test in x.rs. Commit your work."]);
+        assert_eq!(to(list), json!({"folder": "."}));
+        assert_eq!(to(merge), json!({"path": "<path>", "squash": true}));
+        assert_eq!(to(remove)["path"], "<path>");
+        assert_ne!(to(remove)["force"], true, "never forced by itself");
+        // The options named in the text.
+        for (option, line) in [
+            ("--base", "h0x-core worktree create x --base main"),
+            ("--target", "h0x-core worktree merge '<path>' --target main"),
+            ("--no-squash", "h0x-core worktree merge '<path>' --no-squash"),
+            ("--force", "h0x-core worktree remove '<path>' --force"),
+        ] {
+            assert!(part.contains(&format!("`{option}`")), "{option}");
+            documented(line);
+        }
     }
 }

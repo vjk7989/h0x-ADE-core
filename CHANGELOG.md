@@ -2,9 +2,24 @@
 
 ## [Unreleased]
 
+### Added
+- Claude Code, Codex and OpenCode sessions in a Hyper-0x terminal are told how to open more sessions, each with its own worktree, for when you ask for them. Sessions started by a session are told too, and open more only when a person asks them. `H0X_SESSIONS_HINT=0` in the terminal's environment switches this off.
+- `h0x-core run ... opencode|gemini|agy 'TASK'` starts the agent with that first task, like `claude` and `codex`.
+- A session 3 levels below the one you started cannot start more sessions.
+- What a session last reported to the session that started it is part of its listing (`last_report`) and comes as a `report` event: one line, at most 300 characters, known secret shapes redacted.
+
 ### Changed
+- One message on the local plain connection can be up to 16 MiB; a longer one is answered with a `too_large` error and the connection closes.
+- Browser login: wrong tries are counted per address first; a user name is locked after 20 wrong tries within an hour.
+- Own server (`--via`): when `X-Forwarded-For` and `X-Real-IP` name different addresses, neither is used and password login is refused.
+- Linux: when a secret is kept in the keyring and `secret-tool` is missing or finds nothing, core reports an error.
+- The installers stop when the installed h0x-core does not answer in time.
 - `h0x-wt switch` needs a branch: the interactive picker is gone. `h0x-wt list` shows the worktrees.
 - Help and errors of `h0x-core` commands are plain text, with no colours and no "did you mean" suggestion.
+
+### Fixed
+- `h0x-core run --rm` prints the program's output when the terminal has no parent that runs it; before, it could print an empty line. The terminal is removed once everyone who waits for it has read it.
+- A kept terminal gets its new shell back sooner after its program was lost: one loss counted several times and made the wait longer each time.
 
 ## [0.1.31] - 2026-12-28
 

@@ -44,3 +44,13 @@ fn a_file_lands_beside_the_terminal_keeps_its_name_and_goes_with_it() {
     std::fs::write(&file, b"small").unwrap();
     s.json(&["put", &there, file.to_str().unwrap()]);
 }
+
+/// Exactly 8 MB goes through: tests/files.rs.
+#[test]
+fn a_file_one_byte_over_the_limit_is_refused_without_asking_a_core() {
+    let s = Session::new();
+    let file = s.root.join("over");
+    std::fs::write(&file, vec![0u8; (8 << 20) + 1]).unwrap();
+    assert_eq!(s.err(&["--json", "put", "t1", file.to_str().unwrap()]).1["error"]["kind"], "invalid_params");
+    assert!(!s.connect_ok(), "no core was started for it");
+}

@@ -39,57 +39,47 @@ pub(super) async fn terminal_wait(core: Ctx<'_>, p: WaitParams) -> Result<WaitRe
     Ok(r)
 }
 
-/// A caller's wait in progress: while it runs, its parent needs no note about it.
+/// A wait in progress: while it runs, a parent that waits needs no note about
+/// the terminal, and a finished `--rm` terminal stays until the last one ends
+/// (longer if its live parent has not been told: `State::done_rm`).
+/// Never drop it while holding the state lock.
 pub(super) struct Watching {
     core: Arc<Core>,
-    key: Option<(String, u32)>,
+    key: (String, u32),
+}
+
+impl Watching {
+    pub(super) fn new(core: &Arc<Core>, st: &mut crate::runtime::State, caller: Option<&str>, id: u32) -> Self {
+        let key = (caller.unwrap_or_default().to_string(), id);
+        *st.waiting.entry(key.clone()).or_default() += 1;
+        Watching { core: core.clone(), key }
+    }
 }
 
 impl Drop for Watching {
     fn drop(&mut self) {
-        if let Some(key) = &self.key {
-            let mut st = self.core.lock();
-            if let Some(n) = st.waiting.get_mut(key) {
-                *n -= 1;
-                if *n == 0 {
-                    st.waiting.remove(key);
-                }
+        let mut st = self.core.lock();
+        if let Some(n) = st.waiting.get_mut(&self.key) {
+            *n -= 1;
+            if *n == 0 {
+                st.waiting.remove(&self.key);
             }
+        }
+        if st.done_rm(self.key.1) {
+            self.core.remove(&mut st, self.key.1);
         }
     }
 }
 
-/// A wait the caller is watching; afterwards it has seen the result, and a
-/// `--rm` child it was waiting for can go.
+/// A wait the caller is watching: it needs no note meanwhile, and what it
+/// returns is seen before that ends (an exit it reports never becomes a note).
 pub(super) async fn watched(core: &Arc<Core>, caller: Option<String>, id: u32, spec: WaitSpec) -> WaitResult {
-    let result = watch(core, caller.clone(), id, spec).await;
-    has_seen(core, caller.as_deref(), id);
-    result
-}
-
-/// `watched` without removing a finished `--rm` child: while it runs, the
-/// caller needs no note, and what it returns is seen before that ends (an
-/// exit it reports never becomes a note too).
-pub(super) async fn watch(core: &Arc<Core>, caller: Option<String>, id: u32, spec: WaitSpec) -> WaitResult {
-    let key = caller.clone().map(|c| (c, id));
-    if let Some(key) = &key {
-        *core.lock().waiting.entry(key.clone()).or_default() += 1;
-    }
-    let guard = Watching { core: core.clone(), key };
+    let guard = Watching::new(core, &mut core.lock(), caller.as_deref(), id);
     let waiter = caller.as_deref().and_then(crate::terminals::parse_id);
     let result = core.wait(id, spec, waiter).await;
     core.saw(caller.as_deref(), id);
     drop(guard);
     result
-}
-
-/// The caller has this terminal's news now; a finished `--rm` child of its can go.
-pub(super) fn has_seen(core: &Core, caller: Option<&str>, id: u32) {
-    core.saw(caller, id);
-    let mut st = core.lock();
-    if st.reg.terminals.get(&id).is_some_and(|t| !t.is_live() && t.rm && t.parent.as_deref() == caller) {
-        core.remove(&mut st, id);
-    }
 }
 
 /// A child as it is now, for `--children` replies.
@@ -234,22 +224,15 @@ pub(super) async fn wait_children(
     let (start, _watching): (std::collections::HashMap<u32, u64>, Vec<Watching>) = {
         let mut st = core.lock();
         let kids = kids_of(&st);
-        let watching = kids
-            .iter()
-            .filter_map(|t| caller.clone().map(|c| (c, t.id())))
-            .map(|key| {
-                *st.waiting.entry(key.clone()).or_default() += 1;
-                Watching { core: core.clone(), key: Some(key) }
-            })
-            .collect();
+        let watching = kids.iter().map(|t| Watching::new(core, &mut st, caller.as_deref(), t.id())).collect();
         (kids.iter().map(|t| (t.id(), t.news)).collect(), watching)
     };
     let news = |t: &Terminal| match listen {
         true => t.news > t.seen.max(t.noted),
         false => t.news > start.get(&t.id()).copied().unwrap_or(0),
     };
-    // The caller has these now; a `--rm` child it was waiting for can go.
-    let seen = |ids: &[u32]| ids.iter().for_each(|&id| has_seen(core, caller.as_deref(), id));
+    // The caller has these now.
+    let seen = |ids: &[u32]| ids.iter().for_each(|&id| core.saw(caller.as_deref(), id));
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
         let changed = core.changed.notified();

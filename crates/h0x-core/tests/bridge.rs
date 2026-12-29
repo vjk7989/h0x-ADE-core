@@ -506,3 +506,117 @@ fn bridge_web_json_without_tunnel_stays_one_line_after_a_later_tunnel_request() 
     web.wait().unwrap();
     assert_eq!(rest, "", "exactly one startup line on stdout");
 }
+
+/// With a stand-in for `secret-tool` that keeps its entries as files in one folder.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_secret_in_the_keyring_is_noted_and_a_missing_secret_tool_is_then_an_error() {
+    let s = Session::new();
+    let (keyring, with, without) = (s.root.join("keyring"), s.root.join("with"), s.root.join("without"));
+    for dir in [&keyring, &with, &without] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let tool = format!(
+        "#!/bin/sh\nPATH=/usr/bin:/bin\nop=$1\nfor last; do :; done\nfile='{}'/${{last##*/}}\ncase $op in\n  store) cat > \"$file\" ;;\n  lookup) [ -e \"$file\" ] && cat \"$file\" ;;\n  clear) rm -f \"$file\" ;;\nesac\n",
+        keyring.display()
+    );
+    std::fs::write(with.join("secret-tool"), tool).unwrap();
+    std::fs::set_permissions(with.join("secret-tool"), PermissionsExt::from_mode(0o755)).unwrap();
+    let dir = s.root.join("config/h0x-core/bridge");
+    let marker = dir.join("telegram.token.keyring");
+    let ls = |path: &std::path::Path| s.cmd().env("PATH", path).args(["bridge", "ls"]).output().unwrap();
+    let shows = |path: &std::path::Path, token: &str| {
+        let out = ls(path);
+        let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(said.contains(&format!(r#""telegram_token":"{token}""#)), "{said}");
+    };
+    let store = |path: &std::path::Path| {
+        let mut child = s.cmd();
+        child.env("PATH", path).args(["bridge", "telegram", "token"]).stdin(std::process::Stdio::piped());
+        let mut child = child.stdout(std::process::Stdio::null()).spawn().unwrap();
+        std::io::Write::write_all(&mut child.stdin.take().unwrap(), TOKEN.as_bytes()).unwrap();
+        assert!(child.wait().unwrap().success());
+    };
+
+    // No secret-tool and nothing noted: the owner-only file, as ever.
+    shows(&without, "unset");
+    store(&without);
+    assert!(dir.join("telegram.token").exists() && !marker.exists(), "not in the keyring, so not noted");
+    shows(&without, "set");
+
+    // The next read moves it into the keyring, and an empty owner-only file says so.
+    shows(&with, "set");
+    assert!(keyring.join("telegram.token").exists() && !dir.join("telegram.token").exists());
+    let meta = std::fs::metadata(&marker).unwrap();
+    assert_eq!((meta.len(), meta.permissions().mode() & 0o777), (0, 0o600));
+
+    // Without the tool: an error that names the note, never the folder it is in.
+    let out = ls(&without);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    assert!(said.contains("secret-tool was not found") && said.contains("telegram.token.keyring"), "{said}");
+    assert!(!said.contains(s.root.to_str().unwrap()), "{said}");
+    shows(&with, "set");
+
+    // A tool that finds nothing is the same error, and changes nothing.
+    let (entry, aside) = (keyring.join("telegram.token"), keyring.join("aside"));
+    std::fs::rename(&entry, &aside).unwrap();
+    let out = ls(&with);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    assert!(said.contains("found nothing") && said.contains("telegram.token.keyring"), "{said}");
+    assert!(marker.exists() && !dir.join("telegram.token").exists() && !entry.exists());
+    // Unless the secret is in the owner-only file: then that one is used.
+    store(&without);
+    shows(&without, "set");
+    std::fs::remove_file(dir.join("telegram.token")).unwrap();
+    std::fs::rename(&aside, &entry).unwrap();
+    shows(&with, "set");
+
+    // A secret stored before there were notes is noted by the first read that finds it.
+    std::fs::remove_file(&marker).unwrap();
+    shows(&with, "set");
+    assert!(marker.exists());
+
+    // Removing the secret removes the note, so a missing tool is no error again.
+    let clear = s.cmd().env("PATH", &with).args(["bridge", "telegram", "token", "--clear"]).output().unwrap();
+    assert!(clear.status.success() && !marker.exists() && !keyring.join("telegram.token").exists());
+    shows(&without, "unset");
+    store(&with);
+    assert!(marker.exists() && !dir.join("telegram.token").exists(), "a store notes it at once");
+}
+
+/// The panel's key is made on first use, but not while a note says it is in the keyring.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_web_panel_makes_no_new_key_while_its_key_is_noted_as_in_the_keyring() {
+    let s = Session::new();
+    let dir = s.root.join("config/h0x-core/bridge");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("web.key.keyring"), "").unwrap();
+    for tool in [false, true] {
+        // No secret-tool at all, then one that finds nothing.
+        let path = s.root.join(format!("tool-{tool}"));
+        std::fs::create_dir_all(&path).unwrap();
+        if tool {
+            std::fs::write(path.join("secret-tool"), "#!/bin/sh\nexit 1\n").unwrap();
+            std::fs::set_permissions(path.join("secret-tool"), PermissionsExt::from_mode(0o755)).unwrap();
+        }
+        let mut web = s.cmd();
+        web.env("PATH", &path).args(["bridge", "web", "--port", "0"]);
+        let mut web = web.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped()).spawn().unwrap();
+        let mut ended = None;
+        let start = std::time::Instant::now();
+        while ended.is_none() && start.elapsed() < std::time::Duration::from_secs(10) {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            ended = web.try_wait().unwrap();
+        }
+        let _ = web.kill();
+        let said = web.wait_with_output().unwrap().stderr;
+        let said = String::from_utf8_lossy(&said);
+        assert!(ended.is_some_and(|status| !status.success()), "the panel does not start: {said}");
+        assert!(said.contains("web.key.keyring") && !said.contains(s.root.to_str().unwrap()), "{said}");
+        assert!(!dir.join("web.key").exists(), "no new key");
+        assert_eq!(std::fs::read(dir.join("web.key.keyring")).unwrap(), b"", "the note stays");
+    }
+}

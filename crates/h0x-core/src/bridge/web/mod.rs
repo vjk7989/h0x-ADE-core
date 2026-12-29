@@ -41,9 +41,13 @@ const AUTH_STRIKES: u32 = 5;
 const AUTH_BLOCK_MS: u64 = 60_000;
 /// The same for wrong pairing codes: [`AUTH_STRIKES`] from one source, then [`PAIR_BLOCK_MS`].
 const PAIR_BLOCK_MS: u64 = 10 * 60_000;
-/// After this many wrong `login`s from one address, or for one user name, it is locked for
-/// [`LOGIN_LOCK_MS`]; each further lock doubles, up to [`LOGIN_LOCK_MAX_MS`].
+/// After this many wrong `login`s from one address it is locked for [`LOGIN_LOCK_MS`]; each
+/// further lock doubles, up to [`LOGIN_LOCK_MAX_MS`].
 const LOGIN_STRIKES: u32 = 5;
+/// A user name is locked the same way after this many wrong `login`s from all addresses
+/// together within [`LOGIN_NAME_WINDOW_MS`]: more than one address gets to send in that time.
+const LOGIN_NAME_STRIKES: u32 = 20;
+const LOGIN_NAME_WINDOW_MS: u64 = 60 * 60_000;
 const LOGIN_LOCK_MS: u64 = 15 * 60_000;
 const LOGIN_LOCK_MAX_MS: u64 = 24 * 60 * 60_000;
 /// Sources remembered at once; the map never grows past this.
@@ -396,7 +400,7 @@ pub(crate) struct Web {
     pair_strikes: Strikes,
     /// Wrong `login`s per source address and per user name, counted apart.
     login_ips: Lockouts<IpAddr>,
-    login_users: Lockouts<String>,
+    login_users: Lockouts<String, LOGIN_NAME_STRIKES, LOGIN_NAME_WINDOW_MS>,
 }
 
 /// Failures per source address: (strikes, refused until ms).
@@ -435,22 +439,25 @@ impl Strikes {
     }
 }
 
-/// Wrong logins per key: (failures since the last lock, locks so far, locked until ms).
-struct Lockouts<K>(Mutex<std::collections::HashMap<K, (u32, u32, u64)>>);
+/// Wrong logins per key: (failures counted, locks so far, locked until ms, first counted
+/// failure ms). `STRIKES` failures within `WINDOW` ms of the first lock the key.
+struct Lockouts<K, const STRIKES: u32 = LOGIN_STRIKES, const WINDOW: u64 = { u64::MAX }>(
+    Mutex<std::collections::HashMap<K, (u32, u32, u64, u64)>>,
+);
 
-impl<K> Default for Lockouts<K> {
+impl<K, const STRIKES: u32, const WINDOW: u64> Default for Lockouts<K, STRIKES, WINDOW> {
     fn default() -> Self {
         Self(Mutex::default())
     }
 }
 
-impl<K: std::hash::Hash + Eq> Lockouts<K> {
+impl<K: std::hash::Hash + Eq, const STRIKES: u32, const WINDOW: u64> Lockouts<K, STRIKES, WINDOW> {
     /// How long `key` stays locked from `now`, if it is.
     fn left(&self, key: &K, now: u64) -> Option<u64> {
         self.0.lock().unwrap().get(key).and_then(|s| s.2.checked_sub(now)).filter(|left| *left > 0)
     }
 
-    /// One more failure; the [`LOGIN_STRIKES`]th locks `key`. Whether it just did.
+    /// One more failure; the `STRIKES`th locks `key`. Whether it just did.
     fn add(&self, key: K, now: u64) -> bool {
         let mut map = self.0.lock().unwrap();
         // Never past the cap, as for [`Strikes`].
@@ -461,8 +468,11 @@ impl<K: std::hash::Hash + Eq> Lockouts<K> {
             }
         }
         let state = map.entry(key).or_default();
+        if state.0 == 0 || now.saturating_sub(state.3) >= WINDOW {
+            (state.0, state.3) = (0, now);
+        }
         state.0 += 1;
-        if state.0 < LOGIN_STRIKES {
+        if state.0 < STRIKES {
             return false;
         }
         state.1 += 1;
@@ -536,6 +546,9 @@ struct Conn {
     device_key: Option<[u8; 65]>,
     tunnel: bool,
     peer: Option<IpAddr>,
+    /// The proxy's headers disagreed ([`tunnel::unverified`]): `peer` says nothing about
+    /// where the visitor is.
+    unverified: bool,
 }
 
 /// What to send back for one message, and whether to hang up after.
@@ -745,7 +758,7 @@ impl Web {
             Ok(false) => return refuse_code("login_off", "browser login is off", None),
             Err(e) => return refuse(&e.message),
         }
-        if !(conn.tunnel || conn.peer.is_some_and(private_address)) {
+        if !(conn.tunnel || !conn.unverified && conn.peer.is_some_and(private_address)) {
             audit("refused: not https or a private address", true);
             return refuse_code("login_insecure", "sign in over https or from your own network", None);
         }
@@ -910,12 +923,9 @@ async fn connection(mut stream: tokio::net::TcpStream, web: Arc<Web>) {
         "/noble.js" => page(NOBLE, "text/javascript; charset=utf-8"),
         "/ws" => match http::upgrade(&req) {
             Ok(head) => {
-                let client = tunnel::client(
-                    &req,
-                    peer,
-                    via_tunnel,
-                    web.public.as_deref().or(web.serve.as_deref().map(tailscale::bare)),
-                );
+                let public = web.public.as_deref().or(web.serve.as_deref().map(tailscale::bare));
+                let client = tunnel::client(&req, peer, via_tunnel, public);
+                let unverified = tunnel::unverified(&req, peer, via_tunnel, public);
                 if let Some(ip) = client.filter(|ip| Some(*ip) != peer) {
                     match web.unauthenticated.take(ip) {
                         Some(place) => held.push(place),
@@ -923,7 +933,8 @@ async fn connection(mut stream: tokio::net::TcpStream, web: Arc<Web>) {
                     }
                 }
                 if stream.write_all(&head).await.is_ok() {
-                    websocket(stream, buf.split_off(end + 4), web, via_tunnel, client, held).await;
+                    let from = Conn { tunnel: via_tunnel, peer: client, unverified, ..Conn::default() };
+                    websocket(stream, buf.split_off(end + 4), web, from, held).await;
                 }
                 return;
             }
@@ -969,12 +980,10 @@ async fn websocket(
     stream: tokio::net::TcpStream,
     mut buf: Vec<u8>,
     web: Arc<Web>,
-    tunnel: bool,
-    peer: Option<IpAddr>,
+    mut conn: Conn,
     mut held: Vec<Held>,
 ) {
     let (mut rd, mut wr) = stream.into_split();
-    let mut conn = Conn { peer, tunnel, ..Conn::default() };
     let mut chan: Option<e2e::Channel> = None;
     let mut notices = web.notices.subscribe();
     let mut beat = tokio::time::interval(HEARTBEAT);
