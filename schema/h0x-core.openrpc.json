@@ -3279,6 +3279,13 @@
           "message": "status_mismatch"
         },
         {
+          "code": -32000,
+          "data": {
+            "kind": "at_shell"
+          },
+          "message": "at_shell"
+        },
+        {
           "code": -32602,
           "data": {
             "kind": "invalid_params"

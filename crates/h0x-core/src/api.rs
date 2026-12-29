@@ -121,7 +121,7 @@ methods! { Ctx<'_>;
         errors ["not_found", "machine_unknown", "finished", "unavailable", "needs_framed"];
     "terminal.send" => terminal_send, SendParams => SendResult,
         "Paste text and press Enter after a person sends or clears their draft (at most 60 s since their last key), otherwise after ~3 s of quiet. Keys pressed during delivery are held, then delivered. Refuses a blocked program unless `force`.",
-        errors ["not_found", "machine_unknown", "finished", "unavailable", "blocked", "status_mismatch", "invalid_params", "config"];
+        errors ["not_found", "machine_unknown", "finished", "unavailable", "blocked", "status_mismatch", "at_shell", "invalid_params", "config"];
     "terminal.wait" => terminal_wait, WaitParams => crate::wait::WaitResult,
         "Wait until the program is not working (any word but working, or it exited/was lost); already not working returns at once. A program that never reported status is working until it exits. After a send from the same caller, waits for the turn that send started. A message to the caller also ends it: ended false, reason message, from = sender. A timeout is a check-in: ended false, current status.",
         errors ["not_found", "machine_unknown", "invalid_params", "needs_target", "config", "unavailable"];
@@ -606,6 +606,30 @@ async fn terminal_attach(core: Ctx<'_>, p: AttachParams) -> Result<AttachResult,
     })
 }
 
+/// Keeps what `child` sent as its last report, if `parent` is the terminal that started it.
+/// `typed`: the parent has read it, so the end of this turn is no news to it.
+fn keep_report(
+    core: &Core,
+    st: &mut crate::runtime::State,
+    child: u32,
+    parent: u32,
+    text: &str,
+    turn: u64,
+    typed: bool,
+) {
+    let parent = crate::terminals::address(parent);
+    let Some(c) = st.reg.terminals.get_mut(&child).filter(|c| c.parent.as_deref() == Some(parent.as_str())) else {
+        return;
+    };
+    c.told_parent |= typed;
+    if let Some(mut report) = crate::terminals::Report::new(text, crate::runtime::now_ms()) {
+        report.turn = turn;
+        c.last_report = Some(report.clone());
+        core.save(st);
+        core.emit(st, "report", child, json!({"last_report": report}));
+    }
+}
+
 async fn terminal_send(core: Ctx<'_>, p: SendParams) -> Result<SendResult, RpcError> {
     let timeout = wait_timeout(core, p.timeout)?; // checked before anything is typed
     let id = resolve(core, &p.terminal)?;
@@ -613,25 +637,14 @@ async fn terminal_send(core: Ctx<'_>, p: SendParams) -> Result<SendResult, RpcEr
     let child = p.caller.as_deref().and_then(crate::terminals::parse_id);
     // The sender's turn now: the send may wait for the parent until after it ends.
     let turn = child.and_then(|c| core.lock().reg.terminals.get(&c).map(|t| t.turn)).unwrap_or_default();
-    let sent = core.send(id, &text, p.force, p.only_if.map(|w| word(&w)).as_deref()).await?;
-    if let Some(child) = child {
-        let report = crate::terminals::Report::new(&p.text, crate::runtime::now_ms());
-        let mut st = core.lock();
-        if let Some(c) = st
-            .reg
-            .terminals
-            .get_mut(&child)
-            .filter(|c| c.parent.as_deref() == Some(crate::terminals::address(id).as_str()))
-        {
-            c.told_parent = true;
-            if let Some(mut report) = report {
-                report.turn = turn;
-                c.last_report = Some(report.clone());
-                core.save(&st);
-                core.emit(&mut st, "report", child, json!({"last_report": report}));
-            }
-        }
+    let sent = core.send_from(child, id, &text, p.force, p.only_if.map(|w| word(&w)).as_deref()).await;
+    // A report refused because the parent's agent has ended is kept all the same.
+    if let Some(child) = child
+        && sent.as_ref().map_or_else(|e| e.kind == "at_shell", |_| true)
+    {
+        keep_report(core, &mut core.lock(), child, id, &p.text, turn, sent.is_ok());
     }
+    let sent = sent?;
     if sent.status.as_deref() == Some("working") {
         let mut st = core.lock();
         let from = p
