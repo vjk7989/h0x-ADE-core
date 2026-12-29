@@ -6,6 +6,7 @@
 - Claude Code, Codex and OpenCode sessions in a Hyper-0x terminal are told how to open more sessions, each with its own worktree, for when you ask for them. Sessions started by a session are told too, and open more only when a person asks them. `H0X_SESSIONS_HINT=0` in the terminal's environment switches this off.
 - `h0x-core run ... opencode|gemini|agy 'TASK'` starts the agent with that first task, like `claude` and `codex`.
 - A session 3 levels below the one you started cannot start more sessions.
+- An agent that another session starts in the background with a task is asked to report the result to that session when it is done or stuck.
 - What a session last reported to the session that started it is part of its listing (`last_report`) and comes as a `report` event: one line, at most 300 characters, known secret shapes redacted.
 
 ### Changed
@@ -18,6 +19,7 @@
 - Help and errors of `h0x-core` commands are plain text, with no colours and no "did you mean" suggestion.
 
 ### Fixed
+- A report for a session on the same machine whose agent has ended is kept and no longer typed at its command line.
 - On a Mac, a command that h0x-core or the app runs no longer waits for ever in rare cases, when core or a terminal started at the same moment.
 - `h0x-core run --rm` prints the program's output when the terminal has no parent that runs it; before, it could print an empty line. The terminal is removed once everyone who waits for it has read it.
 - A kept terminal gets its new shell back sooner after its program was lost: one loss counted several times and made the wait longer each time.

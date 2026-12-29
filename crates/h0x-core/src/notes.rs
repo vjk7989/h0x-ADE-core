@@ -52,10 +52,11 @@ fn last_lines(text: &str) -> Vec<String> {
 }
 
 /// A parent can take a note: a live agent not on a dialog (typing could answer
-/// it), with a program to type into. A working agent takes typed text as a
+/// it), with a program to type into, and not a shell's prompt left by an agent
+/// that ended (it would run the note). A working agent takes typed text as a
 /// message, like any steer.
 fn can_take_note(t: &Terminal) -> bool {
-    t.is_live() && t.reported && !blocked(t) && t.check_program().is_ok()
+    t.is_live() && t.reported && !blocked(t) && !crate::foreground::at_command_line(t) && t.check_program().is_ok()
 }
 
 /// `t7 reviewer`: address, then name or template.
@@ -322,7 +323,7 @@ impl Core {
     }
 
     /// Types notes into `parent` whenever it can take them, until there are none.
-    fn notes_on(&self) -> bool {
+    pub(crate) fn notes_on(&self) -> bool {
         crate::config::load(&self.paths.config).map(|c| c.notes.unwrap_or(true)).unwrap_or(true)
     }
 
@@ -726,6 +727,56 @@ mod tests {
         // Nobody to read a tag: the target never reported.
         core.lock().reg.terminals.get_mut(&id).unwrap().reported = false;
         assert_eq!(core.tagged(Some("rohan/t7"), id, "hi", false), "hi");
+        drop(core);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn a_note_for_a_shell_an_agent_left_waits_without_trying_until_the_terminal_ends() {
+        let root = crate::platform::test_scratch().join(format!(
+            "h0x-core-notes-at-shell-{}-{}",
+            std::process::id(),
+            crate::platform::random_hex()
+        ));
+        let paths = crate::paths::Paths {
+            socket: root.join("core.sock"),
+            holder_socket: root.join("holder.sock"),
+            state: root.clone(),
+            config: root.join("config.toml"),
+        };
+        paths.create_dirs().unwrap();
+        let core = Core::start(paths, crate::api::CoreInfo { id: "here".into(), name: "here".into() }).unwrap();
+        let id = {
+            let mut st = core.lock();
+            let id = st.reg.create(NewTerminal { argv: vec!["zsh".into()], ..Default::default() }, 0).unwrap();
+            let t = st.reg.terminals.get_mut(&id).unwrap();
+            t.reported = true;
+            t.foreground = Some(crate::foreground::Foreground {
+                pid: 7,
+                name: "zsh".into(),
+                argv: vec!["-zsh".into()],
+                cwd: "/".into(),
+            });
+            st.afar_notes.insert(id, vec!["news".into()]);
+            st.note_tasks.insert(id);
+            id
+        };
+        let mut polls = 0;
+        let mut waiting = std::pin::pin!(core.clone().deliver_notes(id));
+        let counted = std::future::poll_fn(|cx| {
+            polls += 1;
+            waiting.as_mut().poll(cx)
+        });
+        assert!(tokio::time::timeout(Duration::from_secs(2), counted).await.is_err(), "it still waits");
+        assert!(polls < 10, "looked {polls} times with nothing new");
+        {
+            let mut st = core.lock();
+            assert_eq!(st.afar_notes[&id], ["news"], "kept, not typed");
+            st.reg.finish(id, Some(0), None, "exited", 1);
+        }
+        core.changed.notify_waiters();
+        tokio::time::timeout(Duration::from_secs(10), waiting).await.expect("the terminal ended: nothing to wait for");
+        assert!(!core.lock().note_tasks.contains(&id));
         drop(core);
         let _ = std::fs::remove_dir_all(root);
     }

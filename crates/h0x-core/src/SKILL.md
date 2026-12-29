@@ -60,6 +60,7 @@ failed send: it may still have arrived; read first.
 `run --bg --name NAME AGENT 'TASK'` starts `claude`, `codex`, `opencode`,
 `gemini` or `agy` with that first task. A new session knows nothing of yours:
 put the goal, what was decided, the files and what done means in TASK.
+Core adds the request to report back to a plain `run AGENT 'TASK'` by itself; templates have their own.
 
 Steer the ones you started with `send`, `wait`, `read` and `kill`; `ls` lists
 their state, so do not ask them for it. Their questions and permission prompts

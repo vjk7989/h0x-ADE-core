@@ -325,11 +325,24 @@ impl Core {
     /// Paste + Enter, after a person has paused typing. Refuses a blocked
     /// program (typing would answer its dialog) unless `force`.
     pub async fn send(&self, id: u32, text: &str, force: bool, only_if: Option<&str>) -> Result<Sent, RpcError> {
-        self.send_message(id, text, force, only_if, false).await
+        self.send_message(id, text, force, only_if, false, None).await
+    }
+
+    /// `send` asked by terminal `from`, if one: unless `force`, it is refused when `id` started
+    /// `from` and is at its command line, where the text would run as a command.
+    pub(crate) async fn send_from(
+        &self,
+        from: Option<u32>,
+        id: u32,
+        text: &str,
+        force: bool,
+        only_if: Option<&str>,
+    ) -> Result<Sent, RpcError> {
+        self.send_message(id, text, force, only_if, false, from).await
     }
 
     pub(crate) async fn send_first_task(&self, id: u32, text: &str) -> Result<Sent, RpcError> {
-        self.send_message(id, text, false, None, true).await
+        self.send_message(id, text, false, None, true, None).await
     }
 
     async fn send_message(
@@ -339,6 +352,7 @@ impl Core {
         force: bool,
         only_if: Option<&str>,
         first_task: bool,
+        from: Option<u32>,
     ) -> Result<Sent, RpcError> {
         if let Some(t) = self.lock().reg.terminals.get(&id) {
             t.check_program()?;
@@ -346,6 +360,18 @@ impl Core {
         self.settle(id).await?;
         let (status, turn, reported) = self
             .type_in(id, quiet(), true, |st, t| {
+                // Looked at when about to type: the agent may have ended during the wait.
+                let child = from.and_then(|c| st.reg.terminals.get(&c));
+                if !force
+                    && child.is_some_and(|c| c.parent.as_deref() == Some(t.address.as_str()))
+                    && crate::foreground::at_command_line(t)
+                {
+                    return Err(RpcError::new(
+                        "at_shell",
+                        format!("{} is at its command line, its agent has ended", crate::terminals::address(id)),
+                        "the report is kept; nothing was typed",
+                    ));
+                }
                 let word = state_word(t);
                 if word.as_deref() == Some("blocked") && !force {
                     return Err(RpcError::new(

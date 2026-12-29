@@ -323,3 +323,59 @@ fn a_report_stays_when_others_send_or_the_send_is_empty_or_refused() {
         assert!(get(&s, t)["last_report"].is_null(), "{t}");
     }
 }
+
+#[test]
+fn a_report_to_a_parent_whose_agent_ended_is_kept_and_not_typed_at_its_shell() {
+    let mut s = Session::new();
+    s.env.push(("H0X_CORE_FOREGROUND_MS".into(), "50".into()));
+    s.env.push(("H0X_CORE_STARTED_MS".into(), "300".into()));
+    let body = "r state=idle; while read -r l; do echo \"got:$l\"; [ \"$l\" = leave ] && exit; done";
+    let agent = executable(&s, &format!("#!/bin/sh\n{}", script(&s, body)));
+    let parent = run(&s, &["sh", "-m"]);
+    let child = run(&s, &["--parent", &parent, "sleep", "100"]);
+    let stranger = run(&s, &["sleep", "100"]);
+    let mut events = s.connect();
+    events.call(1, "events.subscribe", json!({"terminal": child}));
+    let mut api = s.connect();
+    let mut send = |caller: &str, text: &str, force: bool| {
+        let params = json!({"terminal": parent, "text": text, "caller": caller, "force": force});
+        api.call(2, "terminal.send", params)["error"]["data"]["kind"].as_str().map(String::from)
+    };
+    let creates = |name: &str| format!("touch {}", s.root.join(name).display());
+    let created = |name: &str| s.root.join(name).exists();
+    let agent_starts = || {
+        s.json(&["send", &parent, &agent]);
+        wait_until("the agent in front", || {
+            let t = get(&s, &parent);
+            t["foreground"]["argv"].as_array().is_some_and(|argv| argv.contains(&json!(agent))) && t["reported"] == true
+        });
+    };
+
+    // A shell that never had an agent: typed.
+    wait_until("the shell in front", || get(&s, &parent)["foreground"]["pid"] == get(&s, &parent)["pid"]);
+    assert_eq!(send(&child, &creates("before"), false), None);
+    wait_until("the shell runs it", || created("before"));
+
+    agent_starts();
+    assert_eq!(send(&child, "hello", false), None);
+    wait_until("the agent reads it", || text(&s, &parent).contains("got:hello"));
+    assert_eq!(send(&child, "leave", false), None);
+    wait_until("the shell in front again", || get(&s, &parent)["foreground"]["pid"] == get(&s, &parent)["pid"]);
+
+    let refused = creates("refused");
+    assert_eq!(send(&child, &refused, false).as_deref(), Some("at_shell"));
+    next_event(&mut events, |m| {
+        m["params"]["type"] == "report" && m["params"]["data"]["last_report"]["text"] == refused
+    });
+    assert_eq!(get(&s, &child)["last_report"]["text"], refused);
+    // Someone who is not its child, and `force`: typed. The shell runs its lines in order.
+    assert_eq!(send(&stranger, &creates("stranger"), false), None);
+    wait_until("the stranger's line", || created("stranger"));
+    assert_eq!(send(&child, &creates("forced"), true), None);
+    wait_until("the forced line", || created("forced"));
+    assert!(!created("refused"), "{}", text(&s, &parent));
+
+    agent_starts();
+    assert_eq!(send(&child, "once more", false), None);
+    wait_until("the new agent reads it", || text(&s, &parent).contains("got:once more"));
+}

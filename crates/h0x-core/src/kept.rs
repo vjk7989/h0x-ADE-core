@@ -301,7 +301,7 @@ fn session_line(
 
 /// Whether `argv` is a shell given a command to run (`-c`, `-lc`, pwsh `-Command`): it
 /// exits with that command, so there is no shell to type into afterwards.
-fn runs_a_command(argv: &[String]) -> bool {
+pub(crate) fn runs_a_command(argv: &[String]) -> bool {
     let name = argv.first().map_or("", |a| a.rsplit(['/', '\\']).next().unwrap_or_default()).to_ascii_lowercase();
     let powershell = name.starts_with("pwsh") || name.starts_with("powershell");
     argv.iter().skip(1).map(|a| a.to_ascii_lowercase()).any(|a| {
