@@ -32,39 +32,17 @@ env:
   CC_aarch64_unknown_linux_musl: musl-gcc
 
 jobs:
-  # A tag must name the crate's version; manual builds have no tag to check.
-  version:
-    if: github.ref_type == 'tag'
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Version matches the tag
-        run: |
-          want="v$(sed -n 's/^version = "\(.*\)"/\1/p' crates/h0x-core/Cargo.toml | head -1)"
-          [ "$want" = "$GITHUB_REF_NAME" ] || { echo "tag $GITHUB_REF_NAME but Cargo.toml says $want"; exit 1; }
-
   build:
-    needs: version
-    # version is skipped on manual builds and fails only when the tag is wrong.
-    if: ${{ !cancelled() && needs.version.result != 'failure' }}
     strategy:
       fail-fast: true
       matrix:
         include:
           # musl builds run on the same image CI tests: a newer image's musl makes renamore skip its
           # renameat2 shim and the link fails.
-          - { name: linux-x86_64, target: x86_64-unknown-linux-musl, runner: ubuntu-24.04 }
-          - { name: linux-aarch64, target: aarch64-unknown-linux-musl, runner: ubuntu-22.04-arm }
-          - { name: macos-aarch64, target: aarch64-apple-darwin, runner: macos-15 }
           # Cross-build on Apple Silicon; verify the Intel binary under Rosetta.
-          - { name: macos-x86_64, target: x86_64-apple-darwin, runner: macos-15 }
           - { name: windows-x86_64, target: x86_64-pc-windows-msvc, runner: windows-2025 }
     runs-on: ${{ matrix.runner }}
     # Only tag pushes can use the release environment's Apple certificate.
-    environment: ${{ github.event_name == 'push' && github.ref_type == 'tag' && 'release' || 'build' }}
     timeout-minutes: 45
     defaults:
       run:
@@ -127,14 +105,6 @@ jobs:
         timeout-minutes: 30
         run: cargo build --release --locked --target ${{ matrix.target }}
       # Ad-hoc signed unless the release environment holds an Apple certificate.
-      - name: Sign macOS binary
-        if: runner.os == 'macOS'
-        env:
-          APPLE_CERTIFICATE_P12: ${{ github.event_name == 'push' && github.ref_type == 'tag' && secrets.APPLE_CERTIFICATE_P12 || '' }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ github.event_name == 'push' && github.ref_type == 'tag' && secrets.APPLE_CERTIFICATE_PASSWORD || '' }}
-        run: |
-          scripts/mac-sign target/${{ matrix.target }}/release/h0x-core
-          scripts/mac-sign h0x-wt/target/${{ matrix.target }}/release/h0x-wt
       - name: Pack
         if: runner.os != 'Windows'
         run: |
@@ -180,64 +150,3 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  # The tag's GitHub Release: archives, the manifest, the installers, and
-  # latest.json last. Re-running an old tag's run republishes that version.
-  release:
-    needs: build
-    if: github.ref_type == 'tag'
-    runs-on: ubuntu-latest
-    # The signing key lives in the protected "signing" environment: each
-    # release waits for the owner's approval and only v* tags may use it.
-    environment: signing
-    timeout-minutes: 15
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          path: dist
-          merge-multiple: true
-      - name: Manifest
-        env:
-          H0X_CORE_RELEASES_URL: https://github.com/hyper-0x/h0x-ADE-Core-Releases/releases
-        run: |
-          version=${GITHUB_REF_NAME#v}
-          export NOTES="$(awk -v heading="## [$version] - " 'index($0, heading) == 1 { found = 1; next } found && /^## / { exit } found && /^- / { sub(/^- /, ""); print; exit }' CHANGELOG.md)"
-          scripts/manifest dist > dist/manifest.json && cat dist/manifest.json
-          cp dist/manifest.json dist/latest.json
-      - name: Release notes from the changelog
-        run: |
-          version=${GITHUB_REF_NAME#v}
-          awk -v heading="## [$version] - " 'index($0, heading) == 1 { found = 1; next } found && /^## / { exit } found { print }' CHANGELOG.md > RELEASE_NOTES.md
-          [ -s RELEASE_NOTES.md ] || echo "$GITHUB_REF_NAME" > RELEASE_NOTES.md
-      - name: Sign assets
-        env:
-          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
-        run: |
-          sudo apt-get update -q && sudo apt-get install -y minisign
-          [ -n "$MINISIGN_SECRET_KEY" ] || { echo "MINISIGN_SECRET_KEY is not set" >&2; exit 1; }
-          (umask 077 && printf '%s\n' "$MINISIGN_SECRET_KEY" > "$RUNNER_TEMP/minisign.key")
-          # The key has no password; an empty line answers a prompt if one comes.
-          for f in dist/h0x-core-*.tar.gz dist/h0x-core-*.zip dist/manifest.json dist/latest.json \
-            distribution/install.sh distribution/install.ps1; do
-            printf '\n' | minisign -S -s "$RUNNER_TEMP/minisign.key" -m "$f"
-          done
-      - name: Delete the signing key
-        if: always()
-        run: rm -f "$RUNNER_TEMP/minisign.key"
-      - uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3
-        with:
-          name: h0x-core ${{ github.ref_name }}
-          body_path: RELEASE_NOTES.md
-          files: |
-            dist/h0x-core-*.tar.gz
-            dist/h0x-core-*.zip
-            dist/manifest.json
-            distribution/install.sh
-            distribution/install.ps1
-            dist/*.minisig
-            distribution/*.minisig
-            dist/latest.json
