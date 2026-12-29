@@ -315,3 +315,69 @@ fn an_rm_terminal_goes_in_the_end_however_its_run_was_left() {
         nothing_left(&s, &[]);
     }
 }
+
+#[test]
+fn a_background_task_asks_for_a_report_only_to_a_live_session_here_that_reported() {
+    use serde_json::{Value, json};
+    use std::os::unix::fs::PermissionsExt;
+    let mut s = Session::new();
+    let root = s.root.clone();
+    let bin = root.join("fake-bin");
+    std::fs::create_dir(&bin).unwrap();
+    let fake = format!(
+        "#!/bin/sh\nout={}/$H0X_TERMINAL_ID\nprintf '[%s]' \"$@\" > $out\n: > $out.done\nsleep 100\n",
+        root.display()
+    );
+    for agent in ["claude", "codex", "opencode", "gemini", "agy"] {
+        std::fs::write(bin.join(agent), &fake).unwrap();
+        std::fs::set_permissions(bin.join(agent), std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    s.env.push(("PATH".into(), format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default())));
+    let templates = root.join("config/h0x-core/templates");
+    std::fs::create_dir_all(&templates).unwrap();
+    std::fs::write(templates.join("helper.md"), "---\ncommand: claude 'fix the typo'\n---\n").unwrap();
+
+    let quiet = run(&s, &["sleep", "100"]);
+    let ended = run(&s, &["sh", "-c", &script(&s, "r state=idle; w end")]);
+    let parent = run(&s, &["sh", "-c", &script(&s, "r state=idle; sleep 100")]);
+    wait_until("the parent reports", || get(&s, &parent)["reported"] == true);
+    wait_until("the other one reports", || get(&s, &ended)["reported"] == true);
+    touch(&s, "end");
+    wait_until("the other one ends", || get(&s, &ended)["state"] == "finished");
+    assert_eq!(get(&s, &ended)["reported"], true);
+
+    let asked = format!(
+        "fix the typo When this is done, or if you are stuck, report the result with h0x-core send {parent} 'RESULT'"
+    );
+    for (agent, flag) in
+        [("claude", ""), ("codex", ""), ("opencode", "[--prompt]"), ("gemini", "[-i]"), ("agy", "[-i]")]
+    {
+        let t = run(&s, &["--parent", &parent, "--name", agent, agent, "fix the typo"]);
+        wait_until(agent, || root.join(format!("{t}.done")).exists());
+        assert_eq!(std::fs::read_to_string(root.join(&t)).unwrap(), format!("{flag}[{asked}]"));
+    }
+
+    let mut api = s.connect();
+    let mut start = |params: Value| -> Value {
+        let reply = api.call(1, "terminal.run", params);
+        get(&s, reply["result"]["address"].as_str().unwrap_or_else(|| panic!("{reply}")))
+    };
+    let argv = json!(["claude", "fix the typo"]);
+    let started = start(json!({"argv": argv, "caller": parent}));
+    assert_eq!((&started["parent"], &started["argv"]), (&json!(parent), &json!(["claude", asked])));
+    for params in [
+        json!({"argv": argv}),
+        json!({"argv": argv, "caller": "ppid:42"}),
+        json!({"argv": argv, "caller": parent, "no_parent": true}),
+        json!({"argv": argv, "caller": quiet}),
+        json!({"argv": argv, "caller": ended}),
+        json!({"argv": argv, "caller": format!("desktop/{parent}")}),
+        json!({"argv": argv, "caller": parent, "wait": true, "timeout": 1}),
+    ] {
+        assert_eq!(start(params.clone())["argv"], argv, "{params}");
+    }
+    let from_template = get(&s, &run(&s, &["--parent", &parent, "helper"]));
+    assert_eq!(from_template["argv"], json!(["sh", "-c", "claude 'fix the typo'"]));
+    std::fs::write(root.join("config/h0x-core/config.toml"), "notes = false\n").unwrap();
+    assert_eq!(start(json!({"argv": argv, "caller": parent}))["argv"], argv, "notes = false");
+}
