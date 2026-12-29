@@ -415,16 +415,19 @@ fn all_children_means_none_working_at_the_end_and_lists_the_finished_too() {
 }
 
 #[test]
-fn any_child_waits_even_when_all_are_idle() {
+fn any_child_returns_when_all_are_idle() {
     let s = session();
     let p = run(&s, &[], "sleep 100");
-    let kid = run(&s, &["--parent", &p], "r state=idle; w a; r state=working; r state=done; sleep 100");
-    wait_until("idle", || get(&s, &kid)["status"]["state"] == "idle");
-    let any = wait_children(&s, &p, "any");
-    std::thread::sleep(Duration::from_millis(500));
-    assert!(!any.is_finished(), "nothing happened yet");
+    let idle = run(&s, &["--parent", &p, "--no-notify"], "r state=idle; sleep 100");
+    let done = run(&s, &["--parent", &p, "--no-notify"], "r state=working; w a; r state=done; sleep 100");
+    wait_until("idle", || get(&s, &idle)["status"]["state"] == "idle");
     touch(&s, "a");
-    assert_eq!(ended(&any.join().unwrap()), [kid]);
+    wait_until("done", || get(&s, &done)["status"]["state"] == "done");
+    let wait = || hc_in(&s, &p, &["wait", "--children", "any", "--timeout", "5"]);
+    assert_eq!(ended(&wait()), [done], "unseen news comes first");
+    let r = wait();
+    assert_eq!((r["ended"].as_bool(), r["reason"].as_str()), (Some(true), Some("children")), "{r}");
+    assert_eq!(r["children"], json!([]));
     let (_, err) = s.err(&["wait", "--children", "any", &p, "--output", "x"]);
     assert_eq!(err["error"]["kind"], "invalid_params", "not silently ignored");
 }
@@ -587,4 +590,37 @@ fn a_note_waits_while_the_parents_shell_is_in_front_and_reaches_its_next_agent()
     assert!(!text(&s, &p).contains("<h0x>"), "typed at the shell: {}", text(&s, &p));
     agent_starts();
     wait_until("the note", || text(&s, &p).contains(&format!("parent-got:<h0x>{kid} is blocked")));
+}
+
+#[test]
+fn a_killed_wait_leaves_the_childs_news_for_the_next_wait_and_its_exit_for_a_note() {
+    let s = session();
+    let p = run(&s, &[], "stty -echo; r state=idle; while read -r l; do echo \"parent-got:$l\"; done");
+    let body = "r state=working; w a; r state=done; w b; r state=working; w c; exit 5";
+    let kid = run(&s, &["--parent", &p], body);
+    let state = |word: &str| wait_until(word, || get(&s, &kid)["status"]["state"] == word);
+    // Nothing outside the core shows a wait, or that it noticed its caller is gone.
+    let kill_a_wait = |args: &[&str]| {
+        let mut wait = s.cmd();
+        wait.env("H0X_TERMINAL_ID", &p).arg("wait").args(args).args(["--timeout", "20"]);
+        let mut wait = wait.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(wait.try_wait().unwrap().is_none(), "{args:?}: it must still wait");
+        wait.kill().unwrap();
+        wait.wait().unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+    };
+    wait_until("the parent reports", || get(&s, &p)["reported"] == true);
+    state("working");
+    kill_a_wait(&["--children", "any"]);
+    touch(&s, "a");
+    state("done");
+    let next = hc_in(&s, &p, &["wait", "--children", "any", "--timeout", "5"]);
+    assert_eq!(ended(&next), std::slice::from_ref(&kid), "{next}");
+
+    touch(&s, "b");
+    state("working");
+    kill_a_wait(&[&kid]);
+    touch(&s, "c");
+    wait_until("the exit note", || text(&s, &p).contains(&format!("parent-got:<h0x>{kid} exited (exit 5)")));
 }

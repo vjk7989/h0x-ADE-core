@@ -4,10 +4,19 @@
 
 ## [0.1.33] - 2026-12-30
 
-A small update for OpenCode 2.
+Fixes for sub-sessions, OpenCode 2, updates and Windows.
 
 ### Fixed
 - OpenCode 2 is now told how to open sessions also when its background service was already running.
+- A wait that was given up (Ctrl+C, a command time limit, or news from another machine first) no longer uses up a child's news or holds back its notes.
+- A very large timeout is refused, or for `machine_timeout` replaced by the default, instead of crashing core.
+- `wait --children any` returns at once, with an empty list, when no child is working and there is no news or message. It still waits while a machine holding children can't be reached.
+- A sent text is typed but not submitted when the program opens a dialog before Enter is pressed.
+- `file write` with empty input no longer empties the file; `--allow-empty` does it on purpose.
+- A dropped link to a terminal holder no longer ends its programs.
+- Output is kept when core crashes right after an update.
+- A crash when a terminal gets wider.
+- Windows: installing and updating work for user names with letters outside the system's code page.
 
 ## [0.1.32] - 2026-12-29
 

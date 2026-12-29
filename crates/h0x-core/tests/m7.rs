@@ -205,7 +205,8 @@ command: sh -c 'stty -echo; printf "\033]7501;state=idle\033\\"; read -r task; w
         if mode == "any" {
             s.json(&["server", "restart"]);
             let r = wait_children(&s, &parent, "any", "0.1");
-            assert_eq!(r["reason"], "timeout", "completion news must only be emitted once: {r}");
+            assert_eq!(r["reason"], "children", "nothing is working: {r}");
+            assert_eq!(r["children"], serde_json::json!([]), "completion news must only be emitted once: {r}");
         }
     }
 }
@@ -413,6 +414,41 @@ fn the_first_message_waits_for_the_agent_to_be_ready() {
     );
     let r = s.json(&["run", "--bg", "noisy", "go"]);
     assert_eq!(r["first_message"]["sent"], false, "{r}");
+}
+
+#[test]
+fn a_program_that_blocks_on_a_paste_never_gets_the_submit_key_unless_forced() {
+    let mut s = session();
+    s.env.push(("H0X_CORE_DRAFT_MS".into(), "0".into())); // the keys typed below hold no send back
+    // Prints each byte it gets as hex; an x (78) makes it blocked, an i (69) idle again.
+    let command = script(
+        &s,
+        "stty raw -echo; r state=idle; while :; do b=$(dd bs=1 count=1 2>/dev/null | od -An -tx1); \
+         echo $b; case \"$b\" in *78*) r state=blocked;; *69*) r state=idle;; esac; done",
+    );
+    template(&s, "asks", &format!("---\nsubmit: tab\npaste_gap_ms: 1000\ncommand: {command}\n---\n"));
+
+    let r = s.json(&["run", "--bg", "asks", "x"]);
+    assert_eq!(r["first_message"]["sent"], false, "{r}");
+    assert!(r["first_message"]["reason"].as_str().unwrap().contains("typed but not sent"), "{r}");
+    let t = r["address"].as_str().unwrap();
+    let mut person = common::framed::Viewer::attach(&s, t, 80, 24, serde_json::json!({}));
+    let mut unblock = || {
+        person.typed(b"i");
+        wait_until("idle", || get(&s, t)["status"]["state"] == "idle");
+    };
+    unblock();
+    let (code, err) = s.err(&["send", t, "x"]);
+    assert_eq!((code, err["error"]["kind"].as_str()), (9, Some("blocked")), "{err}");
+    assert!(err["error"]["message"].as_str().unwrap().contains("typed but not sent"), "{err}");
+    unblock();
+    s.json(&["send", "--force", t, "x"]);
+    unblock();
+    s.json(&["send", t, "y"]);
+    // In order: the first task and the send without a tab, the forced and the plain one with it.
+    let want = ["78", "69", "78", "69", "78", "09", "69", "79", "09"];
+    wait_until("the last tab", || text(&s, t).split_whitespace().count() >= want.len());
+    assert_eq!(text(&s, t).split_whitespace().collect::<Vec<_>>(), want);
 }
 
 #[test]

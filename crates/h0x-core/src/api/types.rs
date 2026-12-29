@@ -89,8 +89,10 @@ fn cli_seconds(s: &str) -> Result<f64, String> {
 /// Seconds from a request, checked before anything happens.
 pub(super) fn seconds(s: Option<f64>) -> Result<Option<Duration>, RpcError> {
     s.map(|s| {
-        Duration::try_from_secs_f64(s)
-            .map_err(|_| RpcError::invalid_params(format!("timeout must be 0 or more seconds, not {s}")))
+        // A wait ends at now + this: past what the clock can hold, adding it would crash the core.
+        crate::config::span(s).ok_or_else(|| {
+            RpcError::invalid_params(format!("timeout must be 0 or more seconds that a clock can hold, not {s}"))
+        })
     })
     .transpose()
 }
@@ -560,12 +562,14 @@ pub struct SendResult {
 pub struct WaitParams {
     /// The terminal; with `children`, whose children (default: the caller).
     pub terminal: Option<String>,
-    /// Wait on children instead: all = until none is working, any = next news or a message to you.
+    /// Wait on children instead: all = until none is working, any = news or a message to you.
     ///
     /// `all`: until none of the children is working (one that hasn't reported
     /// yet counts as working). `any`: the parent's unseen news (a turn ended, it
     /// blocked, it hit an error, it exited), else the next child to stop working; for the parent
-    /// itself, also a message typed into it while it worked (reason `message`).
+    /// itself, also a message typed into it while it worked (reason `message`). With no news,
+    /// message or working child, `any` returns at once with an empty list; if a machine
+    /// holding children can't be reached, it waits on instead.
     /// A child with a sent launch task counts as working until its turn advances
     /// past delivery, or it reports done, blocked, error, or exits. Startup idle
     /// does not complete that task in either mode. Without a launch task, idle
@@ -763,6 +767,11 @@ pub struct FileWriteParams {
     /// Its new content, base64, at most 8 MB raw (CLI: what is piped in).
     #[arg(skip)]
     pub data: String,
+    /// Write an empty file when nothing comes in.
+    #[arg(long)]
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub allow_empty: bool,
 }
 
 #[derive(clap::Args, Serialize, Deserialize, JsonSchema)]

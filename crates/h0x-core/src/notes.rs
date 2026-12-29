@@ -355,9 +355,12 @@ impl Core {
         let quiet = crate::config::load(&self.paths.config)
             .ok()
             .and_then(|c| c.notes_quiet)
-            .map_or_else(crate::input::quiet, |s| Duration::from_secs_f64(s.max(0.0)));
+            .and_then(crate::config::span)
+            .unwrap_or_else(crate::input::quiet);
         // Notes from other machines arrive already tagged and escaped (see afar_note).
         let afar = self.lock().afar_notes.remove(&parent).unwrap_or_default();
+        let mut told: Vec<(u32, u64)> = Vec::new();
+        let mut pasted = false;
         let typed = self
             .type_in(parent, quiet, true, |st, t| {
                 if !can_take_note(t) {
@@ -365,31 +368,33 @@ impl Core {
                 }
                 let kids = self.unseen(st, &crate::terminals::address(parent));
                 if kids.is_empty() && afar.is_empty() {
-                    return Ok((Vec::new(), Vec::new()));
+                    return Ok(((), Vec::new()));
                 }
                 let mut text: Vec<String> =
                     kids.iter().map(|id| self.note_for(st, *id, &st.reg.terminals[id].address)).collect();
                 text.extend(afar.iter().cloned());
                 let bracketed = st.screens.get(&parent).is_some_and(|s| s.dec_mode(2004));
-                let told = kids.iter().map(|id| (*id, st.reg.terminals[id].news)).collect();
+                told = kids.iter().map(|id| (*id, st.reg.terminals[id].news)).collect();
+                pasted = true;
                 let steps = vec![
                     Step::Write(paste(bracketed, &text.join("\n"))),
                     Step::Pause(crate::input::PASTE_GAP),
-                    Step::Write(b"\r".to_vec()),
+                    Step::Submit(b"\r".to_vec()),
                 ];
-                Ok((told, steps))
+                Ok(((), steps))
             })
             .await;
-        let told: Vec<(u32, u64)> = match typed {
-            Ok(told) => told,
-            Err(e) => {
-                if !afar.is_empty() {
-                    self.lock().afar_notes.entry(parent).or_default().splice(0..0, afar);
-                }
-                return Err(e);
+        // Refused after the paste (the parent became blocked): the note is in its
+        // input, so it counts as told. Enter is not pressed later either: after a
+        // dialog, nothing says what it would confirm.
+        if let Err(e) = typed
+            && !pasted
+        {
+            if !afar.is_empty() {
+                self.lock().afar_notes.entry(parent).or_default().splice(0..0, afar);
             }
-        };
-        let had_afar = !afar.is_empty();
+            return Err(e);
+        }
         let mut st = self.lock();
         for (id, news) in &told {
             if let Some(t) = st.reg.terminals.get_mut(id) {
@@ -397,7 +402,7 @@ impl Core {
             }
         }
         self.save(&st);
-        Ok(!told.is_empty() || had_afar)
+        Ok(pasted)
     }
 }
 
@@ -779,5 +784,279 @@ mod tests {
         assert!(!core.lock().note_tasks.contains(&id));
         drop(core);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    fn paths_in(root: &std::path::Path) -> crate::paths::Paths {
+        let paths = crate::paths::Paths {
+            socket: root.join("core.sock"),
+            holder_socket: root.join("core.holder.sock"),
+            state: root.join("state"),
+            config: root.join("config.toml"),
+        };
+        paths.create_dirs().unwrap();
+        paths
+    }
+
+    #[tokio::test]
+    async fn a_notes_quiet_no_clock_can_hold_gives_the_default_wait_after_a_persons_key() {
+        let root = crate::platform::test_scratch().join(format!("h0x-core-quiet-{}", crate::platform::random_hex()));
+        let info = crate::api::CoreInfo { id: "here".into(), name: "here".into() };
+        let core = Core::start(paths_in(&root), info).unwrap();
+        let default = crate::input::quiet();
+        let mut typing = tokio::task::JoinSet::new();
+        let values = ["0.0", "1e100", "1e19", "nan", "inf", "-1.0"];
+        for value in values {
+            std::fs::write(&core.paths.config, format!("notes_quiet = {value}\n")).unwrap();
+            let parent = {
+                let mut st = core.lock();
+                let id = st.reg.create(NewTerminal { argv: vec!["sh".into()], ..Default::default() }, 0).unwrap();
+                st.gates.entry(id).or_default().viewer(b"\x1b[A", true);
+                id
+            };
+            let core = core.clone();
+            typing.spawn(async move {
+                let start = std::time::Instant::now();
+                let done = tokio::time::timeout(default * 2, core.type_note(parent)).await.is_ok();
+                let waited = match done {
+                    true if start.elapsed() < default / 2 => "not at all",
+                    true => "the default",
+                    false => "far too long",
+                };
+                (value, waited)
+            });
+            // It reads the setting before the next value is written.
+            tokio::task::yield_now().await;
+        }
+        let mut got = std::collections::BTreeMap::new();
+        while let Some(done) = typing.join_next().await {
+            got.extend([done.unwrap()]);
+        }
+        drop(core);
+        let _ = std::fs::remove_dir_all(root);
+        let want = values.map(|v| (v, if v == "0.0" { "not at all" } else { "the default" }));
+        assert_eq!(got, want.into());
+    }
+
+    /// A core whose job loop runs, with a parent agent on a fake holder that tells what is typed
+    /// into it, the parent's child, and a person looking at the parent.
+    #[cfg(unix)]
+    struct Desk {
+        core: Arc<Core>,
+        root: std::path::PathBuf,
+        parent: u32,
+        kid: u32,
+        typed: std::sync::mpsc::Receiver<String>,
+        person: Arc<crate::wire::Conn>,
+        channel: u32,
+    }
+
+    #[cfg(unix)]
+    impl Desk {
+        fn new(notes_quiet: f64) -> Desk {
+            use crate::holder_proto as proto;
+            let root =
+                crate::platform::test_scratch().join(format!("h0x-core-notes-{}", crate::platform::random_hex()));
+            let paths = paths_in(&root);
+            std::fs::write(&paths.config, format!("notes_quiet = {notes_quiet:?}\n")).unwrap();
+            let mut reg = Registry::default();
+            let parent = reg.create(NewTerminal { argv: vec!["sh".into()], ..Default::default() }, 0).unwrap();
+            reg.terminals.get_mut(&parent).unwrap().holder = Some("fake".into());
+            std::fs::write(paths.state.join("terminals.json"), serde_json::to_vec(&reg).unwrap()).unwrap();
+            let listener = crate::platform::listen(&paths.holder_socket).unwrap();
+            let (tell, typed) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let mut stream = listener.incoming().next().unwrap().unwrap();
+                proto::read(&mut stream).unwrap().expect("a hello");
+                let held = proto::HeldTerminal {
+                    id: parent,
+                    pid: 0,
+                    cols: 80,
+                    rows: 24,
+                    exit: None,
+                    raw_offset: 0,
+                    saved_offset: 0,
+                };
+                let welcome = proto::Welcome {
+                    version: proto::VERSION,
+                    instance: "fake".into(),
+                    pid: 0,
+                    build: crate::client::build_id(),
+                    previous: "crash".into(),
+                    terminals: vec![held],
+                };
+                let mut frames = proto::json_frame(proto::WELCOME, 0, &welcome);
+                frames.extend(proto::frame(proto::TAIL, parent, b""));
+                std::io::Write::write_all(&mut stream, &frames).unwrap();
+                while let Ok(Some((kind, _, bytes))) = proto::read(&mut stream) {
+                    if kind == proto::INPUT && tell.send(String::from_utf8(bytes).unwrap()).is_err() {
+                        break;
+                    }
+                }
+            });
+            let info = crate::api::CoreInfo { id: "here".into(), name: "here".into() };
+            let core = Core::start(paths, info).unwrap();
+            let jobs = core.jobs_rx.lock().unwrap().take().unwrap();
+            tokio::spawn(core.clone().run_jobs(jobs));
+            let kid = NewTerminal {
+                argv: vec!["sh".into()],
+                parent: Some(crate::terminals::address(parent)),
+                notify: true,
+                ..Default::default()
+            };
+            let kid = core.lock().reg.create(kid, 0).unwrap();
+            let person = Arc::new(crate::wire::Conn::default());
+            let look = crate::viewers::AttachRequest {
+                observe: false,
+                resize_notifications: false,
+                history: 0,
+                size: (80, 24),
+                display: crate::viewers::Display::default(),
+                resumed: false,
+            };
+            let channel = core.attach(&person, parent, look).unwrap();
+            let desk = Desk { core, root, parent, kid, typed, person, channel };
+            desk.say(parent, "idle");
+            desk
+        }
+
+        fn say(&self, id: u32, state: &'static str) {
+            let report = ghostty_vt::StatusReport {
+                state,
+                kind: None,
+                progress: None,
+                id: String::new(),
+                app: String::new(),
+                title: String::new(),
+                message: String::new(),
+            };
+            self.core.report_status(&mut self.core.lock(), id, &[report]);
+            self.core.changed.notify_waiters();
+        }
+
+        /// A key that leaves no draft, so it holds no note back.
+        fn press(&self, key: &str) {
+            self.core.viewer_input(&self.person, self.channel, key.as_bytes(), false);
+        }
+
+        /// The next thing typed into the parent.
+        fn next(&self) -> String {
+            self.typed.recv_timeout(Duration::from_secs(10)).expect("something typed")
+        }
+
+        fn delivering(&self) -> bool {
+            self.core.lock().note_tasks.contains(&self.parent)
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for Desk {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    /// Lets the job and note tasks run until they wait; the paused clock stands still.
+    #[cfg(unix)]
+    async fn settle() {
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// The clock is paused, so it only moves while every task waits: a note loop that
+    /// spins would never let the ten minutes below pass.
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn a_note_whose_parent_blocks_before_enter_counts_as_told_and_is_left_unsent() {
+        const UP: &str = "\x1b[A";
+        const DOWN: &str = "\x1b[B";
+        for then in ["no news", "news", "exit"] {
+            let desk = Desk::new(0.0);
+            let kid = crate::terminals::address(desk.kid);
+            desk.say(desk.kid, "blocked");
+            settle().await;
+            assert_eq!(desk.next(), format!("<h0x>{kid} is blocked (waiting). See: h0x-core read {kid}</h0x>"));
+            desk.press(UP); // held while the note goes in
+            desk.say(desk.parent, "blocked");
+            tokio::time::sleep(Duration::from_secs(600)).await;
+            assert_eq!(desk.next(), UP, "{then}: no Enter, and the person's key goes through");
+            {
+                let st = desk.core.lock();
+                let t = &st.reg.terminals[&desk.kid];
+                assert_eq!((t.news, t.noted), (1, 1), "{then}: the news counts as told");
+            }
+            assert!(desk.delivering(), "{then}: it waits for the dialog to end");
+            match then {
+                "news" => {
+                    desk.say(desk.kid, "working");
+                    desk.say(desk.kid, "error");
+                    tokio::time::sleep(Duration::from_secs(600)).await;
+                }
+                "exit" => {
+                    let exit = crate::holder_proto::Exit { code: Some(0), signal: None };
+                    desk.core.finish(&mut desk.core.lock(), desk.parent, exit);
+                }
+                _ => {}
+            }
+            if then != "exit" {
+                desk.press(DOWN); // before the dialog ends: nothing may have come in front of it
+                assert_eq!(desk.next(), DOWN, "{then}: nothing typed into the dialog");
+                desk.say(desk.parent, "idle");
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            if then == "news" {
+                assert_eq!(desk.next(), format!("<h0x>{kid} hit an error. See: h0x-core read {kid}</h0x>"));
+                assert_eq!(desk.next(), "\r");
+            }
+            assert!(!desk.delivering(), "{then}: the note task ends");
+            if then == "exit" {
+                assert!(desk.typed.try_recv().is_err());
+            } else {
+                desk.press(UP);
+                assert_eq!(desk.next(), UP, "{then}: nothing else was typed");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn a_note_from_afar_is_queued_again_in_order_only_when_nothing_was_typed() {
+        const UP: &str = "\x1b[A";
+        let desk = Desk::new(0.3);
+        let queue = |notes: &[&str]| {
+            let mut st = desk.core.lock();
+            st.afar_notes.entry(desk.parent).or_default().extend(notes.iter().map(|n| n.to_string()));
+        };
+        let queued = || desk.core.lock().afar_notes.get(&desk.parent).cloned().unwrap_or_default();
+        // Refused before typing: a person just typed, and the parent blocks during that wait.
+        desk.press(UP);
+        assert_eq!(desk.next(), UP);
+        queue(&["one", "two"]);
+        let (refused, ()) = tokio::join!(desk.core.type_note(desk.parent), async {
+            assert!(queued().is_empty(), "taken, to be typed");
+            queue(&["three"]);
+            desk.say(desk.parent, "blocked");
+        });
+        assert!(refused.is_err());
+        assert_eq!(queued(), ["one", "two", "three"]);
+        desk.say(desk.parent, "idle");
+        desk.core.jobs.send(Job::Notes(desk.parent)).ok().unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!((desk.next(), desk.next()), ("one\ntwo\nthree".to_string(), "\r".to_string()));
+        assert!(queued().is_empty() && !desk.delivering());
+
+        // Refused after the paste: it is in the parent's input, so it is not queued again.
+        queue(&["four"]);
+        desk.core.jobs.send(Job::Notes(desk.parent)).ok().unwrap();
+        settle().await;
+        assert_eq!(desk.next(), "four");
+        desk.say(desk.parent, "blocked");
+        tokio::time::sleep(Duration::from_secs(600)).await;
+        assert!(queued().is_empty());
+        desk.say(desk.parent, "idle");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!desk.delivering());
+        desk.press(UP);
+        assert_eq!(desk.next(), UP, "neither Enter nor the note again");
     }
 }

@@ -571,6 +571,46 @@ fn waiting_on_children_counts_the_ones_on_other_machines() {
 }
 
 #[test]
+fn any_waits_for_a_busy_child_on_another_machine_until_news_or_a_message() {
+    let (_rohan, s) = with_rohan();
+    let parent = run(&s, &["sh", "-c", &script(&s, "r state=working; cat")]);
+    wait_until("the parent works", || get(&s, &parent)["status"]["state"] == "working");
+    let inside = |args: &[&str]| {
+        let out = s.cmd().env("H0X_TERMINAL_ID", &parent).arg("--json").args(args).output().unwrap();
+        serde_json::from_slice::<Value>(&out.stdout)
+            .unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&out.stderr)))
+    };
+    let [first, second] = ["go-1", "go-2"].map(|go| {
+        let body = script(&s, &format!("r state=working; w {go}; r state=done; sleep 100"));
+        let child = inside(&["run", "--bg", "--on", "rohan", "sh", "-c", &body]);
+        child["address"].as_str().unwrap().to_string()
+    });
+    for child in [&first, &second] {
+        wait_until("the child works", || get(&s, child)["status"]["state"] == "working");
+    }
+    let any = |timeout: &str| inside(&["wait", "--children", "any", "--timeout", timeout]);
+
+    let r = any("0.5");
+    assert_eq!((&r["ended"], &r["reason"]), (&json!(false), &json!("timeout")), "{r}");
+    // The message ends the wait here; the one on rohan must stop too, or it takes the news below.
+    std::thread::scope(|scope| {
+        let waiting = scope.spawn(|| any("20"));
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        s.json(&["send", &parent, "look here"]);
+        assert_eq!(waiting.join().unwrap()["reason"], "message");
+    });
+    for (go, child) in [("go-1", &first), ("go-2", &second)] {
+        touch(&s, go);
+        wait_until("the child is done", || get(&s, child)["status"]["state"] == "done");
+        let r = any("10");
+        let told: Vec<&Value> = r["children"].as_array().unwrap().iter().map(|c| &c["terminal"]).collect();
+        assert_eq!((&r["reason"], json!(told)), (&json!("children"), json!([child])), "each once: {r}");
+    }
+    let r = any("10");
+    assert_eq!((&r["ended"], &r["reason"], &r["children"]), (&json!(true), &json!("children"), &json!([])), "{r}");
+}
+
+#[test]
 fn a_child_ends_with_its_parent_on_another_machine_too() {
     let (rohan, s) = with_rohan();
     // `--rm`: the parent is forgotten at once, but its children there still hear.

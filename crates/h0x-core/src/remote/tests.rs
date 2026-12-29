@@ -913,3 +913,145 @@ async fn restart_agent_goes_to_the_machine_its_terminal_address_names() {
     drop(core);
     let _ = std::fs::remove_dir_all(root);
 }
+
+/// A core that calls the machine `away` over the returned line, and one terminal whose child is there.
+fn core_with_a_child_away() -> (Arc<Core>, std::path::PathBuf, u32, Arc<Line>, mpsc::UnboundedReceiver<Vec<u8>>) {
+    let root = crate::platform::test_scratch().join(format!("h0x-core-away-{}", crate::platform::random_hex()));
+    let paths = Paths {
+        socket: root.join("core.sock"),
+        holder_socket: root.join("holder.sock"),
+        state: root.clone(),
+        config: root.join("config.toml"),
+    };
+    paths.create_dirs().unwrap();
+    let core = Core::start(paths, crate::api::CoreInfo { id: "here".into(), name: "here".into() }).unwrap();
+    let machine: Machine = serde_json::from_value(json!({
+        "name": "away", "target": "away", "id": "away", "host": "away", "version": "test"
+    }))
+    .unwrap();
+    let (frames, rx) = mpsc::unbounded_channel();
+    let line = Line::new(frames, &json!({}));
+    let parent = {
+        let mut st = core.lock();
+        let new = crate::terminals::NewTerminal { argv: vec!["sh".into()], ..Default::default() };
+        let parent = st.reg.create(new, 0).unwrap();
+        st.reg.terminals.get_mut(&parent).unwrap().afar.insert("away".into());
+        st.machines.push(machine);
+        st.lines.insert("away".into(), LineState::Connected(line.clone()));
+        parent
+    };
+    (core, root, parent, line, rx)
+}
+
+#[tokio::test]
+async fn any_child_waits_for_the_machine_that_has_not_answered_and_for_a_message() {
+    let (core, root, parent, line, mut rx) = core_with_a_child_away();
+    let me = crate::terminals::address(parent);
+    let call = crate::api::Call { core: &core, conn: None, plain: None, peer: None };
+    let say = |id: u32, state: &'static str| {
+        let report = ghostty_vt::StatusReport {
+            state,
+            kind: None,
+            progress: None,
+            id: String::new(),
+            app: String::new(),
+            title: String::new(),
+            message: String::new(),
+        };
+        core.report_status(&mut core.lock(), id, &[report]);
+        core.changed.notify_waiters();
+    };
+    // "news here" is last: the child it adds here stays.
+    for end in ["message", "news", "nothing", "timeout", "error", "error, message", "news here"] {
+        let here = (end == "news here").then(|| {
+            let new = crate::terminals::NewTerminal {
+                argv: vec!["sh".into()],
+                parent: Some(me.clone()),
+                ..Default::default()
+            };
+            let id = core.lock().reg.create(new, 0).unwrap();
+            say(id, "working");
+            id
+        });
+        let params = json!({"children": "any", "caller": me, "timeout": if end == "error" { 1 } else { 30 }});
+        let mut asked = Box::pin(crate::api::dispatch(&call, "terminal.wait", params));
+        // Nothing to tell here: only the machine can hold it up.
+        let early = tokio::time::timeout(Duration::from_millis(50), &mut asked).await;
+        assert!(early.is_err(), "{end}: did not wait for the machine");
+        let request: Value = serde_json::from_slice(&rx.recv().await.unwrap()[wire::HEADER..]).unwrap();
+        assert_eq!((&request["method"], &request["params"]["children"]), (&json!("terminal.wait"), &json!("any")));
+        if end.starts_with("error") {
+            let error = json!({"code": -32603, "message": "broken", "data": {"kind": "internal", "hint": ""}});
+            line.take_reply(json!({"id": request["id"], "error": error}));
+            let early = tokio::time::timeout(Duration::from_millis(50), &mut asked).await;
+            assert!(early.is_err(), "{end}: its child may still work");
+        }
+        if end.ends_with("message") {
+            core.lock().messages.insert(parent, Some("t9".into()));
+            core.changed.notify_waiters();
+        } else if let Some(kid) = here {
+            say(kid, "done");
+        } else if end != "error" {
+            let result = |ended: bool, reason: &str, children: Vec<Value>| {
+                json!({"terminal": format!("here/{me}"), "ended": ended, "reason": reason, "status": null, "turn": 0,
+                       "exit_code": null, "signal": null, "children": children})
+            };
+            let mut child = result(end == "news", if end == "news" { "status" } else { "running" }, vec![]);
+            child["terminal"] = json!("t3");
+            let reply = match end {
+                "news" => result(true, "children", vec![child]),
+                "nothing" => result(true, "children", vec![]),
+                _ => result(false, "timeout", vec![child]),
+            };
+            line.take_reply(json!({"id": request["id"], "result": reply}));
+        }
+        let r = tokio::time::timeout(Duration::from_secs(5), asked).await.expect(end).unwrap();
+        let (reason, kids) = match end {
+            "message" | "error, message" => ("message", json!([])),
+            "error" => ("timeout", json!([])),
+            "news here" => ("children", json!([crate::terminals::address(here.unwrap())])),
+            "nothing" => ("children", json!([])),
+            "news" => ("children", json!(["away/t3"])),
+            _ => ("timeout", json!(["away/t3"])),
+        };
+        let listed: Vec<&Value> = r["children"].as_array().unwrap().iter().map(|c| &c["terminal"]).collect();
+        assert_eq!((&r["reason"], json!(listed)), (&json!(reason), kids), "{end}: {r}");
+        assert_eq!(r["terminal"], me.as_str(), "{end}: {r}");
+        assert_eq!(r["ended"], !["timeout", "error"].contains(&end), "{end}: {r}");
+        assert_eq!(r["from"].as_str(), end.ends_with("message").then_some("t9"), "{end}: {r}");
+        if ["message", "news here"].contains(&end) {
+            let told = String::from_utf8_lossy(&rx.recv().await.unwrap()[wire::HEADER..]).into_owned();
+            assert!(told.contains("$/cancelRequest"), "{end}: the wait there is stopped: {told}");
+        }
+    }
+    drop(core);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn a_calls_deadline_there_is_one_the_clock_can_hold_whatever_the_settings_say() {
+    let (core, root, ..) = core_with_a_child_away();
+    for value in ["1e100", "1e19", "nan", "inf", "0.0", "-1.0"] {
+        std::fs::write(&core.paths.config, format!("machine_timeout = {value}\nwait_timeout = {value}\n")).unwrap();
+        for params in [json!({}), json!({"timeout": 1e19}), json!({"timeout": 1e300}), json!({"timeout": -1})] {
+            let deadline = deadline_for(&core, "terminal.wait", &params);
+            let most = Duration::from_secs(30 + 86_400);
+            assert!((Duration::from_secs(30)..=most).contains(&deadline), "{value} {params}: {deadline:?}");
+        }
+    }
+    drop(core);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// Without a timeout the machine waits for its own setting: too short a deadline here cuts that off.
+#[tokio::test]
+async fn a_wait_there_gets_the_default_time_when_the_configured_one_is_no_time_at_all() {
+    let (core, root, ..) = core_with_a_child_away();
+    let got = ["nan", "-1.0", "0.0"].map(|value| {
+        std::fs::write(&core.paths.config, format!("wait_timeout = {value}\n")).unwrap();
+        (value, deadline_for(&core, "terminal.wait", &json!({"terminal": "t1"})).as_secs())
+    });
+    drop(core);
+    let _ = std::fs::remove_dir_all(root);
+    assert_eq!(got, [("nan", 30 + 180), ("-1.0", 30 + 180), ("0.0", 30)]);
+}

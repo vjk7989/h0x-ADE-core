@@ -4,6 +4,15 @@ use crate::rpc::RpcError;
 use serde::Deserialize;
 use std::path::Path;
 
+/// The longest span a deadline can be set for: half of what a signed 64-bit
+/// clock holds, so adding it (and a little more) to now never overflows.
+pub(crate) const MAX_SPAN: std::time::Duration = std::time::Duration::from_secs(i64::MAX as u64 / 2);
+
+/// Seconds as such a span; none if negative, not a number or longer.
+pub(crate) fn span(secs: f64) -> Option<std::time::Duration> {
+    std::time::Duration::try_from_secs_f64(secs).ok().filter(|d| *d <= MAX_SPAN)
+}
+
 #[derive(Deserialize, Default)]
 pub struct Config {
     /// Executable and arguments for new shells (default: this machine's shell).
@@ -105,7 +114,7 @@ impl Config {
     }
 
     pub fn machine_timeout(&self) -> std::time::Duration {
-        std::time::Duration::from_secs_f64(self.machine_timeout.filter(|s| s.is_finite() && *s > 0.0).unwrap_or(30.0))
+        self.machine_timeout.filter(|s| *s > 0.0).and_then(span).unwrap_or(std::time::Duration::from_secs(30))
     }
 
     pub fn history_bytes(&self) -> usize {
@@ -260,6 +269,29 @@ mod tests {
                 err.message
             );
             assert!(!err.message.contains("200x120"), "{bad:?}: the old default is gone: {}", err.message);
+        }
+    }
+
+    #[test]
+    fn a_machine_timeout_no_clock_can_hold_is_the_default() {
+        for (value, secs) in [
+            ("0.5", 0.5),
+            ("1e12", 1e12),
+            ("4.6e18", 4.6e18),
+            ("4.7e18", 30.0),
+            ("1e19", 30.0),
+            ("1e100", 30.0),
+            ("nan", 30.0),
+            ("inf", 30.0),
+            ("-inf", 30.0),
+            ("0.0", 30.0),
+            ("-0.0", 30.0),
+            ("-1.0", 30.0),
+        ] {
+            let timeout = with(&format!("machine_timeout = {value}")).machine_timeout();
+            assert_eq!(timeout.as_secs_f64(), secs, "{value}");
+            // A call there may add a day of waiting to it.
+            let _ = std::time::Instant::now() + timeout + std::time::Duration::from_secs(86_400);
         }
     }
 

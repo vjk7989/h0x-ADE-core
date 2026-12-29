@@ -529,6 +529,7 @@ Options:
       --json          JSON output even in a terminal
       --on <MACHINE>  On another machine (see `h0x-core machine ls`)
       --cwd <CWD>     Where a relative path starts (default: where h0x-core runs; through the API, the core's; with --on, that machine's home)
+      --allow-empty   Write an empty file when nothing comes in
   -h, --help          Print help
 ```
 
@@ -1187,9 +1188,9 @@ Arguments:
 
 Options:
       --children <CHILDREN>
-          Wait on children instead: all = until none is working, any = next news or a message to you.
+          Wait on children instead: all = until none is working, any = news or a message to you.
           
-          `all`: until none of the children is working (one that hasn't reported yet counts as working). `any`: the parent's unseen news (a turn ended, it blocked, it hit an error, it exited), else the next child to stop working; for the parent itself, also a message typed into it while it worked (reason `message`). A child with a sent launch task counts as working until its turn advances past delivery, or it reports done, blocked, error, or exits. Startup idle does not complete that task in either mode. Without a launch task, idle still counts as stopped.
+          `all`: until none of the children is working (one that hasn't reported yet counts as working). `any`: the parent's unseen news (a turn ended, it blocked, it hit an error, it exited), else the next child to stop working; for the parent itself, also a message typed into it while it worked (reason `message`). With no news, message or working child, `any` returns at once with an empty list; if a machine holding children can't be reached, it waits on instead. A child with a sent launch task counts as working until its turn advances past delivery, or it reports done, blocked, error, or exits. Startup idle does not complete that task in either mode. Without a launch task, idle still counts as stopped.
           
           [possible values: any, all]
 

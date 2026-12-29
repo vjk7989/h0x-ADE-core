@@ -190,7 +190,9 @@ impl Core {
             let changed = self.changed.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
-            if let Some(from) = waiter.and_then(|w| self.lock().messages.remove(&w)) {
+            // A wait its caller gave up leaves the message for the next one.
+            let listening = waiter.filter(|_| crate::server::check_cancelled().is_ok());
+            if let Some(from) = listening.and_then(|w| self.lock().messages.remove(&w)) {
                 return WaitResult { from, ..result(false, "message", None) };
             }
             tokio::select! {

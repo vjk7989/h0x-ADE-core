@@ -172,6 +172,9 @@ pub enum Step {
     Write(Vec<u8>),
     Pause(Duration),
     EndDraft(Vec<u8>),
+    /// The key that sends a pasted text: not pressed if the program became
+    /// blocked since the paste, where it would answer the dialog.
+    Submit(Vec<u8>),
 }
 
 fn env_ms(var: &str, default: u64) -> Duration {
@@ -292,6 +295,7 @@ impl Core {
                 tokio::time::sleep(left.min(Duration::from_millis(25))).await;
             }
         };
+        let mut unsent = None;
         for step in steps {
             match step {
                 Step::FirstTask(bytes) => {
@@ -310,6 +314,22 @@ impl Core {
                         link.input(id, &bytes);
                     }
                 }
+                Step::Submit(bytes) => {
+                    let st = self.lock();
+                    let word = st.reg.terminals.get(&id).filter(|t| t.is_live()).and_then(state_word);
+                    if word.as_deref() == Some("blocked") {
+                        let at = crate::terminals::address(id);
+                        unsent = Some(RpcError::new(
+                            "blocked",
+                            format!("{at} became blocked: the text was typed but not sent"),
+                            format!(
+                                "read its screen (h0x-core read {at}); don't send the text again, it is typed already"
+                            ),
+                        ));
+                    } else if let Some(link) = st.link(id) {
+                        link.input(id, &bytes);
+                    }
+                }
                 Step::Pause(d) => tokio::time::sleep(d).await,
             }
         }
@@ -319,7 +339,7 @@ impl Core {
         if let Some(link) = st.link(id) {
             link.input(id, &held);
         }
-        Ok(out)
+        unsent.map_or(Ok(out), Err)
     }
 
     /// Paste + Enter, after a person has paused typing. Refuses a blocked
@@ -409,7 +429,8 @@ impl Core {
                 let gap = t.paste_gap_ms.map_or(PASTE_GAP, Duration::from_millis);
                 let bytes = paste(screen.dec_mode(2004), text);
                 let paste = if first_task { Step::FirstTask(bytes) } else { Step::Write(bytes) };
-                let steps = vec![paste, Step::Pause(gap), Step::Write(submit)];
+                let submit = if force { Step::Write(submit) } else { Step::Submit(submit) };
+                let steps = vec![paste, Step::Pause(gap), submit];
                 Ok(((word, t.turn, t.reported), steps))
             })
             .await?;
@@ -836,5 +857,68 @@ mod tests {
         assert_eq!(paste(false, "a\x1b[20\x1b[201~1~b"), b"ab");
         assert_eq!(paste(true, ""), b"\x1b[200~\x1b[201~");
         assert_eq!(paste(true, "a\x1bb"), b"\x1b[200~a\x1bb\x1b[201~");
+    }
+
+    /// The bytes themselves are checked in tests/m7.rs; this is what the sender and the gate see.
+    #[tokio::test(start_paused = true)]
+    async fn a_send_whose_program_blocks_before_enter_fails_as_blocked_and_frees_the_terminal() {
+        let root = crate::platform::test_scratch().join(format!("h0x-core-input-{}", crate::platform::random_hex()));
+        let paths = crate::paths::Paths {
+            socket: root.join("core.sock"),
+            holder_socket: root.join("holder.sock"),
+            state: root.clone(),
+            config: root.join("config.toml"),
+        };
+        paths.create_dirs().unwrap();
+        let info = crate::api::CoreInfo { id: "here".into(), name: "here".into() };
+        let core = Core::start(paths, info).unwrap();
+        for (how, word) in [
+            ("send", "blocked"),
+            ("first task", "blocked"),
+            ("force", "blocked"),
+            ("send", "working"),
+            ("send", "error"),
+        ] {
+            let id = {
+                let mut st = core.lock();
+                let new = crate::terminals::NewTerminal { argv: vec!["sh".into()], ..Default::default() };
+                let id = st.reg.create(new, 0).unwrap();
+                st.screens.insert(id, ghostty_vt::Terminal::new(80, 24, 1 << 16));
+                id
+            };
+            let sending = async {
+                match how {
+                    "first task" => core.send_first_task(id, "x").await,
+                    _ => core.send(id, "x", how == "force", None).await,
+                }
+            };
+            // Runs once the send waits between the paste and Enter.
+            let between = async {
+                let mut st = core.lock();
+                let gate = st.gates.get_mut(&id).unwrap();
+                assert!(gate.busy, "{how}: it is typing");
+                assert!(gate.viewer(b"q", true).is_empty(), "a person's key is held");
+                let report = ghostty_vt::StatusReport {
+                    state: word,
+                    kind: None,
+                    progress: None,
+                    id: String::new(),
+                    app: String::new(),
+                    title: String::new(),
+                    message: String::new(),
+                };
+                core.report_status(&mut st, id, &[report]);
+            };
+            let (sent, ()) = tokio::join!(sending, between);
+            let error = sent.err().map(|e| (e.kind, e.message.contains("typed but not sent")));
+            let refused = word == "blocked" && how != "force";
+            assert_eq!(error, refused.then(|| ("blocked".to_string(), true)), "{how}, {word}");
+            let mut st = core.lock();
+            let gate = st.gates.get_mut(&id).unwrap();
+            assert!(!gate.busy && gate.held.is_empty(), "{how}, {word}: still held");
+            assert_eq!(gate.viewer(b"r", true), b"r", "{how}, {word}: typing works");
+        }
+        drop(core);
+        let _ = std::fs::remove_dir_all(root);
     }
 }
