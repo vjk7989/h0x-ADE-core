@@ -32,7 +32,7 @@ if [ "$os" = macos ] && [ "${GITHUB_ACTIONS:-}" != true ]; then
   # A person's Mac: a clean environment, so none of their variables reaches the app, core or
   # installers, and none of their programs is found on PATH.
   [ -n "${LC_CLEAN:-}" ] || exec env -i LC_CLEAN=1 PATH=/usr/bin:/bin:/usr/sbin:/sbin E2E_ROOT="$E2E_ROOT" \
-    U_ARCHIVE="${U_ARCHIVE:-}" U_ONLY="${U_ONLY:-}" U_CASES="${U_CASES:-}" APP_NEW="${APP_NEW:-}" CORE_NEW="${CORE_NEW:-}" RT_NEW="${RT_NEW:-}" /bin/bash "$0"
+    U_ARCHIVE="${U_ARCHIVE:-}" U_ONLY="${U_ONLY:-}" U_CASES="${U_CASES:-}" P_ONLY="${P_ONLY:-}" APP_NEW="${APP_NEW:-}" CORE_NEW="${CORE_NEW:-}" RT_NEW="${RT_NEW:-}" /bin/bash "$0"
   local_mac=1
 fi
 # One display for the whole run.
@@ -190,7 +190,8 @@ start_app() {
   if [ "$os" = windows ]; then
     path=
     for d in "$(dirname "$HC")" "$(dirname "$HRT")"; do path=$path$(cygpath -u "$d"):; done
-    path=$path/c/Windows/System32:/c/Windows:/usr/bin
+    # As on every PC, powershell is on PATH: h0x installs its own update with it.
+    path=$path/c/Windows/System32:/c/Windows:/c/Windows/System32/WindowsPowerShell/v1.0:/usr/bin
   else
     path=$(dirname "$HC"):$h/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin
     [ -z "$local_mac" ] || path=$root/tools/bin:$path
@@ -1009,8 +1010,38 @@ else
   note U "no U_ARCHIVE: skipped"
 fi
 
+# --- P: a published release. The public 0.1.53 with a core that is too old for it stops on its
+# setup screen: the download goes on there, and the next start puts the new version in.
+case_p() {
+  local t U_NEW=$APP_NEW
+  u_setup p 0.1.53 "$CORE_OLD" || return 1
+  t=$SECONDS
+  start_app
+  if poll 300 staged_is "$APP_NEW"; then
+    pass P.staged "$APP_NEW downloaded and checked after $((SECONDS - t))s; core $(core_running)"
+  else
+    fail P.staged "$(beside new.json) never named $APP_NEW; log: $(grep -E 'h0x|core' "$applog" 2>/dev/null | tail -n 3)"; return 1
+  fi
+  sleep 3
+  kill_app
+  u_watch P
+}
+# P_ONLY="aa p aa53 c1 c2": just these cases, with the latest public versions.
+for one in ${P_ONLY:-}; do
+  case $one in
+    a) if case_a a; then e_check A5; fi ;;
+    aa) if case_a aa; then e_check AA5; fi ;;
+    aa53) if APP_OLD=0.1.53 CORE_OLD=$CORE_NEW case_a aa; then e_check AA5; fi ;;
+    p) if case_p; then e_check P; fi ;;
+    c1) if case_c1; then e_check C1; fi ;;
+    c2) if case_c2; then e_check C2; fi ;;
+    *) fail P_ONLY "no case '$one'" ;;
+  esac
+  end_case
+done
+
 # U_ONLY: just the cases above.
-if [ -z "${U_ONLY:-}" ]; then
+if [ -z "${U_ONLY:-}${P_ONLY:-}" ]; then
 # After a case that worked, the E check; then the case's app and core stop.
 if case_a a; then
   e_check A5
