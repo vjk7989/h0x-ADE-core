@@ -47,6 +47,12 @@ if (-not (Get-Command curl.exe -ErrorAction SilentlyContinue) -or -not (Test-Pat
 
 $tmp = Join-Path ([IO.Path]::GetTempPath()) "h0x-core-install-$PID"
 New-Item -ItemType Directory -Force $tmp | Out-Null
+# Into $tmp, from inside it: a curl.exe may read its arguments in the ANSI code
+# page, so a path fails for a user name with letters outside it.
+function Get-File($url, $name) {
+    Push-Location -LiteralPath $tmp
+    try { curl.exe -fsSL --proto "=https" --proto-redir "=https" $url -o $name } finally { Pop-Location }
+}
 try {
   $archive = "$tmp\h0x-core.zip"
   $signed = $false
@@ -64,7 +70,7 @@ try {
   } else {
     $manifest = if ($env:H0X_CORE_VERSION) { "$releases/download/v$($env:H0X_CORE_VERSION)/manifest.json" } else { "$releases/latest/download/latest.json" }
     Check $manifest
-    curl.exe -fsSL --proto "=https" --proto-redir "=https" $manifest -o "$tmp\manifest.json"
+    Get-File $manifest "manifest.json"
     if ($LASTEXITCODE) { Fail "cannot reach $manifest" }
     $m = Get-Content -Raw "$tmp\manifest.json" | ConvertFrom-Json
     $t = $m.targets.$target
@@ -75,7 +81,7 @@ try {
     # Under the release's own file name: its signature is bound to that name.
     $asset = ($t.url -replace "[?#].*", "") -replace ".*/", ""
     $archive = Join-Path $tmp $asset
-    curl.exe -fsSL --proto "=https" --proto-redir "=https" $t.url -o $archive
+    Get-File $t.url $asset
     if ($LASTEXITCODE) { Fail "download failed: $($t.url)" }
     # .NET, not Get-FileHash: that one fails when PowerShell 7 starts 5.1.
     $stream = [IO.File]::OpenRead($archive)
@@ -85,7 +91,7 @@ try {
     if ($signed) {
         $sigUrl = ($t.url -replace "[?#].*", "") + ".minisig"
         Check $sigUrl
-        curl.exe -fsSL --proto "=https" --proto-redir "=https" $sigUrl -o "$archive.minisig"
+        Get-File $sigUrl "$asset.minisig"
         if ($LASTEXITCODE) { Fail "no signature for ${asset}: $sigUrl" }
     }
   }
@@ -126,7 +132,10 @@ try {
         }
     }
     New-Item -ItemType Directory -Force "$tmp\h0x-core" | Out-Null
-    & $tar -xf $archive -C "$tmp\h0x-core"
+    # From inside the folder: Windows' tar reads its arguments in the ANSI code
+    # page, so a path fails for a user name with letters outside it.
+    Push-Location -LiteralPath $tmp
+    try { & $tar -xf $asset -C h0x-core } finally { Pop-Location }
     $new = "$tmp\h0x-core\h0x-core.exe"
     if ($LASTEXITCODE -or -not (Test-Path "$tmp\h0x-core\conpty\conpty.dll")) { Fail "the download holds no complete h0x-core" }
     $version = (& $new --version) -replace "^h0x-core ", ""

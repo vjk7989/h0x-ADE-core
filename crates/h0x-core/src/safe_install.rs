@@ -4,7 +4,7 @@
 //! spelled out); `install` is the thin runner. uv and everything it installs go
 //! under one root on the drive HyperOx lives on, never uv's own defaults (C:).
 
-use crate::releases::{curl, sha256, tar_program};
+use crate::releases::{curl, sha256, untar};
 use crate::rpc::RpcError;
 use serde::Serialize;
 use std::io::Write;
@@ -333,12 +333,13 @@ fn run_step(step: &Step, say: &mut dyn FnMut(&str)) -> Result<(), String> {
             }
         }
         Step::Extract { archive, into, strip } => {
-            let mut cmd = Command::new(tar_program());
-            cmd.arg("-xf").arg(archive).arg("-C").arg(into);
+            let mut cmd = untar(archive, into).map_err(|e| format!("{}: {e}", archive.display()))?;
             if *strip {
                 cmd.arg("--strip-components=1");
             }
             let out = cmd.output().map_err(|e| format!("tar: {e}"))?;
+            // On Windows it holds the archive open.
+            drop(cmd);
             if !out.status.success() {
                 return Err(last_line(&out).unwrap_or_else(|| "tar failed".into()));
             }
@@ -717,6 +718,32 @@ mod tests {
         let step = Step::Extract { archive: dir.join("missing.zip"), into: dir.clone(), strip: false };
         let err = run_step(&step, &mut |_| {}).unwrap_err();
         assert!(!err.trim().is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn extract_works_under_letters_outside_the_ansi_code_page_and_removes_only_a_good_archive() {
+        let dir = scratch("odd letters");
+        std::fs::create_dir_all(dir.join("uv-x")).unwrap();
+        std::fs::write(dir.join("uv-x").join("uv"), b"a program").unwrap();
+        let odd = dir.join("\u{10d}\u{65e5} user");
+        let plain = if cfg!(windows) { "uv.zip" } else { "uv-plain.tar.gz" };
+        for (name, strip) in [("uv.tar.gz", true), (plain, false)] {
+            let (packed, archive, into) = (dir.join(name), odd.join(name), odd.join(format!("into {strip}")));
+            std::fs::create_dir_all(&into).unwrap();
+            // On Windows this is System32's tar: Rust looks there before PATH.
+            let made = Command::new("tar").arg("-acf").arg(&packed).arg("-C").arg(&dir).arg("uv-x").status().unwrap();
+            assert!(made.success());
+            let step = Step::Extract { archive: archive.clone(), into: into.clone(), strip };
+            std::fs::write(&archive, b"no archive").unwrap();
+            let err = run_step(&step, &mut |_| {}).unwrap_err();
+            assert!(!err.trim().is_empty() && archive.exists(), "{name}: {err}");
+            std::fs::copy(&packed, &archive).unwrap();
+            assert_eq!(run_step(&step, &mut |_| {}), Ok(()), "{name}");
+            let uv = if strip { into.join("uv") } else { into.join("uv-x").join("uv") };
+            assert_eq!(std::fs::read(uv).unwrap(), b"a program", "{name}");
+            assert!(!archive.exists(), "{name}: the unpacked download stays");
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 

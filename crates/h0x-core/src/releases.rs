@@ -77,16 +77,21 @@ pub(crate) fn curl(url: &str, to: &Path) -> Result<(), RpcError> {
         check_url(url)?;
     }
     let proto = if pinned { "=https" } else { "=https,http,file" };
+    let failed = || unavailable(format!("cannot download {url}"));
+    // The file is named relative to its folder: a Windows curl may read its
+    // arguments in the ANSI code page, which cannot spell every user name.
+    let (Some(dir), Some(name)) = (to.parent(), to.file_name()) else { return Err(failed()) };
     // Quiet: our error says what failed, and piped stderr is one JSON error.
     let ok = Command::new("curl")
+        .current_dir(dir)
         .args(["-fsL", "--proto", proto, "--proto-redir", proto, "--retry", "2", "--connect-timeout", "10", "-o"])
-        .arg(to)
+        .arg(name)
         .arg(url)
         .stderr(std::process::Stdio::null())
         .status();
     match ok {
         Ok(s) if s.success() => Ok(()),
-        _ => Err(unavailable(format!("cannot download {url}"))),
+        _ => Err(failed()),
     }
 }
 
@@ -243,7 +248,7 @@ fn parse(bytes: &[u8], version: Option<&str>, url: &str) -> Result<Manifest, Rpc
 }
 
 /// Windows' own tar opens zips; Git Bash's GNU tar, often first on PATH there, can't.
-pub(crate) fn tar_program() -> PathBuf {
+fn tar_program() -> PathBuf {
     match std::env::var_os("SystemRoot") {
         Some(root) if cfg!(windows) => Path::new(&root).join(r"System32\tar.exe"),
         _ => "tar".into(),
@@ -265,6 +270,20 @@ pub(crate) fn sha256(file: &Path) -> Option<String> {
     text.split_whitespace().next().map(|h| h.trim_start_matches('\\').to_string())
 }
 
+/// `tar` unpacking `archive` into the folder `into`. Windows' tar reads its
+/// arguments in the ANSI code page, which may lack letters of the user's name:
+/// there it runs inside `into` with the archive as its input, so no path is
+/// among its arguments.
+pub(crate) fn untar(archive: &Path, into: &Path) -> std::io::Result<Command> {
+    let mut tar = Command::new(tar_program());
+    if cfg!(windows) {
+        tar.current_dir(into).args(["-xf", "-"]).stdin(std::fs::File::open(archive)?);
+    } else {
+        tar.arg("-xf").arg(archive).arg("-C").arg(into);
+    }
+    Ok(tar)
+}
+
 /// Downloads `m`'s build for `target` (`linux-x86_64`) into `scratch`,
 /// checks it against the list, unpacks it: the path of its h0x-core.
 /// Windows builds are a zip (the exe and its ConPTY); Windows' own tar
@@ -279,8 +298,7 @@ pub fn download(m: &Manifest, target: &str, scratch: &Path) -> Result<PathBuf, R
 /// Unpacks a release archive into `scratch`: the path of its h0x-core.
 fn unpack(archive: &Path, scratch: &Path) -> Result<PathBuf, RpcError> {
     let exe = if archive.extension().is_some_and(|e| e == "zip") { "h0x-core.exe" } else { "h0x-core" };
-    let ok =
-        Command::new(tar_program()).arg("-xf").arg(archive).arg("-C").arg(scratch).status().is_ok_and(|s| s.success());
+    let ok = untar(archive, scratch).and_then(|mut tar| tar.status()).is_ok_and(|s| s.success());
     let bin = scratch.join(exe);
     // A regular file: not a link to somewhere else, not a folder.
     if ok && std::fs::symlink_metadata(&bin).is_ok_and(|m| m.file_type().is_file()) {
@@ -797,6 +815,41 @@ ZJhj3MtbsDPyt278bwB0BcVRB5ZoKqA6VCCZ5s51lq49BobYTBUuzlJqofyqGhaBwWB6iLyCd1cVXXQh
         let _ = super::unpack(&archive, &into);
         assert!(!scratch.0.join("escaped").exists(), "a ../ entry stays inside");
         assert!(!scratch.0.join("escaped-too").exists(), "a sub/../../ entry stays inside");
+    }
+
+    #[test]
+    fn archives_unpack_or_are_refused_under_letters_outside_the_ansi_code_page() {
+        let scratch = super::Scratch::new().unwrap();
+        let odd = scratch.0.join("\u{10d}\u{65e5} user");
+        // Does not compress, so half an archive ends inside it.
+        let mut n = 1u32;
+        let body: Vec<u8> = std::iter::repeat_with(|| {
+            n = n.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (n >> 24) as u8
+        })
+        .take(1 << 16)
+        .collect();
+        let zip = ("h0x-core-windows-x86_64.zip", "h0x-core.exe");
+        for (name, exe) in [Some((NAME, "h0x-core")), cfg!(windows).then_some(zip)].into_iter().flatten() {
+            let (packed, archive, into) = (scratch.0.join(name), odd.join(name), odd.join(format!("into {exe}")));
+            std::fs::create_dir_all(&into).unwrap();
+            std::fs::write(scratch.0.join(exe), &body).unwrap();
+            let mut tar = std::process::Command::new(super::tar_program());
+            assert!(tar.arg("-acf").arg(&packed).arg("-C").arg(&scratch.0).arg(exe).status().unwrap().success());
+            let whole = std::fs::read(&packed).unwrap();
+            assert_eq!(super::unpack(&archive, &into).unwrap_err().kind, "refused", "{name}: no archive there");
+            for broken in [b"".as_slice(), b"no archive", &whole[..whole.len() / 2]] {
+                std::fs::write(&archive, broken).unwrap();
+                let err = super::unpack(&archive, &into).unwrap_err();
+                assert_eq!(err.kind, "refused", "{name}, {} bytes", broken.len());
+            }
+            std::fs::write(&archive, ustar(&[("../escaped", b"e"), ("sub/../../escaped-too", b"e")])).unwrap();
+            let _ = super::unpack(&archive, &into);
+            assert!(!odd.join("escaped").exists() && !odd.join("escaped-too").exists(), "{name}: ../ stays inside");
+            std::fs::write(&archive, &whole).unwrap();
+            assert_eq!(super::unpack(&archive, &into).unwrap(), into.join(exe));
+            assert!(std::fs::read(into.join(exe)).unwrap() == body, "{name}: every byte");
+        }
     }
 
     #[test]
