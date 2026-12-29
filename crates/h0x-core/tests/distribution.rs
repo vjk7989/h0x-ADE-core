@@ -983,6 +983,79 @@ fn the_install_script_takes_a_slow_answer_and_leaves_the_folder_alone_without_on
     assert_eq!(left, ["h0x-core"], "nothing staged");
 }
 
+/// Without `timeout` (macOS) the script stops a stuck core itself, before the core's child: a
+/// core whose child dies first would run its next command, answer and be believed. The child
+/// is stopped too.
+#[test]
+fn the_install_script_without_timeout_stops_a_stuck_core_before_it_can_go_on() {
+    let s = Session::new();
+    let (stub, _name, _) = stubbed_release(&s, "", "#!/bin/sh\necho 'h0x-core 9.9.9'\n");
+    // The whole PATH: the stubbed curl and what the script uses, `timeout` left out. A pkill
+    // takes a second to return, so a core that outlives its child has time to go on.
+    let tools = "cat chmod cp cut gzip head mkdir mktemp mv pgrep pkill rm sed sha256sum shasum sleep tar tr uname";
+    for tool in tools.split(' ') {
+        let Some(real) = ["/usr/bin", "/bin"].iter().map(|dir| Path::new(dir).join(tool)).find(|p| p.exists()) else {
+            continue; // sha256sum or shasum: one is enough
+        };
+        let body = match tool {
+            "pkill" => format!("{} \"$@\"\nrc=$?\nsleep 1\nexit $rc", real.display()),
+            _ => format!("exec {} \"$@\"", real.display()),
+        };
+        std::fs::write(stub.join(tool), format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(stub.join(tool), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    }
+    let found = Command::new("/bin/sh").args(["-c", "command -v timeout"]).env("PATH", &stub).status().unwrap();
+    assert!(!found.success(), "the script must not find a timeout");
+
+    let went_on = s.root.join("went-on");
+    let child = s.root.join("child.pid");
+    let with_child =
+        format!("/bin/sh -c 'echo $$ > \"{}\"; exec sleep 600'; echo on > '{}'", child.display(), went_on.display());
+    let answer = "echo 'h0x-core 0.1.9'";
+    let version_stuck = (format!("{with_child}; {answer}"), "exit 0".to_owned(), "did not answer within 1 seconds");
+    let rounds = [
+        version_stuck.clone(),
+        version_stuck.clone(),
+        version_stuck,
+        ("exec sleep 600".to_owned(), "exit 0".to_owned(), "did not answer within 1 seconds"),
+        // Going on here would be exit 0: a signature nobody checked.
+        (answer.to_owned(), format!("{with_child}; exit 0"), "is not signed by the h0x-core release key"),
+    ];
+    for (round, (version, check, refusal)) in rounds.into_iter().enumerate() {
+        let _ = std::fs::remove_file(&child);
+        let bin = s.root.join(format!("stuck-{round}"));
+        let core = format!("#!/bin/sh\ncase \"$*\" in\n  --version) {version} ;;\n  *--check*) {check} ;;\nesac\n");
+        put_installed(&bin, &core);
+        let said = s.root.join(format!("said-{round}"));
+        let mut install = Command::new("/bin/sh")
+            .arg(format!("{ROOT}/../../distribution/install.sh"))
+            .env("PATH", &stub)
+            .env_remove("H0X_CORE_RELEASES_URL")
+            .env_remove("H0X_CORE_VERSION")
+            .env("H0X_CORE_INSTALL_SECS", "1")
+            .env("H0X_CORE_INSTALL_DIR", &bin)
+            .stderr(std::fs::File::create(&said).unwrap())
+            .spawn()
+            .unwrap();
+        let mut ended = None;
+        wait_until_for("the install to give up", std::time::Duration::from_secs(30), || {
+            ended = install.try_wait().unwrap();
+            ended.is_some()
+        });
+        let err = std::fs::read_to_string(&said).unwrap();
+        assert!(!went_on.exists(), "round {round}: the core went on after its child was stopped: {err}");
+        assert!(!ended.unwrap().success(), "round {round}: {err}");
+        assert!(err.contains(refusal), "round {round}: {err}");
+        assert_eq!(std::fs::read(bin.join("h0x-core")).unwrap(), core.as_bytes(), "round {round}");
+        let left: Vec<_> = std::fs::read_dir(&bin).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(left, ["h0x-core"], "round {round}: nothing beside it");
+        // No pid: the core was stopped before its child began (or has none).
+        if let Some(pid) = std::fs::read_to_string(&child).ok().and_then(|pid| pid.trim().parse().ok()) {
+            wait_until("the core's child to be stopped", || !pid_alive(pid));
+        }
+    }
+}
+
 /// A prerelease of 0.1.9 is older than 0.1.9: it is not trusted to verify.
 #[test]
 fn a_prerelease_installed_core_is_older_and_the_downloaded_core_verifies() {

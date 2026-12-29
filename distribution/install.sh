@@ -83,7 +83,11 @@ bounded() {
   secs=$1; shift
   if command -v timeout >/dev/null 2>&1; then timeout "$secs" "$@"; return; fi
   "$@" & pid=$!
-  ( sleep "$secs"; pkill -P "$pid" 2>/dev/null; kill "$pid" 2>/dev/null ) >/dev/null 2>&1 & killer=$!
+  # The program dies before its children: a script whose child is killed first
+  # carries on and can exit 0. List the children while it still has them.
+  # From there on this helper is not stopped itself, or the children would stay.
+  # shellcheck disable=SC2086
+  ( sleep "$secs"; trap '' TERM; kids=$(pgrep -P "$pid") || :; kill "$pid"; [ -z "$kids" ] || kill $kids ) >/dev/null 2>&1 & killer=$!
   rc=0; wait "$pid" || rc=$?
   kill "$killer" 2>/dev/null || true
   return "$rc"
