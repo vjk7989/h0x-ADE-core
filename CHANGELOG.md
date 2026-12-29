@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## [0.1.33] - 2026-12-30
+
+A small update for OpenCode 2.
+
 ### Fixed
 - OpenCode 2 is now told how to open sessions also when its background service was already running.
 
