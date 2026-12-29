@@ -96,8 +96,8 @@ mod tests {
             linked,
             format!(
                 "\u{1b}[4m{}#123{}\u{1b}[24m",
-                Hyperlink::new("https://example.com"),
-                Hyperlink::END
+                osc8("https://example.com"),
+                osc8("")
             )
         );
         assert_eq!(
@@ -115,9 +115,9 @@ mod tests {
         let text = "link text";
         let input = format!(
             "before {}{}{}after",
-            Hyperlink::new(url),
+            osc8(url),
             text,
-            Hyperlink::END
+            osc8("")
         );
 
         let result = strip_osc8_hyperlinks(&input);
@@ -131,9 +131,9 @@ mod tests {
         let text = "link";
         let input = format!(
             "\u{1b}[1m{}{}{}bold\u{1b}[0m",
-            Hyperlink::new(url),
+            osc8(url),
             text,
-            Hyperlink::END
+            osc8("")
         );
 
         let result = strip_osc8_hyperlinks(&input);
@@ -151,10 +151,10 @@ mod tests {
     fn test_strip_osc8_hyperlinks_handles_multiple() {
         let input = format!(
             "{}first{} and {}second{}",
-            Hyperlink::new("url1"),
-            Hyperlink::END,
-            Hyperlink::new("url2"),
-            Hyperlink::END
+            osc8("url1"),
+            osc8(""),
+            osc8("url2"),
+            osc8("")
         );
 
         let result = strip_osc8_hyperlinks(&input);
