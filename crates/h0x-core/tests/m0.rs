@@ -255,3 +255,76 @@ fn read_frame(r: &mut impl Read) -> (u32, u8, Vec<u8>) {
     r.read_exact(&mut payload).unwrap();
     (channel, kind, payload)
 }
+
+/// A `hello` as one line of exactly `len` bytes, its newline not counted.
+fn hello_of(len: usize) -> String {
+    let req = json!({"jsonrpc": "2.0", "id": 1, "method": "hello", "params": {}}).to_string();
+    let spaces = " ".repeat(len - req.len());
+    req + &spaces
+}
+
+/// The next reply on a plain connection; null once it is closed.
+fn reply(conn: &mut Conn) -> Value {
+    let mut line = String::new();
+    conn.reader.read_line(&mut line).unwrap();
+    if line.is_empty() { Value::Null } else { serde_json::from_str(&line).unwrap() }
+}
+
+#[test]
+fn a_plain_message_of_exactly_the_limit_is_answered_with_or_without_its_newline() {
+    let s = Session::new();
+    s.json(&["server", "start"]);
+    let mut conn = s.connect();
+    conn.writer.write_all((hello_of(wire::MAX_PAYLOAD) + "\n").as_bytes()).unwrap();
+    assert!(reply(&mut conn)["result"].is_object());
+    // The connection goes on, and a last message may end at the end of the input.
+    conn.writer.write_all(hello_of(wire::MAX_PAYLOAD).as_bytes()).unwrap();
+    conn.writer.shutdown(std::net::Shutdown::Write).unwrap();
+    assert!(reply(&mut conn)["result"].is_object());
+    assert_eq!(reply(&mut conn), Value::Null, "closed at the end of the input");
+}
+
+#[test]
+fn a_plain_message_one_byte_over_the_limit_is_refused_and_only_its_connection_closes() {
+    let s = Session::new();
+    s.json(&["server", "start"]);
+    let mut other = s.connect();
+    for newline in ["\n", ""] {
+        let mut conn = s.connect();
+        conn.writer.write_all((hello_of(wire::MAX_PAYLOAD + 1) + newline).as_bytes()).unwrap();
+        let refused = reply(&mut conn);
+        assert_eq!(refused.get("id"), Some(&Value::Null), "{newline:?}: {refused}");
+        assert_eq!(refused["error"]["data"]["kind"], "too_large", "{newline:?}: {refused}");
+        // Without its newline the sender may still be sending: others are served meanwhile.
+        assert!(other.call(2, "hello", json!({}))["result"].is_object(), "{newline:?}");
+        if newline.is_empty() {
+            conn.writer.shutdown(std::net::Shutdown::Write).unwrap();
+        }
+        assert_eq!(reply(&mut conn), Value::Null, "{newline:?}: closed");
+    }
+    assert!(s.connect().call(1, "hello", json!({}))["result"].is_object(), "new callers too");
+}
+
+#[test]
+fn what_a_subscriber_sends_is_dropped_unkept_and_its_events_go_on() {
+    let s = Session::new();
+    let pid = s.json(&["server", "status"])["pid"].clone();
+    // The most memory the core ever used, in KiB (Linux only).
+    let peak = || {
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
+        let line = status.lines().find_map(|l| l.strip_prefix("VmHWM:"));
+        line.map_or(0, |l| l.trim().trim_end_matches(" kB").parse::<u64>().unwrap())
+    };
+    let mut events = s.connect();
+    events.call(1, "events.subscribe", json!({}));
+    let before = peak();
+    // No newline in 64 MiB, not UTF-8 either.
+    let chunk = vec![0xffu8; 1 << 20];
+    for _ in 0..64 {
+        events.writer.write_all(&chunk).unwrap();
+    }
+    s.connect().call(1, "doc.set", json!({"name": "app", "value": 1, "version": 0}));
+    next_event(&mut events, |m| m["params"]["type"] == "doc");
+    let grew = peak() - before;
+    assert!(grew < 32 << 10, "the core kept what it was sent: {grew} KiB more");
+}

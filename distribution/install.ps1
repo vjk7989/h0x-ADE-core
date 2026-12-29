@@ -96,20 +96,22 @@ try {
     # on first use: TLS to GitHub and the manifest's checksum).
     $installed = Join-Path $dir "h0x-core.exe"
     $checkedByInstalled = $false
-    # Bounded: an installed h0x-core that cannot run or hangs counts as unable to check
-    # (for --version: fall back to the downloaded one; for --check: the install fails).
+    # Bounded. An installed h0x-core that does not answer in time stops the install; one
+    # that cannot run at all cannot check (for --version: the downloaded one does).
     function Invoke-Installed($argText, $ms, $out) {
         try {
             $p = Start-Process -FilePath $installed -ArgumentList $argText -NoNewWindow -PassThru -RedirectStandardOutput $out
             $null = $p.Handle # keeps the exit code readable after a timed wait
-            if (-not $p.WaitForExit($ms)) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue; return $null }
+            if (-not $p.WaitForExit($ms)) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue; return "timeout" }
             return $p.ExitCode
         } catch { return $null }
     }
     if ($signed -and (Test-Path $installed)) {
         $vout = "$tmp\installed.version"
         $have = ""
-        if ((Invoke-Installed "--version" 30000 $vout) -eq 0) { $have = [string](Get-Content $vout | Select-Object -First 1) }
+        $answer = Invoke-Installed "--version" 30000 $vout
+        if ("timeout" -eq $answer) { Fail "the installed $installed did not answer within 30 seconds, so nothing was changed; try again" }
+        if ($answer -eq 0) { $have = [string](Get-Content $vout | Select-Object -First 1) }
         # X.Y.Z, then anything. A prerelease sorts below its release (semver): 0.1.9-rc.1
         # is older than 0.1.9, 0.1.10-rc.1 is newer.
         if ($have -match "^h0x-core (\d{1,9})\.(\d{1,9})\.(\d{1,9})(.*)$") {

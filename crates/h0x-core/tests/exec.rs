@@ -170,6 +170,37 @@ fn exec_ends_when_its_caller_goes_away_here_or_across_a_line() {
     pids.into_iter().for_each(gone);
 }
 
+/// What comes while an exec runs is taken up after it, under the same limit.
+#[test]
+fn a_message_sent_while_an_exec_runs_may_be_as_long_as_any_other() {
+    use std::io::BufRead;
+    let s = Session::new();
+    s.json(&["server", "start"]);
+    for over in [0, 1] {
+        let go = s.root.join(format!("go{over}"));
+        let wait = format!("while [ ! -e {} ]; do sleep 0.02; done", go.display());
+        let mut conn = exec_on_conn(&s, json!({"argv": ["sh", "-c", wait]}));
+        let req = json!({"jsonrpc": "2.0", "id": 2, "method": "hello", "params": {}}).to_string();
+        let spaces = " ".repeat(h0x_core::wire::MAX_PAYLOAD + over - req.len());
+        conn.writer.write_all(format!("{req}{spaces}\n").as_bytes()).unwrap();
+        std::fs::write(&go, "").unwrap();
+        let mut next = || {
+            let mut line = String::new();
+            conn.reader.read_line(&mut line).unwrap();
+            serde_json::from_str::<serde_json::Value>(&line).unwrap_or_default()
+        };
+        assert_eq!(next()["result"]["code"], 0, "the exec's own answer comes first");
+        let answer = next();
+        if over == 0 {
+            assert_eq!(answer["id"], 2, "{answer}");
+            assert!(answer["result"].is_object(), "{answer}");
+        } else {
+            assert_eq!(answer["error"]["data"]["kind"], "too_large", "{answer}");
+            assert!(next().is_null(), "closed");
+        }
+    }
+}
+
 #[test]
 fn a_client_that_stops_reading_its_replies_is_disconnected_not_kept_in_memory() {
     use std::io::Read;

@@ -1467,3 +1467,57 @@ fn an_observer_never_sets_the_size_and_its_leaving_resizes_nothing() {
     drop(core);
     remove_root(&root);
 }
+
+#[tokio::test]
+async fn a_finished_rm_terminal_stays_for_its_waits_and_goes_with_the_last_even_a_cancelled_one() {
+    let (core, root) = test_core();
+    let call = crate::api::Call { core: &core, conn: None, plain: None, peer: None };
+    let wait = |t: &str| Box::pin(crate::api::dispatch(&call, "terminal.wait", json!({"terminal": t, "timeout": 60})));
+    // A live `--rm` terminal with a screen and a file put beside it, and what of it is left.
+    let start = || {
+        let mut st = core.lock();
+        let new = crate::terminals::NewTerminal { argv: vec!["sh".into()], rm: true, ..Default::default() };
+        let id = st.reg.create(new, now_ms()).unwrap();
+        let mut screen = Screen::new(80, 24, 1000);
+        screen.write(b"its output");
+        st.screens.insert(id, screen);
+        crate::put::stage(&core.paths.state, id, "file", b"x").unwrap();
+        (id, crate::terminals::address(id))
+    };
+    let left = |id: u32| {
+        let listed = core.lock().reg.terminals.contains_key(&id);
+        (listed, core.snapshot_path(id).exists(), crate::put::dir(&core.paths.state, id).exists())
+    };
+    let end = |id: u32| core.record_finish(&mut core.lock(), id, Exit { code: Some(5), signal: None }, "exited");
+    let brief = Duration::from_millis(50);
+
+    // Nobody waits: gone at once.
+    let (id, _) = start();
+    end(id);
+    assert_eq!(left(id), (false, false, false));
+
+    // A wait cancelled while it runs changes nothing; the other one still gets the exit code.
+    let (id, t) = start();
+    let (mut cancelled, mut kept) = (wait(&t), wait(&t));
+    assert!(tokio::time::timeout(brief, &mut cancelled).await.is_err());
+    assert!(tokio::time::timeout(brief, &mut kept).await.is_err());
+    drop(cancelled);
+    assert_eq!(left(id), (true, false, true), "still running");
+    end(id);
+    assert_eq!(left(id), (true, true, true), "kept to be read");
+    assert_eq!(kept.await.unwrap()["exit_code"], 5);
+    assert_eq!(left(id), (false, false, false));
+
+    // The only wait is cancelled after the end, before it could answer.
+    let (id, t) = start();
+    let mut only = wait(&t);
+    assert!(tokio::time::timeout(brief, &mut only).await.is_err());
+    end(id);
+    assert!(left(id).0);
+    drop(only);
+    assert_eq!(left(id), (false, false, false));
+    let waiting = core.lock().waiting.len();
+    drop(core);
+    remove_root(&root);
+    assert_eq!(waiting, 0);
+}

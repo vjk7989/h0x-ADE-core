@@ -76,8 +76,9 @@ curl -fsSL --proto "$proto" --proto-redir "$proto" "$url" -o "$archive" || fail 
 # nothing trusted on this machine yet, lets the downloaded h0x-core check
 # itself (trust on first use: TLS to GitHub and the manifest's checksum).
 # A site set by H0X_CORE_RELEASES_URL (tests) is not signed.
-# An installed h0x-core that hangs counts as unable: runs are bounded (seconds in
-# H0X_CORE_INSTALL_SECS, for tests; else 30 for --version, 120 for --check).
+# Runs of the installed h0x-core are bounded (seconds in H0X_CORE_INSTALL_SECS, for
+# tests; else 30 for --version, 120 for --check): one that does not answer in time
+# stops the install.
 bounded() {
   secs=$1; shift
   if command -v timeout >/dev/null 2>&1; then timeout "$secs" "$@"; return; fi
@@ -89,7 +90,14 @@ bounded() {
 }
 checks_signatures() {
   [ -x "$bin/h0x-core" ] || return 1
-  bounded "${H0X_CORE_INSTALL_SECS:-30}" "$bin/h0x-core" --version >"$tmp/installed.version" 2>/dev/null || return 1
+  secs=${H0X_CORE_INSTALL_SECS:-30}
+  rc=0
+  bounded "$secs" "$bin/h0x-core" --version >"$tmp/installed.version" 2>/dev/null || rc=$?
+  case $rc in
+    0) ;;
+    124 | 137 | 143) fail "the installed $bin/h0x-core did not answer within $secs seconds, so nothing was changed; try again" ;;
+    *) return 1 ;;
+  esac
   # X.Y.Z, then anything (a build note, a prerelease). A prerelease sorts below its
   # release (semver): 0.1.9-rc.1 is older than 0.1.9, 0.1.10-rc.1 is newer.
   v=$(sed -n 's/^h0x-core \([0-9][0-9]*\)\.\([0-9][0-9]*\)\.\([0-9][0-9]*\)\(.*\)$/\1 \2 \3 \4/p' "$tmp/installed.version" | head -n 1)

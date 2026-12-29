@@ -102,6 +102,7 @@ The panel then listens on 127.0.0.1 only, and a foreground `tailscale serve --ht
 
 A web session lasts 30 days from pairing; after that the device pairs again. A session saved before this limit existed counts from the first time it is used.
 Wrong pairing codes sent over the web are counted per connection source (behind the tunnel, the visitor's address from Cloudflare's `CF-Connecting-IP`, which is believed only on requests that came through the tunnel from this machine): five in a row refuse that source for 10 minutes, before the code is even checked. They never count against Telegram pairing, and Telegram's wrong codes never block web pairing. Failed `auth`s are counted per source the same way and refuse it for a minute.
+Wrong browser logins are counted per source first: five lock that source for 15 minutes, and each further lock doubles, up to 24 hours. A user name is locked for password login the same way only after 20 wrong tries within an hour from all sources together. Neither lock touches devices that are already paired or signed in.
 The panel serves at most 64 connections at once and answers the next with `503`. One source may hold at most 8 connections that have not authenticated yet (behind a proxy, by the visitor's address as above); its ninth gets `503` while other sources are still served, and a connection stops counting toward that share once it pairs or authenticates. A connection that has not paired or authenticated within 30 seconds is closed. An open connection whose session turns 30 days old is closed at the next heartbeat (every 20 seconds). The log of what happened is capped (see "Audit log").
 
 ### Ways to reach it
@@ -143,7 +144,7 @@ h0x.example.com {
 
 The pairing link and QR code then use `https://h0x.example.com/#pair=...&fp=...`, and that name is added to the accepted `Host` and `Origin` values.
 Keep the proxy's `Host` header as it received it (Caddy and nginx's `proxy_set_header Host $host` do), and let it pass WebSocket upgrades.
-The panel only sees your proxy (the ssh forward connects from 127.0.0.1), so it takes each visitor's address, for the failure counts and the per-source limit below, from the last hop of `X-Forwarded-For`, or else `X-Real-IP`, on requests for your public host that arrive from loopback. Caddy's `reverse_proxy` sets `X-Forwarded-For`; with nginx add `proxy_set_header X-Forwarded-For $remote_addr;` (or `X-Real-IP`). Without either header every visitor counts as 127.0.0.1, so one visitor's failures would refuse everyone. The headers are ignored in every other mode (LAN, localhost, Cloudflare tunnel).
+The panel only sees your proxy (the ssh forward connects from 127.0.0.1), so it takes each visitor's address, for the failure counts and the per-source limit below, from the last hop of `X-Forwarded-For`, or else `X-Real-IP`, on requests for your public host that arrive from loopback. Caddy's `reverse_proxy` sets `X-Forwarded-For`; with nginx add `proxy_set_header X-Forwarded-For $remote_addr;`. A proxy must set the header it uses itself, replacing or appending to what the visitor sent; `X-Forwarded-For` is the one to set. When a request carries both headers and they name different addresses, the visitor counts as 127.0.0.1 and cannot sign in with a password. Without either header every visitor counts as 127.0.0.1, so one visitor's failures would refuse everyone. The headers are ignored in every other mode (LAN, localhost, Cloudflare tunnel).
 
 Security: the proxy on your VPS ends TLS and delivers the page, so it sees only ciphertext but could alter the page; run it only on a server you control.
 Pairing and session authentication still apply to every device, and so do the lock, the allow-list, rate limits and the audit log.
@@ -383,6 +384,7 @@ h0x-core bridge log -n 100
 
 The bridge folder is `bridge/` beside config.toml: `~/.config/h0x-core/bridge/`, or `%APPDATA%\h0x-core\bridge\` on Windows.
 It holds `state.json` (paired accounts, the live code, the lock) and `audit.jsonl`, and while a web panel runs, `tunnel.request` and `tunnel.json` (the tunnel's address and its pairing link).
+On Linux, an empty `<name>.keyring` there notes that a secret (such as `web.key`) is in the keyring. If `secret-tool` is then missing or finds nothing, the command that needs the secret fails and says so: install it again, or delete that file to start with a new secret.
 On Unix, the folder is 0700 and both files are 0600. On Windows, they use the folder's permissions, like the rest of core's state.
 Pairing codes sit in `state.json` for their 10 minutes. Treat that folder like an SSH key.
 

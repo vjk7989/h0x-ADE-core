@@ -804,8 +804,15 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
             Out { json: r, human }
         }
         Cmd::Put(mut p) => {
-            let bytes = std::fs::read(&p.name)
+            // No more is read than shows that the file is over the limit.
+            let max = crate::put::MAX_BYTES;
+            let mut bytes = Vec::new();
+            std::fs::File::open(&p.name)
+                .and_then(|file| file.take(max as u64 + 1).read_to_end(&mut bytes))
                 .map_err(|e| RpcError::new("usage", format!("cannot read {}: {e}", p.name), ""))?;
+            if bytes.len() > max {
+                return Err(RpcError::invalid_params(format!("at most {} MB per put", max >> 20)));
+            }
             p.data = crate::put::encode(&bytes);
             let r = call("terminal.put", to(&p))?;
             let human = r["path"].as_str().unwrap_or_default().to_string();
