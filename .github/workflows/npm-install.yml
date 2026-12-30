@@ -3,7 +3,7 @@ name: npm install
 # throwaway registry on the runner. Nothing is published. No secrets.
 on:
   push:
-    branches: ['ci/npm-install']
+    branches: ['ci/npm-public']
 permissions:
   contents: read
 jobs:

@@ -3,25 +3,16 @@
 set -uo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 work=$RUNNER_TEMP/n; [ "$RUNNER_OS" = Windows ] && work=$(cygpath -u "$work"); mkdir -p "$work/pkg" "$work/reg" "$work/tools"; cd "$work"
-reg=http://localhost:4873/
+reg=https://registry.npmjs.org/
 win=; [ "$RUNNER_OS" = Windows ] && win=1
 native() { if [ -n "$win" ]; then cygpath -w "$1"; else echo "$1"; fi; }
 cp "$here"/{cli.js,release.js,package.json,README.md} pkg/
 
-npm install --silent --prefix tools verdaccio@6 bun pnpm @yarnpkg/cli-dist || exit 1
+npm install --silent --prefix tools bun pnpm @yarnpkg/cli-dist || exit 1
 bin=$work/tools/node_modules/.bin
-cat >reg/config.yaml <<'Y'
-storage: ./storage
-uplinks: {npmjs: {url: https://registry.npmjs.org/}}
-packages:
-  'hyper-0x-ade': {access: $all, publish: $anonymous}
-  '**': {access: $all, proxy: npmjs}
-Y
-"$bin/verdaccio" --config "$(native "$work/reg/config.yaml")" >reg.log 2>&1 &
-for i in $(seq 40); do curl -fs "$reg-/ping" >/dev/null && break; sleep 1; done
-echo "//localhost:4873/:_authToken=none" >pkg/.npmrc
-(cd pkg && npm publish --registry "$reg") || { cat reg.log; exit 1; }
-(cd pkg && npm pack --dry-run 2>&1 | grep -E 'kB|B ' )
+# The public package is the tested one.
+npm view hyper-0x-ade@0.1.0 dist.shasum | tee sum.txt
+grep -qx aec5dbf4d6869edcff0848b1bc73334edaf7fc5c sum.txt || { echo "FAIL another package"; exit 1; }
 
 fails=0
 check() { # check NAME PATHPREFIX COMMAND...
