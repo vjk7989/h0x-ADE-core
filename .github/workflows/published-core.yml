@@ -1,0 +1,50 @@
+name: published core
+# The public core release, installed fresh and over the version before it. No secrets.
+on:
+  push:
+    branches: ['ci/published-core*']
+permissions:
+  contents: read
+env:
+  URL: https://github.com/hyper-0x/h0x-ADE-Core-Releases/releases/latest/download
+  WANT: h0x-core 0.1.33
+jobs:
+  unix:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-22.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - run: |
+          set -euo pipefail
+          curl -fsSL "$URL/install.sh" -o i.sh
+          H0X_CORE_INSTALL_DIR=$HOME/a sh i.sh
+          test "$($HOME/a/h0x-core --version)" = "$WANT"
+          H0X_CORE_VERSION=0.1.32 H0X_CORE_INSTALL_DIR=$HOME/b sh i.sh
+          test "$($HOME/b/h0x-core --version)" = "h0x-core 0.1.32"
+          H0X_CORE_INSTALL_DIR=$HOME/b sh i.sh
+          test "$($HOME/b/h0x-core --version)" = "$WANT"
+          test -x $HOME/b/h0x-core-tools/h0x-wt
+          # A real terminal: start, run, read.
+          out=$($HOME/b/h0x-core run --rm sh -c 'echo works-$((40+2))'); echo "$out"; grep -q works-42 <<<"$out"
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - run: |
+          $ErrorActionPreference = "Stop"
+          $exe = "$env:LOCALAPPDATA\Programs\h0x-core\h0x-core.exe"
+          $env:H0X_CORE_VERSION = "0.1.32"; irm "$env:URL/install.ps1" | iex
+          if ((& $exe --version) -ne "h0x-core 0.1.32") { throw "0.1.32 expected" }
+          Remove-Item Env:H0X_CORE_VERSION; irm "$env:URL/install.ps1" | iex
+          if ((& $exe --version) -ne $env:WANT) { throw "update: $(& $exe --version)" }
+          if (-not (Test-Path (Join-Path (Split-Path $exe) "h0x-core-tools\h0x-wt.exe"))) { throw "h0x-wt missing" }
+          $env:H0X_CORE_INSTALL_DIR = "$env:LOCALAPPDATA\fresh"; irm "$env:URL/install.ps1" | iex
+          if ((& "$env:H0X_CORE_INSTALL_DIR\h0x-core.exe" --version) -ne $env:WANT) { throw "fresh" }
+          $out = & $exe run --rm cmd /c "echo works-42" | Out-String; $out
+          if ($out -notmatch "works-42") { throw "run" }
