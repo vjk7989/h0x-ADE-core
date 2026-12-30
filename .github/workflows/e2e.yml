@@ -22,6 +22,9 @@ on:
     paths:
       - .github/workflows/e2e.yml
       - scripts/e2e/**
+      # published.yml's, which is started by hand.
+      - "!scripts/e2e/lifecycle.sh"
+      - "!scripts/e2e/slow_proxy.py"
 
 permissions:
   contents: read
@@ -76,14 +79,13 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
   update:
-    name: update from ${{ matrix.from }} (${{ matrix.os }})
+    name: update (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 25
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest, macos-15]
-        from: ["0.1.40", "0.1.50"]
     defaults:
       run:
         shell: bash
@@ -100,21 +102,23 @@ jobs:
           sudo apt-get install -y --no-install-recommends xvfb libvulkan1 mesa-vulkan-drivers \
             libxkbcommon0 libxkbcommon-x11-0 libwayland-client0 libfontconfig1 libx11-xcb1 libxcb-xkb1 libegl1 libgl1
 
+      # Both old versions on one machine: a job per version needed two Macs every night.
       - name: Update the released app, then offer it tampered updates
-        env:
-          FROM: ${{ matrix.from }}
         run: |
           if [ "$RUNNER_OS" = Windows ]; then root=$(cygpath -u "$RUNNER_TEMP")/up; else root=$RUNNER_TEMP/up; fi
-          E2E_ROOT=$root bash scripts/e2e/update.sh 2>&1 | tee "$RUNNER_TEMP/update.log"
-          exit "${PIPESTATUS[0]}"
+          for from in 0.1.40 0.1.50; do
+            echo "from: $from"
+            FROM=$from E2E_ROOT=$root-$from bash scripts/e2e/update.sh || touch "$RUNNER_TEMP/update-failed"
+          done 2>&1 | tee "$RUNNER_TEMP/update.log"
+          [ ! -e "$RUNNER_TEMP/update-failed" ]
 
       - name: Summary
         if: always()
         run: |
           {
-            echo "### update from ${{ matrix.from }} (${{ matrix.os }})"
+            echo "### update (${{ matrix.os }})"
             echo '```'
-            grep -E '^(latest:|PASS|FAIL|WARN|SKIP|SUMMARY)' "$RUNNER_TEMP/update.log" || echo "no results"
+            grep -E '^(from:|latest:|PASS|FAIL|WARN|SKIP|SUMMARY)' "$RUNNER_TEMP/update.log" || echo "no results"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
