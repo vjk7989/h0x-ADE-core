@@ -1,5 +1,5 @@
 {
-    "version": "0.1.54",
+    "version": "0.1.55",
     "description": "Hyper-0x ADE: terminals and coding agents that keep running",
     "homepage": "https://app.hyper0x.org",
     "license": "Apache-2.0",
@@ -10,8 +10,8 @@
     ],
     "architecture": {
         "64bit": {
-            "url": "https://github.com/hyper-0x/h0x-ADE-Releases/releases/download/v0.1.54/h0x-ade-windows-x86_64.tar.gz",
-            "hash": "a729f1b1f32d7ac3a6f5e9ec860adbc0b6f8743f4dc9f066e9cf5075509d1ce1"
+            "url": "https://github.com/hyper-0x/h0x-ADE-Releases/releases/download/v0.1.55/h0x-ade-windows-x86_64.tar.gz",
+            "hash": "1338590e09167a4220d0f6a4f5b192475ecc16b78fafe885b13db76f702dd063"
         }
     },
     "extract_dir": "h0x-ade",
