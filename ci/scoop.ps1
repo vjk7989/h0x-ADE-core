@@ -17,7 +17,7 @@ function Starts($what) {
   if ($p.HasExited) { throw "${what}: the app ended with $($p.ExitCode)" }
   "ok   ${what}: the app is open after 12 seconds"; Stop-Process $p -Force; $p.WaitForExit()
 }
-scoop bucket add hyper-0x $src
+scoop bucket add hyper-0x ("file:///" + $src.Replace("\", "/"))
 scoop install hyper-0x/hyper-0x-ade; Is 0.1.54 "old version"
 Save new new
 scoop update; scoop update hyper-0x-ade; Is 0.1.55 update; Starts update

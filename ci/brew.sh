@@ -18,7 +18,8 @@ git config user.name t; git config user.email t@example.invalid
 cp "$here/old/hyper-0x-ade.rb" Formula/; git add -A; git commit -qm old
 brew tap hyper-0x/tap "$src"
 f=hyper-0x/tap/hyper-0x-ade
-if ! brew info $f >/dev/null 2>&1; then echo "note: this tap has to be trusted first"; brew info $f 2>&1 | tail -4; brew trust hyper-0x/tap; fi
+if brew install $f >"$RUNNER_TEMP/untrusted.log" 2>&1; then echo "note: installs without trusting the tap"; brew uninstall hyper-0x-ade
+else echo "note: without trust brew says: $(grep -i trust "$RUNNER_TEMP/untrusted.log" | head -2 || true)"; brew trust hyper-0x/tap; fi
 is() { test "$(h0x-ade --version)" = "h0x-ade $1" && echo "ok   $2: $(h0x-ade --version)"; }
 starts() {
   export H0X_ADE_HOME=$RUNNER_TEMP/ade-$1 H0X_CORE_SESSION=brew HC_SESSION=brew; mkdir -p "$H0X_ADE_HOME"
