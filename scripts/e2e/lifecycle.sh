@@ -1057,6 +1057,7 @@ for one in ${P_ONLY:-}; do
     a) if case_a a; then e_check A5; fi ;;
     aa) if case_a aa; then e_check AA5; fi ;;
     aa53) if APP_OLD=0.1.53 CORE_OLD=$CORE_NEW case_a aa; then e_check AA5; fi ;;
+    aa54) if APP_OLD=0.1.54 CORE_OLD=0.1.32 case_a aa; then e_check AA5; fi ;;
     p) if case_p; then e_check P; fi ;;
     c1) if case_c1; then e_check C1; fi ;;
     c2) if case_c2; then e_check C2; fi ;;
