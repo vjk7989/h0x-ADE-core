@@ -2379,7 +2379,7 @@ fn the_guard_keeps_its_place_when_ours_do_not_fit_beside_it() {
             assert!(settings == want, "batch: {batch}, guard {guard}: only the guard's hook joined");
         }
         // One step further there is no room for the guard either, and that is said.
-        let long = theirs(count + 1_000);
+        let long = theirs(count + 500);
         write_config(&config, Some("guard = \"on\"\n"));
         let (got, err) = h.run(&["--settings", &long], &[]);
         assert_eq!(got, ["--settings", &long]);
@@ -3025,4 +3025,246 @@ type nul > "%~dp0done"
     let ordered = norm(&format!("path={};{};{}", bin.display(), old.display(), rig.real.display()));
     let path = said("path");
     assert!(path.starts_with(&ordered), "{path}, not {ordered}");
+}
+
+// ---- PM-1: Pavii Memory's hooks join our own `--settings` ----
+
+/// A Pavii Memory folder (`src/hook.mjs`) called `name`.
+fn memory_in(h: &Native, name: &str) -> String {
+    let dir = h.rig.root.join(name);
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(dir.join("src").join("hook.mjs"), "").unwrap();
+    dir.to_str().unwrap().to_owned()
+}
+
+fn memory_on(dir: &str) -> [(&str, &str); 2] {
+    [("H0X_PAVII_MEMORY", "1"), ("H0X_PAVII_MEMORY_DIR", dir)]
+}
+
+/// The inline settings `word` with memory's four hooks after what each event holds.
+fn with_memory(word: &str) -> String {
+    let mut settings: serde_json::Value = serde_json::from_str(word).unwrap();
+    for (event, phase) in [
+        ("SessionStart", "sessionstart"),
+        ("UserPromptSubmit", "prompt"),
+        ("Stop", "stop"),
+        ("SessionEnd", "sessionend"),
+    ] {
+        let command = format!("node \"$H0X_PAVII_MEMORY_DIR/src/hook.mjs\" {phase}");
+        let entry = serde_json::json!({"hooks": [{"type": "command", "command": command, "timeout": 30}]});
+        let list = settings["hooks"].as_object_mut().unwrap().entry(event).or_insert_with(|| serde_json::json!([]));
+        list.as_array_mut().unwrap().push(entry);
+    }
+    settings.to_string()
+}
+
+/// How long a one-word prompt of plain letters may be behind `--settings <word>` on Windows.
+fn room(h: &Native, batch: bool, word: &str) -> usize {
+    let program = h.rig.real.join("claude.exe").to_str().unwrap().encode_utf16().count();
+    // A quote is escaped and the backslashes before it are doubled; three more for each of four words.
+    let escapes = word.split('"').map(|part| 1 + part.len() - part.trim_end_matches('\\').len()).sum::<usize>() - 1;
+    let limit = if batch { 8_191 - 512 - 30 } else { 32_767 - 256 };
+    limit - program - "--settings".len() - word.encode_utf16().count() - escapes - 4 * 3
+}
+
+#[test]
+fn memory_is_added_only_for_an_exact_1_and_an_absolute_folder_with_its_hook() {
+    let h = Native::new("memory-asked", None, false);
+    let good = memory_in(&h, "memory");
+    let at = |name: &str| h.rig.root.join(name).to_str().unwrap().to_owned();
+    std::fs::create_dir_all(at("empty/src")).unwrap();
+    std::fs::create_dir_all(at("a folder/src/hook.mjs")).unwrap();
+    std::fs::create_dir_all(at("beside")).unwrap();
+    std::fs::write(at("beside/hook.mjs"), "").unwrap();
+    let (gone, empty, folder, beside) = (at("gone"), at("empty"), at("a folder"), at("beside"));
+    let file = at("memory/src/hook.mjs");
+    // `\pavii\...`: there, on the current drive, but not absolute.
+    let rooted = if cfg!(windows) { &good[2..] } else { "./memory" };
+
+    let (off, err) = h.run(&["hi"], &[]);
+    assert_eq!(
+        (off.as_slice(), err.as_str()),
+        (["--settings", &claude_settings(true), "hi"].map(String::from).as_slice(), "")
+    );
+    let mut cases: Vec<Vec<(&str, &str)>> = ["", "0", "true", "01", "1 ", " 1", "11"]
+        .map(|value| vec![("H0X_PAVII_MEMORY", value), ("H0X_PAVII_MEMORY_DIR", &good)])
+        .to_vec();
+    cases.push(vec![("H0X_PAVII_MEMORY_DIR", &good)]);
+    cases.push(vec![("H0X_PAVII_MEMORY", "1")]);
+    // A relative one is there: the shim starts in the folder that holds it.
+    for dir in ["", "memory", rooted, &gone, &empty, &folder, &beside, &file] {
+        cases.push(memory_on(dir).to_vec());
+    }
+    for extra in cases {
+        assert_eq!(h.run(&["hi"], &extra), (off.clone(), String::new()), "{extra:?}");
+    }
+    let (got, err) = h.run(&["hi"], &memory_on(&good));
+    assert_eq!((got, err.as_str()), (vec!["--settings".into(), with_memory(&off[1]), "hi".into()], ""));
+}
+
+#[test]
+fn a_memory_folder_of_any_name_is_named_by_variable_and_never_in_the_words() {
+    let h = Native::new("memory-names", None, false);
+    let want = ["--settings".to_owned(), with_memory(&claude_settings(true)), "hi".to_owned()];
+    let mut names = vec!["my memory dir", "it's $HOME & 50% `x` (1);", "Zo\u{eb} \u{65e5}\u{672c} \u{1f469}"];
+    if cfg!(unix) {
+        names.push("q\"uo\\te\n*");
+    }
+    for name in names {
+        let dir = memory_in(&h, name);
+        for dir in [format!("{dir}/"), dir] {
+            let (got, err) = h.run(&["hi"], &memory_on(&dir));
+            assert_eq!((got.as_slice(), err.as_str()), (want.as_slice(), ""), "{dir}");
+            assert!(!got.concat().contains(name), "{dir}");
+        }
+    }
+}
+
+#[test]
+fn the_persons_own_settings_never_get_memorys_hooks() {
+    for &batch in installs() {
+        let h = Native::new("memory-theirs", None, batch);
+        let dir = memory_in(&h, "memory");
+        let file = h.rig.root.join("my settings.json");
+        std::fs::write(&file, r#"{"model":"m","hooks":{"Stop":[{"hooks":[]}]}}"#).unwrap();
+        let file = file.to_str().unwrap();
+        let (joined_file, carried) = (format!("--settings={file}"), with_memory(&claude_settings(true)));
+        for guard in ["off", "on"] {
+            write_config(&h.s.root.join("config").join("h0x-core"), Some(&format!("guard = \"{guard}\"\n")));
+            for args in [
+                &["--settings", "{}", "hi"][..],
+                &["--settings={}", "hi"],
+                &["--settings", file, "hi"],
+                &[&joined_file, "hi"],
+                &["--settings", "gone.json", "hi"],
+                &["--settings=", "hi"],
+                &["hi", "--settings"],
+                // A nested launch that hands ours on: not a second time.
+                &["--settings", &carried, "hi"],
+            ] {
+                let off = h.run(args, &[]);
+                // A file of ours is named by its contents, so the same name is the same settings.
+                assert_eq!(h.run(args, &memory_on(&dir)), off, "batch: {batch}, guard {guard}: {args:?}");
+                let before = args.concat().matches("hook.mjs").count();
+                assert_eq!(off.0.concat().matches("hook.mjs").count(), before, "guard {guard}: {args:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn memory_comes_after_our_hooks_with_token_saver_on_and_off() {
+    // Behind `--` a `--settings` is part of the prompt.
+    let words = ["a b", "50% & \"c\"", "", "--", "--settings", "{}"];
+    for &batch in installs() {
+        let h = Native::new("memory-saver", None, batch);
+        let dir = memory_in(&h, "memory");
+        for saver in ["1", "0"] {
+            let mut env = memory_on(&dir).to_vec();
+            env.push(("H0X_TOKEN_SAVER", saver));
+            let ours = claude_settings(saver == "1");
+            for (extra, settings) in [(&env[2..], ours.clone()), (&env[..], with_memory(&ours))] {
+                let (got, err) = h.run(&words, extra);
+                assert_eq!((got[0].as_str(), &got[1], err.as_str()), ("--settings", &settings, ""), "batch: {batch}");
+                assert_eq!(got[2..], words, "batch: {batch}, token saver {saver}");
+            }
+        }
+    }
+}
+
+/// Windows limits the whole line: at the limit memory's hooks are on it, one letter over it they go.
+#[test]
+fn a_long_prompt_starts_claude_and_drops_memory_only_where_windows_would_refuse_the_line() {
+    for &batch in installs() {
+        let h = Native::new("memory-long", None, batch);
+        let dir = memory_in(&h, "memory");
+        for saver in ["1", "0"] {
+            let mut env = memory_on(&dir).to_vec();
+            env.push(("H0X_TOKEN_SAVER", saver));
+            let ours = claude_settings(saver == "1");
+            let both = with_memory(&ours);
+            let full = room(&h, batch, &both);
+            for (count, fits) in [(full, true), (full + 1, !cfg!(windows)), (room(&h, batch, &ours), !cfg!(windows))] {
+                let prompt = "x".repeat(count);
+                let (got, err) = h.run(&[&prompt], &env);
+                assert_eq!(err, "", "batch: {batch}, {count}");
+                assert_eq!((got.len(), got[2].len()), (3, count), "batch: {batch}");
+                assert_eq!(&got[1], if fits { &both } else { &ours }, "batch: {batch}, {count} of {full}");
+            }
+        }
+    }
+}
+
+#[test]
+fn the_guard_keeps_its_place_and_form_beside_memory() {
+    for &batch in installs() {
+        for guard in ["on", "watch"] {
+            let h = Native::new("memory-guard", Some(guard), batch);
+            let dir = memory_in(&h, "memory");
+            // The same launch without memory and with it: what the first one got, once compared.
+            let same = |count: usize, version: &str| {
+                let prompt = "x".repeat(count);
+                let mut env = memory_on(&dir).to_vec();
+                env.extend([("FAKE_VERSION", version), ("H0X_TOKEN_SAVER", "0")]);
+                let (off, said) = h.run(&[&prompt], &env[2..]);
+                let (on, err) = h.run(&[&prompt], &env);
+                assert_eq!(err, said, "batch: {batch}, guard {guard}, {count}");
+                assert_eq!((on.len(), on[2].len()), (3, count));
+                let mut want = off[1].clone();
+                if want.starts_with('{') {
+                    let both = with_memory(&want);
+                    if !cfg!(windows) || count <= room(&h, batch, &both) {
+                        want = both;
+                    }
+                }
+                assert_eq!(on[1], want, "batch: {batch}, guard {guard}, {count}");
+                (off[1].clone(), said, on[1].contains("hook.mjs"))
+            };
+            let ours = claude_settings(false);
+            let note = |reason: &str| if guard == "on" { format!("{NOTE}{reason}).") } else { String::new() };
+
+            // Refused: too old a Claude (asked anew each time, so before the good answer is kept).
+            let old = note("Claude Code is older than 2.1.295, please update");
+            assert_eq!(same(1, "2.1.294"), (ours.clone(), old, true));
+            // On the line, with room for all, and with room for the guard alone.
+            let (inline, said, memory) = same(1, "2.1.358");
+            assert_guarded(&serde_json::from_str(&inline).unwrap(), &BOTH);
+            assert_eq!((said.as_str(), memory), ("", true));
+            let full = room(&h, batch, &inline);
+            assert_eq!(same(full, "2.1.358"), (inline.clone(), String::new(), !cfg!(windows)));
+            // One letter more: in a file on Windows, which memory leaves alone.
+            let (word, said, memory) = same(full + 1, "2.1.358");
+            assert_eq!((said.as_str(), memory), ("", !cfg!(windows)));
+            if !cfg!(windows) {
+                assert_eq!(word, inline);
+                continue;
+            }
+            assert_eq!(h.private(&word), serde_json::from_str::<serde_json::Value>(&inline).unwrap());
+            // No room for the file's path either, then no such file: refused, and said.
+            let (left, said, _) = same(room(&h, batch, &word) + 1, "2.1.358");
+            assert_eq!((left, said), (ours.clone(), note("the command line would be too long")));
+            let folder = h.state().join("claude-settings");
+            std::fs::remove_dir_all(&folder).unwrap();
+            std::fs::write(&folder, "").unwrap();
+            let (left, said, _) = same(full + 1, "2.1.358");
+            assert_eq!((left, said), (ours, note("the Hyper-0x settings file could not be written")));
+        }
+    }
+}
+
+#[test]
+fn a_codex_gets_the_same_words_with_memory_on() {
+    for &batch in installs() {
+        let h = native_codex("memory-codex", batch);
+        let dir = memory_in(&h, "memory");
+        let (home, data) = (h.s.root.join("codex-home"), h.s.root.join("data"));
+        let mut env = memory_on(&dir).to_vec();
+        env.extend([("CODEX_HOME", home.to_str().unwrap()), ("ProgramData", data.to_str().unwrap())]);
+        let long = "x".repeat(if batch { 7_100 } else { 32_000 });
+        for args in [&[][..], &["say \"hi\" & 100%", ""], &["--settings", "{}"], &["exec", &long]] {
+            let off = h.run(args, &env[2..]);
+            assert!(off.0[1].starts_with("notify=["), "{:?}", off.0);
+            assert_eq!(h.run(args, &env), off, "batch: {batch}");
+        }
+    }
 }

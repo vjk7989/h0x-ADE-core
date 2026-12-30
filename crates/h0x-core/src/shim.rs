@@ -6,7 +6,8 @@
 //! Claude gets HyperOx's hooks as `--settings`, merged into the person's own when they gave one, and
 //! Codex a `notify` program unless they have their own, and, in a terminal without a parent, how to
 //! open more sessions as `developer_instructions` unless they have their own (Claude is told by its
-//! session hook). With the `guard` setting on or watch,
+//! session hook). Claude's `--settings` of ours also gets Pavii Memory's hooks when the terminal's
+//! environment asks for them. With the `guard` setting on or watch,
 //! Claude's `--settings` also gets the security guard's hook; the first Claude launch after that
 //! setting was switched off says so once. Anywhere else it runs the agent unchanged.
 
@@ -27,6 +28,40 @@ pub const MARKER: &str = ".h0x-shim";
 /// `token_saver`, also the PostToolUse hook.
 pub fn claude_settings(token_saver: bool) -> String {
     json!({ "hooks": session_hooks(token_saver) }).to_string()
+}
+
+/// Add Pavii Memory's four hooks to our own inline `--settings`, `args[1]`, unless Windows would
+/// then refuse the line: they are what goes. Like ours they name their folder by variable, so the
+/// shell quotes nothing of the path and it never rides in argv. Run after `add_hooks`, which so
+/// places the guard as it does without them; a file it put there means the line was full already.
+fn add_memory(args: &mut [OsString], real: &Path) {
+    let Some(mut settings) = args[1].to_str().and_then(|a| serde_json::from_str::<Value>(a).ok()) else { return };
+    for (event, phase) in [
+        ("SessionStart", "sessionstart"),
+        ("UserPromptSubmit", "prompt"),
+        ("Stop", "stop"),
+        ("SessionEnd", "sessionend"),
+    ] {
+        let command = format!("node \"$H0X_PAVII_MEMORY_DIR/src/hook.mjs\" {phase}");
+        let entry = json!({"hooks": [{"type": "command", "command": command, "timeout": 30}]});
+        match settings["hooks"][event].as_array_mut() {
+            Some(list) => list.push(entry),
+            None => settings["hooks"][event] = json!([entry]),
+        }
+    }
+    let without = std::mem::replace(&mut args[1], settings.to_string().into());
+    if cfg!(windows) && !fits_command_line(real, args) {
+        args[1] = without;
+    }
+}
+
+/// Whether `H0X_PAVII_MEMORY` is `1` and `H0X_PAVII_MEMORY_DIR` holds the hook. A relative folder
+/// does not count: each hook would look for it under the folder Claude then works in.
+fn pavii_memory() -> bool {
+    std::env::var_os("H0X_PAVII_MEMORY").is_some_and(|v| v == "1")
+        && std::env::var_os("H0X_PAVII_MEMORY_DIR")
+            .map(PathBuf::from)
+            .is_some_and(|dir| dir.is_absolute() && dir.join("src").join("hook.mjs").is_file())
 }
 
 /// The `hooks` object of `claude_settings`.
@@ -269,6 +304,9 @@ pub fn run(name: &str, mut args: Vec<OsString>) -> i32 {
                 args.splice(0..0, [OsString::from("--settings"), claude_settings(token_saver).into()]);
             }
             add_hooks(&mut args, &real, theirs.then_some(token_saver), depth);
+            if !theirs && pavii_memory() {
+                add_memory(&mut args, &real);
+            }
             guard = guard_for_claude();
         } else if name == "codex" {
             let home = crate::sessions::Roots::from_env().codex;
@@ -972,6 +1010,46 @@ mod tests {
             let room = limit - command_line_length(OsStr::new(program), &os(&[""]), batch);
             let fits = |count: usize| fits_command_line(Path::new(program), &[OsString::from("x".repeat(count))]);
             assert!(fits(room) && !fits(room + 1), "{program}");
+        }
+    }
+
+    #[test]
+    fn memory_hooks_go_in_unless_windows_would_refuse_the_line() {
+        let ours = claude_settings(false);
+        // As long as a `.cmd` line still takes without them.
+        let full = 7_679 - command_line_length(OsStr::new("c.cmd"), &os(&["--settings", &ours, ""]), true);
+        for (prompt, fits) in [(1, true), (full, !cfg!(windows))] {
+            let mut args = os(&["--settings", &ours, &"x".repeat(prompt)]);
+            assert!(fits_command_line(Path::new("c.cmd"), &args), "fits without them: {prompt}");
+            add_memory(&mut args, Path::new("c.cmd"));
+            assert_eq!(args[1].to_str().unwrap().contains("hook.mjs"), fits, "{prompt}");
+        }
+    }
+
+    #[test]
+    fn memory_hooks_fit_up_to_the_exact_limit_and_leave_a_settings_file_alone() {
+        for saver in [false, true] {
+            let ours = claude_settings(saver);
+            for (program, limit, batch) in [("c.exe", 32_511, false), ("c.cmd", 7_679, true), ("c.BAT", 7_679, true)] {
+                let added = |settings: &str, count: usize| {
+                    let mut args = os(&["--settings", settings, &"x".repeat(count)]);
+                    add_memory(&mut args, Path::new(program));
+                    assert!(args[0] == "--settings" && args[2].len() == count, "{program}");
+                    args[1].to_str().unwrap().to_owned()
+                };
+                let room = |word: &str| {
+                    limit - command_line_length(OsStr::new(program), &os(&["--settings", word, ""]), batch)
+                };
+                let both = added(&ours, 0);
+                assert_eq!(both.matches("hook.mjs").count(), 4);
+                let full = room(&both);
+                // The last is too long without them too.
+                for (count, fits) in [(full, true), (full + 1, false), (room(&ours) + 1, false)] {
+                    let want = if fits || !cfg!(windows) { &both } else { &ours };
+                    assert_eq!(&added(&ours, count), want, "{program}, {count} of {full}");
+                }
+                assert_eq!(added("/state/claude-settings/a.json", 1), "/state/claude-settings/a.json");
+            }
         }
     }
 
