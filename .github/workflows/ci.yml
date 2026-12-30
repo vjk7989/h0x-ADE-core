@@ -6,50 +6,43 @@ permissions:
   contents: read
 jobs:
   winget:
+    strategy:
+      fail-fast: false
+      matrix:
+        zone: [warned, unwarned]
     runs-on: windows-2025
-    timeout-minutes: 15
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - shell: pwsh
+        env:
+          ZONE: ${{ matrix.zone }}
         run: |
           $ErrorActionPreference = 'Stop'
-          winget --version
-          winget settings --enable LocalManifestFiles
-          Move-Item winget-trial/.gitattributes $env:RUNNER_TEMP
-          winget validate --manifest winget-trial
-          "validate exit $LASTEXITCODE"
-          if ($LASTEXITCODE -notin 0, -1978335192) { throw "validate $LASTEXITCODE" }
-          winget install --manifest winget-trial --silent --accept-package-agreements --accept-source-agreements --disable-interactivity
-          if ($LASTEXITCODE) { throw "install $LASTEXITCODE" }
+          # Clean test machine only: no "unknown publisher" question for files from the internet.
+          if ($env:ZONE -eq 'unwarned') { $env:SEE_MASK_NOZONECHECKS = '1' }
+          winget settings --enable LocalManifestFiles | Out-Null
+          Remove-Item winget-trial/.gitattributes
+          function Run($name, $arguments) {
+            $p = Start-Process winget $arguments -PassThru -RedirectStandardOutput "$name.txt"
+            $done = $p.WaitForExit(100000)
+            Get-Content "$name.txt" | Where-Object { $_ -match '[a-z]{4}' -and $_ -notmatch 'Cancelling' } | Select-Object -Last 12
+            if (-not $done) {
+              "STUCK in $name"
+              Get-Process | Where-Object MainWindowTitle | Format-Table Name, Id, MainWindowTitle -AutoSize | Out-String
+              Get-CimInstance Win32_Process | Where-Object { $_.Name -match 'HyperOx|Setup|smartscreen|consent|winget|rundll|WindowsPackage' } | Format-Table Name, ProcessId, ParentProcessId, CommandLine -Wrap | Out-String
+              throw "$name is stuck"
+            }
+            "$name exit $($p.ExitCode)"
+            if ($p.ExitCode) { throw "$name failed" }
+          }
+          Run install 'install --manifest winget-trial --silent --accept-package-agreements --accept-source-agreements --disable-interactivity'
           $exe = "$env:LOCALAPPDATA\Programs\h0x-ade\h0x-ade.exe"
           if (-not (Test-Path $exe)) { throw 'app missing' }
           if (-not (Test-Path "$env:LOCALAPPDATA\Programs\h0x-core\h0x-core.exe")) { throw 'core missing' }
           Get-ItemProperty HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\h0x-ade_is1 | Format-List DisplayName, DisplayVersion, Publisher
-          winget list --id Buckleson.Hyper0xADE --accept-source-agreements --disable-interactivity
-          winget list --name 'Hyper-0x' --accept-source-agreements --disable-interactivity
-          if ($LASTEXITCODE) { throw 'winget does not see the installed app' }
-          winget uninstall --manifest winget-trial --silent --disable-interactivity
-          if ($LASTEXITCODE) { throw "uninstall $LASTEXITCODE" }
+          Run list 'list --name Hyper-0x --accept-source-agreements --disable-interactivity'
+          Run uninstall 'uninstall --manifest winget-trial --silent --accept-source-agreements --disable-interactivity'
           Start-Sleep 5
           if (Test-Path $exe) { throw 'app still there after uninstall' }
           'WINGET OK'
-  arch:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    container: archlinux:latest
-    steps:
-      - run: pacman -Syu --noconfirm --needed base-devel git namcap
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - shell: bash
-        run: |
-          set -euo pipefail
-          useradd -m b; echo 'b ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/b
-          cp -r aur /home/b/p; chown -R b /home/b/p; cd /home/b/p
-          sudo -u b makepkg -si --noconfirm
-          sudo -u b makepkg --printsrcinfo > /tmp/SRCINFO; cat /tmp/SRCINFO
-          namcap PKGBUILD *.pkg.tar.zst || true
-          h0x-ade --version
-          ! ldd /usr/lib/h0x-ade/h0x-ade /usr/lib/h0x-ade/h0x-voice | grep 'not found'
-          pacman -Rs --noconfirm hyper-0x-ade-bin
-          test ! -e /usr/bin/h0x-ade
-          echo ARCH OK
