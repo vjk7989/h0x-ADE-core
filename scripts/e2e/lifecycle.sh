@@ -584,6 +584,23 @@ case_n3() {
   settings_kept N3.settings
 }
 
+# X (in N2's home): the new version's own uninstall, NEW_INSTALLER (Mac and Linux; the app's CI has Windows).
+case_x() {
+  local pid
+  poll 5 test -s "$data/old.count" || { fail X.before "no terminal is running"; return 1; }
+  quit_app
+  if run_logged sh "$NEW_INSTALLER" --uninstall </dev/null; then fail X.asks "it did not stop at a running terminal"; else pass X.asks "refuses while a terminal runs and nobody can answer"; fi
+  if [ -x "$HX" ] && [ -x "$HC" ]; then pass X.untouched "app and core are still there"; else fail X.untouched "something was removed"; return 1; fi
+  check_alive X.terminal old
+  if run_logged sh "$NEW_INSTALLER" --uninstall --yes </dev/null; then pass X.uninstall; else fail X.uninstall "$(why)"; fi
+  if [ ! -e "$inst" ] && [ ! -e "$HC" ]; then pass X.gone "app and core are gone"; else fail X.gone "left: $(ls -d "$inst" "$HC" 2>/dev/null | tr '\n' ' ')"; fi
+  pid=$(pgrep -f "$h/" | head -n 3 | tr '\n' ' ')
+  if [ -z "$pid" ]; then pass X.stopped "no program of this home runs"; else fail X.stopped "$(ps -o pid=,args= -p $pid 2>/dev/null | cut -c1-200)"; fi
+  settings_kept X.settings
+  one_line "$core_rel" && put_new || { fail X.again "$(why)"; return 1; }
+  n_open X.again && settings_kept X.again-settings
+}
+
 # --- A, AA: an old install updates. A: the app while the core is still old. AA: the core first,
 # by itself (idle 2 minutes) or else by `h0x-core update`, then the app: the way most people take.
 core_is_new() { [ "$(core_running)" = "$CORE_NEW" ]; }
@@ -978,6 +995,11 @@ if [ -n "${U_ARCHIVE:-}" ]; then
     end_case
     if case_u u53 0.1.53; then e_check U53; fi
     end_case
+    # What people have today, with the core before the last and the last one.
+    if CORE_OLD=0.1.31 case_u u54 0.1.54; then e_check U54; fi
+    end_case
+    if CORE_OLD=0.1.32 case_u u54b 0.1.54; then e_check U54B; fi
+    end_case
     if case_u6; then
       kill "$proxy_pid" 2>/dev/null
       proxy_pid=
@@ -1003,7 +1025,10 @@ if [ -n "${U_ARCHIVE:-}" ]; then
       if case_n3; then e_check N3; fi
     fi
     end_case
-    if case_n2; then e_check N2; fi
+    if case_n2; then
+      e_check N2
+      if [ "$os" != windows ] && [ -n "${NEW_INSTALLER:-}" ]; then case_x; fi
+    fi
     end_case
   fi
 else

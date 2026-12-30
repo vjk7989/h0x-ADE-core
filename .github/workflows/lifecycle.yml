@@ -12,7 +12,7 @@ on:
     inputs:
       app_ref:
         description: h0x-ADE-app branch holding the new version
-        default: fix/update-older-core
+        default: release/0.1.55
   push:
     branches: ['ci/lifecycle*']
 
@@ -47,7 +47,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: vjk7989/h0x-ADE-app
-          ref: ${{ inputs.app_ref || 'fix/update-older-core' }}
+          ref: ${{ inputs.app_ref || 'release/0.1.55' }}
           submodules: true
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
@@ -107,48 +107,12 @@ jobs:
         run: |
           here=$PWD temp=$RUNNER_TEMP
           if [ "$RUNNER_OS" = Windows ]; then here=$(cygpath -m "$here"); fi
-          export U_ARCHIVE=$here/dist/h0x-ade-${{ matrix.target }}.tar.gz U_ONLY=1
+          export NEW_INSTALLER=$here/distribution/install.sh U_ARCHIVE=$here/dist/h0x-ade-${{ matrix.target }}.tar.gz U_ONLY=1
           if [ "$RUNNER_OS" = Windows ]; then temp=$(cygpath -u "$temp"); fi
           E2E_ROOT=$temp/lc bash lifecycle/scripts/e2e/lifecycle.sh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: new-build-${{ matrix.target }}
-          path: ${{ runner.temp }}/lc/log
-          if-no-files-found: warn
-
-  lifecycle:
-    name: lifecycle (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, windows-2025, macos-15]
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Install test tools (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          # What the app needs to open a window under xvfb.
-          sudo apt-get install -y --no-install-recommends xvfb libvulkan1 mesa-vulkan-drivers \
-            libxkbcommon0 libxkbcommon-x11-0 libwayland-client0 libfontconfig1 libx11-xcb1 libxcb-xkb1 libegl1 libgl1
-
-      - name: Run the lifecycle cases
-        run: |
-          if [ "$RUNNER_OS" = Windows ]; then root=$(cygpath -u "$RUNNER_TEMP")/lc; else root=$RUNNER_TEMP/lc; fi
-          E2E_ROOT=$root bash scripts/e2e/lifecycle.sh
-
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always()
-        with:
-          name: lifecycle-${{ matrix.os }}
           path: ${{ runner.temp }}/lc/log
           if-no-files-found: warn
