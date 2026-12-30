@@ -1,0 +1,47 @@
+name: fresh install before publishing
+on: {push: {branches: [ci/fresh-install]}}
+permissions: {contents: read}
+env: {APP: 0.1.56, CORE: 0.1.34, OLD: 0.1.31}
+jobs:
+  install:
+    runs-on: windows-2025
+    timeout-minutes: 15
+    strategy: {fail-fast: false, matrix: {how: [setup, script], core: [none, old]}}
+    steps:
+      - shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # No usage data from a test machine.
+          Add-Content "$env:SystemRoot\System32\drivers\etc\hosts" "`n127.0.0.1 eu.i.posthog.com`n127.0.0.1 eu-assets.i.posthog.com"
+          $core = "$env:LOCALAPPDATA\Programs\h0x-core\h0x-core.exe"
+          $ver = { param($exe) (& $exe --version | Out-String).Trim() }
+          if ('${{ matrix.core }}' -eq 'old') {
+            Invoke-WebRequest "https://github.com/hyper-0x/h0x-ADE-Core-Releases/releases/download/v$env:OLD/install.ps1" -OutFile oldcore.ps1
+            $env:H0X_CORE_VERSION = $env:OLD; powershell -NoProfile -ExecutionPolicy Bypass -File oldcore.ps1; if ($LASTEXITCODE) { throw 'old core did not install' }
+            Remove-Item Env:H0X_CORE_VERSION; "core before: $(& $ver $core)"
+          } elseif (Test-Path $core) { throw 'this machine already has a core' }
+          # The files of the release that is not public yet, laid out like the public ones.
+          $d = "site\download\v$env:APP"; New-Item -ItemType Directory -Force $d, site\latest\download | Out-Null
+          foreach ($f in 'latest.json', 'install.ps1', 'h0x-ade-windows-x86_64.tar.gz', 'HyperOx-Setup-x64.exe') { Invoke-WebRequest "https://github.com/vjk7989/h0x-ADE-app/releases/download/v$env:APP/$f" -OutFile "$d\$f" }
+          if ('${{ matrix.how }}' -eq 'setup') {
+            $p = Start-Process "$d\HyperOx-Setup-x64.exe" '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /LOG=setup.log' -PassThru
+            if (-not $p.WaitForExit(300000)) { throw 'setup still runs' }; if ($p.ExitCode) { Get-Content setup.log -Tail 40; throw "setup failed $($p.ExitCode)" }
+            $k = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*' -EA 0 | ? { $_.DisplayName -match 'Hyper' } | select -First 1; $k | fl DisplayName, DisplayVersion
+            $exe = Get-ChildItem $k.InstallLocation -Recurse -Filter h0x-ade.exe | select -First 1 -Expand FullName
+          } else {
+            (Get-Content "$d\latest.json" -Raw).Replace('https://github.com/hyper-0x/h0x-ADE-Releases/releases', 'http://127.0.0.1:8765') | Set-Content site\latest\download\latest.json
+            $s = Start-Process python '-m http.server 8765 --bind 127.0.0.1 --directory site' -PassThru; Start-Sleep 3
+            $env:H0X_ADE_RELEASES_URL = 'http://127.0.0.1:8765'
+            powershell -NoProfile -ExecutionPolicy Bypass -File "$d\install.ps1"; if ($LASTEXITCODE) { throw 'install.ps1 failed' }
+            Remove-Item Env:H0X_ADE_RELEASES_URL; Stop-Process -Id $s.Id
+            $exe = "$env:LOCALAPPDATA\Programs\h0x-ade\h0x-ade.exe"
+          }
+          $v = & $ver $exe; "app: $v"; if ($v -notmatch [regex]::Escape($env:APP)) { throw "wrong app $v" }
+          "core after the installer: $(& $ver $core)"
+          $a = Start-Process $exe -PassThru
+          foreach ($i in 1..8) { Start-Sleep 5; if ($a.HasExited) { throw "app ended, exit $($a.ExitCode)" }; "$($i * 5) s: core $(& $ver $core)" }
+          Get-Process h0x* | ft Name, Id
+          $v = & $ver $core; if ($v -notmatch [regex]::Escape($env:CORE)) { throw "core is $v, not $env:CORE" }
+          $new = Invoke-RestMethod 'https://github.com/hyper-0x/h0x-ADE-Core-Releases/releases/latest/download/latest.json'
+          "newest public core: $($new.version)"; if ($new.version -ne $env:CORE) { throw 'a newer core is public: a fresh install would not have the newest one' }
+          Get-Process h0x-ade -EA 0 | Stop-Process -Force; 'OK'
