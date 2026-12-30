@@ -36,7 +36,7 @@ check() { # check NAME PATHPREFIX COMMAND...
     app=$h/AppData/Local/Programs/h0x-ade/h0x-ade.exe core=$h/AppData/Local/Programs/h0x-core/h0x-core.exe
   else app=$h/.local/bin/h0x-ade core=$h/.local/bin/h0x-core; fi
   local a c; a=$(HOME=$h "$app" --version 2>&1 | head -1); c=$(HOME=$h "$core" --version 2>&1 | head -1)
-  if [ $rc = 0 ] && grep -q '0\.1\.55' <<<"$a" && grep -q '0\.1\.33' <<<"$c"; then echo "ok   $name: $a, $c"
+  if [ $rc = 0 ] && grep -q '0\.1\.56' <<<"$a" && grep -q '0\.1\.33' <<<"$c"; then echo "ok   $name: $a, $c"
   else echo "FAIL $name: exit $rc, app '$a', core '$c'"; tail -30 "$out"; fails=$((fails + 1)); fi
 }
 
