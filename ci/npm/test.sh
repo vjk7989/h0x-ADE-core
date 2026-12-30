@@ -62,7 +62,7 @@ cp "$(find "$work/tools/node_modules" -path '*bun*' -type f \( -name bun -o -nam
 if [ -n "$win" ]; then clean=$work/onlybun:/c/Windows/System32:/c/Windows:/c/Windows/System32/WindowsPowerShell/v1.0:/usr/bin
 else clean=$work/onlybun:/usr/bin:/bin:/usr/sbin:/sbin; fi
 if PATH=$clean command -v node >/dev/null; then echo "FAIL setup: node is still there"; fails=$((fails + 1)); fi
-check bun-without-node "$clean" bun x hyper-0x-ade
+check bun-only "$clean" bun x hyper-0x-ade
 
 # Twice in the same home is an update; options are passed or refused, never ignored.
 check npx "$all" npx --yes hyper-0x-ade
