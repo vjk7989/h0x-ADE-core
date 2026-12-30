@@ -3,11 +3,13 @@
 #   GITHUB_REPOSITORY=owner/repo GH_TOKEN=... scripts/ci-tested <git tree id>
 # ci.yml's last job leaves an artifact `tested-<tree>` once every test passed for that tree.
 # A fork's run does not count: its workflow is the contributor's and could name any tree.
+# The artifact's name is only the run's own word, so GitHub's record must name the same tree. That is
+# the branch's own tree: a pull request that was behind main tested another one and does not count.
 set -euo pipefail
 ids=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=tested-$1&per_page=100" --jq \
   '.artifacts[] | select(.expired | not) | .workflow_run | select(.head_repository_id == .repository_id) | .id')
 for id in $ids; do
-  run=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id" --jq '"\(.path) \(.conclusion)"')
-  if [ "$run" = ".github/workflows/ci.yml success" ]; then echo "$id"; exit 0; fi
+  run=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id" --jq '"\(.path) \(.conclusion) \(.head_commit.tree_id)"')
+  if [ "$run" = ".github/workflows/ci.yml success $1" ]; then echo "$id"; exit 0; fi
 done
 exit 1
