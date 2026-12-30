@@ -1,0 +1,41 @@
+{
+    "version": "0.1.55",
+    "description": "Hyper-0x ADE: terminals and coding agents that keep running",
+    "homepage": "https://app.hyper0x.org",
+    "license": "Apache-2.0",
+    "notes": [
+        "Update with 'scoop update hyper-0x-ade': the app does not update itself here.",
+        "Hyper-0x ADE needs h0x-core and offers to install it when it opens.",
+        "'scoop uninstall' leaves h0x-core, settings and sessions in place."
+    ],
+    "architecture": {
+        "64bit": {
+            "url": "https://github.com/hyper-0x/h0x-ADE-Releases/releases/download/v0.1.55/h0x-ade-windows-x86_64.tar.gz",
+            "hash": "1338590e09167a4220d0f6a4f5b192475ecc16b78fafe885b13db76f702dd063"
+        }
+    },
+    "extract_dir": "h0x-ade",
+    "post_install": "Remove-Item \"$dir\\h0x-ade.svg\"",
+    "bin": "h0x-ade.exe",
+    "shortcuts": [
+        [
+            "h0x-ade.exe",
+            "Hyper-0x ADE"
+        ]
+    ],
+    "checkver": {
+        "url": "https://github.com/hyper-0x/h0x-ADE-Releases/releases/latest/download/latest.json",
+        "jsonpath": "$.version"
+    },
+    "autoupdate": {
+        "architecture": {
+            "64bit": {
+                "url": "https://github.com/hyper-0x/h0x-ADE-Releases/releases/download/v$version/h0x-ade-windows-x86_64.tar.gz"
+            }
+        },
+        "hash": {
+            "url": "https://github.com/hyper-0x/h0x-ADE-Releases/releases/download/v$version/latest.json",
+            "jsonpath": "$.targets['windows-x86_64'].sha256"
+        }
+    }
+}
