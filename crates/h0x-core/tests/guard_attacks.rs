@@ -223,6 +223,8 @@ impl Agent {
         static N: AtomicU32 = AtomicU32::new(0);
         let n = N.fetch_add(1, Ordering::Relaxed);
         let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("attacks-{}-{n}", std::process::id()));
+        // cmd reads `/` as a switch, and CARGO_TARGET_DIR may be written with it.
+        let root: PathBuf = root.components().collect();
         let _ = std::fs::remove_dir_all(&root);
         let home = root.join("home");
         for dir in ["home/work/app/victim", "home/work/app/tools", "home/.claude", "home/Documents", "bin", "tmp"] {
