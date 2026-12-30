@@ -500,6 +500,8 @@ pub(crate) fn child_env(base: BTreeMap<String, String>, extra: BTreeMap<String, 
                     crate::sweep::VAR,
                     crate::sweep::RUNTIME,
                     crate::exec::LAUNCH_DIR_VAR,
+                    "H0X_PAVII_MEMORY",
+                    "H0X_PAVII_MEMORY_DIR",
                 ]
                 .contains(&k.as_str())
         })
@@ -689,6 +691,26 @@ mod tests {
             assert!(!env.contains_key(var), "{value:?} leaked from the core");
             assert_eq!(env["PATH"], "/usr/bin");
         }
+    }
+
+    #[test]
+    fn pavii_memory_comes_from_the_request_only() {
+        let map = |pairs: &[(&str, &str)]| {
+            pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<std::collections::BTreeMap<_, _>>()
+        };
+        let (switch, dir) = ("H0X_PAVII_MEMORY", "H0X_PAVII_MEMORY_DIR");
+        let core = map(&[(switch, "1"), (dir, "/old/memory"), ("PAVII_MEMORY_DB", "/db"), ("PAVII_MEMORY_DIR", "")]);
+        let env = super::child_env(core.clone(), map(&[]));
+        assert!(!env.contains_key(switch) && !env.contains_key(dir), "leaked from the core");
+        assert_eq!((env["PAVII_MEMORY_DB"].as_str(), env["PAVII_MEMORY_DIR"].as_str()), ("/db", ""));
+        // Each one by itself, an empty value too: what the request lacks is not filled in.
+        for (name, other, value) in [(switch, dir, "1"), (switch, dir, ""), (dir, switch, r"C:\Users\ü 文\memory")] {
+            let env = super::child_env(core.clone(), map(&[(name, value)]));
+            assert_eq!(env[name], value);
+            assert!(!env.contains_key(other), "{other} leaked from the core");
+        }
+        let env = super::child_env(core, map(&[(switch, "1"), (dir, "/new")]));
+        assert_eq!((env[switch].as_str(), env[dir].as_str()), ("1", "/new"));
     }
 
     #[test]
