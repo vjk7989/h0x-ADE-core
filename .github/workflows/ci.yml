@@ -1,0 +1,24 @@
+name: public downloads
+on: {push: {branches: [ci/public-downloads]}}
+permissions: {contents: read}
+jobs:
+  setup:
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $u = 'https://github.com/hyper-0x/h0x-ADE-Releases/releases/latest/download/HyperOx-Setup-x64.exe'
+          Invoke-WebRequest $u -OutFile setup.exe
+          $p = Start-Process .\setup.exe '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /LOG=setup.log' -PassThru; if (-not $p.WaitForExit(300000)) { throw 'setup still runs' }
+          "setup exit $($p.ExitCode)"; if ($p.ExitCode) { Get-Content setup.log -Tail 40; throw 'setup failed' }
+          $k = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*','HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*' -EA 0 | ? { $_.DisplayName -match 'Hyper' } | select -First 1
+          $k | fl DisplayName, DisplayVersion, InstallLocation, UninstallString
+          $exe = Get-ChildItem $k.InstallLocation -Recurse -Filter h0x-ade.exe | select -First 1 -Expand FullName
+          $v = (& $exe --version | Out-String).Trim(); "app: $v"; if ($v -notmatch '0\.1\.55') { throw "wrong version $v" }
+          Get-ChildItem ([Environment]::GetFolderPath('Programs')) -Recurse -Filter '*yper*' | select -Expand FullName
+          $a = Start-Process $exe -PassThru; Start-Sleep 25; if ($a.HasExited) { throw "app ended, exit $($a.ExitCode)" }; "app still runs after 25 s"; Get-Process h0x* | ft Name, Id
+          Get-Process h0x-ade -EA 0 | Stop-Process -Force
+          $q = $k.UninstallString.Trim('"'); Start-Process $q '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART' -Wait; Start-Sleep 8
+          if (Test-Path $exe) { throw 'the app is still there after uninstalling' }; 'uninstalled'
