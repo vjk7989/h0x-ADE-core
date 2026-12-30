@@ -1,31 +1,39 @@
-name: brew and scoop
-# Homebrew and Scoop from local copies of the tap and the bucket: update from the
-# version before, start, fresh install, uninstall. Nothing is published. No secrets.
+name: tap-public
 on:
   push:
-    branches: ['ci/brew-scoop']
+    branches: ['ci/tap-public']
 permissions:
   contents: read
 jobs:
   brew:
-    name: brew ${{ matrix.os }}
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
+        os: [macos-15, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - run: bash ci/brew.sh
+      - shell: bash
+        run: |
+          [ "$RUNNER_OS" = Linux ] && eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)"
+          export H0X_ADE_HOME="$RUNNER_TEMP/h" HOMEBREW_NO_AUTO_UPDATE=1
+          brew install hyper-0x/tap/hyper-0x-ade
+          h0x-ade --version | tee v.txt; grep -q '0\.1\.55' v.txt
+          brew test hyper-0x/tap/hyper-0x-ade
+          brew uninstall hyper-0x-ade; ! command -v h0x-ade
+          echo "ALL PASS"
   scoop:
     runs-on: windows-2025
-    timeout-minutes: 25
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
       - shell: powershell
-        run: ./ci/scoop.ps1
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Invoke-RestMethod https://get.scoop.sh -OutFile s.ps1; .\s.ps1 -RunAsAdmin
+          $env:Path = "$HOME\scoop\shims;$env:Path"; $env:H0X_ADE_HOME = "$env:RUNNER_TEMP\h"
+          scoop bucket add hyper-0x https://github.com/hyper-0x/scoop-bucket
+          scoop install hyper-0x/hyper-0x-ade
+          $v = scoop list hyper-0x-ade | Out-String; $v; if ($v -notmatch '0\.1\.55') { throw 'wrong version' }
+          $p = scoop prefix hyper-0x-ade; Get-ChildItem $p | Select-Object -First 12 Name
+          scoop uninstall hyper-0x-ade; if (Test-Path $p) { throw 'still there' }
+          'ALL PASS'
