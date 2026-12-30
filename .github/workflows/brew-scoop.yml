@@ -1,0 +1,31 @@
+name: brew and scoop
+# Homebrew and Scoop from local copies of the tap and the bucket: update from the
+# version before, start, fresh install, uninstall. Nothing is published. No secrets.
+on:
+  push:
+    branches: ['ci/brew-scoop']
+permissions:
+  contents: read
+jobs:
+  brew:
+    name: brew ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: bash ci/brew.sh
+  scoop:
+    runs-on: windows-2025
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - shell: powershell
+        run: ./ci/scoop.ps1
