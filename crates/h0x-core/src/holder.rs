@@ -25,6 +25,10 @@ struct Term {
     cols: u16,
     rows: u16,
     tail: VecDeque<u8>,
+    /// Output bytes dropped from the front of `tail`: where it starts.
+    raw_offset: u64,
+    /// Up to where the screen saved at the last handover goes.
+    saved_offset: u64,
     exit: Option<Exit>,
     reader_done: bool,
     /// Since when its output could drain; None while its reader waits for a
@@ -232,7 +236,7 @@ impl Holder {
     }
 
     fn serve(self: &Arc<Self>, mut stream: Stream) -> io::Result<()> {
-        match proto::read(&mut stream)? {
+        let hello = match proto::read(&mut stream)? {
             Some((proto::HELLO, _, payload)) => proto::parse::<proto::Hello>(&payload)?,
             _ => return Ok(()),
         };
@@ -244,6 +248,15 @@ impl Holder {
             st.generation += 1;
             let mut ids: Vec<u32> = st.terms.keys().copied().collect();
             ids.sort();
+            // An older core replays all it gets onto the saved screen after a handover.
+            let suffix_only = !hello.tail_offsets && st.previous == "handover";
+            let skip = |t: &Term| {
+                if suffix_only {
+                    t.saved_offset.saturating_sub(t.raw_offset).min(t.tail.len() as u64) as usize
+                } else {
+                    0
+                }
+            };
             let welcome = proto::Welcome {
                 version: proto::VERSION,
                 instance: self.instance.clone(),
@@ -254,14 +267,23 @@ impl Holder {
                     .iter()
                     .map(|id| {
                         let t = &st.terms[id];
-                        HeldTerminal { id: *id, pid: t.pid, cols: t.cols, rows: t.rows, exit: t.exit }
+                        HeldTerminal {
+                            id: *id,
+                            pid: t.pid,
+                            cols: t.cols,
+                            rows: t.rows,
+                            exit: t.exit,
+                            raw_offset: t.raw_offset + skip(t) as u64,
+                            saved_offset: t.saved_offset,
+                        }
                     })
                     .collect(),
             };
             let mut out = proto::json_frame(proto::WELCOME, 0, &welcome);
             for id in &ids {
-                let (a, b) = st.terms[id].tail.as_slices();
-                out.extend(proto::frame(proto::TAIL, *id, &[a, b].concat()));
+                let t = &st.terms[id];
+                let (a, b) = t.tail.as_slices();
+                out.extend(proto::frame(proto::TAIL, *id, &[a, b].concat()[skip(t)..]));
             }
             let (frames, queued) = std::sync::mpsc::channel();
             let backlog = Arc::new(Backlog { bytes: Mutex::new(Some(0)), changed: Condvar::new() });
@@ -333,8 +355,9 @@ impl Holder {
                         return Ok(());
                     }
                     if mode == Goodbye::Handover {
-                        // The core saved screens up to here; the next one replays only what follows.
-                        st.terms.values_mut().for_each(|t| t.tail.clear());
+                        // The core saves screens up to here; the next one replays only what follows.
+                        // The bytes stay: should it crash, they are all there is to rebuild from.
+                        st.terms.values_mut().for_each(|t| t.saved_offset = t.raw_offset + t.tail.len() as u64);
                     }
                     if mode == Goodbye::Shutdown {
                         // Whatever the core's stop missed (started since, or hiding) ends
@@ -395,6 +418,8 @@ impl Holder {
                         cols: spec.cols,
                         rows: spec.rows,
                         tail: VecDeque::new(),
+                        raw_offset: 0,
+                        saved_offset: 0,
                         exit: None,
                         reader_done: false,
                         drains_since: Some(Instant::now()),
@@ -426,6 +451,7 @@ impl Holder {
             t.tail.extend(&buf[..n]);
             let excess = t.tail.len().saturating_sub(TAIL_BYTES);
             t.tail.drain(..excess);
+            t.raw_offset += excess as u64;
             self.to_core(&mut st, proto::frame(proto::OUTPUT, id, &buf[..n]));
             // A core that falls behind slows its programs, as a PTY nobody reads would.
             let Some(backlog) = st.core.as_ref().map(|c| c.backlog.clone()).filter(|b| b.over(BACKLOG_BYTES)) else {
@@ -863,5 +889,134 @@ mod tests {
         writing.join().unwrap();
         assert!(got == frames.concat(), "frames queued before the handover were lost or reordered");
         assert_eq!(holder.lock().previous, "handover", "a clean end must not count as a crash");
+    }
+
+    #[cfg(unix)]
+    const NEW_CORE: &str = r#"{"version":1,"tail_offsets":true}"#;
+    /// What a core from before tails had offsets says.
+    #[cfg(unix)]
+    const OLD_CORE: &str = r#"{"version":1}"#;
+
+    /// A holder with terminal 1, whose program is over and printed nothing: the
+    /// tests print for it, through `pump`.
+    #[cfg(unix)]
+    fn holder_with_a_terminal() -> Arc<Holder> {
+        let argv = ["/bin/sh", "-c", "exit"].map(String::from);
+        let (pty, mut child) = platform::spawn_pty(&argv, &Default::default(), "/", 80, 24).unwrap();
+        platform::wait(&mut child).unwrap();
+        let term = Term {
+            pid: child.id(),
+            pty: Arc::new(pty),
+            input: std::sync::mpsc::channel().0,
+            cols: 80,
+            rows: 24,
+            tail: VecDeque::new(),
+            raw_offset: 0,
+            saved_offset: 0,
+            exit: None,
+            reader_done: false,
+            drains_since: None,
+            scope: None,
+        };
+        let holder = test_holder(0, None);
+        holder.lock().terms.insert(1, term);
+        holder
+    }
+
+    /// Prints `len` more bytes, each depending on its place in all of `printed`.
+    #[cfg(unix)]
+    fn print(holder: &Holder, printed: &mut Vec<u8>, len: usize) {
+        let from = printed.len();
+        printed.extend((from..from + len).map(|i| ((i as u32).wrapping_mul(0x9E37_79B1) >> 24) as u8));
+        holder.pump(1, &printed[from..]);
+    }
+
+    /// Connects a core. It must be told (how the last one left, where the tail
+    /// starts, up to where the saved screen goes) and get everything printed from there.
+    #[cfg(unix)]
+    fn join(holder: &Arc<Holder>, hello: &str, printed: &[u8], told: (&str, usize, usize)) -> Stream {
+        let (mut core, theirs) = linked();
+        let serving = holder.clone();
+        std::thread::spawn(move || {
+            let _ = serving.serve(theirs);
+        });
+        core.write_all(&proto::frame(proto::HELLO, 0, hello.as_bytes())).unwrap();
+        let (kind, _, payload) = proto::read(&mut core).unwrap().unwrap();
+        assert_eq!(kind, proto::WELCOME);
+        let welcome: proto::Welcome = proto::parse(&payload).unwrap();
+        let held = &welcome.terminals[0];
+        assert_eq!((welcome.previous.as_str(), held.raw_offset as usize, held.saved_offset as usize), told);
+        let (kind, id, tail) = proto::read(&mut core).unwrap().unwrap();
+        assert_eq!((kind, id, tail.len()), (proto::TAIL, 1, printed.len() - told.1), "{told:?}");
+        assert!(tail == printed[told.1..], "{told:?}: the tail is not what was printed last");
+        core
+    }
+
+    /// The core restarts on purpose; returns the output it still got before the holder's goodbye.
+    #[cfg(unix)]
+    fn hand_over(mut core: Stream) -> Vec<u8> {
+        core.write_all(&proto::json_frame(proto::GOODBYE, 0, &Goodbye::Handover)).unwrap();
+        let mut got = Vec::new();
+        loop {
+            match proto::read(&mut core).unwrap().unwrap() {
+                (proto::OUTPUT, 1, bytes) => got.extend(bytes),
+                (kind, ..) => {
+                    assert_eq!(kind, proto::BYE);
+                    return got;
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tails_keep_their_place_through_handovers_crashes_and_more_output_than_fits() {
+        let (holder, mut all) = (holder_with_a_terminal(), Vec::new());
+        let core = join(&holder, NEW_CORE, &all, ("", 0, 0));
+        print(&holder, &mut all, 1000);
+        assert!(hand_over(core) == all, "a handover must deliver what was printed before it");
+        print(&holder, &mut all, 500); // while no core runs
+        drop(join(&holder, NEW_CORE, &all, ("handover", 0, 1000)));
+        // That core crashed: all is there, also what only the saved screen held before.
+        let core = join(&holder, NEW_CORE, &all, ("crash", 0, 1000));
+        print(&holder, &mut all, 300);
+        assert!(hand_over(core) == all[1500..]);
+        print(&holder, &mut all, 200);
+        drop(join(&holder, NEW_CORE, &all, ("handover", 0, 1800)));
+
+        print(&holder, &mut all, TAIL_BYTES - 2000); // exactly full
+        drop(join(&holder, NEW_CORE, &all, ("crash", 0, 1800)));
+        print(&holder, &mut all, 1); // one too many
+        let core = join(&holder, NEW_CORE, &all, ("crash", 1, 1800));
+        print(&holder, &mut all, TAIL_BYTES + 6); // pushes out everything before it
+        assert!(hand_over(core) == all[TAIL_BYTES + 1..]);
+        let saved = 2 * TAIL_BYTES + 7;
+        drop(join(&holder, NEW_CORE, &all, ("handover", TAIL_BYTES + 7, saved)));
+        print(&holder, &mut all, TAIL_BYTES + 9); // the saved place itself falls out
+        join(&holder, NEW_CORE, &all, ("crash", saved + 9, saved));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_core_without_tail_offsets_gets_only_unsaved_output_after_a_handover_and_all_after_a_crash() {
+        let (holder, mut all) = (holder_with_a_terminal(), Vec::new());
+        let core = join(&holder, OLD_CORE, &all, ("", 0, 0));
+        print(&holder, &mut all, 700);
+        hand_over(core);
+        drop(join(&holder, OLD_CORE, &all, ("handover", 700, 700))); // nothing new
+        hand_over(join(&holder, OLD_CORE, &all, ("crash", 0, 700)));
+        print(&holder, &mut all, 300);
+        drop(join(&holder, OLD_CORE, &all, ("handover", 700, 700)));
+
+        print(&holder, &mut all, TAIL_BYTES);
+        hand_over(join(&holder, OLD_CORE, &all, ("crash", 1000, 700)));
+        print(&holder, &mut all, 50); // the tail starts late, and the saved place is inside it
+        let saved = TAIL_BYTES + 1000;
+        hand_over(join(&holder, OLD_CORE, &all, ("handover", saved, saved)));
+        print(&holder, &mut all, TAIL_BYTES + 5); // the saved place fell out: all there is
+        let (start, saved) = (saved + 55, saved + 50);
+        // Updated from here: the next core knows offsets.
+        hand_over(join(&holder, OLD_CORE, &all, ("handover", start, saved)));
+        join(&holder, NEW_CORE, &all, ("handover", start, all.len()));
     }
 }

@@ -57,7 +57,13 @@ pub(super) fn file(
         }
         FileCmd::Write(mut p) => {
             here_unless_on(&mut p.at);
-            p.data = crate::put::encode(&piped(crate::files::MAX_BYTES)?);
+            let bytes = piped(crate::files::MAX_BYTES)?;
+            // Empty input is far more often a command that failed than a wish to empty the file.
+            if bytes.is_empty() && !p.allow_empty {
+                let hint = "pipe the content in, or pass --allow-empty to write an empty file";
+                return Err(RpcError::new("usage", "nothing piped in", hint));
+            }
+            p.data = crate::put::encode(&bytes);
             let r = call("file.write", to(&p))?;
             let human = format!("wrote {} ({} bytes)", r["path"].as_str().unwrap_or_default(), r["bytes"]);
             Out { json: r, human }

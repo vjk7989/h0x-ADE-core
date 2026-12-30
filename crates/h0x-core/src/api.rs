@@ -666,7 +666,7 @@ async fn terminal_send(core: Ctx<'_>, p: SendParams) -> Result<SendResult, RpcEr
         Some(core.wait_result(id, false, "not_started", None))
     } else if p.wait {
         let spec = WaitSpec { output: None, timeout, after_turn: Some(sent.turn) };
-        Some(watched(core, p.caller.clone(), id, spec).await)
+        Some(watched(core, p.caller.clone(), id, spec).await?)
     } else {
         None
     };

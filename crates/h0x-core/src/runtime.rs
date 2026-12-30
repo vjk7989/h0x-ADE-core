@@ -422,7 +422,7 @@ impl Core {
     ) -> io::Result<Vec<u32>> {
         std::io::Write::write_all(
             &mut stream,
-            &proto::json_frame(proto::HELLO, 0, &proto::Hello { version: proto::VERSION }),
+            &proto::json_frame(proto::HELLO, 0, &proto::Hello { version: proto::VERSION, tail_offsets: true }),
         )?;
         let welcome: proto::Welcome = match proto::read(&mut stream)? {
             Some((proto::WELCOME, _, payload)) => proto::parse(&payload)?,
@@ -512,9 +512,11 @@ impl Core {
                 .and_then(|bytes| Screen::restore(&bytes, self.history_bytes()));
             let exact = saved.is_some();
             let mut screen = saved.unwrap_or_else(|| Screen::new(h.cols, h.rows, self.history_bytes()));
+            // The saved screen already holds the start of the tail.
+            let held = if exact { h.saved_offset.saturating_sub(h.raw_offset).min(tail.len() as u64) } else { 0 };
             // Through a relay, like live output, so requests the screen doesn't keep are seen.
             let mut relay = Relay::default();
-            relay.feed(&mut screen, &tail);
+            relay.feed(&mut screen, &tail[held as usize..]);
             relay.flush(&mut screen);
             // After a handover the tail is new output nobody answered yet; after a
             // crash it was answered long ago and replies would be typed as garbage.
@@ -603,10 +605,12 @@ impl Core {
         }
         // Never leave the link open with nobody reading: the holder would wait on us.
         let _ = stream.shutdown(std::net::Shutdown::Both);
-        // Only our reading failed (a panic, a bad frame): a holder still there takes us
-        // back. Not while stopping: the goodbye holds `holder_start` until this link ends.
+        // Our reading failed (a panic, a bad frame) or only the link closed: a holder still
+        // there takes us back. Not while stopping: the goodbye holds `holder_start` until
+        // this link ends.
         let stopping = || self.lock().stopping || self.restart.load(std::sync::atomic::Ordering::SeqCst);
-        let mut relink = !matches!(ended, Ok(Ok(false))) && !stopping();
+        let closed = matches!(ended, Ok(Ok(false)));
+        let mut relink = !stopping();
         let _starting = relink.then(|| self.holder_start.lock().unwrap_or_else(|p| p.into_inner()));
         relink &= !stopping(); // a stop that began meanwhile
         let mut st = self.lock();
@@ -614,25 +618,28 @@ impl Core {
         // Kept to the end: dropping it wakes a goodbye, which must find the sweep below counted.
         let link = st.holders.remove(at);
         let current = link.current;
-        if relink {
+        // An empty draining holder ends this way, without a goodbye: nothing to go back for.
+        let owns_live = |t: &crate::terminals::Terminal| t.is_live() && t.holder.as_deref() == Some(instance.as_str());
+        if relink && (current || st.reg.terminals.values().any(owns_live)) {
             drop(st);
             // Fully closed first (its writer holds a copy): an older holder stuck
             // writing to us only lets go when our end is gone, not just shut down.
             drop(link);
             drop(stream);
             if let Ok(stream) = platform::connect(&socket) {
-                return self.relink(stream, &instance, &socket);
+                // A holder on its way out can still take a connection as its link closes:
+                // one that then refuses the next is gone.
+                if self.relink(stream, &instance, &socket) || !closed || platform::connect(&socket).is_ok() {
+                    return;
+                }
+                st = self.lock();
+                st.disconnected.remove(&instance);
+            } else {
+                st = self.lock();
             }
-            st = self.lock();
         }
         // The holder is gone (drained, or died), and with it every program it ran.
-        let theirs: Vec<u32> = st
-            .reg
-            .terminals
-            .values()
-            .filter(|t| t.is_live() && t.holder.as_deref() == Some(instance.as_str()))
-            .map(|t| t.id())
-            .collect();
+        let theirs: Vec<u32> = st.reg.terminals.values().filter(|t| owns_live(t)).map(|t| t.id()).collect();
         // Its programs may have outlived it (closing the PTY is only a hangup).
         self.sweep_in_background(theirs.iter().filter_map(|id| st.reg.terminals[id].scope.clone()).collect());
         for id in theirs {
@@ -647,10 +654,10 @@ impl Core {
         self.changed.notify_waiters();
     }
 
-    /// Takes over a holder that still answers after our reading of it failed. If
-    /// that fails too (a panic replaying its tails), or keeps happening, it is left
-    /// alone: its programs run on, for the next core start to adopt.
-    fn relink(self: &Arc<Self>, stream: UnixStream, instance: &str, socket: &std::path::Path) {
+    /// Takes over a holder that still answers after its link ended; true if it did. If
+    /// that fails (a panic replaying its tails), or keeps happening, it is left alone:
+    /// its programs run on, for the next core start to adopt.
+    fn relink(self: &Arc<Self>, stream: UnixStream, instance: &str, socket: &std::path::Path) -> bool {
         let last = self.lock().relinked.insert(instance.into(), Instant::now());
         let ours = stream.try_clone();
         // A holder that doesn't answer must not keep `holder_start` (runs, stops) waiting:
@@ -676,7 +683,7 @@ impl Core {
             );
         if taken {
             let _ = writeln!(io::stderr(), "core: lost the link to holder {instance}, reconnected");
-            return;
+            return true;
         }
         let _ = writeln!(
             io::stderr(),
@@ -689,6 +696,7 @@ impl Core {
         let mut st = self.lock();
         st.holders.retain(|l| l.instance != instance);
         st.disconnected.insert(instance.into(), socket.to_path_buf());
+        false
     }
 
     /// Handles the holder's frames until it says goodbye (true) or the link ends (false).
@@ -944,7 +952,11 @@ impl Core {
                     });
                     // The welcome may be unreadable (the reason relink failed).
                     // Shutdown needs no inventory: the holder sweeps everything it owns.
-                    let hello = proto::json_frame(proto::HELLO, 0, &proto::Hello { version: proto::VERSION });
+                    let hello = proto::json_frame(
+                        proto::HELLO,
+                        0,
+                        &proto::Hello { version: proto::VERSION, tail_offsets: true },
+                    );
                     if io::Write::write_all(&mut stream, &hello).is_ok()
                         && io::Write::write_all(&mut stream, &proto::json_frame(proto::GOODBYE, 0, &mode)).is_ok()
                     {
@@ -984,6 +996,11 @@ impl Core {
     /// Planned restart: the holder keeps programs; we save every screen exactly.
     pub async fn handover(&self) -> io::Result<()> {
         self.wait_for_sweeps();
+        // A screen saved earlier must not pass for this one's, should the write below fail or
+        // never happen: with no file, the next core replays the whole tail.
+        for &id in self.lock().screens.keys() {
+            let _ = std::fs::remove_file(self.snapshot_path(id));
+        }
         self.goodbye(Goodbye::Handover);
         self.wait_for_sweeps(); // a holder that died during goodbye left one
         {

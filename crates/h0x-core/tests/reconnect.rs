@@ -167,6 +167,35 @@ fn reconnect_completes_a_kept_replacement_whose_acknowledgement_was_lost() {
 }
 
 #[test]
+fn a_dropped_link_to_a_live_holder_keeps_the_same_programs() {
+    let s = Session::new();
+    let t = common::run(&s, &["sh", "-c", "stty -echo; echo ready; exec cat"]);
+    common::wait_until("ready", || common::text(&s, &t).contains("ready"));
+    let pid = s.json(&["get", &t])["pid"].as_u64().unwrap() as u32;
+    let holder = s.json(&["server", "status"])["holder"]["pid"].as_u64().unwrap() as u32;
+    let fault = Fault::new(&s, false);
+    s.json(&["server", "restart"]);
+    s.json(&["send", &t, "before"]);
+    common::wait_until("input and output", || common::text(&s, &t).contains("before"));
+
+    // Only the core's side of the first link: a clean end of stream, the holder lives.
+    fault.streams.lock().unwrap()[0].shutdown(std::net::Shutdown::Write).unwrap();
+    common::wait_until("reconnected", || {
+        fault.streams.lock().unwrap().len() == 4 && s.json(&["server", "status"])["holder"]["pid"] == holder
+    });
+    s.json(&["send", &t, "after"]);
+    common::wait_until("input and output again", || common::text(&s, &t).contains("after"));
+    assert_eq!(common::text(&s, &t).split_whitespace().collect::<Vec<_>>(), ["ready", "before", "after"]);
+    let rec = s.json(&["get", &t]);
+    assert_eq!((rec["state"].as_str(), rec["pid"].as_u64()), (Some("live"), Some(pid as u64)), "{rec}");
+    assert!(rec["reason"].is_null(), "{rec}");
+
+    s.json(&["server", "stop"]);
+    assert!(!alive(pid), "the program outlived stop");
+    common::wait_until("holder exit", || !alive(holder));
+}
+
+#[test]
 fn explicit_stop_ends_programs_and_holder_after_a_failed_relink() {
     let mut s = Session::new();
     s.env.push(("H0X_CORE_SPAWN_MS".into(), "2000".into()));

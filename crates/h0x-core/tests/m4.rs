@@ -275,6 +275,44 @@ fn half_closed_callers_keep_their_sends() {
 }
 
 #[test]
+fn half_closed_callers_keep_their_waits() {
+    use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+    use std::os::unix::net::UnixStream;
+
+    let s = session();
+    let parent = run(&s, "sleep 100");
+    let body = script(&s, "stty -echo; r state=working; read -r l; r state=done; sleep 100");
+    let kid = common::run(&s, &["--parent", &parent, "sh", "-c", &body]);
+    wait_until("working", || status(&s, &kid) == "working");
+    let callers = [json!({"terminal": kid}), json!({"terminal": parent, "children": "any"})].map(|mut params| {
+        params["timeout"] = json!(20);
+        let mut caller = UnixStream::connect(s.socket()).unwrap();
+        // Now: macOS refuses it once core has answered and closed.
+        caller.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        writeln!(caller, "{}", json!({"jsonrpc": "2.0", "id": 1, "method": "terminal.wait", "params": params}))
+            .unwrap();
+        caller.shutdown(std::net::Shutdown::Write).unwrap();
+        // No answer yet, and not hung up on either. Not a read timeout: on macOS core's
+        // probe of the reply side starts it over each time.
+        std::thread::sleep(Duration::from_millis(300));
+        caller.set_nonblocking(true).unwrap();
+        let early = caller.read(&mut [0]).map_err(|e| e.kind());
+        assert_eq!(early, Err(ErrorKind::WouldBlock), "{params}");
+        caller.set_nonblocking(false).unwrap();
+        (params, caller)
+    });
+    s.json(&["send", &kid, "go"]);
+    for (params, caller) in callers {
+        let mut reply = String::new();
+        BufReader::new(caller).read_line(&mut reply).unwrap();
+        let reply: Value = serde_json::from_str(&reply).unwrap();
+        let r = &reply["result"];
+        let r = if params["children"].is_null() { r } else { &r["children"][0] };
+        assert_eq!((&r["terminal"], &r["status"]), (&json!(kid), &json!("done")), "{params}: {reply}");
+    }
+}
+
+#[test]
 fn held_sends_keep_order_and_leave_interrupt_free_during_the_next_draft() {
     let mut s = session();
     s.env.push(("H0X_CORE_DRAFT_MS".into(), "5000".into()));

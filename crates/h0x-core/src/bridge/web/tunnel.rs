@@ -403,11 +403,15 @@ pub fn download(dir: &Path) -> Result<PathBuf, RpcError> {
         return Err(failed(format!("no pinned cloudflared for {os}/{arch}; install cloudflared yourself (on PATH)")));
     };
     let url = format!("{RELEASES}/{VERSION}/{asset}");
-    let part = dir.join(format!("{asset}.part"));
+    let name = format!("{asset}.part");
+    let part = dir.join(&name);
+    // Named relative to its folder: a Windows curl may read its arguments in the
+    // ANSI code page, which cannot spell every user name.
     let ok = Command::new("curl")
+        .current_dir(dir)
         .args(["-fsSL", "--proto", "=https", "--proto-redir", "=https", "--retry", "2", "--connect-timeout", "10"])
         .arg("-o")
-        .arg(&part)
+        .arg(&name)
         .arg(&url)
         .status();
     if !ok.is_ok_and(|s| s.success()) {

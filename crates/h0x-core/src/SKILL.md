@@ -132,7 +132,7 @@ Keep doing useful work while children work. When you need their results:
 
 ```sh
 h0x-core wait --children all             # until none is working, or a message interrupts
-h0x-core wait --children any             # next child's news or a message to you
+h0x-core wait --children any             # news or a message; at once if none is working
 ```
 
 Never sleep or poll to wait for anything h0x-core runs: `h0x-core wait <t>` (it stops

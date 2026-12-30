@@ -34,6 +34,10 @@ pub const FOREGROUND_IS: u8 = 108;
 #[derive(Serialize, Deserialize)]
 pub struct Hello {
     pub version: u32,
+    /// Wants whole tails with their offsets. A core without this gets, after a
+    /// handover, only what its saved screens don't hold.
+    #[serde(default)]
+    pub tail_offsets: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -94,6 +98,12 @@ pub struct HeldTerminal {
     pub cols: u16,
     pub rows: u16,
     pub exit: Option<Exit>,
+    /// Where in the terminal's output its `TAIL` frame starts.
+    #[serde(default)]
+    pub raw_offset: u64,
+    /// Up to where in the output the last handover's saved screen goes.
+    #[serde(default)]
+    pub saved_offset: u64,
 }
 
 #[derive(Serialize, Deserialize)]

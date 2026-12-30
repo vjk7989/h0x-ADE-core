@@ -97,6 +97,43 @@ fn a_write_swaps_the_file_in_whole_and_keeps_what_it_was() {
     assert!(String::from_utf8_lossy(&big.stderr).contains("invalid_params"), "8 MB at most");
 }
 
+#[test]
+fn an_empty_write_is_refused_unless_asked_for_here_and_on_a_machine() {
+    let rohan = Session::new();
+    let mut s = Session::new();
+    s.env.push(fake_ssh(&s, &[("rohan", &rohan)]));
+    s.json(&["machine", "add", "rohan"]);
+    let here = s.root.display().to_string();
+    for (on, home) in [(&["--cwd", &here][..], &s), (&["--on", "rohan"][..], &rohan)] {
+        let write = |args: &[&str], input: &[u8]| s.hc_input(&[&["--json", "file", "write"], on, args].concat(), input);
+        std::fs::write(home.root.join("kept"), "old").unwrap();
+        for name in ["kept", "made/new"] {
+            let out = write(&[name], b"");
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.code(), Some(2), "{on:?} {name}: {err}");
+            assert!(err.contains("usage") && err.contains("--allow-empty"), "{on:?} {name}: {err}");
+        }
+        assert_eq!(std::fs::read_to_string(home.root.join("kept")).unwrap(), "old", "{on:?}: as it was");
+        assert!(!home.root.join("made").exists(), "{on:?}: not even its folder");
+
+        for (args, input) in [(&["kept"][..], &b"\n"[..]), (&["kept", "--allow-empty"][..], &b"x"[..])] {
+            assert!(write(args, input).status.success(), "{on:?} {args:?}");
+            assert_eq!(std::fs::read(home.root.join("kept")).unwrap(), input, "{on:?} {args:?}");
+        }
+        for name in ["kept", "made/new"] {
+            let out = write(&["--allow-empty", name], b"");
+            assert!(out.status.success(), "{on:?} {name}: {}", String::from_utf8_lossy(&out.stderr));
+            assert_eq!(std::fs::read(home.root.join(name)).unwrap(), b"", "{on:?} {name}");
+        }
+    }
+    // The API takes what it is given.
+    let to = s.root.join("api");
+    std::fs::write(&to, "old").unwrap();
+    let r = s.connect().call(1, "file.write", serde_json::json!({"path": to, "data": ""}));
+    assert_eq!(r["result"]["bytes"], 0, "{r}");
+    assert_eq!(std::fs::read(&to).unwrap(), b"");
+}
+
 /// Each of these takes 8 MB raw, which must fit in one message once encoded.
 #[test]
 fn a_write_a_put_and_an_exec_input_of_8_mb_all_arrive_whole() {

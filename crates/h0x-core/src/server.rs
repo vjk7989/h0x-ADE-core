@@ -246,7 +246,8 @@ async fn connection(
                 handled = handling => handled,
                 () = closed(&mut read, &mut ahead) => return Ok(()),
             },
-            Some("terminal.send") => {
+            // So does a wait: what it took would reach nobody.
+            Some("terminal.send" | "terminal.wait") => {
                 let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
                 let handling = SEND_CANCELLED.scope(cancelled.clone(), handling);
                 tokio::pin!(handling);
@@ -499,14 +500,15 @@ async fn read_frames(core: &Arc<Core>, conn: &Arc<Conn>, read: &mut Reader) -> i
     Ok(())
 }
 
-/// Only the draft hold observes cancellation; input already being typed must finish.
+/// Only the draft hold and waits observe cancellation; input already being typed
+/// must finish.
 #[derive(Default)]
 pub(crate) struct Sends(Vec<(String, std::sync::Weak<std::sync::atomic::AtomicBool>)>);
 
 impl Sends {
     pub(crate) fn track(&mut self, request: &Value) -> Arc<std::sync::atomic::AtomicBool> {
         let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        if request["method"] == "terminal.send" {
+        if matches!(request["method"].as_str(), Some("terminal.send" | "terminal.wait")) {
             self.0.retain(|(_, flag)| flag.strong_count() > 0);
             self.0.push((request["id"].to_string(), Arc::downgrade(&cancelled)));
         }
@@ -627,16 +629,22 @@ mod tests {
     }
 
     #[test]
-    fn only_sends_are_cancelled_by_their_own_id_and_all_when_the_connection_goes() {
+    fn only_sends_and_waits_are_cancelled_by_their_own_id_and_all_when_the_connection_goes() {
         use serde_json::json;
         use std::sync::atomic::Ordering::Relaxed;
         let send = |id: Value| json!({"jsonrpc": "2.0", "id": id, "method": "terminal.send", "params": {}});
         let mut sends = Sends::default();
         let number = sends.track(&send(json!(1)));
         let string = sends.track(&send(json!("1")));
-        let exec = sends.track(&json!({"jsonrpc": "2.0", "id": 2, "method": "machine.exec"}));
+        let mut wait = |id: u32| sends.track(&json!({"jsonrpc": "2.0", "id": id, "method": "terminal.wait"}));
+        let (wait, held_wait) = (wait(4), wait(5));
+        let others = ["machine.exec", "terminal.run", "terminal.waits"]
+            .map(|method| sends.track(&json!({"jsonrpc": "2.0", "id": 2, "method": method})));
+        let bare = sends.track(&Value::Null);
         sends.cancel(Some("2"));
-        assert!(!exec.load(Relaxed), "only sends watch for cancellation");
+        assert!(others.iter().all(|c| !c.load(Relaxed)), "only sends and waits watch for cancellation");
+        sends.cancel(Some("4"));
+        assert!(wait.load(Relaxed) && !held_wait.load(Relaxed) && !number.load(Relaxed), "one wait by its id");
         sends.cancel(Some("99"));
         assert!(!number.load(Relaxed) && !string.load(Relaxed), "an unknown id cancels nothing");
         sends.cancel(Some("1"));
@@ -645,12 +653,12 @@ mod tests {
         sends.cancel(Some(&json!("1").to_string()));
         assert!(string.load(Relaxed));
         // A finished send is forgotten at the next one.
-        drop(number);
+        drop((number, wait));
         let later = sends.track(&send(json!(3)));
-        assert_eq!(sends.0.len(), 2);
+        assert_eq!(sends.0.len(), 3, "the string id, the held wait and this one");
         drop(sends);
-        assert!(later.load(Relaxed), "a closed connection cancels its held sends");
-        assert!(!exec.load(Relaxed));
+        assert!(later.load(Relaxed) && held_wait.load(Relaxed), "a closed connection cancels what it held");
+        assert!(others.iter().all(|c| !c.load(Relaxed)) && !bare.load(Relaxed));
     }
 
     #[tokio::test]

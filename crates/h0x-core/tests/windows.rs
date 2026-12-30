@@ -334,6 +334,42 @@ fn an_update_in_a_folder_with_spaces_keeps_the_previous_exe_and_records_last_goo
 }
 
 #[test]
+fn an_update_downloads_and_installs_for_a_user_name_outside_the_ansi_code_page() {
+    let s = Session::new();
+    let user = s.root.join("\u{10d}\u{65e5} user");
+    let temp = user.join("Temp");
+    std::fs::create_dir_all(&temp).unwrap();
+    let exe = release(&user.join("inst"), "old-build");
+    release(&s.root.join("new"), "new-build");
+    let zip = s.root.join("new.zip");
+    let mut tar = Command::new("tar");
+    tar.args(["-a", "--options", "zip:compression=store", "-cf"]).arg(&zip).arg("-C").arg(s.root.join("new"));
+    assert!(tar.args(["h0x-core.exe", "conpty"]).status().unwrap().success());
+    // The releases site is a folder with a plain name.
+    let at = |p: &Path| format!("file:///{}", p.display().to_string().replace('\\', "/"));
+    let sha = h0x_core::platform::sha256(&std::fs::read(&zip).unwrap()).unwrap();
+    let list = json!({
+        "version": "99.0.0",
+        "generation": h0x_core::api::GENERATION,
+        "targets": {(h0x_core::releases::this_target()): {"url": at(&zip), "sha256": sha}},
+    });
+    std::fs::create_dir_all(s.root.join("latest/download")).unwrap();
+    std::fs::write(s.root.join("latest/download/latest.json"), list.to_string()).unwrap();
+    let out = cmd_at(&exe, &s.name, &s.root)
+        .env("H0X_CORE_RELEASES_URL", at(&s.root))
+        .env("TEMP", &temp)
+        .env("TMP", &temp)
+        .args(["--json", "update"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(marked(&exe, "new-build"), "h0x-core.exe swapped");
+    let left = std::fs::read_dir(&temp).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned());
+    let left: Vec<String> = left.filter(|name| name.starts_with("h0x-core-download-")).collect();
+    assert!(left.is_empty(), "the download stays: {left:?}");
+}
+
+#[test]
 fn a_terminal_gone_after_the_handoff_puts_the_previous_exe_back() {
     let s = Session::new();
     let exe = release(&s.root.join(r"Hyper Ox\my bin"), "old-build");
@@ -709,6 +745,23 @@ fn a_shell_line_runs_in_cmd_quotes_and_all_and_no_program_is_powershell() {
     let reply: Value = serde_json::from_str(&reply).unwrap();
     let shell = reply["result"]["argv"][0].as_str().unwrap_or_default().to_string();
     assert!(shell == "pwsh.exe" || shell == "powershell.exe", "{reply}");
+}
+
+#[test]
+fn an_empty_file_write_is_refused_unless_asked_for() {
+    let s = Session::new();
+    let kept = s.file("kept file.txt", "old");
+    let new = s.root.join("made").join("new.txt").display().to_string();
+    // `out` pipes nothing in.
+    for path in [&kept, &new] {
+        assert_eq!(s.out(&["file", "write", path]).0, 2, "{path}");
+    }
+    assert_eq!(std::fs::read_to_string(&kept).unwrap(), "old");
+    assert!(!s.root.join("made").exists());
+    for path in [&kept, &new] {
+        assert_eq!(s.out(&["file", "write", "--allow-empty", path]).0, 0, "{path}");
+        assert_eq!(std::fs::read(path).unwrap(), b"", "{path}");
+    }
 }
 
 #[test]
@@ -1269,4 +1322,56 @@ while ($true) {
     let sent = send("once more", false);
     assert!(sent.0, "{}", sent.1);
     s.shows(&parent, "got:once more");
+}
+
+#[test]
+fn a_killed_wait_leaves_the_childs_news_for_the_next_wait_and_its_exit_for_a_note() {
+    let s = Session::new();
+    let agent = s.file(
+        "parent.ps1",
+        r#"$e = [char]27
+[Console]::Out.Write("$e]7501;state=idle$e\"); [Console]::Out.Flush()
+while ($true) { $line = [Console]::In.ReadLine(); [Console]::Out.WriteLine("got:$line") }
+"#,
+    );
+    let child = s.file(
+        "child.ps1",
+        r#"$e = [char]27
+function report($s) { [Console]::Out.Write("$e]7501;state=$s$e\"); [Console]::Out.Flush() }
+function await($name) { while (!(Test-Path (Join-Path $PSScriptRoot $name))) { Start-Sleep -Milliseconds 20 } }
+report working; await a; report done; await b; report working; await c; exit 5
+"#,
+    );
+    let p = s.bg(&["powershell", "-NoProfile", "-File", &agent]);
+    let kid = s.bg(&["--parent", &p, "powershell", "-NoProfile", "-File", &child]);
+    let state = |word: &str| wait_until(word, || s.json(&["get", &kid])["status"]["state"] == word);
+    let wait = |args: &[&str]| {
+        let mut wait = cmd(&s.name, &s.root);
+        wait.env("H0X_TERMINAL_ID", &p).arg("wait").args(args).args(["--timeout", "20"]);
+        wait
+    };
+    // Nothing outside the core shows a wait, or that it noticed its caller is gone.
+    let kill_a_wait = |args: &[&str]| {
+        let mut wait = wait(args);
+        let mut wait = wait.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(wait.try_wait().unwrap().is_none(), "{args:?}: it must still wait");
+        wait.kill().unwrap();
+        wait.wait().unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+    };
+    wait_until("the parent reports", || s.json(&["get", &p])["reported"] == true);
+    state("working");
+    kill_a_wait(&["--children", "any"]);
+    s.file("a", "");
+    state("done");
+    let next: Value = serde_json::from_slice(&wait(&["--children", "any"]).output().unwrap().stdout).unwrap();
+    let told: Vec<&Value> = next["children"].as_array().unwrap().iter().map(|c| &c["terminal"]).collect();
+    assert_eq!(json!(told), json!([kid]), "{next}");
+
+    s.file("b", "");
+    state("working");
+    kill_a_wait(&[&kid]);
+    s.file("c", "");
+    s.shows(&p, &format!("got:<h0x>{kid} exited (exit 5)"));
 }

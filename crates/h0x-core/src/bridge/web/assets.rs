@@ -125,6 +125,12 @@ fn e2e_client_matches_the_vectors_on_both_paths() {
     node_test("e2e_client.test.mjs");
 }
 
+/// opencode_tui.test.mjs runs the OpenCode 2 plugin against a fake window.
+#[test]
+fn opencode_plugin_passes_its_node_tests() {
+    node_test("../../api/opencode_tui.test.mjs");
+}
+
 fn node_test(name: &str) {
     let file = format!("{}/src/bridge/web/{name}", env!("CARGO_MANIFEST_DIR"));
     let out = match std::process::Command::new("node").arg("--test").arg(&file).output() {

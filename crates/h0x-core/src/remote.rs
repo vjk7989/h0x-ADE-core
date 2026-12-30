@@ -956,13 +956,17 @@ fn deadline_for(core: &Core, method: &str, params: &Value) -> Duration {
         method == "terminal.wait" || (params["wait"] == true && matches!(method, "terminal.run" | "terminal.send"));
     let wait = match params["timeout"].as_f64() {
         Some(secs) => secs,
-        None => config.wait_timeout.unwrap_or(180.0),
+        None => config.wait_timeout.filter(|s| crate::config::span(*s).is_some()).unwrap_or(180.0),
     };
     // Only the remote core knows whether argv names one of its templates.
     let ready = if method == "terminal.run" { crate::templates::ready_timeout() } else { Duration::ZERO };
     config.machine_timeout()
         + ready
-        + if waits { Duration::from_secs_f64(wait.clamp(0.0, 86_400.0)) } else { Duration::ZERO }
+        + if waits {
+            Duration::try_from_secs_f64(wait.clamp(0.0, 86_400.0)).unwrap_or_default()
+        } else {
+            Duration::ZERO
+        }
 }
 
 fn waits(method: &str, params: &Value) -> bool {
