@@ -65,6 +65,10 @@ jobs:
       - uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1
         with:
           command: check
+      - uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1
+        with:
+          manifest-path: h0x-wt/Cargo.toml
+          command: check advisories licenses bans sources
       # The build script patches a copy of the source, also when Zig is a stub.
       - run: git submodule update --init --depth 1 vendor/ghostty
       - run: cargo clippy --locked --target x86_64-pc-windows-msvc --all-targets -- -D warnings
@@ -73,61 +77,38 @@ jobs:
           # Type-checking only: SQLite's C source is not compiled for Windows here.
           LIBSQLITE3_SYS_USE_PKG_CONFIG: "1"
 
-  # Hyper-0x Worktrees (h0x-wt, a modified worktrunk copy in h0x-wt/): its own workspace and
-  # toolchain. Builds and tests it, checks its advisories, licenses and sources, and hands the built binary
-  # to the test job, whose end-to-end test (tests/worktree.rs) runs it behind a real core.
-  wt:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { os: linux, runner: ubuntu-24.04, target: x86_64-unknown-linux-musl }
-          - { os: macos, runner: macos-15, target: aarch64-apple-darwin }
-          - { os: windows, runner: windows-2025, target: x86_64-pc-windows-msvc }
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
+  # A push to main whose exact tree already passed on its pull request does not take the test
+  # machines again: ci-tested finds the note the last job left. A change to what the caches are
+  # built from is tested in full, because only main runs save caches. In doubt: in full.
+  tested:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      skip: ${{ steps.look.outputs.skip }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 2
           persist-credentials: false
-      # The same version as h0x-wt/rust-toolchain.toml.
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
-        with:
-          toolchain: ${{ env.WT_RUST_TOOLCHAIN }}
-          targets: ${{ matrix.target }}
-      - if: matrix.os == 'linux'
-        run: sudo apt-get update && sudo apt-get install -y musl-tools
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          workspaces: h0x-wt
-          key: wt-${{ matrix.target }}
-          cache-bin: false
-          save-if: ${{ env.SAVE_CACHES }}
-      - name: Build
-        working-directory: h0x-wt
-        timeout-minutes: 25
-        run: cargo build --release --locked --target ${{ matrix.target }}
-      - name: Tests
-        working-directory: h0x-wt
-        # bash stops at the first failure on Windows too.
-        shell: bash
+      - id: look
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          cargo test --locked --lib --target ${{ matrix.target }}
-          # Of the program itself these groups; one of the others needs a file of upstream that is not here.
-          cargo test --locked --bins --target ${{ matrix.target }} -- cli:: commands::list commands::worktree commands::alias commands::custom commands::repository_ext summary::
-      - if: matrix.os == 'linux'
-        uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1
-        with:
-          manifest-path: h0x-wt/Cargo.toml
-          command: check advisories licenses bans sources
-      - if: matrix.os != 'windows'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: h0x-wt-${{ matrix.os }}
-          path: h0x-wt/target/${{ matrix.target }}/release/h0x-wt
-          if-no-files-found: error
-          retention-days: 1
+          if ! git diff --quiet HEAD^ HEAD -- ':(glob)**/Cargo.toml' ':(glob)**/Cargo.lock' ':(glob)**/rust-toolchain.toml' .cargo vendor .github/workflows/ci.yml; then
+            echo "what the caches are built from changed: testing in full"
+          elif run=$(scripts/ci-tested "$(git rev-parse 'HEAD^{tree}')"); then
+            echo "this tree passed in run $run"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "this tree has not passed yet: testing in full"
+          fi
 
+  # One job per system, h0x-wt included: a Mac that GitHub has no machine for holds up neither
+  # Linux nor Windows, and a run needs one Mac instead of two.
   test:
     strategy:
       fail-fast: false
@@ -140,14 +121,21 @@ jobs:
           - { os: linux, runner: ubuntu-24.04, target: x86_64-unknown-linux-musl, threads: 4 }
           - { os: macos, runner: macos-15, target: aarch64-apple-darwin, threads: 2 }
           - { os: windows, runner: windows-2025, target: x86_64-pc-windows-msvc, threads: 2 }
-    needs: wt
+    needs: tested
+    if: ${{ !cancelled() && needs.tested.outputs.skip != 'true' }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: true
           persist-credentials: false
+      # h0x-wt's toolchain goes in first: the core's, installed next, stays the default, and
+      # h0x-wt/rust-toolchain.toml (the same version) picks this one inside h0x-wt/.
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: ${{ env.WT_RUST_TOOLCHAIN }}
+          targets: ${{ matrix.target }}
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
@@ -180,20 +168,29 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: ${{ matrix.target }}-dev
+          workspaces: |
+            .
+            h0x-wt
           cache-workspace-crates: true
           cache-bin: false
           save-if: ${{ env.SAVE_CACHES }}
-      # The built h0x-wt for tests/worktree.rs (Unix only).
-      - if: matrix.os != 'windows'
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: h0x-wt-${{ matrix.os }}
-          path: ${{ runner.temp }}/wt
-      - if: matrix.os != 'windows'
+      # Hyper-0x Worktrees (h0x-wt, a modified worktrunk copy in h0x-wt/): its own workspace and
+      # toolchain. tests/worktree.rs below runs the built binary behind a real core.
+      - name: Build h0x-wt
+        working-directory: h0x-wt
+        timeout-minutes: 25
+        run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: Test h0x-wt
+        working-directory: h0x-wt
+        # bash stops at the first failure on Windows too.
         shell: bash
         run: |
-          chmod +x "$RUNNER_TEMP/wt/h0x-wt"
-          echo "H0X_WT_BIN=$RUNNER_TEMP/wt/h0x-wt" >> "$GITHUB_ENV"
+          cargo test --locked --lib --target ${{ matrix.target }}
+          # Of the program itself these groups; one of the others needs a file of upstream that is not here.
+          cargo test --locked --bins --target ${{ matrix.target }} -- cli:: commands::list commands::worktree commands::alias commands::custom commands::repository_ext summary::
+      # For tests/worktree.rs (Unix only).
+      - if: matrix.os != 'windows'
+        run: echo "H0X_WT_BIN=$GITHUB_WORKSPACE/h0x-wt/target/${{ matrix.target }}/release/h0x-wt" >> "$GITHUB_ENV"
       - name: Clippy
         # A stuck build fails here, not at the job's limit.
         timeout-minutes: 20
@@ -282,11 +279,28 @@ jobs:
           if [ -z "$tag" ]; then echo "no release yet: nothing to upgrade from"; exit 0; fi
           scripts/upgrade-test.sh "$tag"
 
-  # Keep the required check name stable; every platform and upgrade must pass.
+  # Keep the required check name stable; every platform and upgrade must pass. Skipped tests
+  # count only when the same tree passed before.
   ci-ok:
-    needs: [lint, wt, test, upgrade]
+    needs: [tested, lint, test, upgrade]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - run: '[ "${{ needs.lint.result }}" = success ] && [ "${{ needs.wt.result }}" = success ] && [ "${{ needs.test.result }}" = success ] && [ "${{ needs.upgrade.result }}" = success ]'
+      - run: '[ "${{ needs.lint.result }}" = success ] && [ "${{ needs.upgrade.result }}" = success ] && { [ "${{ needs.test.result }}" = success ] || [ "${{ needs.test.result }} ${{ needs.tested.outputs.skip }}" = "skipped true" ]; }'
+      # For scripts/ci-tested. GITHUB_SHA is what the jobs checked out (on a PR, the merge with main).
+      - name: Note the tree that passed
+        if: needs.test.result == 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tree=$(gh api "repos/$GITHUB_REPOSITORY/git/commits/$GITHUB_SHA" --jq .tree.sha)
+          echo "$tree" > tree.txt
+          echo "TREE=$tree" >> "$GITHUB_ENV"
+      - if: needs.test.result == 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tested-${{ env.TREE }}
+          path: tree.txt
+          retention-days: 14
+          overwrite: true
