@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+## [0.1.34] - 2026-12-30
+
+Ready for Pavii Memory in the Hyper-0x app.
+
+### Added
+- Pavii Memory for Claude Code: a terminal started with `H0X_PAVII_MEMORY=1` and `H0X_PAVII_MEMORY_DIR` (the folder with Pavii Memory) gives Claude its memory hooks. The Hyper-0x app sets both when its Pavii Memory switch is on; without them nothing changes. Claude started with its own `--settings` gets no memory hooks.
+
 ## [0.1.33] - 2026-12-30
 
 Fixes for sub-sessions, OpenCode 2, updates and Windows.
