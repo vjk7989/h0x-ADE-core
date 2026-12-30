@@ -5,10 +5,12 @@ class Hyper0xAde < Formula
   license "Apache-2.0"
 
   on_macos do
-    url "https://github.com/hyper-0x/h0x-ADE-Releases/releases/download/v#{version}/h0x-ade-macos-aarch64.tar.gz"
-    sha256 "660c7fcc904461b233b092a05660551ccbaf71ed38b48a954eabf49e276a3922"
-
     depends_on arch: :arm64
+
+    on_arm do
+      url "https://github.com/hyper-0x/h0x-ADE-Releases/releases/download/v#{version}/h0x-ade-macos-aarch64.tar.gz"
+      sha256 "660c7fcc904461b233b092a05660551ccbaf71ed38b48a954eabf49e276a3922"
+    end
   end
 
   on_linux do
@@ -49,5 +51,9 @@ class Hyper0xAde < Formula
       EOS
     end
     text
+  end
+
+  test do
+    assert_match version.to_s, shell_output("#{bin}/h0x-ade --version")
   end
 end

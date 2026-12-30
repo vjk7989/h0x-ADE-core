@@ -44,5 +44,5 @@ else
   test ! -e "$(brew --prefix hyper-0x-ade)/libexec/h0x-ade.svg" && echo "ok   the app leaves updates to Homebrew"
 fi
 starts fresh
-brew style $f || echo "note: style"
+brew style $f; brew test $f; echo "ok   style and test"
 echo "ALL PASS"

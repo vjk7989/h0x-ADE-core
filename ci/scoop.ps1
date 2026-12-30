@@ -5,7 +5,7 @@ Invoke-WebRequest -UseBasicParsing https://get.scoop.sh -OutFile "$env:RUNNER_TE
 & "$env:RUNNER_TEMP\get.ps1" -RunAsAdmin -ScoopDir $env:SCOOP
 $env:PATH = "$env:SCOOP\shims;$env:PATH"
 $src = "$env:RUNNER_TEMP\bucket"; New-Item -ItemType Directory -Force "$src\bucket" | Out-Null
-function Save($from, $name) { Copy-Item "$here\$from\hyper-0x-ade.json" "$src\bucket\" -Force; git -C $src add -A; git -C $src -c user.name=t -c user.email=t@example.invalid commit -qm $name; if ($LASTEXITCODE) { throw "commit $name" } }
+function Save($from, $name) { Remove-Item "$src\bucket\*"; git -C $src rm -rq --cached --ignore-unmatch bucket; Copy-Item "$here\$from\hyper-0x-ade.json" "$src\bucket\" -Force; git -C $src add -A; git -C $src -c user.name=t -c user.email=t@example.invalid commit -qm $name; if ($LASTEXITCODE) { throw "commit $name" } }
 git init -q -b main $src
 Save old old
 $app = "$env:SCOOP\apps\hyper-0x-ade\current"
