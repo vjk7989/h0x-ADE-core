@@ -2,7 +2,7 @@
 # Each tool installs into its own empty home; the app and the core must start there.
 set -uo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
-work=$RUNNER_TEMP/n; mkdir -p "$work/pkg" "$work/reg" "$work/tools"; cd "$work"
+work=$RUNNER_TEMP/n; [ "$RUNNER_OS" = Windows ] && work=$(cygpath -u "$work"); mkdir -p "$work/pkg" "$work/reg" "$work/tools"; cd "$work"
 reg=http://localhost:4873/
 win=; [ "$RUNNER_OS" = Windows ] && win=1
 native() { if [ -n "$win" ]; then cygpath -w "$1"; else echo "$1"; fi; }
