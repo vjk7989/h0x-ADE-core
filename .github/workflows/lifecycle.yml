@@ -52,7 +52,7 @@ jobs:
       - name: Run the lifecycle cases
         run: |
           if [ "$RUNNER_OS" = Windows ]; then root=$(cygpath -u "$RUNNER_TEMP")/lc; else root=$RUNNER_TEMP/lc; fi
-          P_ONLY="p aa53 aa54 a c1 c2" APP_NEW=0.1.55 E2E_ROOT=$root bash scripts/e2e/lifecycle.sh
+          P_ONLY="p aa53 aa54 a c1 c2" APP_NEW=0.1.56 E2E_ROOT=$root bash scripts/e2e/lifecycle.sh
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
