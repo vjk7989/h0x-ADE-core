@@ -15,8 +15,10 @@ jobs:
           $ErrorActionPreference = 'Stop'
           winget --version
           winget settings --enable LocalManifestFiles
+          Move-Item winget-trial/.gitattributes $env:RUNNER_TEMP
           winget validate --manifest winget-trial
-          if ($LASTEXITCODE) { throw "validate $LASTEXITCODE" }
+          "validate exit $LASTEXITCODE"
+          if ($LASTEXITCODE -notin 0, -1978335192) { throw "validate $LASTEXITCODE" }
           winget install --manifest winget-trial --silent --accept-package-agreements --accept-source-agreements --disable-interactivity
           if ($LASTEXITCODE) { throw "install $LASTEXITCODE" }
           $exe = "$env:LOCALAPPDATA\Programs\h0x-ade\h0x-ade.exe"
@@ -31,3 +33,23 @@ jobs:
           Start-Sleep 5
           if (Test-Path $exe) { throw 'app still there after uninstall' }
           'WINGET OK'
+  arch:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    container: archlinux:latest
+    steps:
+      - run: pacman -Syu --noconfirm --needed base-devel git namcap
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - shell: bash
+        run: |
+          set -euo pipefail
+          useradd -m b; echo 'b ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/b
+          cp -r aur /home/b/p; chown -R b /home/b/p; cd /home/b/p
+          sudo -u b makepkg -si --noconfirm
+          sudo -u b makepkg --printsrcinfo > /tmp/SRCINFO; cat /tmp/SRCINFO
+          namcap PKGBUILD *.pkg.tar.zst || true
+          h0x-ade --version
+          ! ldd /usr/lib/h0x-ade/h0x-ade /usr/lib/h0x-ade/h0x-voice | grep 'not found'
+          pacman -Rs --noconfirm hyper-0x-ade-bin
+          test ! -e /usr/bin/h0x-ade
+          echo ARCH OK

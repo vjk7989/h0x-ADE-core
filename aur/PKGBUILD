@@ -1,0 +1,38 @@
+# Maintainer: Buckleson
+pkgname=hyper-0x-ade-bin
+pkgver=0.1.55
+pkgrel=1
+pkgdesc='An Agentic Development Environment: your coding agents in one window, with checks you can turn on'
+arch=('x86_64' 'aarch64')
+url='https://app.hyper0x.org'
+license=('Apache-2.0')
+provides=('hyper-0x-ade')
+conflicts=('hyper-0x-ade')
+depends=('alsa-lib' 'fontconfig' 'gcc-libs' 'glibc' 'libxkbcommon' 'libxkbcommon-x11' 'libxcb' 'vulkan-icd-loader' 'wayland')
+options=('!strip' '!debug')
+_base="https://github.com/hyper-0x/h0x-ADE-Releases/releases/download/v$pkgver"
+source_x86_64=("h0x-ade-$pkgver-x86_64.tar.gz::$_base/h0x-ade-linux-x86_64.tar.gz")
+source_aarch64=("h0x-ade-$pkgver-aarch64.tar.gz::$_base/h0x-ade-linux-aarch64.tar.gz")
+sha256sums_x86_64=('82ce7752258d991dc89b2f0ff0d7370f92d3282e9b0771b6fb0b00b11fb999c3')
+sha256sums_aarch64=('2f5feccfadfc40447b97175fc1a6dc614d6ccf63e4b0e5123b6409108bab0719')
+
+package() {
+  cd h0x-ade
+  # The app updates itself only when h0x-ade.svg is beside it; here pacman does.
+  install -Dm755 -t "$pkgdir/usr/lib/h0x-ade" h0x-ade h0x-voice
+  install -Dm644 -t "$pkgdir/usr/share/licenses/$pkgname" LICENSE
+  cp -r THIRD-PARTY-NOTICES "$pkgdir/usr/share/licenses/$pkgname/"
+  install -Dm644 h0x-ade.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/h0x-ade.svg"
+  install -d "$pkgdir/usr/bin"
+  ln -s /usr/lib/h0x-ade/h0x-ade "$pkgdir/usr/bin/h0x-ade"
+  install -Dm644 /dev/stdin "$pkgdir/usr/share/applications/h0x-ade.desktop" <<X
+[Desktop Entry]
+Type=Application
+Name=Hyper-0x ADE
+Exec=h0x-ade
+Icon=h0x-ade
+Terminal=false
+Categories=Development;
+StartupWMClass=h0x-ade
+X
+}
