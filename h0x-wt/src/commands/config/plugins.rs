@@ -15,7 +15,7 @@ use crate::commands::is_worktree_at_expected_path;
 use crate::output::print_json;
 use crate::output::prompt::{PromptResponse, prompt_yes_no_preview};
 
-const MARKETPLACE_SOURCE: &str = "vjk7989/h0x-ADE-core";
+const MARKETPLACE_SOURCE: &str = "max-sixty/worktrunk";
 const MARKETPLACE_NAME: &str = "worktrunk";
 /// `PLUGIN@MARKETPLACE` selector `claude plugin install` / `uninstall` take,
 /// and the `id` Claude Code lists the plugin under.
