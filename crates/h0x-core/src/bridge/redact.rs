@@ -14,8 +14,10 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 const MARK: &str = "[redacted]";
-/// How far a key name, the gap after `Bearer`, or a key block's header line may reach.
+/// How far a key name, the blanks around its separator, the gap after `Bearer`, or a key block's
+/// header line may reach.
 const NAME: usize = 64;
+const BLANKS: usize = 64;
 const GAP: usize = 8;
 const HEADER: usize = 80;
 
@@ -63,18 +65,28 @@ pub fn redact(text: &str) -> String {
 /// The byte ranges `redact` cuts out of `text`: in order, apart, on character boundaries.
 pub(crate) fn cuts(text: &str) -> Vec<(usize, usize)> {
     let b = text.as_bytes();
-    let mut cuts = Vec::new();
+    let mut cuts: Vec<(usize, usize)> = Vec::new();
     let mut i = 0;
+    let mut no_jwt = 0;
     while i < b.len() {
         let word_start = i == 0 || !is_word(b[i - 1]);
-        let cut = (if word_start { prefixed(b, i).map(|end| (i, end)).or_else(|| bearer(text, i)) } else { None })
-            .or_else(|| if matches!(b[i], b'=' | b':') { assigned(b, i) } else { None })
-            .or_else(|| pem(b, i));
+        let cut = (if word_start {
+            prefixed(b, i, &mut no_jwt).map(|end| (i, end)).or_else(|| bearer(text, i))
+        } else {
+            None
+        })
+        .or_else(|| if matches!(b[i], b'=' | b':') { assigned(b, i) } else { None })
+        .or_else(|| pem(b, i))
+        .or_else(|| pem_tail(b, i));
         match cut {
-            Some((start, mut end)) => {
+            Some((mut start, mut end)) => {
                 // A key block's header search stops after so many bytes, maybe inside a character.
                 while !text.is_char_boundary(end) {
                     end += 1;
+                }
+                // A key's lines above its END line may hold earlier cuts.
+                while let Some(earlier) = cuts.pop_if(|c| c.1 > start) {
+                    start = start.min(earlier.0);
                 }
                 cuts.push((start, end));
                 i = end;
@@ -95,12 +107,21 @@ fn is_secret(c: u8) -> bool {
 }
 
 /// A token with a known prefix (sk-, ghp_, xoxb-, AKIA...) starting at `i`: where it ends.
-fn prefixed(b: &[u8], i: usize) -> Option<usize> {
+/// No JWT starts before `no_jwt`.
+fn prefixed(b: &[u8], i: usize, no_jwt: &mut usize) -> Option<usize> {
     let rest = &b[i..];
     let dashed = |c: u8| is_word(c) || c == b'-';
     let upper = |c: u8| c.is_ascii_uppercase() || c.is_ascii_digit();
     if rest.starts_with(b"eyJ") {
-        return jwt(rest).map(|n| i + n);
+        if i < *no_jwt {
+            return None;
+        }
+        let end = jwt(rest).map(|n| i + n);
+        if end.is_none() {
+            // A later start in the same run meets the same bytes and fails too.
+            *no_jwt = i + rest.iter().take_while(|c| dashed(**c)).count();
+        }
+        return end;
     }
     let github = [b"ghp_".as_slice(), b"gho_", b"ghu_", b"ghs_", b"ghr_", b"github_pat_"];
     let stripe = [b"sk_live_".as_slice(), b"sk_test_", b"rk_live_", b"rk_test_"];
@@ -168,11 +189,11 @@ fn bearer(text: &str, i: usize) -> Option<(usize, usize)> {
 }
 
 /// The value after `api_key=`, `"token": "..."`, `PASSWORD = ...` and the like,
-/// at the `=` or `:` at `i`: all of it, up to whitespace, a closing quote
+/// at the `=`, `:`, `:=`, `=>` or `==` at `i`: all of it, up to whitespace, a closing quote
 /// (escaped or not), `,`, `;` or `}`. Spaces and tabs may surround the separator.
 fn assigned(b: &[u8], i: usize) -> Option<(usize, usize)> {
     let blank = |c: &&u8| matches!(c, b' ' | b'\t');
-    let mut end = i - b[i.saturating_sub(GAP)..i].iter().rev().take_while(blank).count();
+    let mut end = i - b[i.saturating_sub(BLANKS)..i].iter().rev().take_while(blank).count();
     if end > 0 && matches!(b[end - 1], b'"' | b'\'') {
         end -= 1;
         if end > 0 && b[end - 1] == b'\\' {
@@ -191,8 +212,9 @@ fn assigned(b: &[u8], i: usize) -> Option<(usize, usize)> {
         b'\\' if matches!(b.get(k + 1), Some(b'"' | b'\'')) => 2,
         _ => 0,
     };
-    let mut at = i + 1;
-    while at < b.len() && at < i + 1 + GAP {
+    let from = i + if matches!(b.get(i..i + 2), Some(b":=" | b"=>" | b"==")) { 2 } else { 1 };
+    let mut at = from;
+    while at < b.len() && at < from + BLANKS {
         let step = if matches!(b[at], b' ' | b'\t') { 1 } else { quote(at) };
         if step == 0 {
             break;
@@ -212,13 +234,42 @@ fn pem(b: &[u8], i: usize) -> Option<(usize, usize)> {
     }
     let header = &b[i..b.len().min(i + HEADER)];
     let line_end = i + header.iter().position(|c| *c == b'\n').unwrap_or(header.len());
-    find(&b[i..line_end], b"KEY-----")?;
+    let header = &b[i..line_end];
+    find(header, b"KEY-----").or_else(|| find(header, b"PRIVATE KEY BLOCK-----"))?;
     let Some(p) = find(&b[line_end..], b"-----END ") else { return Some((i, b.len())) };
     let after = line_end + p + 9;
     let tail = &b[after..b.len().min(after + HEADER)];
     let end = find(tail, b"-----").map(|q| after + q + 5);
     let end = end.unwrap_or_else(|| after + tail.iter().position(|c| *c == b'\n').unwrap_or(tail.len()));
     Some((i, end))
+}
+
+/// A private key's END line at `i` whose BEGIN line is not in the text: from
+/// the first of the base64 lines right above it through the line itself.
+fn pem_tail(b: &[u8], i: usize) -> Option<(usize, usize)> {
+    if !b[i..].starts_with(b"-----END ") {
+        return None;
+    }
+    let line_start = i - b[..i].iter().rev().take_while(|c| matches!(c, b' ' | b'\t')).count();
+    if line_start == 0 || b[line_start - 1] != b'\n' {
+        return None;
+    }
+    let tail = &b[i..b.len().min(i + HEADER)];
+    let line = &tail[..tail.iter().position(|c| *c == b'\n').unwrap_or(tail.len())];
+    let end = [b"PRIVATE KEY-----".as_slice(), b"PRIVATE KEY BLOCK-----"]
+        .into_iter()
+        .find_map(|mark| find(line, mark).map(|p| i + p + mark.len()))?;
+    let mut start = line_start;
+    while start > 0 {
+        let above = &b[..start - 1];
+        let from = above.iter().rposition(|c| *c == b'\n').map_or(0, |p| p + 1);
+        let body = above[from..].trim_ascii();
+        if body.is_empty() || !body.iter().all(|c| c.is_ascii_alphanumeric() || b"+/=".contains(c)) {
+            break;
+        }
+        start = from;
+    }
+    (start < line_start).then_some((start, end))
 }
 
 fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {

@@ -11,6 +11,11 @@ use crate::rpc::RpcError;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 
+/// Most characters of each field; what it says may come from another machine.
+const MAX_AGENT: usize = 64;
+const MAX_FOLDER: usize = 200;
+const MAX_EXCERPT: usize = 200;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Kind {
     /// Blocked on a person (a permission, a question).
@@ -141,17 +146,25 @@ impl Notices {
                 Some(reason) if reason != "exited" => reason.into(),
                 _ => status(record).0,
             },
-            (_, Some(said)) => redact(said).chars().take(200).collect(),
-            (_, None) => String::new(),
+            (_, said) => said.unwrap_or_default().into(),
         };
         Some(Notice {
             terminal: address,
-            agent: redact(&label(record)),
-            folder: redact(cwd(record).unwrap_or_default()),
+            agent: short(&label(record), MAX_AGENT),
+            folder: short(cwd(record).unwrap_or_default(), MAX_FOLDER),
             kind,
-            excerpt,
+            excerpt: short(&excerpt, MAX_EXCERPT),
         })
     }
+}
+
+/// `text` redacted, then cut to at most `max` characters, the last one `…` if cut.
+fn short(text: &str, max: usize) -> String {
+    let mut text = redact(text);
+    if text.chars().nth(max).is_some() {
+        text = text.chars().take(max - 1).chain(['…']).collect();
+    }
+    text
 }
 
 /// Subscribes to every terminal here and on connected machines and calls
@@ -306,7 +319,7 @@ mod tests {
         let mut n = Notices::new(0, &snapshot());
         let msg = format!("{} sk-abcdefghijklmnopqrstuv", "x".repeat(190));
         let cut = n.line(&event("status", "t1", status("blocked", &msg)), 0).remove(0).excerpt;
-        assert_eq!(cut, format!("{} [redacted", "x".repeat(190)));
+        assert_eq!(cut, format!("{} [redacte…", "x".repeat(190)));
         let wide = n.line(&event("status", "m/t2", status("error", &"é".repeat(500))), 0).remove(0).excerpt;
         assert_eq!(wide.chars().count(), 200, "characters, not bytes");
     }
@@ -335,7 +348,7 @@ mod tests {
         n.line(&missed, 0);
         assert_eq!(n.line(&event("status", "t7", status("error", "")), 0)[0].folder, "/y");
         let long = "x".repeat(500);
-        assert_eq!(n.line(&event("status", "t5", status("blocked", &long)), 0)[0].excerpt.len(), 200);
+        assert_eq!(n.line(&event("status", "t5", status("blocked", &long)), 0)[0].excerpt.chars().count(), 200);
     }
 
     #[test]

@@ -233,6 +233,8 @@ pub(super) struct Planned {
     answer: Option<(String, String)>,
     /// The terminal was blocked when this was planned: it must still be when it runs.
     was_blocked: bool,
+    /// A send or keys: the program in front when it was asked, checked again when it runs.
+    front: Option<String>,
 }
 
 /// A destructive command waiting for its confirmation. It is void once the
@@ -439,25 +441,7 @@ impl Bridge {
             Command::Confirm { token } => match self.take(me, locks, token, now) {
                 Some(planned) => {
                     let what = redact(&planned.what);
-                    // The terminal may have changed since the person was asked.
-                    let still = match &planned.answer {
-                        Some(asked) => {
-                            let address = planned.params["terminal"].as_str().unwrap_or_default();
-                            call("terminal.get", json!({"terminal": address})).and_then(|t| {
-                                if planned.was_blocked && t["status"]["state"] != "blocked" {
-                                    return Err(failed(format!("{address} is no longer waiting on you")));
-                                }
-                                answerable(&t, address)?;
-                                if seen(&t) != *asked {
-                                    return Err(failed(format!(
-                                        "{address} changed since you were asked; nothing was pressed"
-                                    )));
-                                }
-                                Ok(())
-                            })
-                        }
-                        None => Ok(()),
-                    };
+                    let still = still_as_asked(call, &planned);
                     (done(still.and_then(|()| perform(call, planned))), Some(what))
                 }
                 None => {
@@ -535,8 +519,35 @@ fn read(
 ) -> Result<String, RpcError> {
     let lines = lines.clamp(1, MAX_LINES);
     let r = call("terminal.read", json!({"terminal": terminal, "lines": lines}))?;
-    let text: Vec<&str> = r["text"].as_str().unwrap_or_default().trim_end().lines().collect();
+    // Blanked before it is cut: a key block may start above the lines shown.
+    let text = redact(r["text"].as_str().unwrap_or_default());
+    let text: Vec<&str> = text.trim_end().lines().collect();
     Ok(text[text.len().saturating_sub(lines)..].join("\n"))
+}
+
+/// The terminal may have changed since the person was asked.
+fn still_as_asked(call: &impl Fn(&str, Value) -> Result<Value, RpcError>, planned: &Planned) -> Result<(), RpcError> {
+    if planned.answer.is_none() && planned.front.is_none() {
+        return Ok(());
+    }
+    let address = planned.params["terminal"].as_str().unwrap_or_default();
+    let t = call("terminal.get", json!({"terminal": address}))?;
+    if let Some(front) = &planned.front {
+        let now = program_name(&t);
+        if now != front {
+            return Err(failed(format!("{address} now runs {now}, not {front}; nothing was typed")));
+        }
+    }
+    if let Some(asked) = &planned.answer {
+        if planned.was_blocked && t["status"]["state"] != "blocked" {
+            return Err(failed(format!("{address} is no longer waiting on you")));
+        }
+        answerable(&t, address)?;
+        if seen(&t) != *asked {
+            return Err(failed(format!("{address} changed since you were asked; nothing was pressed")));
+        }
+    }
+    Ok(())
 }
 
 /// The core call a command makes, and whether a person must confirm it
@@ -546,7 +557,8 @@ fn plan(
     call: &impl Fn(&str, Value) -> Result<Value, RpcError>,
     command: &Command,
 ) -> Result<(Planned, bool), RpcError> {
-    let planned = |method, params, what: String| Planned { method, params, what, answer: None, was_blocked: false };
+    let planned =
+        |method, params, what: String| Planned { method, params, what, answer: None, was_blocked: false, front: None };
     if let Command::Run { folder, command } = command {
         if command.trim().is_empty() {
             return Err(failed("nothing to run"));
@@ -576,20 +588,22 @@ fn plan(
         false => format!("{address} ({} in {})", program_name(&t), cwd(&t).unwrap_or("?")),
     };
     let press = |names: &[&str]| json!({"terminal": address, "keys": names});
+    let typing = |planned| Planned { front: Some(program_name(&t).into()), ..planned };
     Ok(match command {
         Command::Send { text, .. } => {
             if text.is_empty() {
                 return Err(failed("nothing to send"));
             }
             let what = format!("type {} characters into {place} and press enter", text.chars().count());
-            (planned("terminal.send", json!({"terminal": address, "text": text}), what), !known)
+            (typing(planned("terminal.send", json!({"terminal": address, "text": text}), what)), !known)
         }
         Command::Keys { keys, .. } => {
             if keys.is_empty() {
                 return Err(failed("no keys to press"));
             }
             let names: Vec<&str> = keys.iter().map(|k| k.name()).collect();
-            (planned("terminal.keys", press(&names), format!("press {} in {place}", names.join(" "))), !known)
+            let what = format!("press {} in {place}", names.join(" "));
+            (typing(planned("terminal.keys", press(&names), what)), !known)
         }
         Command::Approve { .. } | Command::Deny { .. } => {
             let yes = matches!(command, Command::Approve { .. });
