@@ -1301,8 +1301,9 @@ while ($true) {
     assert_eq!(
         std::fs::read_to_string(s.root.join("args")).unwrap().trim(),
         format!(
-            "--prompt [fix the typo When this is done, or if you are stuck, \
-             report the result with h0x-core send {parent} 'RESULT']"
+            "--prompt [fix the typo When done or stuck, send one report with h0x-core send {parent} 'MESSAGE'. \
+             Its first line is DONE: or BLOCKED: plus one sentence. Then short lines: files, commit or branch, \
+             checks run and results, what is open or needed to go on. Put long text in a file and send its path.]"
         )
     );
 
