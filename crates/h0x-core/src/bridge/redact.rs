@@ -227,13 +227,20 @@ fn assigned(text: &str, i: usize) -> Option<(usize, usize)> {
         at += quote(at); // the one right after the last blank
     }
     let ends = |k: usize| b[k].is_ascii_whitespace() || b",;}".contains(&b[k]) || quote(k) > 0;
-    let end = at + (at..b.len()).take_while(|k| !ends(*k)).count();
-    // `Bearer <token>` and a key block hold blanks: the value goes on to their end.
-    let more = (at..end).rev().find_map(|k| {
-        let bearer = if is_word(b[k - 1]) { None } else { bearer(text, k) };
-        bearer.or_else(|| pem(b, k))
-    });
-    let end = more.map_or(end, |(_, more)| end.max(more));
+    let mut end = at + (at..b.len()).take_while(|k| !ends(*k)).count();
+    // `Bearer <token>` and a key block hold blanks: the value goes on to their end, where the
+    // next one may start.
+    let mut from = at;
+    while let Some(more) = (from..end)
+        .rev()
+        .find_map(|k| {
+            let bearer = if is_word(b[k - 1]) { None } else { bearer(text, k) };
+            bearer.or_else(|| pem(b, k))
+        })
+        .filter(|more| more.1 > end)
+    {
+        (from, end) = (end, more.1);
+    }
     (end > at).then_some((at, end))
 }
 
