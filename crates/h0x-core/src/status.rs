@@ -122,6 +122,11 @@ pub(crate) fn plain(text: &str) -> String {
     out
 }
 
+/// `plain` for one value on a line: a tab or line break becomes a space, so no words join.
+pub(crate) fn one_line(text: &str) -> String {
+    plain(&text.replace(['\n', '\r', '\t'], " "))
+}
+
 /// The bytes of a subdivision flag's tags (England, Scotland, ...) at the start of `after` a black
 /// flag, 0 when there is no whole short sequence.
 fn flag_tags(after: &str) -> usize {
@@ -783,5 +788,66 @@ mod tests {
         assert_eq!(send(&title, &msg), Some((String::new(), "ab".into())), "at the limits, all invisible");
         assert_eq!(send(&format!("{title}a"), "x"), None, "a title one byte over is refused whole");
         assert_eq!(send("x", &format!("{msg}a")), None, "a msg one byte over is refused whole");
+    }
+
+    #[test]
+    fn invisible_fillers_and_tags_go_and_their_neighbours_stay() {
+        assert_eq!(plain(""), "");
+        for c in ['\u{ad}', '\u{115f}', '\u{1160}', '\u{3164}', '\u{ffa0}', '\u{e0000}', '\u{e0041}', '\u{e007f}'] {
+            assert_eq!(plain(&format!("a{c}b")), "ab", "{c:?}");
+        }
+        let near = [
+            '\u{ac}',
+            '\u{ae}',
+            '\u{115e}',
+            '\u{1161}',
+            '\u{2027}',
+            '\u{3163}',
+            '\u{3165}',
+            '\u{ff9f}',
+            '\u{ffa1}',
+            '\u{dffff}',
+            '\u{e0080}',
+            '\u{e0100}',
+        ];
+        for text in near.map(|c| format!("a{c}b")) {
+            assert_eq!(plain(&text), text, "{text:?}");
+        }
+        let hangul = "\u{1112}\u{1161}\u{11ab} \u{d55c}\u{ad6d}";
+        assert_eq!(plain(hangul), hangul, "a syllable in parts keeps them");
+    }
+
+    /// `letters` as tag characters.
+    fn tags(letters: &str) -> String {
+        letters.chars().filter_map(|c| char::from_u32(0xE0000 + c as u32)).collect()
+    }
+
+    #[test]
+    fn flags_of_countries_within_a_country_stay_whole() {
+        // Three to six letters: the shortest and the longest there are, side by side and before text.
+        for code in ["abc", "gbeng", "gbsct", "usca12"] {
+            let flag = format!("\u{1f3f4}{}\u{e007f}", tags(code));
+            let text = format!("{flag}{flag} x");
+            assert_eq!(plain(&text), text, "{code}");
+        }
+        let pirate = "\u{1f3f4}\u{200d}\u{2620}\u{fe0f}";
+        assert_eq!(plain(pirate), pirate);
+        assert_eq!(plain("\u{1f3f4}"), "\u{1f3f4}");
+    }
+
+    #[test]
+    fn tags_that_make_no_flag_are_removed() {
+        let end = '\u{e007f}';
+        for broken in [
+            format!("{}{end}", tags("ab")),
+            format!("{}{end}", tags("abcdefg")),
+            format!("{}{end}", tags(&"a".repeat(1000))),
+            format!("{}{end}", tags("GBENG")),
+            tags("gbeng"),
+            end.to_string(),
+        ] {
+            assert_eq!(plain(&format!("\u{1f3f4}{broken}x")), "\u{1f3f4}x", "{broken:?}");
+        }
+        assert_eq!(plain(&format!("a{}{end}b", tags("gbeng"))), "ab", "no black flag before them");
     }
 }

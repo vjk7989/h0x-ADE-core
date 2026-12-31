@@ -320,7 +320,8 @@ async fn supervise(core: Arc<Core>, id: String) {
         let hello = json!({"framed": true, "core": core.info, "calls_you": m.name, "features": crate::api::FEATURES});
         match crate::machines::dial(&core.paths, m.reach(), m.session.as_deref(), hello).await {
             Ok(d) if d.hello["core"]["id"] != m.id.as_str() => {
-                down(&mut core.lock(), format!("a different core answers there ({})", d.hello["core"]["id"]));
+                let id: String = crate::status::one_line(&d.hello["core"]["id"].to_string()).chars().take(80).collect();
+                down(&mut core.lock(), format!("a different core answers there ({id})"));
             }
             Ok(d) => {
                 backoff = Duration::from_millis(250);

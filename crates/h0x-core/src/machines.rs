@@ -494,7 +494,7 @@ fn last_line(b: &[u8]) -> String {
 
 /// Text from the other computer, fit to print here and not endless.
 fn shown(text: &str) -> String {
-    crate::status::plain(&text.replace('\t', " ")).chars().take(500).collect()
+    crate::status::one_line(text).chars().take(500).collect()
 }
 
 /// One command run there: long enough to copy h0x-core over a slow link.
@@ -943,5 +943,32 @@ mod tests {
             assert_eq!(collect(io::repeat(b'x').take(printed as u64)).recv().unwrap().len(), kept);
         }
         assert_eq!(collect(io::repeat(b'x')).recv().unwrap().len(), MAX_PAYLOAD + 1);
+    }
+
+
+    #[test]
+    fn text_from_the_other_computer_is_fit_to_print_and_at_most_500_characters() {
+        assert_eq!(shown(""), "");
+        assert_eq!(shown("a\tb\u{1b}[31m\u{202e}c\u{9b}\u{7}"), "a b[31mc");
+        assert_eq!(shown(r"\\srv\share\new: C:\table"), r"\\srv\share\new: C:\table");
+        for c in ["x", "\u{e9}", "\u{1f980}"] {
+            assert_eq!(shown(&c.repeat(500)), c.repeat(500));
+            assert_eq!(shown(&c.repeat(501)), c.repeat(500));
+        }
+        assert_eq!(shown(&format!("{}{}", "\u{200b}".repeat(600), "x".repeat(500))), "x".repeat(500));
+    }
+
+    #[test]
+    fn the_last_line_is_the_last_one_with_text() {
+        assert_eq!(last_line(b""), "");
+        assert_eq!(last_line(b"\r\n \n"), "");
+        assert_eq!(last_line(b"first\r\n h0x-core\t1.0 \x1b[0m\r\n\n"), "h0x-core 1.0 [0m");
+        assert_eq!(last_line(b"ok \xff"), "ok \u{fffd}");
+    }
+
+    #[test]
+    fn a_line_break_in_a_message_never_joins_two_words() {
+        let text = shown("first line\nsecond line");
+        assert!(text == "first line\nsecond line" || text == "first line second line", "{text:?}");
     }
 }
