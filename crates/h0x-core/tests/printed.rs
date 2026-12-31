@@ -35,7 +35,32 @@ fn serve(s: &Session, reply: &Value, events: &str) {
 
 /// What a command prints on a terminal, line ends as the command wrote them.
 fn on_a_terminal(s: &Session, args: &[&str]) -> String {
-    let spawn = "import os, pty, sys; sys.exit(os.waitstatus_to_exitcode(pty.spawn(sys.argv[1:])))";
+    // Not `pty.spawn`: on macOS it can wait for ever after the program ended.
+    let spawn = "
+import os, pty, select, sys
+pid, fd = pty.fork()
+if pid == 0:
+    os.execvp(sys.argv[1], sys.argv[1:])
+status = None
+while True:
+    if select.select([fd], [], [], 0.05)[0]:
+        try:
+            data = os.read(fd, 4096)
+        except OSError:
+            data = b''
+        if data:
+            sys.stdout.buffer.write(data)
+            continue
+        break
+    if status is not None:
+        break
+    done, code = os.waitpid(pid, os.WNOHANG)
+    status = code if done else None
+if status is None:
+    status = os.waitpid(pid, 0)[1]
+sys.stdout.flush()
+sys.exit(os.waitstatus_to_exitcode(status))
+";
     let out = s
         .program("python3")
         .args(["-c", spawn, "sh", "-c", "exec \"$@\" </dev/null", "sh"])
