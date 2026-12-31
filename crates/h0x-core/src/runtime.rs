@@ -805,6 +805,13 @@ impl Core {
             loop {
                 std::thread::sleep(pause);
                 pause = (pause * 2).min(RELINK_GAP_MAX);
+                // Not during a stop: a connection of ours must not get in its goodbye's way.
+                if core
+                    .upgrade()
+                    .is_none_or(|c| c.lock().stopping || c.restart.load(std::sync::atomic::Ordering::SeqCst))
+                {
+                    return;
+                }
                 // Before `holder_start`: a holder that accepts nobody can hold this up.
                 let found = platform::connect(&socket);
                 let Some(core) = core.upgrade() else { return };
