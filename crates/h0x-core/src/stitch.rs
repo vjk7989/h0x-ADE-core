@@ -136,6 +136,8 @@ const SETTLE: Duration = Duration::from_millis(10);
 /// How long one scroll step may take to show.
 const STEP: Duration = Duration::from_millis(120);
 const RESTORE_MAX: Duration = Duration::from_secs(10);
+/// The most a slow app gets to scroll back, as a person's keys wait for it.
+const RESTORE_CAP: Duration = Duration::from_secs(30);
 /// The longest a step may stretch to for a slow app.
 const MAX_PACE: Duration = Duration::from_secs(1);
 
@@ -393,7 +395,7 @@ impl Core {
     /// Scrolls down until the screen matches where it started. A slow app gets
     /// as long as its `steps` queued wheel steps take at its pace.
     async fn put_back(&self, id: u32, initial: &[String], pace: &mut Duration, steps: usize) -> bool {
-        let deadline = Instant::now() + RESTORE_MAX.max(*pace * steps as u32 + MAX_PACE);
+        let deadline = Instant::now() + RESTORE_MAX.max(*pace * steps as u32 + MAX_PACE).min(RESTORE_CAP);
         loop {
             let Some((rows, over)) = self.next_page(id, Instant::now(), pace, deadline, false).await else {
                 return false;

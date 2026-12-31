@@ -427,7 +427,7 @@ async fn dial_once(
                 ));
             }
             let why = err.lines().rfind(|l| !l.trim().is_empty()).unwrap_or("the connection closed");
-            return Err(unreachable(to, why.trim()));
+            return Err(unreachable(to, &shown(why.trim())));
         }
     };
     if windows && !is_windows(target) {
@@ -439,8 +439,21 @@ async fn dial_once(
             format!("h0x-core on {target} speaks another protocol generation"),
             format!("in a terminal, `{}` offers to update it", to.add()),
         )),
-        Some(e) => Err(RpcError::from_json(e)),
-        None => Ok(Dialed { child, stdin, stdout: lines, stderr, hello: reply["result"].clone() }),
+        Some(e) => {
+            let e = RpcError::from_json(e);
+            Err(RpcError { message: shown(&e.message), hint: shown(&e.hint), ..e })
+        }
+        None => {
+            let mut hello = reply["result"].clone();
+            for field in ["/version", "/core/name"] {
+                if let Some(v) = hello.pointer_mut(field)
+                    && let Some(text) = v.as_str()
+                {
+                    *v = shown(text).into();
+                }
+            }
+            Ok(Dialed { child, stdin, stdout: lines, stderr, hello })
+        }
     }
 }
 
@@ -476,7 +489,12 @@ fn run_there(paths: &crate::paths::Paths, to: Reach, command: &str, input: &[u8]
 }
 
 fn last_line(b: &[u8]) -> String {
-    String::from_utf8_lossy(b).lines().rfind(|l| !l.trim().is_empty()).unwrap_or_default().trim().to_string()
+    shown(String::from_utf8_lossy(b).lines().rfind(|l| !l.trim().is_empty()).unwrap_or_default().trim())
+}
+
+/// Text from the other computer, fit to print here and not endless.
+fn shown(text: &str) -> String {
+    crate::status::plain(&text.replace('\t', " ")).chars().take(500).collect()
 }
 
 /// One command run there: long enough to copy h0x-core over a slow link.

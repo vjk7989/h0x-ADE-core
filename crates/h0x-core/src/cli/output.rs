@@ -88,6 +88,8 @@ pub(super) fn place(t: &Value) -> Option<String> {
 /// picker's rows speak for themselves).
 pub(super) fn items(terminals: &[Value], header: bool) -> Vec<picker::Item> {
     const TITLES: [&str; 4] = ["NAME", "AGENT", "TEMPLATE", "WHERE"];
+    // Records may come from another computer; only the color codes added here may reach the screen.
+    let terminals: Vec<Value> = terminals.iter().map(cleaned).collect();
     let cells: Vec<[String; 4]> = terminals
         .iter()
         .map(|t| {
@@ -143,6 +145,16 @@ pub(super) fn items(terminals: &[Value], header: bool) -> Vec<picker::Item> {
         }
     });
     title.into_iter().chain(rows).collect()
+}
+
+/// `v` with every string fit to print.
+fn cleaned(v: &Value) -> Value {
+    match v {
+        Value::String(s) => crate::status::plain(s).into(),
+        Value::Array(a) => a.iter().map(cleaned).collect(),
+        Value::Object(o) => Value::Object(o.iter().map(|(k, v)| (k.clone(), cleaned(v))).collect()),
+        v => v.clone(),
+    }
 }
 
 /// The facts an agent acts on; `h0x-core get` has the full record.

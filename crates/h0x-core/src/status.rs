@@ -85,27 +85,50 @@ pub struct Status {
     pub msg: String,
 }
 
-/// Text with nothing that can spoof or hide what a person reads: no C0/C1 controls,
-/// bidi overrides, marks and isolates, zero-width spaces, word joiners, invisible
-/// math operators, the Mongolian vowel separator or BOM. The joiners ZWNJ/ZWJ
-/// (U+200C/D) stay: emoji and Persian or Devanagari words need them.
+/// Text with nothing that can spoof or hide what a person reads: no C0/C1 controls, line or
+/// paragraph separators, bidi overrides, marks and isolates, soft hyphens, fillers, zero-width or
+/// other invisible format characters, or tags. The joiners ZWNJ/ZWJ (U+200C/D) stay: emoji and
+/// Persian or Devanagari words need them.
 pub(crate) fn plain(text: &str) -> String {
-    let hidden = |c: &char| {
+    let hidden = |c: char| {
         c.is_control()
             || matches!(
                 c,
-                '\u{200B}'
+                '\u{AD}'
+                    | '\u{061C}'
+                    | '\u{115F}'..='\u{1160}'
+                    | '\u{180E}'
+                    | '\u{200B}'
                     | '\u{200E}'
                     | '\u{200F}'
-                    | '\u{202A}'..='\u{202E}'
+                    | '\u{2028}'..='\u{202E}'
                     | '\u{2060}'..='\u{2064}'
                     | '\u{2066}'..='\u{2069}'
-                    | '\u{061C}'
-                    | '\u{180E}'
+                    | '\u{3164}'
                     | '\u{FEFF}'
+                    | '\u{FFA0}'
+                    | '\u{E0000}'..='\u{E007F}'
             )
     };
-    text.chars().filter(|c| !hidden(c)).collect()
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(c) = rest.chars().next() {
+        let end = c.len_utf8() + if c == '\u{1F3F4}' { flag_tags(&rest[c.len_utf8()..]) } else { 0 };
+        if !hidden(c) {
+            out.push_str(&rest[..end]);
+        }
+        rest = &rest[end..];
+    }
+    out
+}
+
+/// The bytes of a subdivision flag's tags (England, Scotland, ...) at the start of `after` a black
+/// flag, 0 when there is no whole short sequence.
+fn flag_tags(after: &str) -> usize {
+    let tag = |c: &char| matches!(c, '\u{E0030}'..='\u{E0039}' | '\u{E0061}'..='\u{E007A}');
+    let n: usize = after.chars().take_while(tag).take(7).map(char::len_utf8).sum();
+    let whole = (3 * 4..=6 * 4).contains(&n) && after[n..].starts_with('\u{E007F}');
+    if whole { n + '\u{E007F}'.len_utf8() } else { 0 }
 }
 
 impl Status {
@@ -473,16 +496,13 @@ mod tests {
         let kept = "caf\u{e9} \u{2713} \u{1f980}";
         assert_eq!(said("Run tests", kept), ("Run tests".into(), kept.into()));
         // Every range at both ends, and the neighbours just outside each.
-        let hidden = ['\0', '\u{1f}', '\n', '\t', '\u{1b}', '\u{7f}', '\u{80}', '\u{9f}']
-            .into_iter()
-            .chain(['\u{200B}', '\u{200F}', '\u{202A}', '\u{202E}', '\u{2066}', '\u{2069}', '\u{FEFF}']);
+        let hidden = ['\0', '\u{1f}', '\n', '\t', '\u{1b}', '\u{7f}', '\u{80}', '\u{9f}'].into_iter().chain([
+            '\u{200B}', '\u{200F}', '\u{202A}', '\u{202E}', '\u{2066}', '\u{2069}', '\u{FEFF}', '\u{2028}', '\u{2029}',
+        ]);
         for c in hidden {
             assert_eq!(said(&format!("a{c}b"), &format!("{c}x{c}")), ("ab".into(), "x".into()), "{c:?}");
         }
-        let shown = [
-            ' ', '\u{a0}', '\u{200A}', '\u{2010}', '\u{2029}', '\u{202F}', '\u{2065}', '\u{206A}', '\u{FEFE}',
-            '\u{FF00}',
-        ];
+        let shown = [' ', '\u{a0}', '\u{200A}', '\u{2010}', '\u{202F}', '\u{2065}', '\u{206A}', '\u{FEFE}', '\u{FF00}'];
         for c in shown {
             let text = format!("a{c}b");
             assert_eq!(said(&text, &text), (text.clone(), text), "{c:?}");

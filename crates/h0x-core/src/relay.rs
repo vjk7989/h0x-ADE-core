@@ -72,6 +72,10 @@ impl Relay {
                 continue;
             }
             self.held.push(b);
+            // A long OSC sheds the bytes terminals ignore in it, so they cannot pad a question past the limit.
+            if self.held.len() > MAX_STRING && self.held[1] == b']' {
+                self.held.retain(|&b| b >= 0x20 || matches!(b, BEL | ESC | CAN | SUB));
+            }
             loop {
                 match self.judge() {
                     Seq::Pending => break,
@@ -101,7 +105,7 @@ impl Relay {
         if maybe_query {
             let before = screen.pending_responses();
             screen.write(&seq);
-            if screen.pending_responses() == before {
+            if screen.pending_responses() == before && !clipboard_query(&seq) {
                 out.extend_from_slice(&seq); // not answered here: the viewer may
             } else if open {
                 out.extend_from_slice(b"\x1b\\"); // the dropped query's ESC would have ended it
@@ -129,7 +133,7 @@ impl Relay {
             let before = screen.pending_responses();
             screen.write(cut);
             screen.write(&[ESC]); // the screen answers once it sees the string ended
-            if screen.pending_responses() != before {
+            if screen.pending_responses() != before || clipboard_query(cut) {
                 return;
             }
             out.extend_from_slice(cut);
@@ -205,6 +209,13 @@ fn is_query(kind: u8, body: &[u8]) -> bool {
         b'P' => body.starts_with(b"$q") || body.starts_with(b"+q"),
         _ => false,
     }
+}
+
+/// OSC 52 asking for the clipboard: a viewer would answer with what its person copied.
+fn clipboard_query(seq: &[u8]) -> bool {
+    let Some(body) = seq.strip_prefix(b"\x1b]") else { return false };
+    let mut text = body.iter().copied().filter(|b| *b >= 0x20);
+    text.by_ref().take(3).eq(*b"52;") && text.skip_while(|b| *b != b';').nth(1) == Some(b'?')
 }
 
 /// `CSI ? … 9001 … h` or `l`: whether it turns win32-input-mode on.
