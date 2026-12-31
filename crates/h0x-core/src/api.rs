@@ -631,13 +631,24 @@ fn keep_report(
 }
 
 async fn terminal_send(core: Ctx<'_>, p: SendParams) -> Result<SendResult, RpcError> {
+    send(core, p, false).await
+}
+
+/// `terminal.send` from a machine this core dialed: typed only into a reporting agent.
+pub(crate) async fn send_back(core: Ctx<'_>, params: serde_json::Value) -> Result<serde_json::Value, RpcError> {
+    let sent = send(core, crate::rpc::parse_params(params)?, true).await?;
+    serde_json::to_value(sent).map_err(|e| RpcError::internal(e.to_string()))
+}
+
+async fn send(core: Ctx<'_>, p: SendParams, agent_only: bool) -> Result<SendResult, RpcError> {
     let timeout = wait_timeout(core, p.timeout)?; // checked before anything is typed
     let id = resolve(core, &p.terminal)?;
     let text = core.tagged(p.caller.as_deref(), id, &p.text, false);
     let child = p.caller.as_deref().and_then(crate::terminals::parse_id);
     // The sender's turn now: the send may wait for the parent until after it ends.
     let turn = child.and_then(|c| core.lock().reg.terminals.get(&c).map(|t| t.turn)).unwrap_or_default();
-    let sent = core.send_from(child, id, &text, p.force, p.only_if.map(|w| word(&w)).as_deref()).await;
+    let from = if agent_only { Some(crate::input::Asker::Machine) } else { child.map(crate::input::Asker::Child) };
+    let sent = core.send_from(from, id, &text, p.force, p.only_if.map(|w| word(&w)).as_deref()).await;
     // A report refused because the parent's agent has ended is kept all the same.
     if let Some(child) = child
         && sent.as_ref().map_or_else(|e| e.kind == "at_shell", |_| true)
