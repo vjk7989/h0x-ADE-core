@@ -492,6 +492,7 @@ fn the_page_and_its_assets_are_served_whole_with_the_security_headers_and_nothin
         ("/app.js", "text/javascript", SCRIPT),
         ("/style.css", "text/css", STYLE),
         ("/noble.js", "text/javascript", NOBLE),
+        ("/pq.js", "text/javascript", PQ),
         ("/app.js?v=2", "text/javascript", SCRIPT),
         ("/style.css?", "text/css", STYLE),
         ("/app.js#top", "text/javascript", SCRIPT),
@@ -520,6 +521,8 @@ fn the_page_and_its_assets_are_served_whole_with_the_security_headers_and_nothin
         "/app.js.map",
         "/NOBLE.JS",
         "/noble.js/",
+        "/PQ.JS",
+        "/pq.js/",
         "/style.css.map",
         "/static/app.js",
         "/./app.js",
@@ -537,7 +540,7 @@ fn the_page_and_its_assets_are_served_whole_with_the_security_headers_and_nothin
     }
     assert!(ask("GET", "app.js").starts_with("HTTP/1.1 400 "), "a path without its slash");
     for method in ["HEAD", "POST", "OPTIONS"] {
-        for path in ["/app.js", "/style.css", "/noble.js", "/app.js?v=2"] {
+        for path in ["/app.js", "/style.css", "/noble.js", "/pq.js", "/app.js?v=2"] {
             assert!(ask(method, path).starts_with("HTTP/1.1 405 "), "{method} {path}");
         }
     }

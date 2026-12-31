@@ -368,18 +368,19 @@ test('the first frame is the plain client hello, every later frame is sealed bin
     await sock.open();
     assert.equal(sock.hellos.length, 1);
     const hello = JSON.parse(sock.hellos[0]);
-    assert.deepEqual(Object.keys(hello), ['v', 'd', 'e', 'n']);
+    assert.deepEqual(Object.keys(hello), ['v', 'd', 'e', 'n', 'k']);
     assert.equal(hello.v, 1);
-    assert.equal(sock.hellos[0], `{"v":1,"d":"${hello.d}","e":"${hello.e}","n":"${hello.n}"}`, 'exact field order, no spaces');
+    assert.equal(sock.hellos[0], `{"v":1,"d":"${hello.d}","e":"${hello.e}","n":"${hello.n}","k":"${hello.k}"}`, 'exact field order, no spaces');
     assert.equal(Buffer.from(hello.d, 'base64url').length, 65);
     assert.equal(Buffer.from(hello.e, 'base64url').length, 65);
     assert.equal(Buffer.from(hello.n, 'base64url').length, 32);
+    assert.equal(Buffer.from(hello.k, 'base64url').length, 1216);
     assert.deepEqual(sock.sent, [{ name: 'pair', data: { token: 'ABCD2345', label: 'Linux browser' } }]);
     await sock.msg('paired', { session: 'S9' });
     w.keys[0].fire('click');
     await w.settle();
     assert.deepEqual(sock.leaks, [], 'nothing but the hello went out as text');
-    assert.equal(w.scripts.length, opts.subtle === false ? 1 : 0, 'noble.js is fetched only without crypto.subtle');
+    assert.deepEqual(w.scripts, opts.subtle === false ? ['/pq.js', '/noble.js'] : ['/pq.js'], 'noble.js is fetched only without crypto.subtle');
   }
 });
 
@@ -635,7 +636,7 @@ test('without crypto.subtle the page fetches noble.js once and works the same', 
   const w = load({ href: LINK, pinned: null, subtle: false });
   await w.ws().open();
   await w.ws().msg('paired', { session: 'S9', device: 'Linux browser' });
-  assert.deepEqual(w.scripts, ['/noble.js']);
+  assert.deepEqual(w.scripts, ['/pq.js', '/noble.js']);
   assert.equal(w.$('list').hidden, false);
   await w.ws().msg('snapshot', { lines: ['t2 · claude · ~/a · blocked'] });
   assert.equal(w.$('agents').children.length, 1);
@@ -645,7 +646,7 @@ test('without crypto.subtle the page fetches noble.js once and works the same', 
   await w.ws().close();
   w.reconnect();
   await w.ws().open();
-  assert.deepEqual(w.scripts, ['/noble.js'], 'not fetched again');
+  assert.deepEqual(w.scripts, ['/pq.js', '/noble.js'], 'not fetched again');
   assert.deepEqual(w.ws().sent, [{ name: 'auth', data: { session: 'S9' } }]);
 });
 
@@ -841,7 +842,7 @@ test('noble.js that fails to load or loads empty is a clear error, no socket tra
     head.append = good;
     assert.equal(w.reconnect(), 1000, name);
     await w.ws().open();
-    assert.deepEqual(w.scripts, ['/noble.js', '/noble.js'], `${name}: fetched again after a failure`);
+    assert.deepEqual(w.scripts, ['/pq.js', '/noble.js', '/noble.js'], `${name}: fetched again after a failure`);
     assert.deepEqual(w.ws().sent, [{ name: 'auth', data: { session: 'S1' } }], name);
   }
 });
@@ -1351,5 +1352,261 @@ test('a failed pairing link keeps the session this device has', async () => {
     assert.deepEqual(w.ws().sent, [{ name: 'auth', data: { session: 'S1' } }]);
     await w.ws().msg('hello', null);
     assert.equal(w.$('list').hidden, false);
+  }
+});
+
+// ---- protocol version 2: the kem key `k` and the answer `c` ----
+
+const MISFIT = 'This page and your computer do not fit together. Reload this page. If that does not help, update Hyper-0x on the computer.';
+// The two ways a core shows that it does not speak version 2.
+const OLD_CORES = [['an answer without c', { c: () => undefined }], ['close 1008 for the hello', { refuse: 1008 }]];
+
+// The page stopped with the misfit text and stays stopped, whatever happens next.
+async function stopped(w, name, lost = '') {
+  const sockets = w.sockets.length;
+  const look = () => {
+    assert.equal(w.$('unfit').hidden, false, name);
+    assert.equal(w.$('unfit').textContent, MISFIT + lost, name);
+    for (const id of ['pair', 'list', 'agent', 'lock', 'kex']) assert.equal(w.$(id).hidden, true, `${name}: ${id}`);
+    assert.equal(w.$('pill').textContent, 'Not connected', name);
+    assert.deepEqual(w.toasts(), [], name);
+  };
+  assert.equal(w.ws().readyState, 3, name);
+  look();
+  for (let hour = 0; hour < 48; hour += 1) {
+    w.now += 3600000;
+    for (const [id, t] of [...w.timers]) {
+      if (!t.repeat) w.timers.delete(id);
+      t.fn();
+    }
+    if (hour % 12 === 0) {
+      w.$('refresh').fire('click');
+      w.run('wake()');
+      w.run('closeAgent()');
+    }
+    await w.settle();
+  }
+  assert.equal(w.sockets.length, sockets, `${name}: never dialed again`);
+  look();
+}
+
+test('every connection sends a fresh kem key in a hello the core accepts', async () => {
+  for (const opts of [{}, NOBLE_ONLY]) {
+    const w = await connected(opts);
+    for (let i = 0; i < 3; i += 1) {
+      await w.ws().close();
+      w.reconnect();
+      await w.ws().open();
+      await w.ws().msg('hello', null);
+    }
+    const hellos = w.sockets.map((s) => s.hellos[0]);
+    for (const text of hellos) assert.ok(Buffer.byteLength(text) <= 2560, `${Buffer.byteLength(text)} bytes`);
+    assert.equal(new Set(hellos.map((text) => JSON.parse(text).k)).size, 4);
+  }
+});
+
+test('a core without version 2 stops the page for good and costs neither session nor pin', async () => {
+  for (const opts of [{}, NOBLE_ONLY]) {
+    for (const [name, core] of OLD_CORES) {
+      const w = load({ stored: 'S1', core, ...opts });
+      await w.ws().open();
+      assert.equal(w.ws().hellos.length, 1, name);
+      assert.deepEqual([w.ws().frames, w.ws().leaks], [0, []], `${name}: nothing after the hello`);
+      await stopped(w, name);
+      assert.equal(w.saved.get('h0x-session'), 'S1', name);
+      assert.equal(w.saved.get('h0x-fp'), V.fp, name);
+    }
+  }
+});
+
+test('a page that worked before stops the same way when the core went back a version, and works after a reload', async () => {
+  for (const [name, old] of OLD_CORES) {
+    const core = {};
+    const w = await connected({ core });
+    await w.ws().msg('snapshot', { lines: ['t2 · claude · ~/a · blocked'] });
+    w.$('agents').children[0].children[0].fire('click');
+    await w.settle();
+    assert.equal(w.$('agent').hidden, false);
+    Object.assign(core, old);
+    for (const id of ['run', 'confirm']) w.$(id).showModal();
+    await w.ws().close();
+    assert.equal(w.reconnect(), 1000);
+    await w.ws().open();
+    assert.deepEqual([w.ws().frames, w.ws().leaks], [0, []], name);
+    await stopped(w, name);
+    assert.deepEqual([w.$('run').open, w.$('confirm').open], [false, false], `${name}: nothing covers the message`);
+    const reload = load({ stored: w.saved.get('h0x-session'), pinned: w.saved.get('h0x-fp'), idb: w.idb });
+    await reload.ws().open();
+    await reload.ws().msg('hello', null);
+    assert.equal(reload.$('unfit').hidden, true, name);
+    assert.equal(reload.$('list').hidden, false, name);
+  }
+});
+
+test('a typed code or sign-in that a core without version 2 could not take is named and forgotten', async () => {
+  for (const [name, core] of OLD_CORES) {
+    const code = load({ core });
+    code.$('login-password').value = 'half-typed';
+    code.$('pair-code').value = 'ABCD2345';
+    code.$('pair-form').fire('submit');
+    await code.ws().open();
+    await stopped(code, `${name}, code`, ' The pairing code was not used: after reloading, scan or type it again.');
+    assert.equal(code.run('pairCode'), null, name);
+
+    // Never paired: the computer's key would be learnt, and still nothing is sent.
+    const login = load({ pinned: null, core });
+    signIn(login);
+    await login.ws().open();
+    await stopped(login, `${name}, sign-in`, ' You were not signed in: after reloading, sign in again.');
+    assert.equal(login.run('loginReq'), null, name);
+    assert.equal(login.saved.size, 0, name);
+
+    for (const w of [code, login]) {
+      assert.deepEqual([w.ws().frames, w.ws().leaks], [0, []], name);
+      assert.equal(w.$('login-password').value, '', name);
+      assert.equal(w.$('login-code').value, '', name);
+    }
+  }
+});
+
+test('other closes are not a misfit: a lost line before the hello, a refusal after it', async () => {
+  for (const code of [1001, 1006]) {
+    const lost = load({ stored: 'S1', core: { refuse: code } });
+    await lost.ws().open();
+    assert.equal(lost.$('unfit').hidden, true, `${code}`);
+    assert.equal(lost.$('pill').textContent, 'Reconnecting in 1s', `${code}`);
+    assert.equal(lost.reconnect(), 1000, `${code}`);
+  }
+  for (const heard of [false, true]) {
+    const w = load({ stored: 'S1' });
+    await w.ws().open();
+    if (heard) await w.ws().msg('hello', null);
+    await w.ws().close(1008);
+    assert.equal(w.$('unfit').hidden, true);
+    assert.equal(w.reconnect(), 1000);
+    await w.ws().open();
+    await w.ws().msg('hello', null);
+    assert.equal(w.$('list').hidden, false);
+  }
+  const revoked = load({ stored: 'S1' });
+  await revoked.ws().open();
+  await revoked.ws().msg('error', { message: 'not paired' });
+  await revoked.ws().close(1008);
+  assert.equal(revoked.$('unfit').hidden, true);
+  assert.equal(revoked.$('pair').hidden, false);
+  assert.match(revoked.$('pair-why').textContent, /no longer paired/);
+});
+
+test('a malformed or changed c never connects, and the next good answer does', async () => {
+  const bytes = (change) => (c) => {
+    const raw = Buffer.from(c, 'base64url');
+    return (change(raw) ?? raw).toString('base64url');
+  };
+  // Refused by the page itself, so nothing at all follows the hello.
+  const malformed = {
+    empty: () => '',
+    null: () => null,
+    number: () => 1120,
+    'list of the text': (c) => [c],
+    padded: (c) => `${c}=`,
+    'not base64url': (c) => `+${c.slice(1)}`,
+    '1119 bytes': bytes((raw) => raw.subarray(1)),
+    '1121 bytes': bytes((raw) => Buffer.concat([raw, Buffer.alloc(1)])),
+    'a zero x25519 part': bytes((raw) => { raw.fill(0, 1088); }),
+  };
+  // The server hashes the changed text too, so only the kem secret differs.
+  const changed = {
+    'first byte': bytes((raw) => { raw[0] ^= 1; }),
+    'last ml-kem byte': bytes((raw) => { raw[1087] ^= 1; }),
+    'first x25519 byte': bytes((raw) => { raw[1088] ^= 1; }),
+    'the bit x25519 ignores': bytes((raw) => { raw[1119] ^= 0x80; }),
+  };
+  for (const opts of [{}, NOBLE_ONLY]) {
+    for (const [name, c] of Object.entries({ ...malformed, ...changed })) {
+      const core = { c };
+      const w = load({ stored: 'S1', core, ...opts });
+      const sock = w.ws();
+      await sock.open();
+      assert.equal(sock.readyState, 3, name);
+      assert.equal(sock.hellos.length, 1, name);
+      assert.deepEqual([sock.sent, sock.leaks], [[], []], `${name}: nothing the server could read, nothing in the clear`);
+      if (Object.hasOwn(malformed, name)) {
+        assert.equal(sock.frames, 0, name);
+        assert.match(w.toasts().at(-1) ?? '', /^Secure connection failed/, name);
+      }
+      for (const id of ['list', 'kex', 'unfit']) assert.equal(w.$(id).hidden, true, `${name}: ${id}`);
+      assert.notEqual(w.$('pill').textContent, 'Connected', name);
+      assert.equal(w.saved.get('h0x-session'), 'S1', name);
+      delete core.c;
+      assert.equal(w.reconnect(), 1000, name);
+      await w.ws().open();
+      assert.deepEqual(w.ws().sent, [{ name: 'auth', data: { session: 'S1' } }], name);
+    }
+  }
+});
+
+test('another identity without c is blocked as another computer, not called a misfit', async () => {
+  for (const opts of [{}, NOBLE_ONLY]) {
+    const w = load({ stored: 'S1', serverKey: '7'.repeat(64), core: { c: () => undefined }, ...opts });
+    await w.ws().open();
+    assert.equal(w.$('unfit').hidden, true);
+    assert.equal(w.$('pair').hidden, false);
+    assert.equal(w.$('forget').hidden, false);
+    assert.match(w.$('pair-why').textContent, /not the computer this device was paired with/);
+    assert.equal(w.run('blocked'), true);
+    assert.deepEqual([w.ws().frames, w.ws().leaks], [0, []]);
+  }
+});
+
+test('pq.js that fails to load or loads empty is a clear error, fetched again at the retry', async () => {
+  for (const opts of [{}, NOBLE_ONLY]) {
+    for (const [how, why] of [['error', 'could not load the crypto script'], ['empty', 'crypto script is empty']]) {
+      const broken = { '/pq.js': how };
+      const w = load({ stored: 'S1', broken, ...opts });
+      await w.settle();
+      const sock = w.ws();
+      await sock.open();
+      assert.equal(sock.readyState, 3, how);
+      assert.deepEqual([sock.hellos, sock.frames], [[], 0], `${how}: nothing went out`);
+      assert.deepEqual(w.toasts(), [`Secure connection failed: ${why}`], how);
+      assert.equal(w.$('unfit').hidden, true, how);
+      const fetched = () => w.scripts.filter((s) => s === '/pq.js').length;
+      const before = fetched();
+      delete broken['/pq.js'];
+      assert.equal(w.reconnect(), 1000, how);
+      await w.ws().open();
+      assert.equal(fetched(), before + 1, `${how}: fetched again`);
+      assert.deepEqual(w.ws().sent, [{ name: 'auth', data: { session: 'S1' } }], how);
+      assert.deepEqual(w.toasts(), [], `${how}: the error is gone`);
+      await w.ws().close();
+      w.reconnect();
+      await w.ws().open();
+      assert.equal(fetched(), before + 1, `${how}: once is enough`);
+    }
+  }
+});
+
+test('the quantum-safe line shows only while a sealed session is up', async () => {
+  const html = readFileSync(new URL('./page.html', import.meta.url), 'utf8');
+  assert.match(html, /id="kex"[^>]*>(<small>)?Quantum-safe key exchange</);
+  for (const [opts, name, data] of [
+    [{ stored: 'S1' }, 'hello', null],
+    [{ href: LINK, pinned: null }, 'paired', { session: 'S9' }],
+  ]) {
+    const w = load(opts);
+    const hidden = () => w.$('kex').hidden;
+    assert.equal(hidden(), true, 'at the start');
+    await w.ws().open();
+    assert.equal(w.ws().frames, 1);
+    assert.equal(hidden(), true, `${name}: not before the computer's first sealed answer`);
+    await w.ws().msg(name, data);
+    assert.equal(hidden(), false, name);
+    await w.ws().close();
+    assert.equal(hidden(), true, `${name}: not after the close`);
+    w.reconnect();
+    await w.ws().open();
+    assert.equal(hidden(), true, `${name}: not before the new answer`);
+    await w.ws().msg('error', { message: 'busy' });
+    assert.equal(hidden(), true, 'a refusal is no session');
   }
 });

@@ -71,6 +71,7 @@ const SCRIPT: &str = include_str!("app.js");
 const STYLE: &str = include_str!("style.css");
 /// The pure-JS crypto for pages without `crypto.subtle`; app.js fetches it only then.
 const NOBLE: &str = include_str!("noble.js");
+const PQ: &str = include_str!("pq.js");
 
 /// The address `--lan` binds: the private IPv4 address this machine reaches
 /// the network from (home, office, or a private overlay like Tailscale's
@@ -1027,6 +1028,7 @@ async fn connection(mut stream: tokio::net::TcpStream, web: Arc<Web>) {
         "/app.js" => page(SCRIPT, "text/javascript; charset=utf-8"),
         "/style.css" => page(STYLE, "text/css; charset=utf-8"),
         "/noble.js" => page(NOBLE, "text/javascript; charset=utf-8"),
+        "/pq.js" => page(PQ, "text/javascript; charset=utf-8"),
         "/ws" => match http::upgrade(&req) {
             Ok(head) => {
                 let public = web.public.as_deref().or(web.serve.as_deref().map(tailscale::bare));

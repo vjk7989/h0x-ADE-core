@@ -1,8 +1,9 @@
 // HyperOx web panel: pair from #pair=&fp= (or a typed code), keep the session,
 // list the agents and control them over the /ws API (docs/bridge.md, Web
 // panel). Every piece of text from the server goes in with textContent.
-// The socket is end to end encrypted (ADR-064, bridge/web/e2e.rs): the first
-// frame each way is a plain hello, every later frame is a sealed binary one.
+// The socket is end to end encrypted (ADR-064, bridge/web/e2e.rs, version 2:
+// P-256 plus MLKEM768-X25519): the first frame each way is a plain hello, every
+// later frame is a sealed binary one.
 'use strict';
 
 const $ = (id) => document.getElementById(id);
@@ -37,6 +38,7 @@ if (location.hash) history.replaceState(null, '', location.pathname + location.s
 let ws = null;
 let chan = null; // the sealed channel of the current socket, after the handshake
 let blocked = false; // the computer is not the one this device pinned
+let unfit = false; // the core does not speak our protocol version
 let failToast = null; // the one visible handshake or frame error
 let usedFp = ''; // the fingerprint the last handshake matched
 let tail = Promise.resolve(); // everything that touches the socket runs in this order
@@ -58,8 +60,8 @@ let asked = NO_PROMPT;
 // ---- views ----
 
 function show(view) {
-  for (const id of ['pair', 'list', 'agent']) $(id).hidden = id !== view;
-  $('lock').hidden = view === 'pair';
+  for (const id of ['pair', 'list', 'agent']) $(id).hidden = unfit || id !== view;
+  $('lock').hidden = unfit || view === 'pair';
 }
 
 function pill(text, cls) {
@@ -128,13 +130,30 @@ function block(why) {
   show('pair');
 }
 
+// A core without version 2: stay stopped. A reload brings the page that fits.
+function misfit() {
+  unfit = true;
+  const lost = pairCode ? ' The pairing code was not used: after reloading, scan or type it again.'
+    : loginReq ? ' You were not signed in: after reloading, sign in again.' : '';
+  pairCode = null;
+  loginDone();
+  if (failToast) failToast.remove();
+  $('unfit').textContent = `This page and your computer do not fit together. Reload this page. If that does not help, update Hyper-0x on the computer.${lost}`;
+  $('unfit').hidden = false;
+  $('run').close();
+  $('confirm').close();
+  show(null);
+  pill('Not connected', '');
+}
+
 // ---- end-to-end encryption (ADR-064) ----
-// The same bytes as e2e.rs and e2e_vectors.json. WebCrypto where the page has
-// it, else noble.js (pure JS) on plain-http pages. Never an unencrypted socket.
+// The same bytes as e2e.rs and e2e_v2_vectors.json. WebCrypto where the page has
+// it, else noble.js (pure JS) on plain-http pages; pq.js (ML-KEM) on every page.
+// Never an unencrypted socket.
 
 const enc = new TextEncoder();
 const dec = new TextDecoder('utf-8', { fatal: true });
-const PROTO = enc.encode('h0x-bridge v1');
+const PROTO = enc.encode('h0x-bridge v2');
 const C2S = 1;
 const S2C = 2;
 const MAX_CTR = (1n << 64n) - 1n;
@@ -244,25 +263,31 @@ function nobleBackend(n) {
   };
 }
 
-// noble.js is only fetched by a page that has no crypto.subtle.
-function loadNoble() {
+// One of our own scripts and the global it sets.
+function loadScript(src, name) {
   return new Promise((resolve, reject) => {
     const el = document.createElement('script');
-    el.src = '/noble.js';
-    el.addEventListener('load', () => (globalThis.h0xNoble ? resolve(globalThis.h0xNoble) : reject(new Error('crypto script is empty'))));
+    el.src = src;
+    el.addEventListener('load', () => (globalThis[name] ? resolve(globalThis[name]) : reject(new Error('crypto script is empty'))));
     el.addEventListener('error', () => reject(new Error('could not load the crypto script')));
     document.head.append(el);
   });
 }
 
-let backendOnce = null;
-function backend() {
-  if (!backendOnce) {
-    const first = globalThis.crypto && globalThis.crypto.subtle ? Promise.resolve(webBackend(crypto.subtle)) : loadNoble().then(nobleBackend);
-    backendOnce = first.catch((e) => { backendOnce = null; throw e; });
-  }
-  return backendOnce;
+// `make` runs once; after a failure the next call runs it again.
+function once(make) {
+  let made = null;
+  return () => {
+    if (!made) made = make().catch((e) => { made = null; throw e; });
+    return made;
+  };
 }
+
+// noble.js is only fetched by a page that has no crypto.subtle.
+const backend = once(() => (globalThis.crypto && globalThis.crypto.subtle
+  ? Promise.resolve(webBackend(crypto.subtle))
+  : loadScript('/noble.js', 'h0xNoble').then(nobleBackend)));
+const pqKem = once(() => loadScript('/pq.js', 'h0xPq').then((pq) => pq.ml_kem768_x25519));
 
 // The device key D: one per origin in IndexedDB. A non-extractable CryptoKey
 // with WebCrypto; noble has no such thing, so its scalar is stored.
@@ -318,8 +343,8 @@ async function device(be) {
   return { rec: fresh, replaced: !!old };
 }
 
-function clientHello(dPub, ecPub, nonce) {
-  return `{"v":1,"d":"${b64(dPub)}","e":"${b64(ecPub)}","n":"${b64(nonce)}"}`;
+function clientHello(dPub, ecPub, nonce, kemPub) {
+  return `{"v":1,"d":"${b64(dPub)}","e":"${b64(ecPub)}","n":"${b64(nonce)}","k":"${b64(kemPub)}"}`;
 }
 
 function direction(dir) {
@@ -347,6 +372,7 @@ async function frame(be, lane, op, data) {
 
 // Our half of the handshake: the hello to send first.
 async function begin(be) {
+  const kem = await pqKem();
   const { rec: dev, replaced } = await device(be);
   if (replaced && !pairCode && !loginReq) {
     const e = new Error('the device key was replaced');
@@ -355,8 +381,9 @@ async function begin(be) {
   }
   const eph = await be.generate();
   const nonce = crypto.getRandomValues(new Uint8Array(32));
-  const text = clientHello(dev.pub, eph.pub, nonce);
-  return { be, dev, eph, nonce, text, hello: enc.encode(text) };
+  const { publicKey, secretKey } = kem.keygen(); // for this connection only
+  const text = clientHello(dev.pub, eph.pub, nonce, publicKey);
+  return { be, kem, dev, eph, secretKey, nonce, text, hello: enc.encode(text) };
 }
 
 // The server hello (its exact text) against the pinned fingerprint `want`:
@@ -378,7 +405,15 @@ async function establish(hs, text, want, learn = false) {
     e.block = true;
     throw e;
   }
-  const ikm = concat(await be.ecdh(hs.eph.secret, esPub), await be.ecdh(hs.eph.secret, sPub), await be.ecdh(hs.dev.secret, esPub));
+  if (hello.c === undefined) {
+    const e = new Error('the computer speaks an older version');
+    e.unfit = true;
+    throw e;
+  }
+  const c = typeof hello.c === 'string' ? unb64(hello.c) : [];
+  if (c.length !== 1120) throw new Error('bad server hello');
+  const ikm = concat(await be.ecdh(hs.eph.secret, esPub), await be.ecdh(hs.eph.secret, sPub), await be.ecdh(hs.dev.secret, esPub),
+    hs.kem.decapsulate(c, hs.secretKey));
   const info = concat(PROTO, await be.sha256(concat(hs.hello, enc.encode(text))));
   const okm = await be.hkdf(ikm, concat(hs.nonce, sNonce), info);
   return { be, fp, out: await lane(be, okm.slice(0, 32), C2S), inn: await lane(be, okm.slice(32, 64), S2C) };
@@ -405,6 +440,8 @@ function stop(sock, e) {
     block(pinned
       ? 'This is not the computer this device was paired with, so nothing was sent. If you replaced that computer, forget it below and scan its QR code again; otherwise someone may be impersonating it.'
       : "This link does not match the computer's identity; scan the QR code again.");
+  } else if (e.unfit) {
+    sock.unfit = true;
   } else {
     sock.refused = `secure connection failed (${e.message})`;
     if (failToast) failToast.remove(); // one error at a time
@@ -415,7 +452,7 @@ function stop(sock, e) {
 
 function connect() {
   clearTimeout(retryTimer);
-  if (ws || blocked) return;
+  if (ws || blocked || unfit) return;
   if (!session && !pairCode && !loginReq) return needPair('This device is not paired yet.');
   if (linkFp && pinned && linkFp !== pinned) {
     return block('This link is for a different computer than the one this device is paired with, so it was not opened. Someone may be impersonating it; to switch computers, forget this one below.');
@@ -447,6 +484,7 @@ function connect() {
     });
   });
   sock.addEventListener('message', (event) => step(sock, async () => {
+    sock.answered = true;
     if (!chan) {
       if (!hs || typeof event.data !== 'string') throw new Error('unexpected frame during the handshake');
       chan = await establish(hs, event.data, want, logging);
@@ -483,7 +521,7 @@ function connect() {
     }
     receive(msg.name, msg.data || {});
   }));
-  sock.addEventListener('close', () => step(sock, async () => {
+  sock.addEventListener('close', (event) => step(sock, async () => {
     clearInterval(pingTimer);
     ws = null;
     chan = null;
@@ -492,6 +530,9 @@ function connect() {
     ready = false;
     for (const [, done] of pending) done({ kind: 'failed', message: 'connection lost' });
     pending.clear();
+    $('kex').hidden = true;
+    // 1008 instead of a server hello: an older core refused our longer one.
+    if (sock.unfit || (!sock.answered && event.code === 1008)) return misfit();
     if (logging) loginDone();
     if (blocked || sock.keep) return;
     if (!was && logging) return loginFailed(sock.reply, refused);
@@ -571,6 +612,7 @@ function receive(name, data) {
       tunnel(data);
       ready = true;
       retries = 0;
+      $('kex').hidden = false;
       setLocked(false);
       if (current) { show('agent'); read(); } else show('list');
       break;
@@ -917,4 +959,5 @@ const local = /^127(\.\d{1,3}){3}$/.test(host) || host === 'localhost' || host =
 $('insecure').hidden = location.protocol !== 'http:' || local;
 alertsButton();
 pill('Connecting', 'wait');
+pqKem().catch(() => {}); // early, outside the sign-in time; a failure shows at the handshake
 connect();

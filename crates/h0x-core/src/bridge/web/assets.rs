@@ -84,8 +84,10 @@ fn noble_bundle_is_pinned_and_never_builds_markup_or_reaches_elsewhere() {
     for scheme in ["http://", "https://", "ws://", "wss://", "//cdn", "import("] {
         assert!(!NOBLE.contains(scheme), "noble.js names {scheme}");
     }
-    // app.js asks for it by its own path and nothing else is loaded that way.
-    assert!(SCRIPT.contains("el.src = '/noble.js'"));
+    // app.js loads these two by their own paths and nothing else that way.
+    assert!(SCRIPT.contains("loadScript('/noble.js', "));
+    assert!(SCRIPT.contains("loadScript('/pq.js', "));
+    assert_eq!(SCRIPT.matches("loadScript(").count(), 3, "its definition and two uses");
     assert_eq!(SCRIPT.matches(".src =").count(), 1);
     assert!(NOBLE.len() < 64 * 1024, "{} bytes", NOBLE.len());
 }
