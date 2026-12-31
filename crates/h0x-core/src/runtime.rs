@@ -1076,10 +1076,11 @@ impl Core {
 
     /// Hang up, then escalate. Returns once the program ended or KILL timed out.
     pub async fn kill(&self, ids: &[u32]) {
-        let all_done = |st: &State| {
-            ids.iter().all(|id| !st.reg.terminals.get(id).is_some_and(|t| t.is_live() && t.holder.is_some()))
+        // `scope` names the program: a wake may start another one before this looks again.
+        let running = |st: &State, (id, scope): &(u32, Option<String>)| {
+            st.reg.terminals.get(id).is_some_and(|t| t.is_live() && t.holder.is_some() && t.scope == *scope)
         };
-        {
+        let asked: Vec<(u32, Option<String>)> = {
             let mut st = self.lock();
             for &id in ids {
                 if st
@@ -1097,15 +1098,16 @@ impl Core {
                 }
             }
             self.save(&st);
-        }
+            ids.iter().filter_map(|id| Some((*id, st.reg.terminals.get(id)?.scope.clone()))).collect()
+        };
         for (signal, wait) in [(signal::HUP, 500), (signal::TERM, 500), (signal::KILL, 2000)] {
             {
                 let st = self.lock();
-                for &id in ids {
-                    self.signal(&st, id, signal);
+                for program in asked.iter().filter(|p| running(&st, p)) {
+                    self.signal(&st, program.0, signal);
                 }
             }
-            if self.wait_for(Duration::from_millis(wait), all_done).await {
+            if self.wait_for(Duration::from_millis(wait), |st| !asked.iter().any(|p| running(st, p))).await {
                 return;
             }
         }

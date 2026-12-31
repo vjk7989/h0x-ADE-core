@@ -210,7 +210,8 @@ impl Core {
         let ms = std::env::var("H0X_CORE_FOREGROUND_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(500);
         loop {
             tokio::time::sleep(Duration::from_millis(ms)).await;
-            let live: Vec<u32> = self.lock().reg.terminals.values().filter(|t| t.is_live()).map(|t| t.id()).collect();
+            let live: Vec<u32> =
+                self.lock().reg.terminals.values().filter(|t| t.is_live() && !t.asleep).map(|t| t.id()).collect();
             for id in live {
                 let pgid = self.foreground(id).await;
                 let now = (pgid > 0).then(|| about(pgid)).flatten();

@@ -486,6 +486,8 @@ async fn terminal_sleep(core: Ctx<'_>, p: SleepParams) -> Result<SleepResult, Rp
             }
         }
     }
+    ids.sort_unstable();
+    ids.dedup();
     core.sleep(&ids).await;
     let mut slept = Vec::new();
     {

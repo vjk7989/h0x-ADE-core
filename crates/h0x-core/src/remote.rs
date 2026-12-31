@@ -680,7 +680,14 @@ fn apply(record: &mut Value, kind: &str, data: &Value) {
             set(record, &["reason", "exit_code", "signal", "finished_ms"]);
             record.as_object_mut().map(|r| (r.remove("foreground"), r.remove("asleep")));
         }
-        "asleep" => set(record, &["asleep"]),
+        "asleep" => {
+            set(record, &["asleep"]);
+            if data["asleep"] == true {
+                record["pid"] = Value::Null;
+                record["reason"] = "asleep".into();
+                record.as_object_mut().map(|r| r.remove("foreground"));
+            }
+        }
         "status" => set(record, &["status", "records", "reported"]),
         "turn" => set(record, &["turn"]),
         "title" => set(record, &["title"]),

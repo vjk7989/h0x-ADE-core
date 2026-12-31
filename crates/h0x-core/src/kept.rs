@@ -90,13 +90,13 @@ impl Core {
         for id in ids {
             let Some(instance) = st.current().map(|h| h.instance.clone()) else { break };
             let folder = folders.remove(&id).flatten();
-            if let Some((seen, line)) = self.start_shell(&mut st, id, instance, &shell, base_env.clone(), folder) {
-                typed.push((id, seen, line));
+            if let Some(resume) = self.start_shell(&mut st, id, instance, &shell, base_env.clone(), folder) {
+                typed.push((id, resume));
             }
         }
         drop(st);
-        for (id, seen, line) in typed {
-            tokio::spawn(self.clone().type_resume(id, seen, line));
+        for (id, shell) in typed {
+            tokio::spawn(self.clone().type_resume(id, shell));
         }
     }
 
@@ -110,7 +110,7 @@ impl Core {
     }
 
     /// Asks the holder `instance` for a new shell in terminal `id`, in `folder` (`folder_of`) or
-    /// else at home. Returns the output count now and the line to type into the shell, when its agent's session can be resumed.
+    /// else at home. Returns what `type_resume` needs, when its agent's session can be resumed.
     fn start_shell(
         self: &Arc<Self>,
         st: &mut State,
@@ -119,7 +119,7 @@ impl Core {
         shell: &[String],
         base_env: BTreeMap<String, String>,
         folder: Option<String>,
-    ) -> Option<(u64, String)> {
+    ) -> Option<Resume> {
         let shell_path = Path::new(shell.first().map_or("", String::as_str));
         let resume = resume_line(&st.reg, id, shell_path, &claimed_sessions(st, id, shell_path));
         let seen = st.output_seq.get(&id).copied().unwrap_or(0);
@@ -133,7 +133,7 @@ impl Core {
             env.get("HOME").or_else(|| env.get("USERPROFILE")).cloned().unwrap_or_else(|| "/".into())
         });
         let (env, scope) = crate::api::terminal_env(self, id, &cwd, env, t.parent.is_some());
-        t.scope = Some(scope);
+        t.scope = Some(scope.clone());
         t.holder = Some(instance);
         t.argv = shell.to_vec();
         t.cwd = cwd.clone();
@@ -160,7 +160,7 @@ impl Core {
         st.resumed.remove(&id);
         let (session, line) = resume?;
         st.resumed.insert(id, (session, run));
-        Some((seen, line))
+        Some(Resume { seen, scope: Some(scope), line })
     }
 
     /// Ends the programs of `ids`, all at once, and keeps their records asleep. One that
@@ -218,7 +218,7 @@ impl Core {
     /// Gives the sleeping terminal `id` its shell, as `recover_kept` does a lost one.
     /// Nothing to do when it is awake.
     pub(crate) async fn wake(self: &Arc<Self>, id: u32) -> Result<(), RpcError> {
-        // One wake at a time; input that comes meanwhile waits for the shell.
+        // One wake at a time; a `send` that comes meanwhile is refused with `asleep`.
         let queue = self.lock().queues.entry(id).or_default().clone();
         let _turn = queue.lock().await;
         self.wait_for(Duration::from_secs(5), |st| !st.sleeping.contains_key(&id)).await;
@@ -257,8 +257,8 @@ impl Core {
         };
         let why = match tokio::time::timeout(Duration::from_secs(10), spawned).await {
             Ok(Ok(Ok(_))) => {
-                if let Some((seen, line)) = typed {
-                    tokio::spawn(self.clone().type_resume(id, seen, line));
+                if let Some(resume) = typed {
+                    tokio::spawn(self.clone().type_resume(id, resume));
                 }
                 return Ok(());
             }
@@ -280,7 +280,7 @@ impl Core {
     /// unless the agent can be resumed; the line is worked out before the shell takes over.
     pub(crate) async fn restart_agent(&self, id: u32) -> Result<(String, String), crate::rpc::RpcError> {
         let _guard = RestartGuard::take(self, id)?;
-        let (agent, session, line, seen, pid) = self
+        let (agent, session, line, seen, pid, scope) = self
             .type_in(id, Duration::ZERO, false, |st, t| {
                 let (agent, session, line) = restart_plan(&st.reg, id)?;
                 let ctrl_c = crate::keys::encode(st.screens.get(&id).expect("live terminal has a screen"), "ctrl+c")?;
@@ -288,7 +288,7 @@ impl Core {
                 debug_assert!(t.is_live());
                 let steps =
                     vec![Step::Write(ctrl_c.clone()), Step::Pause(Duration::from_millis(300)), Step::Write(ctrl_c)];
-                Ok(((agent, session, line, seen, t.pid), steps))
+                Ok(((agent, session, line, seen, t.pid, t.scope.clone()), steps))
             })
             .await?;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
@@ -312,15 +312,15 @@ impl Core {
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        self.type_line(id, seen, &line, pid).await?;
+        self.type_line(id, &Resume { seen, scope, line }).await?;
         Ok((agent, session))
     }
 
     /// Types `line` into the replacement shell of terminal `id` once its prompt has
     /// settled (it printed since `seen` and went quiet); after 10 s, anyway: the
     /// terminal holds the input for the shell.
-    async fn type_resume(self: Arc<Self>, id: u32, seen: u64, line: String) {
-        match self.type_line(id, seen, &line, None).await {
+    async fn type_resume(self: Arc<Self>, id: u32, resume: Resume) {
+        match self.type_line(id, &resume).await {
             Err(e) if e.kind != "finished" => {
                 let _ = writeln!(io::stderr(), "core: resume line not typed: {}", e.message);
             }
@@ -329,8 +329,9 @@ impl Core {
     }
 
     /// Waits as `type_resume` says, then types `line` and Enter (`finished` if the terminal ended).
-    /// With `pid` (a restart): the shell it started with must still be there.
-    async fn type_line(&self, id: u32, seen: u64, line: &str, pid: Option<u32>) -> Result<(), crate::rpc::RpcError> {
+    /// The shell the line was worked out for must still be there.
+    async fn type_line(&self, id: u32, resume: &Resume) -> Result<(), crate::rpc::RpcError> {
+        let Resume { seen, scope, line } = resume;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         loop {
             let ready = {
@@ -338,7 +339,7 @@ impl Core {
                 if !st.reg.terminals.get(&id).is_some_and(|t| t.is_live()) {
                     break; // typing says it has finished
                 }
-                st.output_seq.get(&id).copied().unwrap_or(0) > seen
+                st.output_seq.get(&id).copied().unwrap_or(0) > *seen
                     && st.last_output.get(&id).is_some_and(|at| at.elapsed() >= crate::input::OUTPUT_SETTLE)
             };
             if ready || tokio::time::Instant::now() >= deadline {
@@ -348,13 +349,20 @@ impl Core {
         }
         let bytes = format!("{line}\r").into_bytes();
         self.type_in(id, Duration::ZERO, false, |_, t| {
-            if pid.is_some() && t.pid != pid {
+            if t.scope != *scope {
                 return Err(shell_ended(id));
             }
             Ok(((), vec![Step::Write(bytes)]))
         })
         .await
     }
+}
+
+/// A line to type into one shell: its output count before, and its `scope`.
+struct Resume {
+    seen: u64,
+    scope: Option<String>,
+    line: String,
 }
 
 fn shell_ended(id: u32) -> crate::rpc::RpcError {
