@@ -211,6 +211,7 @@ fn sessions_authenticate_until_revoked_and_obey_the_lock() {
         folder: String::new(),
         kind: Kind::NeedsYou,
         excerpt: String::new(),
+        prompt: String::new(),
     };
     assert_eq!(f.web.notice_for(&conn, &notice), None, "no notices while locked");
     f.web.bridge.lock().unwrap().set_locked(false).unwrap();
@@ -421,6 +422,7 @@ fn a_phone_pairs_reconnects_commands_and_hears_notices_over_a_websocket() {
         folder: "/w".into(),
         kind: Kind::Done,
         excerpt: "ok".into(),
+        prompt: String::new(),
     };
     // The notice reaches every connected device; resend until this one is subscribed.
     let heard = (0..50).find_map(|_| {
@@ -1813,7 +1815,8 @@ fn web_failures_do_not_touch_telegram_pairing_and_the_other_way_round() {
     for n in 0..5 {
         assert!(bridge.pair_verify("telegram", "666", "", "AAAAAAAA", T + 40 + n).is_err());
     }
-    assert!(bridge.pair("telegram", T + 50).is_err(), "telegram is blocked by its own failures");
+    let err = bridge.pair_verify("telegram", "666", "", "AAAAAAAA", T + 50).unwrap_err();
+    assert!(err.message.contains("disabled"), "telegram is blocked by its own failures: {}", err.message);
     let (web_code, _) = bridge.pair("web", T + 51).unwrap();
     drop(bridge);
     let step = f.say(&mut from("203.0.113.99"), "pair", json!({"token": web_code}), T + 52);
@@ -1948,10 +1951,9 @@ fn web_and_telegram_pairing_blocks_end_independently() {
     let step = f.say(&mut from("203.0.113.5"), "pair", json!({"token": f.code(web_ends)}), web_ends);
     assert_eq!(names(&step), ["paired", "snapshot"], "the web block ended on its own clock");
     let bridge = f.web.bridge.lock().unwrap();
-    assert!(bridge.pair("telegram", web_ends).is_err(), "telegram is still blocked");
-    assert!(bridge.pair("telegram", chat_ends - 1).is_err());
-    let (code, _) = bridge.pair("telegram", chat_ends).unwrap();
-    assert!(bridge.pair_verify("telegram", "42", "me", &code, chat_ends + 1).is_ok(), "and telegram's on its own");
+    let (code, _) = bridge.pair("telegram", web_ends).unwrap();
+    assert!(bridge.pair_verify("telegram", "666", "", &code, chat_ends - 1).is_err(), "that account is still refused");
+    assert!(bridge.pair_verify("telegram", "666", "", &code, chat_ends).is_ok(), "and telegram's on its own");
 }
 
 #[test]
@@ -2456,6 +2458,7 @@ fn a_tunnel_ending_restores_the_fallback_or_removes_the_record() {
 fn pair_running_gives_link_app_link_code_expiry_and_qr_for_the_live_panel() {
     let h = link_home();
     let (_live, origin) = listening();
+    let _panel = hold_panel(&h.bridge(), &origin);
     let base = format!("http://{origin}");
     record_panel(&h.bridge(), &base, &origin, "local");
     let now = crate::runtime::now_ms();
@@ -2494,6 +2497,7 @@ fn pair_running_gives_link_app_link_code_expiry_and_qr_for_the_live_panel() {
 fn the_link_fingerprint_is_the_one_the_panel_itself_pairs_with() {
     let h = link_home();
     let (_live, origin) = listening();
+    let _panel = hold_panel(&h.bridge(), &origin);
     let base = format!("http://{origin}");
     record_panel(&h.bridge(), &base, &origin, "local");
     let panel_key = server_key(&h.bridge()).unwrap();
@@ -2509,6 +2513,7 @@ fn the_link_fingerprint_is_the_one_the_panel_itself_pairs_with() {
 fn a_second_link_makes_a_new_code_and_the_first_no_longer_pairs() {
     let h = link_home();
     let (_live, origin) = listening();
+    let _panel = hold_panel(&h.bridge(), &origin);
     record_panel(&h.bridge(), &format!("http://{origin}"), &origin, "lan");
     let (one, _) = pair_running(&h.paths, T).unwrap();
     let (two, _) = pair_running(&h.paths, T + 1).unwrap();
@@ -2524,6 +2529,7 @@ fn a_second_link_makes_a_new_code_and_the_first_no_longer_pairs() {
 fn a_link_code_expires_after_five_minutes_to_the_millisecond() {
     let h = link_home();
     let (_live, origin) = listening();
+    let _panel = hold_panel(&h.bridge(), &origin);
     record_panel(&h.bridge(), &format!("http://{origin}"), &origin, "lan");
     let (out, _) = pair_running(&h.paths, T).unwrap();
     let code = out["code"].as_str().unwrap().to_string();
@@ -2552,6 +2558,7 @@ fn a_record_whose_port_is_closed_is_no_panel() {
 fn a_damaged_record_is_no_panel_and_never_a_panic() {
     let h = link_home();
     let (_live, origin) = listening();
+    let _panel = hold_panel(&h.bridge(), &origin);
     for body in [
         String::new(),
         "garbage".into(),
@@ -2595,6 +2602,7 @@ fn recorded_ignores_damaged_or_mistyped_records() {
 fn a_base_with_or_without_a_trailing_slash_makes_no_double_slash() {
     let h = link_home();
     let (_live, origin) = listening();
+    let _panel = hold_panel(&h.bridge(), &origin);
     for base in [format!("http://{origin}"), format!("http://{origin}/")] {
         record_panel(&h.bridge(), &base, &origin, "local");
         let (out, _) = pair_running(&h.paths, T).unwrap();
@@ -2630,6 +2638,7 @@ fn percent_encode_leaves_only_unreserved_bytes_and_round_trips_exactly() {
 fn an_ipv6_and_unicode_base_survives_the_app_link() {
     let h = link_home();
     let (_live, origin) = listening();
+    let _panel = hold_panel(&h.bridge(), &origin);
     for base in ["http://[fd7a:115c:a1e0::5]:8377", "https://p\u{e4}nel.example.org"] {
         record_panel(&h.bridge(), base, &origin, "tailscale");
         let (out, _) = pair_running(&h.paths, T).unwrap();
@@ -2644,6 +2653,7 @@ fn an_ipv6_and_unicode_base_survives_the_app_link() {
 fn a_locked_bridge_makes_no_link_code() {
     let h = link_home();
     let (_live, origin) = listening();
+    let _panel = hold_panel(&h.bridge(), &origin);
     record_panel(&h.bridge(), &format!("http://{origin}"), &origin, "lan");
     h.bridge().set_locked(true).unwrap();
     let err = pair_running(&h.paths, T).unwrap_err();
@@ -2656,6 +2666,7 @@ fn a_windows_style_bridge_folder_with_spaces_holds_the_record_and_links() {
     let b = h.bridge();
     assert!(b.dir.display().to_string().contains("Jane Q Public"), "{}", b.dir.display());
     let (_live, origin) = listening();
+    let _panel = hold_panel(&h.bridge(), &origin);
     record_panel(&b, &format!("http://{origin}"), &origin, "lan");
     assert!(b.dir.join("bridge-web.json").is_file());
     let (out, _) = pair_running(&h.paths, T).unwrap();

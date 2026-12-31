@@ -232,7 +232,8 @@ test('quick keys and actions go to the open agent; nothing goes before the socke
   const sent = w.commands().filter((c) => c.cmd !== 'read').map(({ id, ...c }) => c);
   assert.deepEqual(sent, [
     ...['enter', 'esc', 'ctrl+c', 'up', 'down', 'y', 'n'].map((k) => ({ cmd: 'keys', terminal: 't2', keys: [k] })),
-    ...['approve', 'deny', 'interrupt', 'kill'].map((cmd) => ({ cmd, terminal: 't2' })),
+    { cmd: 'approve', terminal: 't2', prompt_sha256: createHash('sha256').update('').digest('hex') },
+    ...['deny', 'interrupt', 'kill'].map((cmd) => ({ cmd, terminal: 't2' })),
   ]);
 });
 

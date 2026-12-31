@@ -93,35 +93,15 @@ impl Serve {
     /// waits for the proxy to listen. Killed again if it exits or is not up in time.
     pub fn start(cli: &Path, tailnet: Ipv4Addr, port: u16, name: &str) -> Result<Serve, String> {
         let mut cmd = command(cli);
-        // If this process is killed outright, the child must not outlive it: tailscaled would
-        // keep answering on the tailnet port (502) until someone kills it.
-        #[cfg(target_os = "linux")]
-        {
-            use std::os::unix::process::CommandExt;
-            let parent = std::process::id() as libc::pid_t;
-            // SAFETY: prctl, getppid and _exit are async-signal-safe.
-            unsafe {
-                cmd.pre_exec(move || {
-                    libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
-                    // The parent may have died between fork and prctl.
-                    if libc::getppid() != parent {
-                        libc::_exit(1);
-                    }
-                    Ok(())
-                });
-            }
-        }
-        let child = cmd
-            .arg("serve")
-            .arg(format!("--https={port}"))
-            .arg(format!("http://127.0.0.1:{port}"))
-            .stdin(Stdio::null())
+        cmd.arg("serve").arg(format!("--https={port}")).arg(format!("http://127.0.0.1:{port}"));
+        let child = end_with_us(cmd)
+            .stdin(held_stdin())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
             .map_err(|e| format!("tailscale serve: {e}"))?;
         #[cfg(windows)]
-        let _job = kill_on_close(&child);
+        let _job = kill_on_close(std::os::windows::io::AsRawHandle::as_raw_handle(&child));
         let mut serve = Serve {
             child,
             #[cfg(windows)]
@@ -143,11 +123,65 @@ impl Serve {
     }
 }
 
-/// A job that kills what is in it when its last handle closes, with `child` in it. None if
+/// `sh` script: runs the program and ends it when stdin closes, which this process's death does.
+#[cfg(target_os = "macos")]
+const WATCH: &str = r#"exec 3<&0
+"$0" "$@" </dev/null 3<&- &
+c=$!
+(read -r _ <&3; kill -9 "$c") >/dev/null 2>&1 &
+w=$!
+wait "$c"
+s=$?
+kill "$w" 2>/dev/null
+exit "$s"
+"#;
+
+/// Makes the child of `cmd` (a program and its arguments) end with this process, however this
+/// one ends. Spawn it with [`held_stdin`]; on Windows also put it in [`kill_on_close`].
+pub(super) fn end_with_us(cmd: Command) -> Command {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::process::CommandExt;
+        let mut cmd = cmd;
+        let parent = std::process::id() as libc::pid_t;
+        // SAFETY: prctl, getppid and _exit are async-signal-safe.
+        unsafe {
+            cmd.pre_exec(move || {
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+                // The parent may have died between fork and prctl.
+                if libc::getppid() != parent {
+                    libc::_exit(1);
+                }
+                Ok(())
+            });
+        }
+        cmd
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let program = Path::new(cmd.get_program());
+        // A missing file stays unwrapped, so that spawning it says so.
+        if program.components().count() > 1 && !program.is_file() {
+            return cmd;
+        }
+        let mut watched = Command::new("/bin/sh");
+        watched.args(["-c", WATCH]).arg(program).args(cmd.get_args());
+        watched
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    cmd
+}
+
+/// The stdin for a child of [`end_with_us`]: on macOS a pipe this process holds open.
+pub(super) fn held_stdin() -> Stdio {
+    if cfg!(target_os = "macos") { Stdio::piped() } else { Stdio::null() }
+}
+
+/// A job that kills what is in it when its last handle closes, with `process` in it. None if
 /// Windows refuses (the explicit kill on drop still applies).
 #[cfg(windows)]
-fn kill_on_close(child: &Child) -> Option<std::os::windows::io::OwnedHandle> {
-    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
+pub(super) fn kill_on_close(process: std::os::windows::io::RawHandle) -> Option<std::os::windows::io::OwnedHandle> {
+    use std::os::windows::io::{FromRawHandle, OwnedHandle, RawHandle};
     use windows_sys::Win32::System::JobObjects::*;
     // SAFETY: the job handle is owned at once; the limits struct is zeroed plain data.
     unsafe {
@@ -164,7 +198,7 @@ fn kill_on_close(child: &Child) -> Option<std::os::windows::io::OwnedHandle> {
             (&raw const limits).cast(),
             size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
         );
-        let assigned = set != 0 && AssignProcessToJobObject(raw, child.as_raw_handle() as _) != 0;
+        let assigned = set != 0 && AssignProcessToJobObject(raw, process as _) != 0;
         assigned.then_some(job)
     }
 }

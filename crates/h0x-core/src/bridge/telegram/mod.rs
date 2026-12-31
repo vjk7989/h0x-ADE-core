@@ -25,6 +25,10 @@ const REMEMBERED: usize = 1000;
 
 /// Buttons in one message (Telegram allows 100).
 const MAX_BUTTONS: usize = 40;
+/// Messages one reply may take; the rest, from its start, is left out.
+const REPLY_PARTS: usize = 4;
+/// Failed `/pair`s answered in one minute, from all accounts together.
+const PAIR_ANSWERS: usize = 5;
 
 /// The bot's command menu (setMyCommands).
 const MENU: [(&str, &str); 8] = [
@@ -238,7 +242,13 @@ fn button(label: &str, data: String) -> (String, String) {
 fn replied(chat: i64, reply: Reply, pre: bool) -> Vec<Out> {
     let say = |line: String| vec![text(chat, escape(&line))];
     match reply {
-        Reply::Done(done) => chunks(&done, pre).into_iter().map(|html| text(chat, html)).collect(),
+        Reply::Done(done) => {
+            let mut parts = chunks(&done, pre);
+            let cut = parts.len().saturating_sub(REPLY_PARTS);
+            parts.drain(..cut);
+            let note = (cut > 0).then(|| format!("Reply cut: only its last {REPLY_PARTS} messages follow."));
+            note.into_iter().chain(parts).map(|html| text(chat, html)).collect()
+        }
         Reply::NeedsConfirm { token, what } => vec![Out::Send {
             chat,
             html: format!("Confirm: {}?", escape(&what)),
@@ -273,7 +283,10 @@ fn notice(n: &Notice, chat: i64) -> Out {
     html.push_str(&format!("\n\nReply to this message to type into {}.", escape(t)));
     let show = vec![button("Show", format!("s:{t}")), button("Interrupt", format!("i:{t}"))];
     let buttons = match n.kind {
-        Kind::NeedsYou => vec![vec![button("Approve", format!("a:{t}")), button("Deny", format!("d:{t}"))], show],
+        Kind::NeedsYou => {
+            let approve = button("Approve", format!("a:{}:{t}", n.prompt));
+            vec![vec![approve, button("Deny", format!("d:{t}"))], show]
+        }
         Kind::Done | Kind::Error => vec![show],
         Kind::Finished => vec![vec![button("Show", format!("s:{t}"))]],
     };
@@ -437,6 +450,8 @@ struct Frontend {
     selected: HashMap<String, String>,
     /// The bridge's lock counter when they were selected: a lock since ends them all.
     selected_at_lock: u64,
+    /// When the last failed `/pair`s were answered.
+    refused_pairs: VecDeque<u64>,
 }
 
 type Core<'a> = &'a dyn Fn(&str, Value) -> Result<Value, RpcError>;
@@ -536,7 +551,17 @@ impl Frontend {
             let label = m["from"]["username"].as_str().or(m["from"]["first_name"].as_str()).unwrap_or_default();
             let said = match self.bridge.pair_verify("telegram", &user, label, code, now) {
                 Ok(me) => format!("Paired as {}. Send /help for commands.", me.label),
-                Err(e) => format!("Not paired: {}", e.message),
+                Err(e) => {
+                    // Answering takes a network call on the one command loop.
+                    while self.refused_pairs.front().is_some_and(|t| now.saturating_sub(*t) >= 60_000) {
+                        self.refused_pairs.pop_front();
+                    }
+                    if self.refused_pairs.len() >= PAIR_ANSWERS {
+                        return Vec::new();
+                    }
+                    self.refused_pairs.push_back(now);
+                    format!("Not paired: {}", e.message)
+                }
             };
             return vec![text(chat, escape(&said))];
         }
@@ -598,7 +623,10 @@ impl Frontend {
         }
         let mut out = vec![Out::Answer { callback: callback.into() }];
         // A button we no longer remember does nothing.
-        let Some(data) = self.replies.lock().unwrap().action(data) else { return out };
+        let Some(data) = self.replies.lock().unwrap().action(data) else {
+            out.push(text(chat, "That button is too old; nothing was done. Send /menu.".into()));
+            return out;
+        };
         let (kind, arg) = data.split_once(":").unwrap_or((data.as_str(), ""));
         let terminal = arg.to_string();
         let from = Sender { transport: "telegram".into(), user_id: user };
@@ -620,7 +648,10 @@ impl Frontend {
                 }
                 return out;
             }
-            "a" => Command::Approve { terminal, prompt_sha256: None },
+            "a" => {
+                let Some((prompt, terminal)) = arg.split_once(':') else { return out };
+                Command::Approve { terminal: terminal.into(), prompt_sha256: Some(prompt.into()) }
+            }
             "d" => Command::Deny { terminal },
             "i" => Command::Interrupt { terminal },
             "s" => Command::Read { terminal, lines: 20 },
@@ -762,14 +793,25 @@ pub fn run(paths: &Paths) -> Result<(), RpcError> {
         }
     };
     set_menu(&api);
-    let replies = Arc::new(Mutex::new(Replies::default()));
+    // Button ids start anywhere, so a button from an earlier run matches none of this one's.
+    let mut start = [0u8; 8];
+    crate::platform::random_bytes(&mut start);
+    let replies = Replies { last: u64::from_le_bytes(start) >> 16, ..Replies::default() };
+    let replies = Arc::new(Mutex::new(replies));
     let (for_notices, shared) = (api.clone(), replies.clone());
     std::thread::spawn(move || notices(for_notices, shared));
     let core = |method: &str, params: Value| {
         let stream = crate::client::connect_or_start(paths)?;
         crate::client::call(&stream, method, params).map_err(|e| crate::client::explain_closed(paths, e))
     };
-    let mut front = Frontend { bridge, replies, own, selected: HashMap::new(), selected_at_lock: 0 };
+    let mut front = Frontend {
+        bridge,
+        replies,
+        own,
+        selected: HashMap::new(),
+        selected_at_lock: 0,
+        refused_pairs: VecDeque::new(),
+    };
     let (mut offset, mut failures) = (0, 0u32);
     eprintln!("bridge: running; stop it with ctrl+c (or kill its terminal)");
     loop {

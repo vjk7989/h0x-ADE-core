@@ -37,6 +37,7 @@ fn fixture() -> Fixture {
             own: "h0x_bot".into(),
             selected: HashMap::new(),
             selected_at_lock: 0,
+            refused_pairs: Default::default(),
         },
         calls: RefCell::default(),
     }
@@ -265,6 +266,7 @@ fn notices_come_with_buttons_and_replies_type_into_their_terminal() {
         folder: r"C:\work\a&b".into(),
         kind: Kind::NeedsYou,
         excerpt: "Allow <rm -rf build>?".into(),
+        prompt: String::new(),
     };
     let Out::Send { chat, html, buttons, about } = notice(&n, ME) else { panic!() };
     assert_eq!((chat, about.as_deref()), (ME, Some("t2")));
@@ -278,7 +280,7 @@ fn notices_come_with_buttons_and_replies_type_into_their_terminal() {
     assert_eq!(buttons, [vec![("Show".to_string(), "s:t2".to_string())]]);
 
     let mut f = fixture();
-    let out = f.handle(tapped(ME, "a:t2"));
+    let out = f.handle(tapped(ME, &format!("a:{}:t2", crate::bridge::command::prompt_hash(""))));
     assert_eq!(texts(&out)[1], "done: approve in t2: press enter");
     assert_eq!(f.acted()[0].1["keys"], json!(["enter"]));
     assert!(texts(&f.handle(tapped(ME, "s:t2")))[1].starts_with("<pre>"));
@@ -465,6 +467,7 @@ fn a_notice_is_sent_with_its_keyboard_and_remembered() {
         folder: String::new(),
         kind: Kind::Error,
         excerpt: String::new(),
+        prompt: String::new(),
     };
     deliver(&api, &replies, notice(&n, ME)).unwrap();
     let (path, body) = server.seen.lock().unwrap()[0].clone();
@@ -739,6 +742,7 @@ fn a_long_remote_address_fits_its_buttons_and_taps_find_it_again() {
         folder: "/srv".into(),
         kind: Kind::NeedsYou,
         excerpt: String::new(),
+        prompt: String::new(),
     };
     deliver(&Api::at(&server.url, TOKEN), &f.front.replies, notice(&n, ME)).unwrap();
     let body = server.seen.lock().unwrap()[0].1.clone();
@@ -752,9 +756,13 @@ fn a_long_remote_address_fits_its_buttons_and_taps_find_it_again() {
     assert!(data.iter().all(|d| d.starts_with("k:") && d.len() <= 64), "{data:?}");
     f.handle(tapped(ME, &data[3]));
     assert_eq!(f.acted(), [("terminal.interrupt".to_string(), json!({"terminal": address}))], "the Interrupt button");
-    // An id never handed out, or long forgotten: acknowledged, nothing else.
+    // An id never handed out, or long forgotten: acknowledged and said, nothing else.
     for gone in ["k:999", "k:", "k:x", "k:-1"] {
-        assert_eq!(f.handle(tapped(ME, gone)), [Out::Answer { callback: "q1".into() }], "{gone}");
+        let said = [
+            Out::Answer { callback: "q1".into() },
+            text(ME, "That button is too old; nothing was done. Send /menu.".into()),
+        ];
+        assert_eq!(f.handle(tapped(ME, gone)), said, "{gone}");
     }
     assert!(f.acted().is_empty());
 }
@@ -1341,7 +1349,11 @@ fn an_evicted_button_id_selects_nothing_and_ids_are_never_handed_out_twice() {
         assert!(seen.insert(id), "a fresh id");
     }
     f.acted();
-    assert_eq!(f.handle(tapped(ME, &first)), [Out::Answer { callback: "q1".into() }]);
+    let said = [
+        Out::Answer { callback: "q1".into() },
+        text(ME, "That button is too old; nothing was done. Send /menu.".into()),
+    ];
+    assert_eq!(f.handle(tapped(ME, &first)), said);
     assert!(f.front.selected.is_empty(), "neither t3 nor what replaced it");
     assert!(f.acted().is_empty());
 }

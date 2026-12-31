@@ -322,16 +322,19 @@ fn answerable(t: &Value, address: &str) -> Result<(), RpcError> {
     Ok(())
 }
 
+/// The hash `Command::Approve` takes for a status message: of the text as a client is shown it.
+pub(super) fn prompt_hash(msg: &str) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(redact(msg).as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
+}
+
 /// Refuses an approve whose `expected` hash (lowercase hex SHA-256) is not that of the prompt
 /// text the terminal shows now: the text a client was shown (`Session::msg`, redacted).
 fn check_prompt(expected: &str, t: &Value, address: &str) -> Result<(), RpcError> {
-    use sha2::{Digest, Sha256};
     if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
         return Err(RpcError::invalid_params("prompt_sha256 must be 64 lower-case hex digits"));
     }
-    let shown = redact(t["status"]["msg"].as_str().unwrap_or_default());
-    let now: String = Sha256::digest(shown.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
-    if now != expected {
+    if prompt_hash(t["status"]["msg"].as_str().unwrap_or_default()) != expected {
         return Err(RpcError::new(
             "prompt_changed",
             format!("prompt_changed: the prompt in {address} is not the one you saw; nothing was pressed"),

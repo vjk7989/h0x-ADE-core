@@ -38,6 +38,12 @@ fn code_ms(transport: &str) -> u64 {
 }
 const WRONG_CODES: u32 = 5;
 const BLOCK_MS: u64 = 10 * 60_000;
+/// Wrong chat codes, from all accounts together, that throw the live code away.
+const CODE_GUESSES: u32 = 50;
+/// Chat accounts whose wrong codes are remembered at once.
+const ACCOUNTS: usize = 256;
+/// How long to wait for another process to finish writing the state.
+const STATE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 /// audit.jsonl moves to audit.jsonl.1 (replacing the older one) once it holds this many bytes.
 const AUDIT_MAX: u64 = 1 << 20;
 /// Failed or unauthenticated attempts get this many verbatim audit lines a minute; the
@@ -85,11 +91,12 @@ struct State {
     last_id: u32,
     #[serde(default)]
     pending: Option<Pending>,
-    /// Wrong codes in a row.
+    /// Wrong chat codes since the live code was made.
     #[serde(default)]
     failures: u32,
+    /// Chat accounts (`transport:user`): wrong codes in a row, and refused until (ms).
     #[serde(default)]
-    blocked_until_ms: u64,
+    strikes: BTreeMap<String, (u32, u64)>,
     #[serde(default)]
     locked: bool,
     /// Times locked: a confirmation given before a lock is void after it,
@@ -178,9 +185,25 @@ impl Bridge {
         })
     }
 
+    /// Held around every load-change-save, so two processes can't undo each other.
+    fn exclusive(&self) -> Result<std::fs::File, RpcError> {
+        crate::platform::private_dir(&self.dir).map_err(failed)?;
+        let path = self.dir.join("state.lock");
+        let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(path).map_err(failed)?;
+        let began = std::time::Instant::now();
+        while !crate::platform::try_lock(&file) {
+            if began.elapsed() >= STATE_WAIT {
+                return Err(failed("the bridge state is busy; nothing was changed, try again"));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        Ok(file)
+    }
+
     /// Moves state.json aside as `state.json.bad-<now>` and starts empty: no
     /// paired accounts, no code, unlocked. Local only. Where it went, if anywhere.
     pub fn reset(&self, now: u64) -> Result<Option<PathBuf>, RpcError> {
+        let _held = self.exclusive()?;
         let (path, aside) = (self.dir.join("state.json"), self.dir.join(format!("state.json.bad-{now}")));
         match std::fs::rename(&path, &aside) {
             Ok(()) => Ok(Some(aside)),
@@ -234,12 +257,13 @@ impl Bridge {
         if !TRANSPORTS.contains(&transport) {
             return Err(failed(format!("unknown transport {transport:?}; one of: {}", TRANSPORTS.join(", "))));
         }
+        let _held = self.exclusive()?;
         let mut st = self.load()?;
         if st.locked {
             return Err(RpcError::new("bridge", "remote control is locked", "run `h0x-core bridge unlock` first"));
         }
         if transport != "web" {
-            blocked(&st, now)?;
+            st.failures = 0;
         }
         let code = code();
         let expires_ms = now + code_ms(transport);
@@ -249,7 +273,7 @@ impl Bridge {
     }
 
     /// Pairs `user_id` on `transport` if `code` is the live one. Five wrong
-    /// chat codes in a row disable chat pairing for 10 minutes. Wrong web codes
+    /// chat codes in a row refuse that account for 10 minutes. Wrong web codes
     /// count against the connection's source in the panel instead, so a web
     /// stranger can't block Telegram pairing (nor the other way round).
     pub fn pair_verify(
@@ -260,6 +284,7 @@ impl Bridge {
         code: &str,
         now: u64,
     ) -> Result<Identity, RpcError> {
+        let _held = self.exclusive()?;
         let mut st = self.load()?;
         let result = verify(&mut st, transport, user_id, label, code, now);
         let outcome = match &result {
@@ -283,6 +308,7 @@ impl Bridge {
 
     /// Removes one paired account, or all of them (`None`): how many went.
     pub fn unpair(&self, id: Option<u32>) -> Result<usize, RpcError> {
+        let _held = self.exclusive()?;
         let mut st = self.load()?;
         let before = st.identities.len();
         st.identities.retain(|i| id.is_some_and(|id| i.id != id));
@@ -344,6 +370,7 @@ impl Bridge {
     /// Lock refuses every remote command and pairing; only `bridge unlock`
     /// here lifts it (no [`Command`] unlocks).
     pub fn set_locked(&self, locked: bool) -> Result<(), RpcError> {
+        let _held = self.exclusive()?;
         let mut st = self.load()?;
         st.locked = locked;
         if locked {
@@ -452,9 +479,9 @@ fn code() -> String {
     bytes.iter().map(|b| ALPHABET[usize::from(b % 32)] as char).collect()
 }
 
-fn blocked(st: &State, now: u64) -> Result<(), RpcError> {
-    if now < st.blocked_until_ms {
-        let minutes = (st.blocked_until_ms - now).div_ceil(60_000);
+fn blocked(until_ms: u64, now: u64) -> Result<(), RpcError> {
+    if now < until_ms {
+        let minutes = (until_ms - now).div_ceil(60_000);
         return Err(RpcError::new(
             "bridge",
             format!("pairing is disabled for {minutes} more minute(s) after {WRONG_CODES} wrong codes"),
@@ -483,8 +510,9 @@ fn verify(
     if user_id.is_empty() {
         return Err(failed("no user id"));
     }
-    if transport != "web" {
-        blocked(st, now)?;
+    let account = format!("{transport}:{user_id}");
+    if let Some((_, until)) = st.strikes.get(&account) {
+        blocked(*until, now)?;
     }
     // Typed on a phone: any case, spaces and dashes are fine.
     let typed: String = code.chars().filter(|c| !matches!(c, ' ' | '-')).collect::<String>().to_ascii_uppercase();
@@ -493,9 +521,19 @@ fn verify(
     if !good {
         st.pending = live;
         if transport != "web" {
+            if !st.strikes.contains_key(&account) && st.strikes.len() >= ACCOUNTS {
+                st.strikes.retain(|_, s| now < s.1);
+            }
+            if st.strikes.contains_key(&account) || st.strikes.len() < ACCOUNTS {
+                let strike = st.strikes.entry(account).or_default();
+                strike.0 += 1;
+                if strike.0 >= WRONG_CODES {
+                    *strike = (0, now + BLOCK_MS);
+                }
+            }
             st.failures += 1;
-            if st.failures >= WRONG_CODES {
-                (st.failures, st.blocked_until_ms) = (0, now + BLOCK_MS);
+            if st.failures >= CODE_GUESSES {
+                st.failures = 0;
                 // Only chat's own code goes; a live web link is not the chat's to spoil.
                 if st.pending.as_ref().is_some_and(|p| p.transport == transport) {
                     st.pending = None;
@@ -504,9 +542,7 @@ fn verify(
         }
         return Err(RpcError::new("bridge", "wrong or expired code", "run `h0x-core bridge pair` for a new one"));
     }
-    if transport != "web" {
-        st.failures = 0;
-    }
+    st.strikes.remove(&account);
     st.identities.retain(|i| !(i.transport == transport && i.user_id == user_id));
     st.last_id += 1;
     let label = if label.is_empty() { user_id } else { label };
@@ -559,20 +595,19 @@ mod tests {
     }
 
     #[test]
-    fn five_wrong_codes_disable_pairing_for_ten_minutes() {
+    fn five_wrong_codes_refuse_that_account_for_ten_minutes() {
         let b = scratch();
         let (code, _) = b.pair("telegram", T).unwrap();
         for n in 1..=4 {
             assert!(b.pair_verify("telegram", "666", "", "AAAAAAAA", T + n).is_err());
         }
         assert!(b.pair_verify("telegram", "666", "", "", T + 5).is_err(), "the fifth, empty");
-        let err = b.pair_verify("telegram", "42", "", &code, T + 6).unwrap_err();
+        let err = b.pair_verify("telegram", "666", "", &code, T + 6).unwrap_err();
         assert!(err.message.contains("disabled for 10 more minute"), "{}", err.message);
-        assert!(b.pair("telegram", T + 7).is_err(), "no new code while disabled either");
+        assert!(b.pair_verify("telegram", "42", "", &code, T + 7).is_ok(), "another account still pairs");
         let later = T + 5 + 600_000;
-        assert!(b.pair_verify("telegram", "42", "", &code, later).is_err(), "the old code was dropped");
         let (code, _) = b.pair("telegram", later).unwrap();
-        assert!(b.pair_verify("telegram", "42", "", &code, later + 1).is_ok());
+        assert!(b.pair_verify("telegram", "666", "", &code, later + 1).is_ok());
         let log = b.log(100).unwrap();
         assert_eq!(log.len(), 8, "every attempt is audited");
         assert_eq!(log[7]["result"], "paired");
@@ -608,16 +643,13 @@ mod tests {
     fn the_block_lifts_at_exactly_ten_minutes() {
         let b = scratch();
         let (code, _) = b.pair("telegram", T).unwrap();
-        for _ in 0..4 {
+        for _ in 0..5 {
             assert!(b.pair_verify("telegram", "666", "", "AAAAAAAA", T).is_err());
         }
-        assert!(b.pair("telegram", T).is_ok(), "four wrong codes: not blocked yet");
-        assert!(b.pair_verify("telegram", "666", "", "AAAAAAAA", T).is_err());
-        let err = b.pair("telegram", T + 599_999).unwrap_err();
+        let err = b.pair_verify("telegram", "666", "", &code, T + 599_999).unwrap_err();
         assert!(err.message.contains("disabled for 1 more minute"), "{}", err.message);
-        assert!(b.pair_verify("telegram", "42", "", &code, T + 599_999).is_err());
         let (code, _) = b.pair("telegram", T + 600_000).unwrap();
-        assert!(b.pair_verify("telegram", "42", "", &code, T + 600_000).is_ok());
+        assert!(b.pair_verify("telegram", "666", "", &code, T + 600_000).is_ok());
         std::fs::remove_dir_all(&b.dir).unwrap();
     }
 
@@ -831,7 +863,8 @@ mod audit_and_pairing_tests {
         for n in 0..5 {
             assert!(b.pair_verify("telegram", "666", "", "AAAAAAAA", T + 40 + n).is_err());
         }
-        assert!(b.pair("telegram", T + 50).is_err(), "chat is blocked");
+        let err = b.pair_verify("telegram", "666", "", "AAAAAAAA", T + 50).unwrap_err();
+        assert!(err.message.contains("disabled"), "that chat account is refused: {}", err.message);
         assert!(b.pair_verify("web", "u99", "", &web, T + 51).is_ok(), "web verify is not");
         std::fs::remove_dir_all(&b.dir).unwrap();
     }

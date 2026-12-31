@@ -3,7 +3,7 @@
 //! per terminal per quiet period (default 10 s); a newer one replaces a
 //! waiting one, and going back to work drops it.
 
-use super::command::label;
+use super::command::{label, prompt_hash};
 use super::redact;
 use crate::cli::output::{cwd, status};
 use crate::paths::Paths;
@@ -36,6 +36,8 @@ pub struct Notice {
     /// What it said about it (its status message or title, else how it
     /// ended), redacted, at most 200 characters.
     pub excerpt: String,
+    /// [`Command::Approve`](super::Command::Approve)'s hash of the status message at this moment.
+    pub prompt: String,
 }
 
 pub struct Notices {
@@ -141,6 +143,7 @@ impl Notices {
         };
         let said =
             [&record["status"]["msg"], &record["title"]].into_iter().filter_map(Value::as_str).find(|s| !s.is_empty());
+        let prompt = prompt_hash(record["status"]["msg"].as_str().unwrap_or_default());
         let excerpt = match (kind, said) {
             (Kind::Finished, _) => match data["reason"].as_str() {
                 Some(reason) if reason != "exited" => reason.into(),
@@ -154,6 +157,7 @@ impl Notices {
             folder: short(cwd(record).unwrap_or_default(), MAX_FOLDER),
             kind,
             excerpt: short(&excerpt, MAX_EXCERPT),
+            prompt,
         })
     }
 }
@@ -221,6 +225,7 @@ mod tests {
                 folder: r"C:\work\app".into(),
                 kind: Kind::NeedsYou,
                 excerpt: "Allow Bash: rm -rf build? token=[redacted]".into(),
+                prompt: prompt_hash("Allow Bash: rm -rf build? token=abcdef0123456789"),
             }]
         );
         assert!(n.line(&event("status", "t1", status("blocked", "again")), 20_000).is_empty(), "no change");
@@ -300,7 +305,8 @@ mod tests {
                 agent: String::new(),
                 folder: String::new(),
                 kind: Kind::Finished,
-                excerpt: "exit 0".into()
+                excerpt: "exit 0".into(),
+                prompt: prompt_hash(""),
             }
         );
         assert_eq!(ended(json!({"reason": "exited", "signal": 9}), "t8", &mut n).excerpt, "signal 9");
