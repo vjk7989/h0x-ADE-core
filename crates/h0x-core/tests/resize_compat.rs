@@ -38,6 +38,16 @@ fn capable_stream_closes_if_the_remote_is_downgraded_on_reconnect() {
     assert!(!hello["result"]["features"].as_array().unwrap().contains(&json!("resize_notifications")));
     let _ = fake_ssh(&near, &[("far", &far)]);
     std::fs::remove_file(near.root.join("down")).unwrap();
+    // Its key is known here, so without the encryption layer it is refused; `machine rm` is the way out.
+    wait_until("refused", || {
+        let m = near.json(&["machine", "ls"])["machines"][0].clone();
+        m["state"] == "unreachable"
+            && m["why"].as_str().is_some_and(|why| {
+                why.contains("far runs an older h0x-core without the encryption used before")
+                    && why.contains("`h0x-core machine update far`")
+            })
+    });
+    near.json(&["machine", "rm", "far"]);
     let until = Instant::now() + Duration::from_secs(5);
     loop {
         if let Some((ch, kind, _)) = conn.read(Duration::from_millis(100))
@@ -50,6 +60,10 @@ fn capable_stream_closes_if_the_remote_is_downgraded_on_reconnect() {
         }
         assert!(Instant::now() < until, "downgraded path must close its opted-in stream");
     }
+    // Added anew it is an older core like any other: its terminals work, with the fallback.
+    let added = near.json(&["machine", "add", "far"]);
+    assert!(added.get("line_key").is_none(), "{added}");
+    wait_until("connected without the layer", || near.json(&["machine", "ls"])["machines"][0]["encryption"] == "ssh");
     let mut leader = Viewer::attach(&far, &t, 80, 24, json!({}));
     fallback(&near, &format!("far/{t}"), &mut leader);
 }

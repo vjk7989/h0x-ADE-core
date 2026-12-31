@@ -968,7 +968,7 @@ async fn machine_add(core: Ctx<'_>, p: MachineAddParams) -> Result<crate::machin
             }),
     };
     name(&core.lock())?;
-    let hello = crate::machines::hello(&core.paths, to, p.session.as_deref()).await?;
+    let (hello, line_key) = crate::machines::hello(&core.paths, to, p.session.as_deref()).await?;
     let text = |k: &str| hello["core"][k].as_str().unwrap_or_default().to_string();
     let mut st = core.lock();
     let machine = crate::machines::Machine {
@@ -980,6 +980,7 @@ async fn machine_add(core: Ctx<'_>, p: MachineAddParams) -> Result<crate::machin
         id: text("id"),
         host: text("name"),
         version: hello["version"].as_str().unwrap_or_default().into(),
+        line_key,
     };
     if machine.id == core.info.id {
         return Err(RpcError::invalid_params(format!("{} is this core", machine.target))

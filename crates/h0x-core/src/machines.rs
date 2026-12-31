@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use std::io::{self, Write};
 use std::path::Path;
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 
 #[derive(Serialize, Deserialize, JsonSchema, Clone)]
 pub struct Machine {
@@ -33,6 +33,9 @@ pub struct Machine {
     pub host: String,
     /// Its h0x-core version when last seen.
     pub version: String,
+    /// The fingerprint of the key it encrypts with, once learnt: from then on it is only reached with that key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_key: Option<String>,
 }
 
 impl Machine {
@@ -345,19 +348,37 @@ fn wants_login(err: &str) -> bool {
             && ["publickey", "keyboard-interactive", "password"].iter().any(|k| err.contains(k))
 }
 
+type ToThere = Box<dyn AsyncWrite + Send + Unpin>;
+type ReadThere = Box<dyn AsyncRead + Send + Unpin>;
+type FromThere = BufReader<ReadThere>;
+
 /// An open pipe to the core there, past its hello.
 pub struct Dialed {
     pub child: tokio::process::Child,
-    pub stdin: tokio::process::ChildStdin,
+    pub stdin: ToThere,
     /// Framed from here on (when dialed framed); may hold bytes already read.
-    pub stdout: BufReader<tokio::process::ChildStdout>,
+    pub stdout: FromThere,
     pub stderr: tokio::process::ChildStderr,
     pub hello: Value,
+    /// The other side's fingerprint when our encryption layer is on.
+    pub key: Option<String>,
 }
 
-/// Dials, says hello and hangs up: the other core's hello, or why not.
-pub async fn hello(paths: &crate::paths::Paths, to: Reach<'_>, session: Option<&str>) -> Result<Value, RpcError> {
-    Ok(dial(paths, to, session, json!({})).await?.hello)
+/// The key a computer had before, and what we call that computer.
+#[derive(Clone, Copy)]
+pub struct Pinned<'a> {
+    pub name: &'a str,
+    pub key: &'a str,
+}
+
+/// Dials, says hello and hangs up: the other core's hello and key, or why not.
+pub async fn hello(
+    paths: &crate::paths::Paths,
+    to: Reach<'_>,
+    session: Option<&str>,
+) -> Result<(Value, Option<String>), RpcError> {
+    let dialed = dial(paths, to, session, json!({}), None).await?;
+    Ok((dialed.hello, dialed.key))
 }
 
 /// Dials and says hello, with `hello` added to its params (`framed`, who we are).
@@ -366,10 +387,11 @@ pub async fn dial(
     to: Reach<'_>,
     session: Option<&str>,
     hello: Value,
+    pinned: Option<Pinned<'_>>,
 ) -> Result<Dialed, RpcError> {
     let mut probe_windows = false;
-    match dial_once(paths, to, session, hello.clone(), is_windows(to.target), &mut probe_windows).await {
-        Err(e) if probe_windows => match dial_once(paths, to, session, hello, true, &mut probe_windows).await {
+    match dial_once(paths, to, session, hello.clone(), pinned, is_windows(to.target), &mut probe_windows).await {
+        Err(e) if probe_windows => match dial_once(paths, to, session, hello, pinned, true, &mut probe_windows).await {
             Err(_) if !is_windows(to.target) => Err(e),
             result => result,
         },
@@ -382,42 +404,27 @@ async fn dial_once(
     to: Reach<'_>,
     session: Option<&str>,
     hello: Value,
+    pinned: Option<Pinned<'_>>,
     windows: bool,
     probe_windows: &mut bool,
 ) -> Result<Dialed, RpcError> {
     let target = to.target;
     let mut child =
         pipe(paths, to, session, windows).spawn().map_err(|e| unreachable(to, &format!("cannot run it: {e}")))?;
-    let (mut stdin, stdout, mut stderr) =
+    let (stdin, stdout, mut stderr) =
         (child.stdin.take().unwrap(), child.stdout.take().unwrap(), child.stderr.take().unwrap());
     let mut params = json!({"generation": crate::api::GENERATION});
     params.as_object_mut().unwrap().extend(hello.as_object().cloned().unwrap_or_default());
     let req = json!({"jsonrpc": "2.0", "id": 1, "method": "hello", "params": params});
-    let _ = stdin.write_all(format!("{req}\n").as_bytes()).await;
-    // A login may print a banner first: the reply is the first line that is one.
-    let mut lines = BufReader::new(stdout);
-    let reply = async {
-        let mut line = Vec::new();
-        loop {
-            line.clear();
-            match (&mut lines).take(MAX_PAYLOAD as u64).read_until(b'\n', &mut line).await {
-                Ok(n @ 1..) if n == MAX_PAYLOAD && !line.ends_with(b"\n") => {
-                    return Err(unreachable(to, "its greeting has a line too long to read"));
-                }
-                Ok(1..) => match serde_json::from_slice::<Value>(&line) {
-                    Ok(reply) if reply["id"] == 1 => return Ok(Some(reply)),
-                    _ => continue,
-                },
-                _ => return Ok(None),
-            }
-        }
-    };
-    let reply = tokio::time::timeout(Duration::from_secs(20), reply).await;
-    let reply = match reply {
+    let opening =
+        open(to, session, windows, pinned, req, Box::new(stdin), BufReader::new(Box::new(stdout) as ReadThere));
+    let opened = match tokio::time::timeout(Duration::from_secs(20), opening).await {
         Err(_) => return Err(unreachable(to, "no answer within 20 s")),
-        Ok(Err(e)) => return Err(e),
-        Ok(Ok(Some(reply))) => reply,
-        Ok(Ok(None)) => {
+        Ok(opened) => opened?,
+    };
+    let (reply, stdin, lines, key) = match opened {
+        Some(opened) => opened,
+        None => {
             // Bounded: something it started may hold stderr open, and a dial
             // that never ends leaves the machine "connecting" for good.
             let mut err = Vec::new();
@@ -464,9 +471,6 @@ async fn dial_once(
             return Err(unreachable(to, &shown(why.trim())));
         }
     };
-    if windows && !is_windows(target) {
-        WINDOWS.lock().unwrap_or_else(|p| p.into_inner()).push(target.to_string());
-    }
     match reply.get("error") {
         Some(e) if e["data"]["kind"] == "unsupported_generation" => Err(RpcError::new(
             "incompatible",
@@ -486,9 +490,111 @@ async fn dial_once(
                     *v = shown(text).into();
                 }
             }
-            Ok(Dialed { child, stdin, stdout: lines, stderr, hello })
+            Ok(Dialed { child, stdin, stdout: lines, stderr, hello, key })
         }
     }
+}
+
+/// The reply to hello, the pipe it came through, and the key proven by it.
+type Opened = (Value, ToThere, FromThere, Option<String>);
+
+/// Opens our encryption layer where the other core has it, and says hello. None: the pipe closed.
+async fn open(
+    to: Reach<'_>,
+    session: Option<&str>,
+    windows: bool,
+    pinned: Option<Pinned<'_>>,
+    hello: Value,
+    mut stdin: ToThere,
+    mut lines: FromThere,
+) -> Result<Option<Opened>, RpcError> {
+    let target = to.target;
+    let (secure, dialing) = crate::line::dial();
+    let _ = stdin.write_all(secure.as_bytes()).await;
+    let Some(answer) = answer_to(&mut lines, 0, to).await? else { return Ok(None) };
+    if windows && !is_windows(target) {
+        WINDOWS.lock().unwrap_or_else(|p| p.into_inner()).push(target.to_string());
+    }
+    let not_set_up = || {
+        RpcError::new(
+            "secure_failed",
+            format!("{target} did not set up the encryption"),
+            "update h0x-core on both computers",
+        )
+    };
+    let (mut stdin, mut lines, key) = match answer["result"]["hello"].as_str() {
+        Some(theirs) => {
+            let (key, channel) =
+                dialing.finish(theirs, pinned.map(|p| p.key)).map_err(|refused| match (refused, pinned) {
+                    (crate::line::Refused::OtherKey, Some(pinned)) => other_key(to, session, pinned.name),
+                    _ => not_set_up(),
+                })?;
+            let (reader, writer) = crate::line::spawn(channel, lines, stdin);
+            (Box::new(writer) as ToThere, BufReader::new(Box::new(reader) as ReadThere), Some(key))
+        }
+        // An older core, without the layer.
+        None if answer["error"]["data"]["kind"] == "unknown_method" => {
+            if let Some(Pinned { name, .. }) = pinned {
+                return Err(RpcError::new(
+                    "encryption_missing",
+                    format!("{name} runs an older h0x-core without the encryption used before"),
+                    format!("update h0x-core there: `h0x-core machine update {name}`"),
+                ));
+            }
+            (stdin, lines, None)
+        }
+        None => {
+            return Err(match answer.get("error") {
+                Some(e) => {
+                    let e = RpcError::from_json(e);
+                    RpcError::new("secure_failed", format!("{target}: {}", shown(&e.message)), shown(&e.hint))
+                }
+                None => not_set_up(),
+            });
+        }
+    };
+    let _ = stdin.write_all(format!("{hello}\n").as_bytes()).await;
+    match answer_to(&mut lines, 1, to).await? {
+        Some(reply) => Ok(Some((reply, stdin, lines, key))),
+        None if key.is_some() => Err(RpcError::new(
+            "unreachable",
+            format!("cannot reach {target}: the encrypted connection could not be opened"),
+            "try again; if it stays, update h0x-core on both computers",
+        )),
+        None => Ok(None),
+    }
+}
+
+/// The first line that is the reply to call `id`, past any banner a login prints; None at the end.
+async fn answer_to(lines: &mut FromThere, id: u64, to: Reach<'_>) -> Result<Option<Value>, RpcError> {
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        match (&mut *lines).take(MAX_PAYLOAD as u64).read_until(b'\n', &mut line).await {
+            Ok(n @ 1..) if n == MAX_PAYLOAD && !line.ends_with(b"\n") => {
+                return Err(unreachable(to, "its greeting has a line too long to read"));
+            }
+            Ok(1..) => match serde_json::from_slice::<Value>(&line) {
+                Ok(reply) if reply["id"] == id => return Ok(Some(reply)),
+                _ => continue,
+            },
+            _ => return Ok(None),
+        }
+    }
+}
+
+fn other_key(to: Reach, session: Option<&str>, name: &str) -> RpcError {
+    let mut add = format!("{} --name {name}", to.add().trim_end_matches(" --name <name>"));
+    if let Some(session) = session {
+        add.push_str(&format!(" --session {session}"));
+    }
+    RpcError::new(
+        "other_key",
+        format!("{name} has another key than before, so it was not connected"),
+        format!(
+            "if h0x-core was reinstalled there: `h0x-core machine rm {name}`, then `{add}`; otherwise someone may be in between"
+        ),
+    )
 }
 
 /// `uname -sm` as this binary names platforms: `linux x86_64`, `macos aarch64`.
@@ -854,6 +960,13 @@ mod tests {
                 code = 3;
             }
             "nothing" => {}
+            "no answer" | "half an answer" => {
+                if does == "half an answer" {
+                    out.write_all(b"\n{\"id\":0,\"result\":{\"hel").unwrap();
+                    out.flush().unwrap();
+                }
+                io::copy(&mut io::stdin(), &mut io::sink()).unwrap();
+            }
             "banner" => {
                 out.write_all(b"\n\xff\xfe no text\n{\"id\":2}\n{\"id\"\n").unwrap();
                 for n in 0..5000 {
@@ -861,7 +974,8 @@ mod tests {
                 }
                 // The longest line there may be.
                 out.write_all(&vec![b'x'; MAX_PAYLOAD - 1]).unwrap();
-                out.write_all(b"\n{\"id\":1,\"result\":{\"version\":\"9\"}}\n").unwrap();
+                out.write_all(b"\n{\"id\":0,\"error\":{\"data\":{\"kind\":\"unknown_method\"}}}\n").unwrap();
+                out.write_all(b"{\"id\":1,\"result\":{\"version\":\"9\"}}\n").unwrap();
             }
             "refusal" => {
                 err.write_all(b"debug\nConnection refused\n").unwrap();
@@ -922,7 +1036,7 @@ mod tests {
         let cases = ["banner", "endless output", "refusal", "errors after its output ends"];
         let test = "a_greeting_may_follow_a_long_banner_but_never_an_endless_line";
         let Some(case) = stand_in_case(test, &cases) else { return };
-        let dialed = dial(&no_paths(), STAND_IN, None, json!({})).await;
+        let dialed = dial(&no_paths(), STAND_IN, None, json!({}), None).await;
         if case == "banner" {
             let hello = dialed.unwrap_or_else(|e| panic!("{}", e.message)).hello;
             assert_eq!(hello, json!({"version": "9"}));
@@ -938,6 +1052,203 @@ mod tests {
             "refusal" => assert!(e.message.ends_with(": Connection refused"), "{}", e.message),
             _ => {}
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_dial_ends_after_20_seconds_without_a_whole_answer_to_secure() {
+        let test = "a_dial_ends_after_20_seconds_without_a_whole_answer_to_secure";
+        let Some(case) = stand_in_case(test, &["no answer", "half an answer"]) else { return };
+        let paths = no_paths();
+        // The dial is polled first, so its limit runs before the clock is moved.
+        let (dialed, ()) =
+            tokio::join!(dial(&paths, STAND_IN, None, json!({}), None), tokio::time::advance(Duration::from_secs(21)));
+        let e = dialed.err().expect("no whole answer");
+        assert_eq!(e.kind, "unreachable", "{case}");
+        assert!(e.message.ends_with("no answer within 20 s"), "{case}: {}", e.message);
+    }
+
+    /// The reply to hello and the key learnt, or why not.
+    type Outcome = Result<Option<(Value, Option<String>)>, RpcError>;
+
+    /// Opens a line to a far side that sends what `there` makes of the hello in `secure`, then ends.
+    /// Also gives all that was sent after the `secure` line.
+    async fn opened(
+        to: Reach<'_>,
+        session: Option<&str>,
+        pinned: Option<Pinned<'_>>,
+        there: impl FnOnce(&str) -> Vec<u8>,
+    ) -> (Outcome, String) {
+        let (stdin, heard) = tokio::io::duplex(1 << 16);
+        let (mut say, stdout) = tokio::io::duplex(1 << 16);
+        let near = async move {
+            let hello = json!({"id": 1, "method": "hello"});
+            let stdout = BufReader::new(Box::new(stdout) as ReadThere);
+            let opened = open(to, session, false, pinned, hello, Box::new(stdin), stdout).await;
+            opened.map(|opened| opened.map(|(reply, _, _, key)| (reply, key)))
+        };
+        let far = async move {
+            let mut heard = BufReader::new(heard);
+            let mut first = String::new();
+            heard.read_line(&mut first).await.unwrap();
+            let request: Value = serde_json::from_str(&first).unwrap();
+            assert_eq!(request["method"], "secure", "{first}");
+            let answer = there(request["params"]["hello"].as_str().unwrap());
+            say.write_all(&answer).await.unwrap();
+            drop(say);
+            let mut rest = Vec::new();
+            heard.read_to_end(&mut rest).await.unwrap();
+            String::from_utf8_lossy(&rest).into_owned()
+        };
+        tokio::join!(near, far)
+    }
+
+    /// What a core with the layer sends: its answer to `secure`, and its reply to hello in one record.
+    fn with_layer(key: &crate::bridge::web::e2e::ServerKey, hello: &str) -> (Vec<u8>, Vec<u8>) {
+        let (answer, mut channel) = crate::line::accept(hello, key).unwrap();
+        let answer = format!("{}\n", json!({"id": 0, "result": {"hello": answer}}));
+        let sealed = channel.send.seal(b"{\"id\":1,\"result\":{\"version\":\"9\"}}\n").unwrap();
+        let record = [&(sealed.len() as u32).to_be_bytes()[..], &sealed].concat();
+        (answer.into_bytes(), record)
+    }
+
+    const ROHAN: Reach = Reach { target: "rohan", via: false };
+
+    #[tokio::test]
+    async fn a_key_is_learnt_from_a_reply_sealed_with_it_and_never_after_a_changed_byte() {
+        let key = crate::bridge::web::e2e::ServerKey::generate();
+        let fp = key.fp();
+        for pinned in [None, Some(Pinned { name: "box", key: &fp })] {
+            let there = |hello: &str| {
+                let (answer, record) = with_layer(&key, hello);
+                [&b"Welcome to rohan!\n\n{\"id\":1}\n"[..], &answer, &record].concat()
+            };
+            let (got, sent) = opened(ROHAN, None, pinned, there).await;
+            assert_eq!(got.unwrap(), Some((json!({"id": 1, "result": {"version": "9"}}), Some(fp.clone()))));
+            assert!(!sent.contains("method"), "in plain: {sent}");
+        }
+        // Twenty places in the answer's hello, then twenty in the first record, its length included.
+        for n in 0..40 {
+            let there = |hello: &str| {
+                let (answer, record) = with_layer(&key, hello);
+                let start = br#"{"id":0,"result":{"hello":""#.len();
+                assert_eq!(answer[start], b'{');
+                let (from, len) = match n {
+                    ..20 => (start, answer.len() - start - "\"}}\n".len()),
+                    _ => (answer.len(), record.len()),
+                };
+                let mut sent = [answer, record].concat();
+                sent[from + len * (n % 20) / 20] ^= 1;
+                sent
+            };
+            let (got, sent) = opened(ROHAN, None, None, there).await;
+            assert!(!sent.contains("method"), "{n}: in plain: {sent}");
+            if n < 20 {
+                assert!(!matches!(got, Ok(Some(_))), "{n}: opened");
+            } else {
+                let e = got.unwrap_err();
+                assert_eq!(e.kind, "unreachable", "{n}");
+                assert!(e.message.ends_with("the encrypted connection could not be opened"), "{n}: {}", e.message);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stored_key_is_never_given_up_and_nothing_follows_a_refusal() {
+        // Would open in plain if anything went on after a refused `secure`.
+        let reply = "{\"id\":1,\"result\":{\"version\":\"9\"}}\n";
+        let sends = |answer: &str| {
+            let sent = format!("{answer}\n{reply}").into_bytes();
+            move |_: &str| sent
+        };
+        let older = r#"{"id":0,"error":{"message":"unknown method","data":{"kind":"unknown_method"}}}"#;
+        let (got, sent) = opened(ROHAN, None, None, sends(older)).await;
+        assert_eq!(got.unwrap(), Some((json!({"id": 1, "result": {"version": "9"}}), None)));
+        assert_eq!(sent, "{\"id\":1,\"method\":\"hello\"}\n");
+
+        let stored = Some(Pinned { name: "box", key: "the key from before" });
+        let (got, sent) = opened(ROHAN, None, stored, sends(older)).await;
+        let e = got.unwrap_err();
+        assert_eq!(e.kind, "encryption_missing");
+        assert_eq!(e.message, "box runs an older h0x-core without the encryption used before");
+        assert!(e.hint.contains("`h0x-core machine update box`"), "{}", e.hint);
+        assert_eq!(sent, "");
+
+        let port = Reach { target: "ssh://can@rohan:2222", via: false };
+        let via = Reach { target: r"box.cmd 'C:\a b'", via: true };
+        let key = crate::bridge::web::e2e::ServerKey::generate();
+        for (to, session, add) in [
+            (ROHAN, None, "h0x-core machine add rohan --name box"),
+            (port, Some("dev"), "h0x-core machine add ssh://can@rohan:2222 --name box --session dev"),
+            (via, Some("dev"), r"h0x-core machine add --via 'box.cmd '\''C:\a b'\''' --name box --session dev"),
+        ] {
+            let there = |hello: &str| {
+                let (answer, record) = with_layer(&key, hello);
+                [answer, record].concat()
+            };
+            let (got, sent) = opened(to, session, stored, there).await;
+            let e = got.unwrap_err();
+            assert_eq!(e.kind, "other_key");
+            assert_eq!(e.message, "box has another key than before, so it was not connected");
+            assert!(e.hint.contains(&format!("`h0x-core machine rm box`, then `{add}`")), "{}", e.hint);
+            assert_eq!(sent, "");
+        }
+
+        for pinned in [None, stored] {
+            let refused = r#"{"id":0,"error":{"message":"line.key is damaged","data":{"kind":"secure_failed","hint":"fix it there"}}}"#;
+            let (got, sent) = opened(ROHAN, None, pinned, sends(refused)).await;
+            let e = got.unwrap_err();
+            assert_eq!((e.kind.as_str(), e.message.as_str()), ("secure_failed", "rohan: line.key is damaged"));
+            assert_eq!((e.hint.as_str(), sent.as_str()), ("fix it there", ""));
+            for answer in [
+                r#"{"id":0}"#,
+                r#"{"id":0,"result":null}"#,
+                r#"{"id":0,"result":{"hello":null}}"#,
+                r#"{"id":0,"result":{"hello":""}}"#,
+                r#"{"id":0,"result":{"hello":"{}"}}"#,
+                r#"{"id":0,"error":null}"#,
+                r#"{"id":0,"error":{"code":-32601,"message":"no"}}"#,
+            ] {
+                let (got, sent) = opened(ROHAN, None, pinned, sends(answer)).await;
+                assert_eq!(got.unwrap_err().kind, "secure_failed", "{answer}");
+                assert_eq!(sent, "", "{answer}");
+            }
+            for ends in ["", "Welcome to rohan!\n", r#"{"id":0,"result":{"hel"#] {
+                let (got, sent) = opened(ROHAN, None, pinned, |_| ends.into()).await;
+                assert_eq!((got.unwrap(), sent.as_str()), (None, ""), "{ends}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_list_saved_before_keys_loads_and_one_with_a_key_is_read_by_an_older_core() {
+        let before =
+            r#"[{"name":"vps","target":"can@rohan","session":null,"id":"a1","host":"rohan","version":"0.1.36"}]"#;
+        let mut machines: Vec<Machine> = serde_json::from_str(before).unwrap();
+        assert_eq!(machines[0].line_key, None);
+        assert!(!serde_json::to_string(&machines).unwrap().contains("line_key"));
+
+        machines[0].line_key = Some("its key".into());
+        let saved = serde_json::to_string(&machines).unwrap();
+        let again: Vec<Machine> = serde_json::from_str(&saved).unwrap();
+        assert_eq!(again[0].line_key.as_deref(), Some("its key"));
+        /// `Machine` as released before the key.
+        #[derive(Deserialize)]
+        struct Older {
+            name: String,
+            target: String,
+            #[serde(default)]
+            via: bool,
+            #[serde(default)]
+            temporary: bool,
+            session: Option<String>,
+            id: String,
+            host: String,
+            version: String,
+        }
+        let older: Vec<Older> = serde_json::from_str(&saved).unwrap();
+        let m = &older[0];
+        assert_eq!([&m.name, &m.target, &m.id, &m.host, &m.version], ["vps", "can@rohan", "a1", "rohan", "0.1.36"]);
+        assert_eq!((m.via, m.temporary, m.session.as_deref()), (false, false, None));
     }
 
     #[test]

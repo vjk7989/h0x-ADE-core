@@ -233,6 +233,9 @@ fn ssh_transport_has_no_console_and_keeps_its_pipes() {
             [DllImport("kernel32.dll")] public static extern IntPtr GetConsoleWindow(); }'
 [IO.File]::WriteAllText((Join-Path $PSScriptRoot 'console-window.txt'), [ConsoleProbe]::GetConsoleWindow().ToInt64().ToString())
 $request = [Console]::ReadLine() | ConvertFrom-Json
+if ($request.method -ne 'secure') { exit 2 }
+[Console]::WriteLine('{"id":0,"error":{"data":{"kind":"unknown_method"}}}')
+$request = [Console]::ReadLine() | ConvertFrom-Json
 if ($request.method -ne 'hello') { exit 2 }
 [Console]::WriteLine('{"id":1,"error":{"code":-32000,"message":"ssh-probe","data":{"kind":"probe","hint":"done"}}}')
 "#,
@@ -1223,6 +1226,59 @@ fn a_running_core_sees_machines_added_and_removed_while_it_runs() {
     let back = run(&["--json", "machine", "add", "rohan", "--name", "vps"]);
     assert!(back.status.success(), "{}", String::from_utf8_lossy(&back.stderr));
     assert_eq!(names(), ["vps"]);
+}
+
+#[test]
+fn a_computer_is_encrypted_with_one_key_over_restarts_and_refused_with_another() {
+    let rohan = Session::new();
+    let s = Session::new();
+    let ssh = s.file(
+        "ssh-rohan.cmd",
+        &format!(
+            "@echo off\r\nset H0X_CORE_SESSION={}\r\nset XDG_STATE_HOME={}\r\nset XDG_CONFIG_HOME={}\r\n\"{BIN}\" connect\r\n",
+            rohan.name,
+            rohan.root.join("state").display(),
+            rohan.root.join("config").display()
+        ),
+    );
+    let started = cmd(&s.name, &s.root)
+        .env("H0X_CORE_SSH", &ssh)
+        .env("H0X_CORE_RECONNECT_MS", "200")
+        .args(["server", "start"])
+        .output()
+        .unwrap();
+    assert!(started.status.success(), "{}", String::from_utf8_lossy(&started.stderr));
+    let machine = || s.json(&["--json", "machine", "ls"])["machines"][0].clone();
+    let connected = || wait_until("connected", || machine()["encryption"] == "quantum-safe");
+    let key = s.json(&["--json", "machine", "add", "rohan", "--name", "vps"])["line_key"].clone();
+    assert!(key.is_string(), "{key}");
+    connected();
+
+    let t = s.bg(&["--on", "vps", "cmd"]);
+    let pid = s.json(&["get", &t])["pid"].clone();
+    let content = "sent over the line\r\n".repeat(5000);
+    let file = s.file("sent é.txt", &content);
+    let put = s.json(&["put", &t, &file]);
+    assert_eq!(std::fs::read_to_string(put["path"].as_str().unwrap()).unwrap(), content);
+
+    rohan.json(&["server", "restart"]);
+    // The old line may still look open here: only the next one takes this.
+    wait_until("typed there again", || s.out(&["send", &t, "set /a 1234*1000"]).0 == 0);
+    s.shows(&t, "1234000");
+    connected();
+    assert_eq!((&s.json(&["get", &t])["pid"], &machine()["line_key"]), (&pid, &key), "the same program and key");
+
+    std::fs::remove_file(rohan.root.join("state").join("h0x-core").join(&rohan.name).join("line.key")).unwrap();
+    rohan.json(&["server", "restart"]);
+    wait_until("refused", || machine()["why"].as_str().is_some_and(|why| why.contains("another key")));
+    let m = machine();
+    assert_eq!((&m["state"], &m["line_key"], m.get("encryption")), (&json!("unreachable"), &key, None), "{m}");
+    let why = m["why"].as_str().unwrap();
+    assert!(why.contains("`h0x-core machine rm vps`, then `h0x-core machine add rohan --name vps`"), "{why}");
+    s.json(&["--json", "machine", "rm", "vps"]);
+    let new_key = s.json(&["--json", "machine", "add", "rohan", "--name", "vps"])["line_key"].clone();
+    assert!(new_key.is_string() && new_key != key, "{new_key}");
+    connected();
 }
 
 /// `opencode` as npm installs it, a `.cmd` found by its bare name, gets the task and a config it can read.

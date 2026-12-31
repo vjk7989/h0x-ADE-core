@@ -653,6 +653,13 @@
             "description": "The other core's permanent id.",
             "type": "string"
           },
+          "line_key": {
+            "description": "The fingerprint of the key it encrypts with, once learnt: from then on it is only reached with that key.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "name": {
             "description": "What this core calls it: `rohan` in `rohan/t7`.",
             "type": "string"
@@ -723,6 +730,13 @@
       "MachineView": {
         "description": "A machine as `machine ls` and `ls` show it: its profile and its line now.",
         "properties": {
+          "encryption": {
+            "description": "While connected: `quantum-safe` (our encryption layer is on) or `ssh` (only ssh: an older core there).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "host": {
             "description": "What that core calls itself (its hostname).",
             "type": "string"
@@ -730,6 +744,13 @@
           "id": {
             "description": "The other core's permanent id.",
             "type": "string"
+          },
+          "line_key": {
+            "description": "The fingerprint of the key it encrypts with, once learnt: from then on it is only reached with that key.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "name": {
             "description": "What this core calls it: `rohan` in `rohan/t7`.",

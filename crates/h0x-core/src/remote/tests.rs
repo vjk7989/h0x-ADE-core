@@ -102,6 +102,7 @@ async fn automatic_input_survives_relays_but_not_a_capability_downgrade() {
             id: "remote".into(),
             host: "away".into(),
             version: "test".into(),
+            line_key: None,
         };
         let conn = Arc::new(Conn::default());
         conn.with(|out| out.open(7));
@@ -287,6 +288,7 @@ async fn failed_reattach_drains_pending_data_before_close() {
         id: "remote".into(),
         host: "away".into(),
         version: "test".into(),
+        line_key: None,
     };
     let conn = Arc::new(Conn::default());
     conn.with(|out| {
@@ -362,6 +364,7 @@ fn remote_misses_and_renames_keep_subscribers_on_the_current_machine() {
         id: "remote".into(),
         host: "rohan".into(),
         version: "test".into(),
+        line_key: None,
     };
     let (tx, mut rx) = mpsc::channel(4);
     let (filtered_tx, mut filtered_rx) = mpsc::channel(4);
@@ -453,6 +456,7 @@ fn here_with_rohan(tag: &str) -> (Arc<Core>, std::path::PathBuf, Machine) {
         id: "remote".into(),
         host: "rohan".into(),
         version: "test".into(),
+        line_key: None,
     };
     {
         let mut st = core.lock();
@@ -1514,10 +1518,11 @@ impl There {
             .unwrap();
         let dialed = crate::machines::Dialed {
             child,
-            stdin: writing(stdin),
-            stdout: tokio::io::BufReader::new(reading(out)),
+            stdin: Box::new(writing(stdin)),
+            stdout: tokio::io::BufReader::new(Box::new(reading(out))),
             stderr: tokio::process::ChildStderr::from_std(std::process::ChildStderr::from(Owned::from(err))).unwrap(),
             hello: json!({}),
+            key: None,
         };
         let (c, m) = (core.clone(), machine.clone());
         let task = tokio::spawn(async move { hold(&c, &m, dialed).await });

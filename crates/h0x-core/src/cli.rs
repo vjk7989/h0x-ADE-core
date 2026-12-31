@@ -1209,14 +1209,21 @@ fn wait_closed(stream: &crate::platform::Stream) {
     let _ = (&*stream).read_to_end(&mut Vec::new());
 }
 
-/// Copies bytes between stdin/stdout and the core: plain or framed, untouched.
+/// Copies bytes between stdin/stdout and the core: plain or framed, untouched,
+/// inside our encryption if the first line asks for it.
 fn connect(paths: &Paths) -> Result<(), RpcError> {
     let stream = client::connect_or_start(paths)?;
     let mut to_core = stream.try_clone().map_err(|e| RpcError::internal(e.to_string()))?;
     let owed = std::sync::Arc::new(std::sync::Mutex::new(Owed::default()));
     let input = owed.clone();
+    // Unbuffered: std's stdout holds bytes until a newline, and frames have none.
+    let stdout: &'static std::fs::File = Box::leak(Box::new(crate::platform::console::stdout()));
+    let out = std::sync::Arc::new(ToCaller::new(Box::new(stdout)));
+    let to_caller = out.clone();
+    let state = paths.state.clone();
     std::thread::spawn(move || {
-        forward(&mut std::io::BufReader::new(&mut *crate::platform::console::stdin()), &mut to_core, &input);
+        let mut stdin = crate::platform::console::stdin();
+        take_input(std::io::BufReader::new(&mut *stdin), &to_caller, &state, &mut to_core, &input);
         let mut owed = input.lock().unwrap();
         owed.input_done = true;
         // A pipe can't half-close, so on Windows the core never sees this end:
@@ -1225,12 +1232,10 @@ fn connect(paths: &Paths) -> Result<(), RpcError> {
             let _ = to_core.shutdown(std::net::Shutdown::Write);
         }
     });
-    // Unbuffered: std's stdout holds bytes until a newline, and frames have none.
-    let mut out = crate::platform::console::stdout();
     let mut buf = [0u8; 64 * 1024];
     let mut counting = true;
     while let Ok(n @ 1..) = (&stream).read(&mut buf) {
-        if std::io::Write::write_all(&mut *out, &buf[..n]).is_err() {
+        if std::io::Write::write_all(&mut *out.lock().unwrap(), &buf[..n]).is_err() {
             break;
         }
         let mut owed = owed.lock().unwrap();
@@ -1256,6 +1261,53 @@ struct Owed {
     /// A framed `hello` or `events.subscribe` was sent: nothing after it is a plain reply.
     plain_ended: bool,
     input_done: bool,
+}
+
+/// Where the caller's output goes: as it is, or sealed once our layer is on.
+type ToCaller = std::sync::Mutex<Box<dyn std::io::Write + Send>>;
+
+/// `forward`, after a look at the first line: `secure` is answered here and never reaches the core.
+fn take_input(
+    mut from: impl std::io::BufRead,
+    out: &ToCaller,
+    state: &std::path::Path,
+    to_core: &mut impl std::io::Write,
+    owed: &std::sync::Mutex<Owed>,
+) {
+    let mut first = Vec::new();
+    if !matches!(from.read_until(b'\n', &mut first), Ok(1..)) {
+        return;
+    }
+    let request: Value = serde_json::from_slice(&first).unwrap_or_default();
+    if request["method"] != "secure" {
+        return forward(&mut std::io::Cursor::new(first).chain(from), to_core, owed);
+    }
+    let failed = |message: String, hint: &str| RpcError::new("secure_failed", message, hint);
+    let accepted = crate::line::key(state)
+        .map_err(|e| failed(e.to_string(), "fix this on the computer you connect to"))
+        .and_then(|key| {
+            crate::line::accept(request["params"]["hello"].as_str().unwrap_or_default(), &key).map_err(|e| {
+                failed(format!("the encryption could not be set up: {e}"), "update h0x-core on both computers")
+            })
+        });
+    let answer = |result| format!("{}\n", crate::rpc::response(request["id"].clone(), result));
+    // The core is sent nothing before the switch below, so none of its replies can pass in the clear.
+    let mut out = out.lock().unwrap();
+    let (hello, channel) = match accepted {
+        Ok(accepted) => accepted,
+        Err(e) => {
+            let _ = std::io::Write::write_all(&mut *out, answer(Err(e)).as_bytes());
+            return;
+        }
+    };
+    if std::io::Write::write_all(&mut *out, answer(Ok(json!({"hello": hello}))).as_bytes()).is_err() {
+        return;
+    }
+    let plain = std::mem::replace(&mut *out, Box::new(std::io::sink()));
+    let (opening, sealing) = crate::line::blocking(channel, from, plain);
+    *out = Box::new(sealing);
+    drop(out);
+    forward(&mut std::io::BufReader::new(opening), to_core, owed);
 }
 
 /// Forwards the caller's input, counting the plain-mode lines the core answers.
@@ -1837,6 +1889,265 @@ mod tests {
         forward(&mut std::io::BufReader::new(&b"{\"id\":1}\n{\"id\":2}\n"[..]), &mut gone, &owed);
         assert_eq!(gone.0, 1, "no write after the first failed");
         assert_eq!(owed.lock().unwrap().replies, 1);
+    }
+
+    /// What the caller was written; reading takes it.
+    #[derive(Clone, Default)]
+    struct Wire(std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<u8>>>);
+
+    impl Read for Wire {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            Read::read(&mut *self.0.lock().unwrap(), buf)
+        }
+    }
+
+    impl std::io::Write for Wire {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn line_state() -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("h0x-core connect é {}", crate::platform::random_hex()))
+    }
+
+    /// What the core side gets, the replies owed, and whether plain mode ended.
+    fn taken(from: impl std::io::BufRead, out: &ToCaller, state: &std::path::Path) -> (Vec<u8>, usize, bool) {
+        let owed = std::sync::Mutex::new(Owed::default());
+        let mut core = Vec::new();
+        take_input(from, out, state, &mut core, &owed);
+        let owed = owed.into_inner().unwrap();
+        assert!(!owed.input_done, "take_input leaves that to its caller");
+        (core, owed.replies, owed.plain_ended)
+    }
+
+    /// A caller's input: `secure`, then `records` once the answer to it is there.
+    struct Dialer {
+        next: std::collections::VecDeque<u8>,
+        dialing: Option<crate::line::Dialing>,
+        fp: String,
+        wire: Wire,
+        /// The first record's length: known before its keys, so it comes with the `secure` line.
+        head: Vec<u8>,
+        records: Vec<Vec<u8>>,
+        change: fn(&mut Vec<u8>),
+        opening: Option<crate::line::Opening<Wire>>,
+    }
+
+    impl Read for Dialer {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            use std::io::Write as _;
+            if self.next.is_empty()
+                && let Some(dialing) = self.dialing.take()
+            {
+                let line: Vec<u8> = std::mem::take(&mut *self.wire.0.lock().unwrap()).into();
+                assert!(line.strip_suffix(b"\n").is_some_and(|line| !line.contains(&b'\n')), "one plain line");
+                let answer: Value = serde_json::from_slice(&line).unwrap();
+                let hello = answer["result"]["hello"].as_str().unwrap();
+                assert_eq!(answer, json!({"jsonrpc": "2.0", "id": "dial 1", "result": {"hello": hello}}));
+                let (_, channel) = dialing.finish(hello, Some(&self.fp)).unwrap();
+                let mut sealed = Vec::new();
+                self.opening = Some({
+                    let (opening, mut sealing) = crate::line::blocking(channel, self.wire.clone(), &mut sealed);
+                    for record in &self.records {
+                        sealing.write_all(record)?;
+                    }
+                    opening
+                });
+                (self.change)(&mut sealed);
+                assert!(sealed.starts_with(&self.head));
+                self.next = sealed.split_off(self.head.len()).into();
+            }
+            self.next.read(buf)
+        }
+    }
+
+    /// Takes the input of a caller whose sealed records pass through `change`.
+    fn secured(records: Vec<Vec<u8>>, change: fn(&mut Vec<u8>)) -> ((Vec<u8>, usize, bool), Dialer, ToCaller) {
+        let state = line_state();
+        let fp = crate::line::key(&state).unwrap().fp();
+        let (line, dialing) = crate::line::dial();
+        let line = line.replacen(r#""id":0"#, r#""id":"dial 1""#, 1);
+        let head = records.first().map(|r| (r.len() as u32 + 16).to_be_bytes().to_vec()).unwrap_or_default();
+        let wire = Wire::default();
+        let out = ToCaller::new(Box::new(wire.clone()));
+        let mut dialer = Dialer {
+            next: [line.as_bytes(), &head].concat().into(),
+            dialing: Some(dialing),
+            fp,
+            wire,
+            head,
+            records,
+            change,
+            opening: None,
+        };
+        let got = taken(std::io::BufReader::new(&mut dialer), &out, &state);
+        std::fs::remove_dir_all(&state).unwrap();
+        (got, dialer, out)
+    }
+
+    #[test]
+    fn connect_secured_gives_the_core_the_records_content_and_seals_all_replies() {
+        use std::io::Write as _;
+        let get = r#"{"id":1,"method":"doc.get"}"#;
+        let second = crate::line::dial().0;
+        let lines = format!("{get}\n{second}\n{{\"method\":\"doc.get\"}}\nnot json\n{get}").into_bytes();
+        let mut framed = b"{\"id\":1,\"method\":\"hello\",\"params\":{\"framed\":true}}\n".to_vec();
+        framed.extend((0..40_000).map(|i| (i % 251) as u8));
+        for (plain, size, replies, ended) in [
+            (lines, 37, 4, false),
+            (framed.clone(), 5000, 1, true),
+            (framed, 16 * 1024, 1, true),
+            (vec![], 1, 0, false),
+        ] {
+            let (got, dialer, out) = secured(plain.chunks(size).map(<[u8]>::to_vec).collect(), |_| {});
+            assert!(got == forwarded(&plain), "{size}: the same bytes and counts as outside the layer");
+            assert_eq!((got.1, got.2), (replies, ended), "{size}: `secure` itself is not counted");
+
+            let reply = b"{\"id\":1,\"result\":\"done\"}\n";
+            let sent = [reply.to_vec(), vec![b'x'; 40_000], reply.to_vec()];
+            for part in &sent {
+                out.lock().unwrap().write_all(part).unwrap();
+            }
+            let raw: Vec<u8> = dialer.wire.0.lock().unwrap().iter().copied().collect();
+            assert!(!raw.windows(8).any(|w| w == b"\"result\"" || w == b"xxxxxxxx"), "in the clear");
+            let mut opened = Vec::new();
+            dialer.opening.unwrap().read_to_end(&mut opened).unwrap();
+            assert!(opened == sent.concat(), "{size}: the replies open to what was written");
+        }
+    }
+
+    #[test]
+    fn connect_secured_ends_at_a_bad_record_or_an_end_inside_one() {
+        // Four records of one length: the third starts at half of the bytes.
+        type Change = fn(&mut Vec<u8>);
+        let changes: [(&str, Change); 5] = [
+            ("changed content", |b| {
+                let at = b.len() * 5 / 8;
+                b[at] ^= 1;
+            }),
+            ("changed length", |b| {
+                let at = b.len() / 2;
+                b[at] ^= 0x80;
+            }),
+            ("end in the content", |b| b.truncate(b.len() * 5 / 8)),
+            ("end in the length", |b| b.truncate(b.len() / 2 + 2)),
+            ("end between two records", |b| b.truncate(b.len() / 2)),
+        ];
+        let lines: Vec<Vec<u8>> =
+            (1..=4).map(|id| format!("{{\"id\":{id},\"method\":\"doc.get\"}}\n").into_bytes()).collect();
+        let mut framed = vec![b"{\"id\":1,\"method\":\"hello\",\"params\":{\"framed\":true}}\n".to_vec()];
+        let len = framed[0].len();
+        framed.extend((1..=3).map(|n| vec![n; len]));
+        for (what, change) in changes {
+            for (records, replies, ended) in [(&lines, 2, false), (&framed, 1, true)] {
+                let (got, ..) = secured(records.clone(), change);
+                assert_eq!(got, (records[..2].concat(), replies, ended), "{what}");
+            }
+        }
+    }
+
+    #[test]
+    fn connect_without_secure_as_the_first_line_passes_all_input_unchanged() {
+        let secure = crate::line::dial().0;
+        let get = r#"{"id":1,"method":"doc.get"}"#;
+        let framed = b"{\"id\":1,\"method\":\"hello\",\"params\":{\"framed\":true}}\n\x00\x01no newline".to_vec();
+        let texts = [
+            String::new(),
+            "\n".into(),
+            "not json".into(),
+            get.into(),
+            format!("{get}\n{get}"),
+            format!("{get}\n{secure}"),
+            format!("\r\n{secure}{get}\n"),
+            format!("[{}]\n", secure.trim_end()),
+            "\"secure\"\n".into(),
+            "{\"id\":1,\"method\":\"Secure\"}\n".into(),
+            "{\"id\":1,\"method\":[\"secure\"]}\n".into(),
+            "{\"id\":1,\"params\":{\"method\":\"secure\"}}\n".into(),
+            format!("{{\"id\":1,\"method\":\"events.subscribe\"}}\n{secure}no newline"),
+        ];
+        let inputs = texts.map(String::into_bytes).into_iter().chain([framed, b"\xff\xfe\n\xff".to_vec()]);
+        let state = line_state();
+        for input in inputs {
+            let wire = Wire::default();
+            let out = ToCaller::new(Box::new(wire.clone()));
+            let got = taken(std::io::BufReader::with_capacity(7, &input[..]), &out, &state);
+            assert_eq!(got, forwarded(&input), "{}", String::from_utf8_lossy(&input));
+            assert!(wire.0.lock().unwrap().is_empty(), "nothing is answered here");
+            out.lock().unwrap().write_all(b"reply").unwrap();
+            assert_eq!(*wire.0.lock().unwrap(), b"reply", "replies stay as they are");
+        }
+        assert!(!state.exists(), "no key is made");
+    }
+
+    /// One `secure` line and two ordinary ones, and what the caller gets for them.
+    fn refused(request: &Value, state: &std::path::Path) -> Value {
+        let input = format!("{request}\n{{\"id\":8,\"method\":\"doc.get\"}}\n{{\"id\":9,\"method\":\"doc.get\"}}\n");
+        let mut wire = Wire::default();
+        let out = ToCaller::new(Box::new(wire.clone()));
+        assert_eq!(taken(input.as_bytes(), &out, state), (Vec::new(), 0, false), "{request}");
+        let mut answer = String::new();
+        wire.read_to_string(&mut answer).unwrap();
+        assert!(answer.strip_suffix('\n').is_some_and(|line| !line.contains('\n')), "one line: {answer}");
+        let answer: Value = serde_json::from_str(&answer).unwrap();
+        assert_eq!(answer["id"], request["id"], "{answer}");
+        assert_eq!(answer["error"]["data"]["kind"], "secure_failed", "{answer}");
+        assert_ne!(answer["error"]["code"], RpcError::unknown_method("").code, "{answer}");
+        assert!(answer.get("result").is_none(), "{answer}");
+        answer
+    }
+
+    #[test]
+    fn connect_refuses_a_bad_hello_or_key_with_one_error_and_sends_the_core_nothing() {
+        let state = line_state();
+        let good: Value = serde_json::from_str(&crate::line::dial().0).unwrap();
+        let hello: Value = serde_json::from_str(good["params"]["hello"].as_str().unwrap()).unwrap();
+        let mut without_k = hello.clone();
+        without_k.as_object_mut().unwrap().remove("k").unwrap();
+        for params in [
+            Value::Null,
+            json!([]),
+            json!({}),
+            json!({"hello": null}),
+            json!({"hello": 7}),
+            json!({"hello": ""}),
+            json!({"hello": "not a hello"}),
+            json!({"hello": hello}),
+            json!({"hello": without_k.to_string()}),
+        ] {
+            for id in [json!(7), json!("a\nb"), Value::Null] {
+                refused(&json!({"id": id, "method": "secure", "params": params}), &state);
+            }
+        }
+        refused(&json!({"method": "secure"}), &state);
+
+        let path = state.join("line.key");
+        std::fs::write(&path, "damaged").unwrap();
+        let answer = refused(&good, &state);
+        let message = answer["error"]["message"].as_str().unwrap();
+        assert!(message.contains(&path.display().to_string()), "{message}");
+        assert_eq!(std::fs::read(&path).unwrap(), b"damaged");
+        std::fs::remove_dir_all(&state).unwrap();
+    }
+
+    #[test]
+    fn connect_ends_with_nothing_sent_when_the_answer_to_secure_cannot_be_written() {
+        let state = line_state();
+        for secure in [crate::line::dial().0, "{\"id\":1,\"method\":\"secure\"}\n".into()] {
+            let input = format!("{secure}{{\"id\":2,\"method\":\"doc.get\"}}\n");
+            for room in [0, 5] {
+                // Full after `room` bytes, then every write fails.
+                let full = std::io::Cursor::new(vec![0u8; room].into_boxed_slice());
+                let got = taken(input.as_bytes(), &ToCaller::new(Box::new(full)), &state);
+                assert_eq!(got, (Vec::new(), 0, false), "{room}: {secure}");
+            }
+        }
+        std::fs::remove_dir_all(&state).unwrap();
     }
 
     #[test]

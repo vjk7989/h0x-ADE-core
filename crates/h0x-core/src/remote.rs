@@ -58,6 +58,8 @@ pub struct Line {
     /// What the core there said it can do (its `hello`).
     features: Vec<String>,
     closed: AtomicBool,
+    /// Our encryption layer is on, not only ssh.
+    encrypted: AtomicBool,
 }
 
 impl Line {
@@ -67,6 +69,7 @@ impl Line {
             features: features.filter_map(|f| f.as_str().map(String::from)).collect(),
             frames,
             closed: AtomicBool::new(false),
+            encrypted: AtomicBool::new(false),
             pending: Mutex::default(),
             streams: Mutex::default(),
             next: AtomicU64::new(2),
@@ -217,9 +220,17 @@ pub struct MachineView {
     pub since_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,
+    /// While connected: `quantum-safe` (our encryption layer is on) or `ssh` (only ssh: an older core there).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub encryption: Option<String>,
 }
 
 pub fn view(st: &State, m: &Machine) -> MachineView {
+    let encryption = match st.lines.get(&m.id) {
+        Some(LineState::Connected(line)) if line.encrypted.load(Ordering::Relaxed) => Some("quantum-safe".into()),
+        Some(LineState::Connected(_)) => Some("ssh".into()),
+        _ => None,
+    };
     let (state, since_ms, why) = match st.lines.get(&m.id) {
         None | Some(LineState::Connecting) => ("connecting", None, None),
         Some(LineState::Connected(_)) => ("connected", None, None),
@@ -227,7 +238,7 @@ pub fn view(st: &State, m: &Machine) -> MachineView {
         Some(LineState::NeedsUpdate { since_ms }) => ("needs_update", Some(*since_ms), None),
         Some(LineState::Unreachable { since_ms, why }) => ("unreachable", Some(*since_ms), Some(why.clone())),
     };
-    MachineView { machine: m.clone(), state: state.into(), since_ms, why }
+    MachineView { machine: m.clone(), state: state.into(), since_ms, why, encryption }
 }
 
 fn reconnect_max() -> Duration {
@@ -320,7 +331,8 @@ async fn supervise(core: Arc<Core>, id: String) {
             core.changed.notify_waiters();
         };
         let hello = json!({"framed": true, "core": core.info, "calls_you": m.name, "features": crate::api::FEATURES});
-        match crate::machines::dial(&core.paths, m.reach(), m.session.as_deref(), hello).await {
+        let pinned = m.line_key.as_deref().map(|key| crate::machines::Pinned { name: &m.name, key });
+        match crate::machines::dial(&core.paths, m.reach(), m.session.as_deref(), hello, pinned).await {
             Ok(d) if d.hello["core"]["id"] != m.id.as_str() => {
                 let id: String = crate::status::one_line(&d.hello["core"]["id"].to_string()).chars().take(80).collect();
                 down(&mut core.lock(), format!("a different core answers there ({id})"));
@@ -328,11 +340,20 @@ async fn supervise(core: Arc<Core>, id: String) {
             Ok(d) => {
                 backoff = Duration::from_millis(250);
                 login_failures = 0;
-                // It may have been updated since it was added.
-                if let Some(v) = d.hello["version"].as_str().filter(|v| *v != m.version) {
+                // It may have been updated since it was added, or before we learnt keys.
+                let version = d.hello["version"].as_str().filter(|v| *v != m.version);
+                let key = d.key.as_ref().filter(|_| m.line_key.is_none());
+                if version.is_some() || key.is_some() {
                     let mut st = core.lock();
+                    // A dial whose task was replaced (removed, added anew) teaches no key.
+                    let current = st.line_tasks.get(&id).map(|task| task.id()) == tokio::task::try_id();
                     if let Some(saved) = st.machines.iter_mut().find(|x| x.id == id) {
-                        saved.version = v.into();
+                        if let Some(v) = version {
+                            saved.version = v.into();
+                        }
+                        if current && let Some(key) = key {
+                            saved.line_key = Some(key.clone());
+                        }
                     }
                     let _ = crate::machines::save(&core.paths.state, &st.machines);
                 }
@@ -353,6 +374,10 @@ async fn supervise(core: Arc<Core>, id: String) {
                 continue;
             }
             Err(e) if e.kind == "incompatible" => down(&mut core.lock(), "needs_update".into()),
+            // Only this text is shown for the computer, so the way back goes with it.
+            Err(e) if matches!(e.kind.as_str(), "other_key" | "encryption_missing" | "secure_failed") => {
+                down(&mut core.lock(), format!("{}; {}", e.message, e.hint))
+            }
             Err(e) => down(&mut core.lock(), e.message),
         }
         tokio::time::sleep(backoff).await;
@@ -382,6 +407,7 @@ fn forget_working(core: &Core, st: &mut State, id: &str) {
 async fn hold(core: &Arc<Core>, m: &Machine, mut d: crate::machines::Dialed) {
     let (frames, mut out) = mpsc::unbounded_channel::<Vec<u8>>();
     let line = Line::new(frames, &d.hello);
+    line.encrypted.store(d.key.is_some(), Ordering::Relaxed);
     {
         let mut st = core.lock();
         st.lines.insert(m.id.clone(), LineState::Connected(line.clone()));
