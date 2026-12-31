@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+## [0.1.35] - 2026-12-31
+
+Text appears at once after a cancelled control sequence, and a failed start says why.
+
+### Fixed
+- Output after a cancelled or unfinished title or device sequence appears at once. Before, up to 512 characters could stay hidden until more output came, for example after a program was stopped halfway or a binary file was printed.
+- When core can't start, the message names the reason and the log file, not only that it did not start within 15 seconds.
+- Windows PowerShell opens in the right folder when the folder's name has square brackets.
+
 ## [0.1.34] - 2026-12-30
 
 Ready for Pavii Memory in the Hyper-0x app.

@@ -4,7 +4,7 @@ use crate::paths::Paths;
 use crate::platform::{self, Stream};
 use crate::rpc::RpcError;
 use serde_json::{Value, json};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -121,6 +121,8 @@ fn connect_starting(paths: &Paths, explicit: bool) -> Result<Stream, RpcError> {
         std::thread::sleep(Duration::from_millis(10));
     }
     drop(lock);
+    let log = paths.state.join("core.log");
+    let logged = std::fs::metadata(&log).map_or(0, |m| m.len());
     spawn_core(paths)?;
     // The new core makes the pipe salt as it starts: name its socket again each try.
     let start = Instant::now();
@@ -130,10 +132,55 @@ fn connect_starting(paths: &Paths, explicit: bool) -> Result<Stream, RpcError> {
             return Ok(stream);
         }
         if start.elapsed() > START_WAIT {
-            return Err(unavailable(format!("core did not start within {} s", START_WAIT.as_secs())));
+            return Err(unavailable(start_timeout(&log, logged)));
         }
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+/// Why a core didn't answer, as far as its log tells: the last line written
+/// after the log was `logged` bytes long.
+fn start_timeout(log: &std::path::Path, logged: u64) -> String {
+    let read = || -> std::io::Result<Vec<u8>> {
+        let mut file = std::fs::File::open(log)?;
+        let from = file.metadata()?.len().saturating_sub(4096).max(logged);
+        file.seek(SeekFrom::Start(from))?;
+        let mut new = Vec::new();
+        file.take(4096).read_to_end(&mut new)?;
+        Ok(new)
+    };
+    let new = read().unwrap_or_default();
+    let line = String::from_utf8_lossy(&new)
+        .lines()
+        .rev()
+        .filter(|l| !l.starts_with("note: run with `RUST_BACKTRACE=1`"))
+        .map(|l| {
+            // A detached core prints its error as JSON.
+            let json = serde_json::from_str::<Value>(l).ok();
+            let text = json.as_ref().and_then(|v| v["error"]["message"].as_str()).unwrap_or(l);
+            text.chars().filter(|c| !c.is_control()).collect::<String>()
+        })
+        .find(|l| !l.trim().is_empty());
+    // The end of a long line: that is where an error puts its reason.
+    let why = line.map_or_else(String::new, |l| {
+        let skip = l.chars().count().saturating_sub(300);
+        format!(": {}", l.chars().skip(skip).collect::<String>().trim())
+    });
+    format!("core did not start within {} s{why} (log: {})", START_WAIT.as_secs(), log.display())
+}
+
+#[test]
+fn a_start_timeout_names_the_reason_in_words() {
+    let log = std::env::temp_dir().join(format!("h0x-core-start-log-{}", std::process::id()));
+    for written in [
+        "{\"error\":{\"hint\":\"\",\"kind\":\"internal\",\"message\":\"broken file\"}}\n",
+        "thread 'main' panicked at src/x.rs:1:1:\nbroken file\nnote: run with `RUST_BACKTRACE=1` to see it\n",
+    ] {
+        std::fs::write(&log, format!("old\n{written}")).unwrap();
+        let message = start_timeout(&log, 4);
+        assert!(message.contains("15 s: broken file (log: "), "{message}");
+    }
+    std::fs::remove_file(&log).unwrap();
 }
 
 pub fn require_existing(paths: &Paths) -> Result<Stream, RpcError> {
@@ -156,7 +203,6 @@ fn listening_elsewhere(paths: &Paths) -> Option<RpcError> {
 
 #[cfg(target_os = "linux")]
 fn running_build_id() -> Option<String> {
-    use std::io::Read;
     let mut head = Vec::new();
     std::fs::File::open("/proc/self/exe").ok()?.take(64 << 10).read_to_end(&mut head).ok()?;
     elf_build_id(&head)
@@ -522,5 +568,77 @@ mod start_retry_tests {
         );
         assert_eq!(result, Ok(()));
         assert_eq!((tries, waits), if cfg!(windows) { (4, 3) } else { (1, 0) });
+    }
+}
+
+#[cfg(test)]
+mod start_timeout_tests {
+    use super::*;
+
+    /// The message for a log that held `old` before the start and `new` after it.
+    fn message(old: &[u8], new: &[u8]) -> String {
+        let log = std::env::temp_dir().join(format!("h0x-core-start-timeout-{}.log", crate::platform::random_hex()));
+        std::fs::write(&log, [old, new].concat()).unwrap();
+        let message = start_timeout(&log, old.len() as u64);
+        std::fs::remove_file(&log).unwrap();
+        let end = format!(" (log: {})", log.display());
+        message.strip_suffix(&end).unwrap_or_else(|| panic!("no log path: {message}")).to_string()
+    }
+
+    #[test]
+    fn a_start_timeout_shows_only_the_last_line_this_start_wrote() {
+        let long = "x".repeat(100_000);
+        let long_unicode = "\u{fc}".repeat(5000);
+        let long_json = format!(r#"{{"error":{{"message":"{}end"}}}}"#, "y".repeat(1000));
+        for (new, why) in [
+            ("", ""),
+            ("\n \r\n\t\n", ""),
+            ("first\nlast", ": last"),
+            ("first\r\nlast\r\n\r\n", ": last"),
+            ("\x1b[31mred\x1b[0m\x07\u{9b}\0\n", ": [31mred[0m"),
+            (
+                r#"{"error":{"message":"cannot open C:\\Users\\me\\core.db\u001b[0m"}}"#,
+                r": cannot open C:\Users\me\core.db[0m",
+            ),
+            (r#"{"error":{"message":7}}"#, r#": {"error":{"message":7}}"#),
+            (r#"{"error":null}"#, r#": {"error":null}"#),
+            (r#"{"error":{"message":"cut"#, r#": {"error":{"message":"cut"#),
+            ("[]", ": []"),
+            ("7", ": 7"),
+            (&format!("{long}end"), &format!(": {}end", &long[..297])),
+            (&format!("{long_unicode}end\n"), &format!(": {}end", "\u{fc}".repeat(297))),
+            (&long_json, &format!(": {}end", "y".repeat(297))),
+        ] {
+            for old in ["", "older reason\n"] {
+                let shown = message(old.as_bytes(), new.as_bytes());
+                assert_eq!(shown, format!("core did not start within 15 s{why}"), "{old:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_start_timeout_reads_a_log_that_is_not_utf_8() {
+        assert_eq!(
+            message(b"old\n", b"bad \xff\xfe byte\n"),
+            "core did not start within 15 s: bad \u{fffd}\u{fffd} byte"
+        );
+        // The 4096 bytes it reads begin inside a character.
+        let shown = message(b"", &[b"a".as_slice(), "\u{65e5}".repeat(2000).as_bytes(), b"\nreason"].concat());
+        assert_eq!(shown, "core did not start within 15 s: reason");
+    }
+
+    #[test]
+    fn a_start_timeout_without_a_readable_log_still_names_it() {
+        let dir = std::env::temp_dir().join(format!("h0x-core-start-timeout-{}", crate::platform::random_hex()));
+        std::fs::create_dir(&dir).unwrap();
+        let shrunk = dir.join("shrunk.log");
+        std::fs::write(&shrunk, "older reason\n").unwrap();
+        for (log, logged) in
+            [(dir.join("missing.log"), 0), (dir.join("missing.log"), 9), (dir.clone(), 0), (shrunk, 5000)]
+        {
+            let expected = format!("core did not start within 15 s (log: {})", log.display());
+            assert_eq!(start_timeout(&log, logged), expected);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

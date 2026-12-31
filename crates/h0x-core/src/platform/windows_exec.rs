@@ -24,7 +24,10 @@ pub fn own_shell() -> Vec<String> {
         std::env::var_os("PATH").is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join(exe).is_file()))
     };
     let exe = if on_path("pwsh.exe") { "pwsh.exe" } else { "powershell.exe" };
-    let hook = "$global:__hc_prompt = $function:prompt; function global:prompt { $p = & $global:__hc_prompt; \
+    // Windows PowerShell lands in $PSHOME when its folder's name has [ or ].
+    let hook = "if ((-not $PWD.ProviderPath -or $PWD.ProviderPath -eq $PSHOME) -and $PSHOME -ne [Environment]::CurrentDirectory) { \
+                Set-Location -LiteralPath ([Environment]::CurrentDirectory) -ErrorAction Ignore }; \
+                $global:__hc_prompt = $function:prompt; function global:prompt { $p = & $global:__hc_prompt; \
                 $l = $ExecutionContext.SessionState.Path.CurrentLocation; \
                 if ($l.Provider.Name -eq 'FileSystem') { try { [Environment]::CurrentDirectory = $l.ProviderPath } catch {} }; \
                 [Console]::Write(-join (9,1000,1002,1003,1004,1005,1006,1015,1016 | ForEach-Object { '' + [char]27 + '[?' + $_ + 'l' })); $p }";
@@ -148,5 +151,69 @@ mod tests {
         assert!(text.starts_with(&off), "{text:?} {}", String::from_utf8_lossy(&out.stderr));
         assert!(text.contains("PS "), "the person's own prompt follows: {text:?}");
         assert!(!text.contains("2004"), "bracketed paste is left alone");
+    }
+
+    /// Runs the hook in Windows PowerShell started in each `folder`, after `profile`.
+    /// Gives what each printed: the state it left, then its folder in hex (no code page touches that).
+    fn after_the_hook(folders: &[&std::path::Path], profile: &str) -> Vec<String> {
+        let state = "$ok = $?; '{0} {1} {2} {3}|' -f $ok, $Error.Count, @(Get-History).Count, \
+                     @(Get-Variable p, l -ErrorAction Ignore).Count; \
+                     -join ($PWD.ProviderPath.ToCharArray() | ForEach-Object { '{0:x4}' -f [int]$_ })";
+        let script = format!("{profile}{}; {state}", super::own_shell()[3]);
+        let started: Vec<_> = folders
+            .iter()
+            .map(|folder| {
+                std::process::Command::new("powershell.exe")
+                    .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+                    .current_dir(folder)
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped())
+                    .spawn()
+                    .unwrap()
+            })
+            .collect();
+        let ended = started.into_iter().map(|child| child.wait_with_output().unwrap());
+        ended
+            .map(|out| {
+                assert!(out.stderr.is_empty(), "{}", String::from_utf8_lossy(&out.stderr));
+                String::from_utf8(out.stdout).unwrap()
+            })
+            .collect()
+    }
+
+    /// Nothing before the state, `$?` true, no error, no history, no variable of ours, and then the folder.
+    fn clean_in(folder: &std::path::Path) -> String {
+        use std::os::windows::ffi::OsStrExt;
+        let hex: String = folder.as_os_str().encode_wide().map(|unit| format!("{unit:04x}")).collect();
+        format!("True 0 0 0|\r\n{hex}\r\n")
+    }
+
+    #[test]
+    fn windows_powershell_starts_in_its_folder_whatever_the_name() {
+        let root = std::env::temp_dir().join(format!("h0x-core-shell-in-{}", crate::platform::random_hex()));
+        let folders =
+            ["plain", "with space", "[x]", "it's [open", "\u{fc}n\u{ef} \u{65e5}\u{672c} [1]"].map(|n| root.join(n));
+        for folder in &folders {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        let printed = after_the_hook(&folders.each_ref().map(|f| f.as_path()), "");
+        for (folder, printed) in folders.iter().zip(printed) {
+            assert_eq!(printed, clean_in(folder), "{}", folder.display());
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_folder_the_profile_chose_is_kept() {
+        let root = std::env::temp_dir().join(format!("h0x-core-shell-profile-{}", crate::platform::random_hex()));
+        let [plain, brackets, chosen] = ["plain", "[x]", "chosen [y]"].map(|n| root.join(n));
+        for folder in [&plain, &brackets, &chosen] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        let profile = format!("Set-Location -LiteralPath '{}'; ", chosen.display());
+        for printed in after_the_hook(&[&plain, &brackets], &profile) {
+            assert_eq!(printed, clean_in(&chosen));
+        }
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }
