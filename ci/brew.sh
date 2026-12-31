@@ -29,13 +29,13 @@ starts() {
   if kill -0 $p 2>/dev/null; then echo "ok   $1: the app is open after 12 seconds"; else echo "FAIL $1: the app ended"; tail -20 "$RUNNER_TEMP/$1.log"; exit 1; fi
   pkill -f 'h0x-ade|HyperOx' || true; wait $p 2>/dev/null || true
 }
-brew install $f; is 0.1.55 "old version"
+brew install $f; is 0.1.56 "old version"
 cp "$here/new/hyper-0x-ade.rb" Formula/; git commit -qam new
 git -C "$(brew --repository hyper-0x/tap)" pull -q
-brew upgrade $f; is 0.1.56 update; starts update
+brew upgrade $f; is 0.1.61 update; starts update
 brew uninstall hyper-0x-ade; ! command -v h0x-ade; echo "ok   uninstall"
 brew cleanup -s hyper-0x-ade >/dev/null 2>&1 || true
-brew install $f; is 0.1.56 fresh
+brew install $f; is 0.1.61 fresh
 if [ "$(uname)" = Darwin ]; then
   app=$(brew --prefix hyper-0x-ade)/libexec/HyperOx.app
   codesign --verify --deep --strict "$app" && echo "ok   the app's signature is whole"

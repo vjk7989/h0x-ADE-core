@@ -18,13 +18,13 @@ function Starts($what) {
   "ok   ${what}: the app is open after 12 seconds"; Stop-Process $p -Force; $p.WaitForExit()
 }
 scoop bucket add hyper-0x ("file:///" + $src.Replace("\", "/"))
-scoop install hyper-0x/hyper-0x-ade; Is 0.1.55 "old version"
+scoop install hyper-0x/hyper-0x-ade; Is 0.1.56 "old version"
 Save new new
-scoop update; scoop update hyper-0x-ade; Is 0.1.56 update; Starts update
+scoop update; scoop update hyper-0x-ade; Is 0.1.61 update; Starts update
 if (-not (Get-ChildItem "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Scoop Apps" -Filter "Hyper-0x ADE.lnk")) { throw "no Start menu entry" }
 scoop uninstall hyper-0x-ade
 if (Test-Path "$env:SCOOP\apps\hyper-0x-ade") { throw "uninstall left files" }; "ok   uninstall"
-scoop install hyper-0x/hyper-0x-ade; Is 0.1.56 fresh; Starts fresh
+scoop install hyper-0x/hyper-0x-ade; Is 0.1.61 fresh; Starts fresh
 # The release check finds the version and its checksum by itself.
 $out = & "$env:SCOOP\apps\scoop\current\bin\checkver.ps1" hyper-0x-ade -Dir "$src\bucket" *>&1 | Out-String; $out
 if ($out -notmatch "0\.1\.55") { throw "checkver" }

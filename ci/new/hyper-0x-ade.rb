@@ -1,7 +1,7 @@
 class Hyper0xAde < Formula
   desc "Terminals and coding agents that keep running"
   homepage "https://app.hyper0x.org"
-  version "0.1.56"
+  version "0.1.61"
   license "Apache-2.0"
 
   on_macos do
@@ -9,18 +9,18 @@ class Hyper0xAde < Formula
 
     on_arm do
       url "https://github.com/hyper-0x/h0x-ADE-Releases/releases/download/v#{version}/h0x-ade-macos-aarch64.tar.gz"
-      sha256 "f1695ba106f96cf071d0cadef8408322609e38d78df872a79e0b1de071c05436"
+      sha256 "3632cad802b67cadaf3cdf9316e3afca1a21934f0d239878b781dcd75762917c"
     end
   end
 
   on_linux do
     on_arm do
       url "https://github.com/hyper-0x/h0x-ADE-Releases/releases/download/v#{version}/h0x-ade-linux-aarch64.tar.gz"
-      sha256 "06c2c5dfc6b5de9ffac349b292b02840918e4bb17a040b826644c867304441b6"
+      sha256 "9f6e1e8eeb30468981162420b8d5680b4c6c3e413de9399592b23cbeba6b4eda"
     end
     on_intel do
       url "https://github.com/hyper-0x/h0x-ADE-Releases/releases/download/v#{version}/h0x-ade-linux-x86_64.tar.gz"
-      sha256 "d6856cb420f163b21ea8995f381654bd21e56e80392a2a72a289889d145818dc"
+      sha256 "8b6ce02f4798d9dd61820d81922e581caeca8fd7ede07378d08177736c5a4904"
     end
   end
 
