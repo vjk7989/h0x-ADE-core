@@ -7,6 +7,21 @@
 - Messages from a connected computer that wait for your unfinished input are dropped when you remove that computer, and carry its new name after a rename.
 - The checker for Claude Code also asks when a search starts in a linked folder that leads to keys, when a very long path exists that it cannot follow, and for a settings folder moved with `XDG_CONFIG_HOME`.
 
+### Changed
+- Five wrong Telegram pairing codes now refuse only the account that sent them for 10 minutes; 50 wrong codes from all accounts together end the code.
+- Approve in Telegram and in the web panel answers only the question that was shown. If it changed, nothing is pressed and you are told. The panel shows the question beside Approve.
+- A long reply in Telegram arrives as its last 4 messages and says that it was cut.
+
+### Fixed
+- `bridge lock`, `unpair`, `login off` and pairing from two processes at once no longer undo each other.
+- A Telegram button from before a bridge restart does nothing and says so.
+- Many `/pair` messages from unknown accounts no longer slow down your own commands; only a few are answered each minute.
+- A bad pairing link no longer signs a paired browser out.
+- Wrong-login limits keep working with many addresses and with tries at the same moment, and `login set` or `login off` also stops a sign-in that is under way.
+- `bridge pair --link` no longer offers the address of a panel that has stopped.
+- The panel closes a connection that stops taking data.
+- `tailscale serve`, cloudflared and ssh end with the panel, even when the panel is killed.
+
 ## [0.1.35] - 2026-12-31
 
 Text appears at once after a cancelled control sequence, and a failed start says why.

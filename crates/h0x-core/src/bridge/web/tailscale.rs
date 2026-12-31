@@ -93,35 +93,15 @@ impl Serve {
     /// waits for the proxy to listen. Killed again if it exits or is not up in time.
     pub fn start(cli: &Path, tailnet: Ipv4Addr, port: u16, name: &str) -> Result<Serve, String> {
         let mut cmd = command(cli);
-        // If this process is killed outright, the child must not outlive it: tailscaled would
-        // keep answering on the tailnet port (502) until someone kills it.
-        #[cfg(target_os = "linux")]
-        {
-            use std::os::unix::process::CommandExt;
-            let parent = std::process::id() as libc::pid_t;
-            // SAFETY: prctl, getppid and _exit are async-signal-safe.
-            unsafe {
-                cmd.pre_exec(move || {
-                    libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
-                    // The parent may have died between fork and prctl.
-                    if libc::getppid() != parent {
-                        libc::_exit(1);
-                    }
-                    Ok(())
-                });
-            }
-        }
-        let child = cmd
-            .arg("serve")
-            .arg(format!("--https={port}"))
-            .arg(format!("http://127.0.0.1:{port}"))
-            .stdin(Stdio::null())
+        cmd.arg("serve").arg(format!("--https={port}")).arg(format!("http://127.0.0.1:{port}"));
+        let child = end_with_us(cmd)
+            .stdin(held_stdin())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
             .map_err(|e| format!("tailscale serve: {e}"))?;
         #[cfg(windows)]
-        let _job = kill_on_close(&child);
+        let _job = kill_on_close(std::os::windows::io::AsRawHandle::as_raw_handle(&child));
         let mut serve = Serve {
             child,
             #[cfg(windows)]
@@ -143,11 +123,71 @@ impl Serve {
     }
 }
 
-/// A job that kills what is in it when its last handle closes, with `child` in it. None if
+/// `sh` script: runs the program and ends it when stdin closes, which this process's death does.
+#[cfg(target_os = "macos")]
+const WATCH: &str = r#"exec 3<&0
+"$0" "$@" </dev/null 3<&- &
+c=$!
+(read -r _ <&3; kill -9 "$c") >/dev/null 2>&1 &
+w=$!
+wait "$c"
+s=$?
+kill "$w" 2>/dev/null
+exit "$s"
+"#;
+
+/// Makes the child of `cmd` (a program and its arguments) end with this process, however this
+/// one ends. Spawn it with [`held_stdin`]; on Windows also put it in [`kill_on_close`].
+pub(super) fn end_with_us(cmd: Command) -> Command {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::process::CommandExt;
+        let mut cmd = cmd;
+        let parent = std::process::id() as libc::pid_t;
+        // SAFETY: prctl, getppid and _exit are async-signal-safe.
+        unsafe {
+            cmd.pre_exec(move || {
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+                // The parent may have died between fork and prctl.
+                if libc::getppid() != parent {
+                    libc::_exit(1);
+                }
+                Ok(())
+            });
+        }
+        cmd
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let program = Path::new(cmd.get_program());
+        // A missing program stays unwrapped, so that spawning it says so.
+        let found = if program.components().count() > 1 {
+            program.is_file()
+        } else {
+            std::env::var_os("PATH")
+                .is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join(program).is_file()))
+        };
+        if !found {
+            return cmd;
+        }
+        let mut watched = Command::new("/bin/sh");
+        watched.args(["-c", WATCH]).arg(program).args(cmd.get_args());
+        watched
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    cmd
+}
+
+/// The stdin for a child of [`end_with_us`]: on macOS a pipe this process holds open.
+pub(super) fn held_stdin() -> Stdio {
+    if cfg!(target_os = "macos") { Stdio::piped() } else { Stdio::null() }
+}
+
+/// A job that kills what is in it when its last handle closes, with `process` in it. None if
 /// Windows refuses (the explicit kill on drop still applies).
 #[cfg(windows)]
-fn kill_on_close(child: &Child) -> Option<std::os::windows::io::OwnedHandle> {
-    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
+pub(super) fn kill_on_close(process: std::os::windows::io::RawHandle) -> Option<std::os::windows::io::OwnedHandle> {
+    use std::os::windows::io::{FromRawHandle, OwnedHandle, RawHandle};
     use windows_sys::Win32::System::JobObjects::*;
     // SAFETY: the job handle is owned at once; the limits struct is zeroed plain data.
     unsafe {
@@ -164,7 +204,7 @@ fn kill_on_close(child: &Child) -> Option<std::os::windows::io::OwnedHandle> {
             (&raw const limits).cast(),
             size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
         );
-        let assigned = set != 0 && AssignProcessToJobObject(raw, child.as_raw_handle() as _) != 0;
+        let assigned = set != 0 && AssignProcessToJobObject(raw, process as _) != 0;
         assigned.then_some(job)
     }
 }
@@ -654,6 +694,144 @@ goto l",
         let beats = std::fs::metadata(root.join("beat")).unwrap().len();
         std::thread::sleep(Duration::from_millis(2500));
         assert_eq!(std::fs::metadata(root.join("beat")).unwrap().len(), beats, "the serve child kept running");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The "core" of the two tests below: starts all three helpers as stand-ins, says so, and
+    /// ends them when it finds `stop`. It lives on until it is killed.
+    fn core_with_helpers(root: &Path) {
+        use super::super::{tunnel, vps};
+        let helper = |name: &str| {
+            let (url, beat) = ("INF |  https://stand-in-words.trycloudflare.com  |", root.join(name).join("beat"));
+            let (sh_beat, cmd_url) = (beat.display(), url.replace('|', "^|"));
+            fake(
+                &root.join(name),
+                &format!("echo '{url}' >&2\nwhile :; do echo x >> '{sh_beat}'; sleep 0.2; done"),
+                &format!("echo {cmd_url} 1>&2\r\n:l\r\n>>\"{sh_beat}\" echo x\r\nping -n 2 127.0.0.1 >nul\r\ngoto l"),
+            )
+        };
+        let ssh = helper("ssh");
+        let forward = vps::Tunnel::start(move || end_with_us(command(&ssh)), || false, Duration::from_millis(50));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let serve = Serve::start(&helper("tailscale"), Ipv4Addr::LOCALHOST, port, "box.ts.net").unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let cloud = helper("cloudflared");
+        let cloud = runtime.block_on(tunnel::Tunnel::start(&cloud, "127.0.0.1:9", &|| false)).unwrap();
+        std::fs::write(root.join("ready"), b"").unwrap();
+        for _ in 0..600 {
+            if root.join("stop").exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        forward.stop();
+        drop(serve);
+        runtime.block_on(cloud.stop());
+        std::fs::write(root.join("stopped"), b"").unwrap();
+        std::thread::sleep(Duration::from_secs(30));
+    }
+
+    const CORE: &str = "H0X_TEST_CORE_WITH_HELPERS";
+
+    /// Runs that core and ends it, by killing it or by asking; no helper may still run after.
+    fn helpers_end_with_their_core(killed: bool) {
+        let root = std::env::temp_dir().join(format!("h0x-helpers-{}", crate::platform::random_hex()));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut core = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "bridge::web::tailscale::tests::a_killed_core_takes_all_its_helpers_with_it"])
+            .args(["--test-threads", "1"])
+            .env(CORE, &root)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let wait = |what: &dyn Fn() -> bool| {
+            let began = Instant::now();
+            while !what() && began.elapsed() < Duration::from_secs(10) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            what()
+        };
+        let beats = || {
+            ["ssh", "tailscale", "cloudflared"].map(|n| std::fs::read(root.join(n).join("beat")).map(|b| b.len()).ok())
+        };
+        let up = wait(&|| root.join("ready").exists() && beats().iter().all(Option::is_some));
+        let mut ended = true;
+        if killed || !up {
+            core.kill().unwrap();
+            core.wait().unwrap();
+        } else {
+            std::fs::write(root.join("stop"), b"").unwrap();
+            ended = wait(&|| root.join("stopped").exists());
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        let before = beats();
+        // A stand-in beats at least every second or so.
+        std::thread::sleep(Duration::from_millis(2500));
+        let after = beats();
+        let _ = core.kill();
+        core.wait().unwrap();
+        assert!(up, "all three were running: {before:?}");
+        assert!(ended, "the core said it stopped them");
+        assert_eq!(after, before, "a helper kept running");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_killed_core_takes_all_its_helpers_with_it() {
+        if let Some(root) = std::env::var_os(CORE) {
+            return core_with_helpers(Path::new(&root));
+        }
+        helpers_end_with_their_core(true);
+    }
+
+    #[test]
+    fn a_normal_stop_ends_all_helpers_while_the_core_lives_on() {
+        helpers_end_with_their_core(false);
+    }
+
+    #[test]
+    fn a_helpers_exit_code_and_a_missing_one_are_reported_as_before() {
+        let root = std::env::temp_dir().join(format!("h0x helper code {}", crate::platform::random_hex()));
+        for code in [0, 7] {
+            let quits = fake(&root, &format!("exit {code}"), &format!("exit /b {code}"));
+            let mut child = end_with_us(command(&quits)).stdin(held_stdin()).spawn().unwrap();
+            let began = Instant::now();
+            let status = loop {
+                if let Some(status) = child.try_wait().unwrap() {
+                    break status;
+                }
+                assert!(began.elapsed() < Duration::from_secs(10), "it never ended");
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            assert_eq!(status.code(), Some(code));
+        }
+        let gone = end_with_us(command(&root.join("no such helper"))).stdin(held_stdin()).spawn();
+        assert_eq!(gone.unwrap_err().kind(), std::io::ErrorKind::NotFound);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// How ssh is named outside Windows.
+    #[test]
+    fn a_missing_helper_named_without_a_folder_cannot_be_started() {
+        let started = end_with_us(command(Path::new("h0x-no-such-helper"))).stdin(held_stdin()).spawn();
+        assert_eq!(started.map(drop).unwrap_err().kind(), std::io::ErrorKind::NotFound);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_helper_gets_its_arguments_unchanged() {
+        use std::io::Read;
+        let root = std::env::temp_dir().join(format!("h0x-helper-args-{}", crate::platform::random_hex()));
+        let says = fake(&root, "printf '[%s]' \"$@\"", "");
+        let mut cmd = command(&says);
+        cmd.args(["-N", "", "a b", "$HOME", "'q\"", "*", "--"]);
+        let mut child = end_with_us(cmd).stdin(held_stdin()).stdout(Stdio::piped()).spawn().unwrap();
+        let mut said = String::new();
+        child.stdout.take().unwrap().read_to_string(&mut said).unwrap();
+        child.wait().unwrap();
+        assert_eq!(said, "[-N][][a b][$HOME]['q\"][*][--]");
         std::fs::remove_dir_all(&root).unwrap();
     }
 }

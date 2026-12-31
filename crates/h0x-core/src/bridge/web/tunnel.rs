@@ -230,6 +230,9 @@ pub fn must_stop(now_ms: u64, until_ms: u64, locked: bool, exited: bool) -> Opti
 pub struct Tunnel {
     pub host: String,
     child: tokio::process::Child,
+    /// Ends cloudflared with this process, as for `tailscale serve`.
+    #[cfg(windows)]
+    _job: Option<std::os::windows::io::OwnedHandle>,
 }
 
 impl Tunnel {
@@ -238,14 +241,17 @@ impl Tunnel {
     /// more when the address arrives: a lock kills cloudflared and nothing is
     /// listed.
     pub async fn start(program: &Path, origin: &str, locked: &dyn Fn() -> bool) -> Result<Tunnel, String> {
-        let mut child = tokio::process::Command::new(program)
-            .args(["tunnel", "--url", &format!("http://{origin}"), "--no-autoupdate", "--protocol", "http2"])
-            .stdin(Stdio::null())
+        let mut cmd = std::process::Command::new(program);
+        cmd.args(["tunnel", "--url", &format!("http://{origin}"), "--no-autoupdate", "--protocol", "http2"]);
+        let mut child = tokio::process::Command::from(super::tailscale::end_with_us(cmd))
+            .stdin(super::tailscale::held_stdin())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .kill_on_drop(true)
             .spawn()
             .map_err(|e| format!("cannot start {}: {e}", program.display()))?;
+        #[cfg(windows)]
+        let _job = child.raw_handle().and_then(super::tailscale::kill_on_close);
         let mut lines = tokio::io::BufReader::new(child.stderr.take().expect("piped")).lines();
         let found = tokio::time::timeout(URL_WAIT, async {
             let mut tick = tokio::time::interval(Duration::from_secs(1));
@@ -279,7 +285,12 @@ impl Tunnel {
         // Keep reading, so cloudflared never blocks on a full pipe.
         tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
         *HOST.lock().unwrap() = Some(host.clone());
-        Ok(Tunnel { host, child })
+        Ok(Tunnel {
+            host,
+            child,
+            #[cfg(windows)]
+            _job,
+        })
     }
 
     fn exited(&mut self) -> bool {
