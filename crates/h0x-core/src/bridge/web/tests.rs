@@ -3313,3 +3313,271 @@ fn a_locked_bridge_refuses_a_right_login_without_spending_its_code() {
     assert!(f.web.bridge.lock().unwrap().identities().unwrap().is_empty());
     assert_eq!(recovery_left(&f), 10, "a refused login spends no recovery code");
 }
+
+type Writer = fn(&Bridge) -> Result<(), RpcError>;
+
+/// Everything that changes the bridge state, in an order in which each one gets to its write.
+const WRITERS: [(&str, Writer); 12] = [
+    ("reset", |b| b.reset(T).map(drop)),
+    ("pair", |b| b.pair("web", T).map(drop)),
+    ("pair_verify", |b| b.pair_verify("telegram", "666", "", "AAAAAAAA", T).map(drop)),
+    ("lock", |b| b.set_locked(true)),
+    ("unlock", |b| b.set_locked(false)),
+    ("add_session", |b| b.add_session("u1", "token", &[1; 65], T)),
+    ("session_user", |b| b.session_user("token", &[1; 65], T).map(drop)),
+    ("login_set", |b| b.login_set("ana", Some(PASSWORD), T).map(drop)),
+    ("login_check", |b| b.login_check("ana", PASSWORD, "no code", T).map(drop)),
+    ("add_login_session", |b| b.add_login_session("login:ana".into(), Some(T), "u2", "t2", &[2; 65], T).map(drop)),
+    ("unpair", |b| b.unpair(None).map(drop)),
+    ("login_off", |b| b.login_off(T).map(drop)),
+];
+
+#[test]
+fn every_writer_takes_the_state_lock_once() {
+    let b = crate::bridge::scratch();
+    for (name, write) in WRITERS {
+        let began = std::time::Instant::now();
+        let done = write(&b);
+        assert_eq!(done.is_err(), name == "pair_verify", "{name}: {done:?}");
+        // The login ones also hash a password, which is slow on purpose.
+        let limit = if name.starts_with("login") { 5 } else { 1 };
+        assert!(began.elapsed() < Duration::from_secs(limit), "{name}: {:?}", began.elapsed());
+    }
+    std::fs::remove_dir_all(&b.dir).unwrap();
+}
+
+#[test]
+fn a_writer_that_cannot_get_the_lock_says_so_and_changes_nothing() {
+    let b = crate::bridge::scratch();
+    b.login_set("ana", Some(PASSWORD), T).unwrap();
+    b.add_session("u1", "token", &[1; 65], T).unwrap();
+    let kept = || (std::fs::read(b.dir.join("state.json")).unwrap(), b.secret_get("web.login").unwrap());
+    let before = kept();
+    // A folder in the lock file's place: it can never be opened.
+    std::fs::remove_file(b.dir.join("state.lock")).unwrap();
+    std::fs::create_dir(b.dir.join("state.lock")).unwrap();
+    for (name, write) in WRITERS {
+        let err = write(&b).expect_err(name);
+        assert!(!err.message.is_empty(), "{name}");
+        assert!(kept() == before, "{name} changed something");
+    }
+    std::fs::remove_dir(b.dir.join("state.lock")).unwrap();
+    b.login_off(T).unwrap();
+    std::fs::remove_dir_all(&b.dir).unwrap();
+}
+
+#[test]
+fn writers_at_the_same_moment_never_undo_each_other() {
+    let b = crate::bridge::scratch();
+    let start = std::sync::Barrier::new(8);
+    std::thread::scope(|s| {
+        for n in 0..8 {
+            let own = Bridge::at(b.dir.clone(), Default::default());
+            let start = &start;
+            s.spawn(move || {
+                start.wait();
+                for i in 0..5 {
+                    match n % 2 {
+                        0 => own.set_locked(true).unwrap(),
+                        _ => own.add_session(&format!("u{n}-{i}"), "token", &[1; 65], T).unwrap(),
+                    }
+                }
+            });
+        }
+    });
+    let st = b.load().unwrap();
+    assert_eq!((st.locks, st.sessions.len()), (20, 20));
+    std::fs::remove_dir_all(&b.dir).unwrap();
+}
+
+#[test]
+fn wrong_tries_at_the_same_moment_never_pass_more_than_allowed() {
+    let (f, _) = login_fixture();
+    f.code(T);
+    let login = json!({"user": "ana", "password": "wrong wrong wrong", "code": "000000"});
+    for (name, data) in [("pair", json!({"token": "AAAAAAAA"})), ("auth", json!({"session": "nope"})), ("login", login)]
+    {
+        let start = std::sync::Barrier::new(9);
+        let refused: Vec<bool> = std::thread::scope(|s| {
+            let tries: Vec<_> = (0..9)
+                .map(|_| {
+                    s.spawn(|| {
+                        let mut conn = from("10.0.0.1");
+                        start.wait();
+                        let step = f.say(&mut conn, name, data.clone(), T);
+                        assert!(step.close && conn.device.is_none(), "{name}");
+                        step.out[0]["data"]["message"].as_str().unwrap().contains("too many")
+                    })
+                })
+                .collect();
+            tries.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        assert_eq!(refused.iter().filter(|r| !**r).count(), 5, "{name}: five were looked at");
+    }
+}
+
+#[test]
+fn a_right_session_clears_the_wrong_ones_of_its_address() {
+    let f = fixture(Vec::new());
+    let (_, session) = f.paired();
+    for round in 0..3 {
+        for _ in 0..4 {
+            assert!(f.say(&mut from("10.0.0.1"), "auth", json!({"session": "nope"}), T + round).close);
+        }
+        let step = f.say(&mut from("10.0.0.1"), "auth", json!({"session": session}), T + round);
+        assert_eq!(names(&step), ["hello", "snapshot"], "round {round}");
+    }
+}
+
+#[test]
+fn a_full_table_refuses_new_sources_but_not_a_paired_phone_until_entries_end() {
+    let (f, recovery) = login_fixture();
+    let (_, session) = f.paired();
+    for n in 0..u32::try_from(MAX_SOURCES).unwrap() {
+        f.web.pair_strikes.add(source(n), T, PAIR_BLOCK_MS);
+        f.web.strikes.add(source(n), T, AUTH_BLOCK_MS);
+        f.web.login_ips.add(source(n).unwrap(), T);
+    }
+    let auth = f.say(&mut from("192.168.9.9"), "auth", json!({"session": session}), T + 1);
+    assert_eq!(names(&auth), ["hello", "snapshot"], "a paired phone from a new address");
+    let login = attempt(&f, "192.168.9.9", "ana", PASSWORD, &recovery[0], T + 1);
+    assert_eq!((code_of(&login), recovery_left(&f)), (&json!("login_locked"), 10), "refused, no code spent");
+
+    let last = T + PAIR_BLOCK_MS - 1;
+    let code = f.code(last);
+    let step = f.say(&mut from("192.168.9.9"), "pair", json!({"token": code}), last);
+    assert!(step.out[0]["data"]["message"].as_str().unwrap().contains("too many"), "{step:?}");
+    assert_eq!(f.web.pair_strikes.0.lock().unwrap().len(), MAX_SOURCES);
+    let step = f.say(&mut from("192.168.9.9"), "pair", json!({"token": code}), last + 1);
+    assert_eq!(names(&step), ["paired", "snapshot"], "ended entries made room, and the code was not spent");
+}
+
+#[test]
+fn a_full_lockout_table_takes_a_new_key_only_once_an_entry_has_ended() {
+    fn check<const S: u32, const W: u64>(locks: Lockouts<usize, S, W>, kept_ms: u64) {
+        for n in 0..MAX_SOURCES {
+            assert_eq!(locks.take(n, T), Ok(false));
+        }
+        assert_eq!(locks.take(MAX_SOURCES, T + 1), Err(LOGIN_LOCK_MS));
+        assert_eq!(locks.left(&MAX_SOURCES, T + 1), Some(LOGIN_LOCK_MS));
+        assert_eq!(locks.take(0, T + 1), Ok(false), "a known key still gets its tries");
+        assert!(locks.take(MAX_SOURCES, T + kept_ms - 1).is_err());
+        assert_eq!(locks.0.lock().unwrap().len(), MAX_SOURCES, "never past the cap");
+        assert_eq!(locks.take(MAX_SOURCES, T + kept_ms), Ok(false));
+        assert_eq!(locks.0.lock().unwrap().len(), 2, "the newcomer and the one that tried later");
+    }
+    check(Lockouts::<usize>::default(), LOGIN_LOCK_MAX_MS);
+    check(Lockouts::<usize, LOGIN_NAME_STRIKES, LOGIN_NAME_WINDOW_MS>::default(), LOGIN_NAME_WINDOW_MS);
+}
+
+#[test]
+fn a_login_changed_or_off_since_the_password_was_checked_signs_nobody_in() {
+    let (f, _) = login_fixture();
+    let bridge = f.web.bridge.lock().unwrap();
+    let add = |set_ms| bridge.add_login_session("login:ana".into(), set_ms, "u1", "token", &[1; 65], T + 5);
+    assert!(add(Some(T)).is_ok(), "unchanged");
+    bridge.login_set("ana", Some(PASSWORD), T + 1).unwrap();
+    assert!(add(Some(T)).unwrap_err().message.contains("login changed"));
+    bridge.login_off(T + 2).unwrap();
+    assert!(add(Some(T + 1)).unwrap_err().message.contains("login changed"));
+    let st = bridge.load().unwrap();
+    assert!(st.identities.is_empty() && st.sessions.is_empty() && st.devices.is_empty());
+}
+
+#[test]
+fn a_panel_approve_after_the_question_changed_presses_nothing_and_says_so() {
+    let asked = Arc::new(Mutex::new("Deploy? token=abcdef0123456789".to_string()));
+    let pressed = Arc::new(Mutex::new(Vec::new()));
+    let (now, keys) = (asked.clone(), pressed.clone());
+    let f = fixture_core(move |method, params| {
+        let t = json!({"address": "t2", "state": "live", "argv": ["claude"], "cwd": r"C:\w", "reported": true,
+            "status": {"state": "blocked", "kind": "permission", "msg": now.lock().unwrap().clone()}});
+        Ok(match method {
+            "terminal.get" => t,
+            "terminal.list" => json!({"terminals": [t]}),
+            _ => {
+                keys.lock().unwrap().push(params["keys"].clone());
+                json!({})
+            }
+        })
+    });
+    let (mut conn, _) = f.paired();
+    let rows = f.say(&mut conn, "command", json!({"cmd": "sessions"}), T);
+    let shown = rows.out[0]["data"]["sessions"][0]["msg"].as_str().unwrap().to_string();
+    assert!(!shown.contains("abcdef0123456789"), "{shown}");
+    let yes = json!({"cmd": "approve", "terminal": "t2", "prompt_sha256": sha::hex(&sha::sha256(shown.as_bytes()))});
+    *asked.lock().unwrap() = "Delete the database?".into();
+    let step = f.say(&mut conn, "command", yes.clone(), T);
+    let reply = &step.out[0]["data"];
+    assert_eq!(reply["kind"], "failed");
+    assert!(reply["message"].as_str().unwrap().contains("nothing was pressed"), "{reply}");
+    assert!(pressed.lock().unwrap().is_empty());
+    *asked.lock().unwrap() = "Deploy? token=abcdef0123456789".into();
+    assert_eq!(f.say(&mut conn, "command", yes, T).out[0]["data"]["kind"], "done", "the question it was shown");
+    assert_eq!(*pressed.lock().unwrap(), [json!(["enter"])]);
+}
+
+#[test]
+fn a_write_the_client_does_not_take_in_time_fails_and_a_slow_one_does_not() {
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().start_paused(true).build().unwrap();
+    runtime.block_on(async {
+        let (mut ours, _theirs) = tokio::io::duplex(16);
+        assert!(write(&mut ours, &[0; 16]).await, "it fits without a reader");
+        let began = tokio::time::Instant::now();
+        assert!(!write(&mut ours, &[0; 1]).await, "nobody reads");
+        assert!(began.elapsed() >= WRITE && began.elapsed() < WRITE + Duration::from_secs(1), "{:?}", began.elapsed());
+
+        let (mut ours, mut theirs) = tokio::io::duplex(16);
+        let slow = tokio::spawn(async move {
+            for _ in 0..3 {
+                tokio::time::sleep(Duration::from_secs(9)).await;
+                theirs.read_exact(&mut [0; 16]).await.unwrap();
+            }
+        });
+        assert!(write(&mut ours, &[0; 48]).await, "all of it taken in time");
+        slow.await.unwrap();
+        assert!(!write(&mut ours, &[0; 1]).await, "the client is gone");
+    });
+}
+
+#[test]
+fn a_client_that_keeps_pinging_but_never_signs_in_is_closed_in_time() {
+    let (f, listener) = unserved();
+    let head = upgrade_head(listener.local_addr().unwrap());
+    // One ping is six bytes, so one every six seconds.
+    let pings = http::client_frame(9, b"").repeat(5);
+    let (heard, _) = on_a_paused_clock(&f, listener, &head, &pings);
+    let frames = server_frames(&heard);
+    assert_eq!(frames.last(), Some(&(8, 1001u16.to_be_bytes().to_vec())), "{frames:?}");
+    let pongs = frames.iter().filter(|(op, _)| *op == 10).count();
+    assert!((1..=5).contains(&pongs), "answered until then, not past 30 s: {frames:?}");
+}
+
+#[test]
+fn a_panel_record_counts_only_while_a_panel_holds_it() {
+    let h = link_home();
+    let (_other_program, origin) = listening();
+    record_panel(&h.bridge(), &format!("http://{origin}"), &origin, "lan");
+    no_panel(&pair_running(&h.paths, T).unwrap_err());
+    let elsewhere = hold_panel(&h.bridge(), "127.0.0.1:1").unwrap();
+    no_panel(&pair_running(&h.paths, T).unwrap_err());
+    drop(elsewhere);
+    let panel = hold_panel(&h.bridge(), &origin).unwrap();
+    for _ in 0..2 {
+        assert!(pair_running(&h.paths, T).is_ok(), "a running one is found, each time");
+    }
+    drop(panel);
+    no_panel(&pair_running(&h.paths, T).unwrap_err());
+}
+
+#[test]
+fn a_panel_that_starts_while_a_link_is_made_still_holds_its_record() {
+    let h = link_home();
+    let looking = panel_lock(&h.bridge(), "127.0.0.1:1").unwrap();
+    assert!(crate::platform::try_lock(&looking));
+    let bridge = h.bridge();
+    let panel = std::thread::spawn(move || hold_panel(&bridge, "127.0.0.1:1").is_some());
+    std::thread::sleep(Duration::from_millis(150));
+    drop(looking);
+    assert!(panel.join().unwrap());
+}

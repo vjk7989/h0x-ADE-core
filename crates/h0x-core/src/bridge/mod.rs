@@ -993,3 +993,143 @@ mod audit_and_pairing_tests {
         assert_eq!(summary(2, 3000), "3000 more failed attempts from 2 sources in the last minute");
     }
 }
+
+#[cfg(test)]
+mod state_and_guess_tests {
+    use super::*;
+
+    const T: u64 = 1_000_000;
+
+    #[test]
+    fn a_writer_waits_for_the_one_before_it_and_keeps_its_change() {
+        let b = scratch();
+        let other = Bridge::at(b.dir.clone(), BridgeConfig::default());
+        let held = b.exclusive().unwrap();
+        let writer = std::thread::spawn(move || other.pair("telegram", T));
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(!writer.is_finished(), "it waits while the state is held");
+        let mut st = b.load().unwrap();
+        assert!(st.pending.is_none(), "and has written nothing yet");
+        st.last_id = 7;
+        b.save(&st).unwrap();
+        drop(held);
+        let (code, _) = writer.join().unwrap().unwrap();
+        let me = b.pair_verify("telegram", "42", "", &code, T).unwrap();
+        assert_eq!(me.id, 8, "the change made while it waited is still there");
+        std::fs::remove_dir_all(&b.dir).unwrap();
+    }
+
+    #[test]
+    fn a_killed_writer_leaves_no_lock_behind() {
+        const DIR: &str = "H0X_TEST_HELD_STATE";
+        if let Some(dir) = std::env::var_os(DIR) {
+            let b = Bridge::at(dir.into(), BridgeConfig::default());
+            let _held = b.exclusive().unwrap();
+            std::fs::write(b.dir.join("ready"), b"").unwrap();
+            std::thread::sleep(std::time::Duration::from_secs(60));
+            return;
+        }
+        let b = scratch();
+        let name = "bridge::state_and_guess_tests::a_killed_writer_leaves_no_lock_behind";
+        let mut writer = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--test-threads", "1"])
+            .env(DIR, &b.dir)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let began = std::time::Instant::now();
+        while !b.dir.join("ready").exists() && began.elapsed().as_secs() < 10 {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let probe = std::fs::OpenOptions::new().write(true).open(b.dir.join("state.lock"));
+        let held = probe.as_ref().is_ok_and(|file| !crate::platform::try_lock(file));
+        drop(probe);
+        writer.kill().unwrap();
+        writer.wait().unwrap();
+        assert!(held, "the other process held the state");
+        let began = std::time::Instant::now();
+        b.pair("telegram", T).unwrap();
+        assert!(began.elapsed().as_secs() < 3, "{:?}", began.elapsed());
+        std::fs::remove_dir_all(&b.dir).unwrap();
+    }
+
+    /// `n` wrong codes at `now`, at most four from any one account.
+    fn wrong(b: &Bridge, n: usize, now: u64) {
+        for i in 0..n {
+            let err = b.pair_verify("telegram", &format!("9{}", i / 4), "", "AAAAAAAA", now).unwrap_err();
+            assert_eq!(err.message, "wrong or expired code", "no account of these is refused");
+        }
+    }
+
+    #[test]
+    fn the_fiftieth_wrong_code_ends_the_live_code_and_the_forty_ninth_does_not() {
+        for (guesses, pairs) in [(49, true), (50, false)] {
+            let b = scratch();
+            let (code, _) = b.pair("telegram", T).unwrap();
+            wrong(&b, guesses, T);
+            assert_eq!(b.pair_verify("telegram", "42", "", &code, T).is_ok(), pairs, "after {guesses}");
+            std::fs::remove_dir_all(&b.dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_new_code_starts_at_zero_and_fifty_chat_guesses_leave_a_web_link_alone() {
+        let b = scratch();
+        b.pair("telegram", T).unwrap();
+        wrong(&b, 49, T);
+        let (code, _) = b.pair("telegram", T + 1).unwrap();
+        // Other accounts than before, so none of them reaches its own limit.
+        for i in 0..49 {
+            assert!(b.pair_verify("telegram", &format!("8{}", i / 4), "", "", T + 1).is_err());
+        }
+        assert!(b.pair_verify("telegram", "42", "", &code, T + 1).is_ok(), "49 of its own, not 98");
+        std::fs::remove_dir_all(&b.dir).unwrap();
+
+        let b = scratch();
+        let (link, _) = b.pair("web", T).unwrap();
+        wrong(&b, 50, T);
+        assert!(b.pair_verify("web", "u1", "", &link, T).is_ok());
+        std::fs::remove_dir_all(&b.dir).unwrap();
+    }
+
+    #[test]
+    fn a_full_table_of_accounts_neither_grows_nor_lets_a_guess_go_uncounted() {
+        let b = scratch();
+        let (code, _) = b.pair("telegram", T).unwrap();
+        let mut st = b.load().unwrap();
+        let until = T + BLOCK_MS;
+        st.strikes = (0..ACCOUNTS).map(|n| (format!("telegram:full{n}"), (0, until))).collect();
+        b.save(&st).unwrap();
+        for _ in 0..CODE_GUESSES - 1 {
+            assert!(b.pair_verify("telegram", "newcomer", "", "AAAAAAAA", T).is_err());
+        }
+        let st = b.load().unwrap();
+        assert_eq!((st.strikes.len(), st.failures), (ACCOUNTS, CODE_GUESSES - 1), "bounded, and all were counted");
+        let err = b.pair_verify("telegram", "full0", "", &code, until - 1).unwrap_err();
+        assert!(err.message.contains("disabled for 1 more minute"), "still refused: {}", err.message);
+        assert!(b.pair_verify("telegram", "newcomer", "", "AAAAAAAA", T).is_err());
+        assert!(b.pair_verify("telegram", "42", "", &code, T).is_err(), "the fiftieth ended the code");
+
+        // The moment those refusals end there is room again, for this account's own count.
+        for n in 1..=WRONG_CODES {
+            let err = b.pair_verify("telegram", "newcomer", "", "AAAAAAAA", until).unwrap_err();
+            assert_eq!(err.message, "wrong or expired code", "try {n}");
+        }
+        let err = b.pair_verify("telegram", "newcomer", "", "AAAAAAAA", until).unwrap_err();
+        assert!(err.message.contains("disabled for 10 more minute"), "{}", err.message);
+        assert_eq!(b.load().unwrap().strikes.len(), 1);
+        std::fs::remove_dir_all(&b.dir).unwrap();
+    }
+
+    #[test]
+    fn a_state_file_from_before_accounts_were_counted_still_pairs() {
+        let b = scratch();
+        std::fs::create_dir_all(&b.dir).unwrap();
+        std::fs::write(b.dir.join("state.json"), format!(r#"{{"failures": 4, "blocked_until_ms": {}}}"#, T * 2))
+            .unwrap();
+        let (code, _) = b.pair("telegram", T).unwrap();
+        assert!(b.pair_verify("telegram", "42", "", &code, T).is_ok());
+        std::fs::remove_dir_all(&b.dir).unwrap();
+    }
+}

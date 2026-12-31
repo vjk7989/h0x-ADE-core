@@ -740,4 +740,63 @@ mod tests {
         assert!(!b.login_check("ana", "a long password!", "123456", NOW).unwrap());
         cleanup(&b);
     }
+
+    #[test]
+    fn one_code_signs_in_only_one_of_several_logins_at_the_same_moment() {
+        let b = scratch();
+        let setup = b.login_set("ana", Some("a long password!"), NOW).unwrap();
+        let totp = code_at(&seed_of(&b), NOW);
+        for code in [setup.recovery[0].clone(), totp] {
+            let start = std::sync::Barrier::new(3);
+            let passed: Vec<bool> = std::thread::scope(|s| {
+                let tries: Vec<_> = (0..3)
+                    .map(|_| {
+                        let own = Bridge::at(b.dir.clone(), Default::default());
+                        let (start, code) = (&start, &code);
+                        s.spawn(move || {
+                            start.wait();
+                            own.login_check("ana", "a long password!", code, NOW).unwrap()
+                        })
+                    })
+                    .collect();
+                tries.into_iter().map(|t| t.join().unwrap()).collect()
+            });
+            assert_eq!(passed.iter().filter(|ok| **ok).count(), 1, "{passed:?}");
+        }
+        assert_eq!(b.login_status().unwrap().recovery_left, RECOVERY_CODES - 1, "the TOTP spent none");
+        cleanup(&b);
+    }
+
+    #[test]
+    fn a_login_changed_or_turned_off_while_the_password_is_checked_is_refused() {
+        for off in [true, false] {
+            let b = scratch();
+            b.login_set("ana", Some("a long password!"), NOW).unwrap();
+            let code = code_at(&seed_of(&b), NOW);
+            let other = Bridge::at(b.dir.clone(), Default::default());
+            // How long a check takes here, so the change below lands after its password work.
+            let began = std::time::Instant::now();
+            assert!(!b.login_check("ana", "a wrong password", &code, NOW).unwrap());
+            let work = began.elapsed();
+
+            let held = b.exclusive().unwrap();
+            let check = std::thread::spawn(move || other.login_check("ana", "a long password!", &code, NOW));
+            std::thread::sleep(work.min(std::time::Duration::from_secs(2)) * 2 + std::time::Duration::from_millis(200));
+            assert!(!check.is_finished(), "it cannot use the code while the state is held");
+            let mut st = b.load().unwrap();
+            if off {
+                st.login = None;
+            } else {
+                let login = st.login.as_mut().unwrap();
+                (login.created_ms, login.last_step) = (NOW + 1, 0);
+                let secret = Secret { hash: hash_password("another password").unwrap(), seed: base32(&[7; 20]) };
+                b.secret_put(SECRET, &serde_json::to_vec(&secret).unwrap()).unwrap();
+            }
+            b.save(&st).unwrap();
+            drop(held);
+            assert!(!check.join().unwrap().unwrap(), "off: {off}");
+            assert_eq!(b.load().unwrap().login.map(|l| l.last_step), (!off).then_some(0), "off: {off}");
+            cleanup(&b);
+        }
+    }
 }

@@ -160,8 +160,13 @@ pub(super) fn end_with_us(cmd: Command) -> Command {
     #[cfg(target_os = "macos")]
     {
         let program = Path::new(cmd.get_program());
-        // A missing file stays unwrapped, so that spawning it says so.
-        if program.components().count() > 1 && !program.is_file() {
+        // A missing program stays unwrapped, so that spawning it says so.
+        let found = if program.components().count() > 1 {
+            program.is_file()
+        } else {
+            std::env::var_os("PATH").is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join(program).is_file()))
+        };
+        if !found {
             return cmd;
         }
         let mut watched = Command::new("/bin/sh");
@@ -688,6 +693,144 @@ goto l",
         let beats = std::fs::metadata(root.join("beat")).unwrap().len();
         std::thread::sleep(Duration::from_millis(2500));
         assert_eq!(std::fs::metadata(root.join("beat")).unwrap().len(), beats, "the serve child kept running");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The "core" of the two tests below: starts all three helpers as stand-ins, says so, and
+    /// ends them when it finds `stop`. It lives on until it is killed.
+    fn core_with_helpers(root: &Path) {
+        use super::super::{tunnel, vps};
+        let helper = |name: &str| {
+            let (url, beat) = ("INF |  https://stand-in-words.trycloudflare.com  |", root.join(name).join("beat"));
+            let (sh_beat, cmd_url) = (beat.display(), url.replace('|', "^|"));
+            fake(
+                &root.join(name),
+                &format!("echo '{url}' >&2\nwhile :; do echo x >> '{sh_beat}'; sleep 0.2; done"),
+                &format!("echo {cmd_url} 1>&2\r\n:l\r\n>>\"{sh_beat}\" echo x\r\nping -n 2 127.0.0.1 >nul\r\ngoto l"),
+            )
+        };
+        let ssh = helper("ssh");
+        let forward = vps::Tunnel::start(move || end_with_us(command(&ssh)), || false, Duration::from_millis(50));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let serve = Serve::start(&helper("tailscale"), Ipv4Addr::LOCALHOST, port, "box.ts.net").unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let cloud = helper("cloudflared");
+        let cloud = runtime.block_on(tunnel::Tunnel::start(&cloud, "127.0.0.1:9", &|| false)).unwrap();
+        std::fs::write(root.join("ready"), b"").unwrap();
+        for _ in 0..600 {
+            if root.join("stop").exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        forward.stop();
+        drop(serve);
+        runtime.block_on(cloud.stop());
+        std::fs::write(root.join("stopped"), b"").unwrap();
+        std::thread::sleep(Duration::from_secs(30));
+    }
+
+    const CORE: &str = "H0X_TEST_CORE_WITH_HELPERS";
+
+    /// Runs that core and ends it, by killing it or by asking; no helper may still run after.
+    fn helpers_end_with_their_core(killed: bool) {
+        let root = std::env::temp_dir().join(format!("h0x-helpers-{}", crate::platform::random_hex()));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut core = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "bridge::web::tailscale::tests::a_killed_core_takes_all_its_helpers_with_it"])
+            .args(["--test-threads", "1"])
+            .env(CORE, &root)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let wait = |what: &dyn Fn() -> bool| {
+            let began = Instant::now();
+            while !what() && began.elapsed() < Duration::from_secs(10) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            what()
+        };
+        let beats = || {
+            ["ssh", "tailscale", "cloudflared"].map(|n| std::fs::read(root.join(n).join("beat")).map(|b| b.len()).ok())
+        };
+        let up = wait(&|| root.join("ready").exists() && beats().iter().all(Option::is_some));
+        let mut ended = true;
+        if killed || !up {
+            core.kill().unwrap();
+            core.wait().unwrap();
+        } else {
+            std::fs::write(root.join("stop"), b"").unwrap();
+            ended = wait(&|| root.join("stopped").exists());
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        let before = beats();
+        // A stand-in beats at least every second or so.
+        std::thread::sleep(Duration::from_millis(2500));
+        let after = beats();
+        let _ = core.kill();
+        core.wait().unwrap();
+        assert!(up, "all three were running: {before:?}");
+        assert!(ended, "the core said it stopped them");
+        assert_eq!(after, before, "a helper kept running");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_killed_core_takes_all_its_helpers_with_it() {
+        if let Some(root) = std::env::var_os(CORE) {
+            return core_with_helpers(Path::new(&root));
+        }
+        helpers_end_with_their_core(true);
+    }
+
+    #[test]
+    fn a_normal_stop_ends_all_helpers_while_the_core_lives_on() {
+        helpers_end_with_their_core(false);
+    }
+
+    #[test]
+    fn a_helpers_exit_code_and_a_missing_one_are_reported_as_before() {
+        let root = std::env::temp_dir().join(format!("h0x helper code {}", crate::platform::random_hex()));
+        for code in [0, 7] {
+            let quits = fake(&root, &format!("exit {code}"), &format!("exit /b {code}"));
+            let mut child = end_with_us(command(&quits)).stdin(held_stdin()).spawn().unwrap();
+            let began = Instant::now();
+            let status = loop {
+                if let Some(status) = child.try_wait().unwrap() {
+                    break status;
+                }
+                assert!(began.elapsed() < Duration::from_secs(10), "it never ended");
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            assert_eq!(status.code(), Some(code));
+        }
+        let gone = end_with_us(command(&root.join("no such helper"))).stdin(held_stdin()).spawn();
+        assert_eq!(gone.unwrap_err().kind(), std::io::ErrorKind::NotFound);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// How ssh is named outside Windows.
+    #[test]
+    fn a_missing_helper_named_without_a_folder_cannot_be_started() {
+        let started = end_with_us(command(Path::new("h0x-no-such-helper"))).stdin(held_stdin()).spawn();
+        assert_eq!(started.map(drop).unwrap_err().kind(), std::io::ErrorKind::NotFound);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_helper_gets_its_arguments_unchanged() {
+        use std::io::Read;
+        let root = std::env::temp_dir().join(format!("h0x-helper-args-{}", crate::platform::random_hex()));
+        let says = fake(&root, "printf '[%s]' \"$@\"", "");
+        let mut cmd = command(&says);
+        cmd.args(["-N", "", "a b", "$HOME", "'q\"", "*", "--"]);
+        let mut child = end_with_us(cmd).stdin(held_stdin()).stdout(Stdio::piped()).spawn().unwrap();
+        let mut said = String::new();
+        child.stdout.take().unwrap().read_to_string(&mut said).unwrap();
+        child.wait().unwrap();
+        assert_eq!(said, "[-N][][a b][$HOME]['q\"][*][--]");
         std::fs::remove_dir_all(&root).unwrap();
     }
 }

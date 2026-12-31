@@ -1475,3 +1475,123 @@ fn every_command_in_help_parses_and_menu_names_suit_telegram() {
     names.dedup();
     assert_eq!(names.len(), MENU.len(), "no command twice");
 }
+
+/// Taps `data` while the terminal is an agent asking `msg`; what was said and the keys pressed.
+fn tap_while_asking(f: &mut Fixture, data: &str, msg: &str) -> (Vec<Out>, Vec<Value>) {
+    let calls = RefCell::new(Vec::new());
+    let core = |method: &str, params: Value| -> Result<Value, RpcError> {
+        Ok(match method {
+            "terminal.get" => json!({"address": params["terminal"], "state": "live", "argv": ["claude"], "cwd": "/w",
+                "reported": true, "status": {"state": "blocked", "kind": "permission", "msg": msg}}),
+            _ => {
+                calls.borrow_mut().push(params);
+                json!({})
+            }
+        })
+    };
+    let out = f.front.handle(&core, &tapped(ME, data), T);
+    (out, calls.into_inner())
+}
+
+/// The Approve button of a notice that `terminal` asks `msg`, as a chat gets it.
+fn approve_button(f: &Fixture, terminal: &str, msg: &str) -> String {
+    let n = Notice {
+        terminal: terminal.into(),
+        agent: "claude".into(),
+        folder: "/w".into(),
+        kind: Kind::NeedsYou,
+        excerpt: shorten(msg, 199),
+        prompt: crate::bridge::command::prompt_hash(msg),
+    };
+    let Out::Send { buttons, .. } = notice(&n, ME) else { panic!() };
+    assert_eq!(buttons[0][0].0, "Approve");
+    f.front.replies.lock().unwrap().button(buttons[0][0].1.clone())
+}
+
+#[test]
+fn an_approve_button_answers_only_the_question_of_its_notice() {
+    let long = "Allow this step?\n".repeat(500);
+    let longer = format!("{long}And push it?");
+    for (terminal, asked, now) in [
+        ("t2", "Run `ls`?", "Run `rm -rf ~`?"),
+        ("box/t:2", "Run `ls`?", ""),
+        ("t2", "", "Run `ls`?"),
+        ("t2", "\u{c4}ndern? \u{1f600}", "\u{c4}ndern? \u{1f601}"),
+        ("t2", long.as_str(), longer.as_str()),
+    ] {
+        let mut f = fixture();
+        let data = approve_button(&f, terminal, asked);
+        assert!(data.len() <= 64, "{data}");
+        let (out, keys) = tap_while_asking(&mut f, &data, now);
+        assert_eq!(out[0], Out::Answer { callback: "q1".into() });
+        assert!(texts(&out)[1].starts_with("Failed: prompt_changed"), "{out:?}");
+        assert!(keys.is_empty(), "{keys:?}");
+        let (out, keys) = tap_while_asking(&mut f, &data, asked);
+        assert!(texts(&out)[1].starts_with("done: approve"), "{out:?}");
+        assert_eq!(keys, [json!({"terminal": terminal, "keys": ["enter"]})]);
+    }
+}
+
+#[test]
+fn an_approve_button_of_an_earlier_run_does_nothing_and_says_so() {
+    let mut f = fixture();
+    let old = approve_button(&f, "t2", "Run `ls`?");
+    f.front.replies = Arc::new(Mutex::new(Replies { last: 1 << 40, ..Replies::default() }));
+    let new = approve_button(&f, "t2", "Run `rm -rf ~`?");
+    assert_ne!(old, new);
+    for gone in [old.as_str(), "k:0", "k:18446744073709551616"] {
+        let (out, keys) = tap_while_asking(&mut f, gone, "Run `rm -rf ~`?");
+        assert_eq!(texts(&out), ["<answer>", "That button is too old; nothing was done. Send /menu."], "{gone}");
+        assert!(keys.is_empty(), "{gone}");
+    }
+}
+
+#[test]
+fn a_long_reply_keeps_its_last_four_messages_after_a_note() {
+    for pre in [false, true] {
+        let budget = LIMIT - if pre { "<pre></pre>".len() } else { 0 };
+        let one = "a".repeat(budget);
+        let exact = replied(ME, Reply::Done(one.repeat(4)), pre);
+        assert_eq!(exact.len(), 4, "pre {pre}: four fit, no note");
+        assert!(!texts(&exact)[0].contains("Reply cut"), "pre {pre}");
+        let empty = replied(ME, Reply::Done(String::new()), pre);
+        assert_eq!(empty.len(), 1, "pre {pre}: an empty one is still answered");
+
+        let lines: String = (0..20_000).map(|n| format!("<{n}> & \u{1f600}\n")).collect();
+        for long in [format!("{}z", one.repeat(4)), lines] {
+            let out = replied(ME, Reply::Done(long.clone()), pre);
+            let said = texts(&out);
+            assert_eq!(said.len(), 5, "pre {pre}");
+            assert_eq!(said[0], "Reply cut: only its last 4 messages follow.", "pre {pre}");
+            let mut kept = String::new();
+            for &part in &said[1..] {
+                assert!(part.encode_utf16().count() <= LIMIT, "pre {pre}");
+                let body = match pre {
+                    true => part.strip_prefix("<pre>").and_then(|p| p.strip_suffix("</pre>")).expect("a whole block"),
+                    false => part,
+                };
+                assert!(!body.contains(['<', '>']), "pre {pre}: no stray tag");
+                kept.push_str(body);
+            }
+            assert!(escape(&long).ends_with(&kept), "pre {pre}: its end, with nothing missing");
+        }
+    }
+}
+
+#[test]
+fn five_failed_pairings_a_minute_are_answered_and_a_right_one_always() {
+    let mut f = fixture();
+    let (code, _) = f.front.bridge.pair("telegram", T).unwrap();
+    let core = |method: &str, params: Value| fake_core(method, &params);
+    let mut pair = |user: i64, code: &str, now: u64| f.front.handle(&core, &said(user, &format!("/pair {code}")), now);
+    for user in 100..105 {
+        assert_eq!(texts(&pair(user, "AAAAAAAA", T)), ["Not paired: wrong or expired code"], "{user}");
+    }
+    assert!(pair(105, "AAAAAAAA", T).is_empty(), "the sixth, from yet another account");
+    assert!(texts(&pair(106, &code, T))[0].starts_with("Paired as "), "a right one is answered");
+    assert!(pair(107, "AAAAAAAA", T + 59_999).is_empty());
+    for user in 108..113 {
+        assert_eq!(pair(user, "AAAAAAAA", T + 60_000).len(), 1, "{user}: a new minute");
+    }
+    assert!(pair(113, "AAAAAAAA", T + 60_000).is_empty());
+}

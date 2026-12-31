@@ -1938,4 +1938,55 @@ mod tests {
             }
         }
     }
+
+    /// The same texts and hashes are in `web/app.test.mjs`.
+    #[test]
+    fn the_prompt_hash_is_the_one_the_page_computes() {
+        for (text, hash) in [
+            ("", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"),
+            ("Allow Bash: rm -rf build?", "0b88f98713d366818cd83aed29265cd5a9d0aed6a2dc234c29b950d64d45ed58"),
+            (
+                "\u{c4}rger \u{65e5}\u{672c} \u{1f600} \u{2013} ok?",
+                "20c22abdc02bcf101767740432be37ee0fac0a6406137345ff1b41d362b17a49",
+            ),
+            ("one\r\ntwo\n\tthree\n", "d12e6d149aa8e02d786bc53cddaba2d0c336ef8de02151b82f6d410022dbc990"),
+        ] {
+            assert_eq!(prompt_hash(text), hash, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn an_approve_answers_only_the_question_shown_blanked_very_long_or_absent() {
+        let mut f = fixture(BridgeConfig::default());
+        let long = "Allow this step of the plan?\n".repeat(4000);
+        let blanked = "Allow Bash: deploy token=abcdef0123456789";
+        for (shown, now) in [
+            (long.clone(), format!("{long}And delete it?")),
+            (redact(blanked), format!("{blanked} --force")),
+            ("Run `ls`?".into(), String::new()),
+            (String::new(), "Run `ls`?".into()),
+        ] {
+            let ask = |msg: &str| k3("claude", json!({"state": "blocked", "kind": "permission", "msg": msg}));
+            let what: String = now.chars().rev().take(20).collect();
+            *f.k3.borrow_mut() = ask(&now);
+            let reply = approve_with(&mut f, Some(&sha_hex(&shown)));
+            assert!(matches!(&reply, Reply::Failed(m) if m.starts_with("prompt_changed")), "{what}: {reply:?}");
+            assert!(f.acted().is_empty(), "{what}: nothing pressed");
+            *f.k3.borrow_mut() = ask(&shown);
+            assert!(matches!(approve_with(&mut f, Some(&sha_hex(&shown))), Reply::Done(_)), "{what}: the one shown");
+            assert_eq!(f.acted().len(), 1, "{what}");
+        }
+        // The hash is of the blanked text a client is shown, never of the secret behind it.
+        *f.k3.borrow_mut() = k3("claude", json!({"state": "blocked", "kind": "permission", "msg": blanked}));
+        assert_ne!(redact(blanked), blanked);
+        assert!(matches!(approve_with(&mut f, Some(&sha_hex(blanked))), Reply::Failed(_)));
+        assert!(f.acted().is_empty());
+        assert!(matches!(approve_with(&mut f, Some(&sha_hex(&redact(blanked)))), Reply::Done(_)));
+        // The question was answered at the machine: nothing waits any more.
+        f.acted();
+        *f.k3.borrow_mut() = k3("claude", json!({"state": "working"}));
+        let reply = approve_with(&mut f, Some(&sha_hex("")));
+        assert!(matches!(&reply, Reply::Failed(m) if m.contains("not waiting on you")), "{reply:?}");
+        assert!(f.acted().is_empty());
+    }
 }
