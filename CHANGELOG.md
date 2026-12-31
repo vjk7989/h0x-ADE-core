@@ -45,6 +45,7 @@ Closing the app can free the memory its terminals use.
 - A finished update is no longer reported as failed when `last-good.json` can't be written; the answer has a `warning`.
 - The Token Saver total and the agent usage totals no longer restart from zero when their file can't be read for a moment. A file with broken content is kept beside the new one.
 - A terminal whose folder or program is on a drive that does not answer holds up only itself. Starting one there says after 8 seconds that the folder does not answer.
+- `server stop` also ends a background process that was too busy to answer at that moment; before, it could stay and start core again.
 - Core starts even when the background process of earlier terminals does not answer. Those terminals stay listed, and core reaches them again by itself when it answers.
 - A terminal that lost its connection twice in a row is reconnected by itself. Until then it says that it does not answer, instead of taking keys that go nowhere.
 - Kept terminals in a folder on a missing network drive start in the home folder instead of holding up core.
@@ -60,7 +61,7 @@ Closing the app can free the memory its terminals use.
 - Windows: `.cmd` and `.bat` programs are run by the system's own `cmd.exe`.
 - Windows: an environment variable holding a zero character, or a name holding `=`, is refused. Terminals no longer get the `WT_` variables of the Windows Terminal core was started from.
 - Connections to other computers through a jump host never ask for a password there.
-- A terminal with a long coloured history no longer opens empty.
+- A terminal with a long coloured history no longer opens empty, and output printed while it loads no longer drops that history.
 - A view one column wide no longer resizes the terminal, which could keep a processor core busy.
 - A line to another computer that can no longer send counts as lost, and calls on it fail at once.
 - Moving the mouse or changing focus no longer holds back text waiting to be sent.
@@ -73,7 +74,7 @@ Closing the app can free the memory its terminals use.
 - On Windows, an agent you quit no longer starts again after a restart.
 - Restart agent works for agents started by the app and with the default Windows shell.
 - `file.write` and `file.edit` keep a file's access rights on Windows, and its owner and group on Linux and macOS where your account may set them.
-- A note or a report is no longer typed into another program that took the agent's place in its terminal.
+- A note or a report is no longer typed into another program that took the agent's place in its terminal, and it waits while core cannot tell what is in front.
 - On Windows, the guard's tools are installed beside h0x-core in a folder only your account can change. An older install there that other accounts can change is no longer used: delete the folder the message names and install again.
 - On Windows, busy pipes of other programs no longer hold up the start of core.
 - On Windows, core is recognised by who owns its pipe, not by a process number.

@@ -148,6 +148,8 @@ impl Conn {
 
 struct Stream {
     pending: VecDeque<u8>,
+    /// How much of `pending` a first picture, queued whatever its size, still takes.
+    picture: usize,
     resizes: VecDeque<(usize, Vec<u8>)>,
     paused: bool,
     credit: usize,
@@ -184,7 +186,14 @@ impl Outbox {
     pub fn open(&mut self, channel: u32) {
         self.streams.insert(
             channel,
-            Stream { pending: VecDeque::new(), resizes: VecDeque::new(), paused: false, credit: WINDOW, ending: None },
+            Stream {
+                pending: VecDeque::new(),
+                picture: 0,
+                resizes: VecDeque::new(),
+                paused: false,
+                credit: WINDOW,
+                ending: None,
+            },
         );
     }
 
@@ -209,6 +218,7 @@ impl Outbox {
     pub fn resize(&mut self, channel: u32, size: &[u8]) {
         if let Some(s) = self.streams.get_mut(&channel) {
             s.pending.clear();
+            s.picture = 0;
             s.resizes.clear();
             s.resizes.push_back((0, size.to_vec()));
         }
@@ -240,8 +250,9 @@ impl Outbox {
     /// viewer is too far behind: the caller replaces it with a repaint.
     pub fn data(&mut self, channel: u32, bytes: &[u8]) -> bool {
         let Some(s) = self.streams.get_mut(&channel) else { return true };
-        if s.pending.len() + bytes.len() > MAX_PENDING {
+        if s.pending.len() + bytes.len() > MAX_PENDING + s.picture {
             s.pending.clear();
+            s.picture = 0;
             let latest = s.resizes.pop_back();
             s.resizes.clear();
             if let Some((_, size)) = latest {
@@ -271,6 +282,7 @@ impl Outbox {
     pub fn data_replacing(&mut self, channel: u32, bytes: &[u8]) {
         if let Some(s) = self.streams.get_mut(&channel) {
             s.pending.extend(bytes);
+            s.picture = s.pending.len();
         }
     }
 
@@ -320,6 +332,7 @@ impl Outbox {
         frame.extend_from_slice(front);
         frame.extend_from_slice(&back[..n - front.len()]);
         s.pending.drain(..n);
+        s.picture = s.picture.saturating_sub(n);
         Some(frame)
     }
 }

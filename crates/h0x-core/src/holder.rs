@@ -251,6 +251,8 @@ impl Holder {
         backlog.update(|b| *b = None);
         let mut st = self.lock();
         if st.core.as_ref().is_some_and(|c| c.generation == generation) {
+            // Not shut down: what it sent before it left, a goodbye too, is still to be read.
+            st.core = None;
             self.core_gone(&mut st, "crash");
         }
     }
@@ -365,8 +367,10 @@ impl Holder {
                     if mode == Goodbye::Shutdown {
                         st = self.settle_starts(st);
                     }
-                    // Read late, after a newer core said hello: that one stays.
-                    if st.core.as_ref().is_none_or(|c| c.generation != generation) {
+                    // Read late, after a newer core said hello: that one stays. A stop holds
+                    // even when this core has left since.
+                    let left = st.core.is_none() && mode != Goodbye::Shutdown;
+                    if left || st.generation != generation {
                         return Ok(());
                     }
                     if mode == Goodbye::Handover {

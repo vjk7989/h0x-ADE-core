@@ -715,7 +715,7 @@ async fn send(core: Ctx<'_>, p: SendParams, agent_only: bool) -> Result<SendResu
     let turn = child.and_then(|c| core.lock().reg.terminals.get(&c).map(|t| t.turn)).unwrap_or_default();
     let from = if agent_only { Some(crate::input::Asker::Machine) } else { child.map(crate::input::Asker::Child) };
     let sent = core.send_from(from, id, &text, p.force, p.only_if.map(|w| word(&w)).as_deref()).await;
-    // A report refused because the parent's agent has ended is kept all the same.
+    // A report refused because the parent's agent is not in front is kept all the same.
     if let Some(child) = child
         && sent.as_ref().map_or_else(|e| e.kind == "at_shell", |_| true)
     {

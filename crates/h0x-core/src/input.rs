@@ -383,8 +383,8 @@ impl Core {
     }
 
     /// `send` asked by `from`, if a terminal or a machine. From a child: unless `force`, it is
-    /// refused when `id` started it and is at its command line, where the text would run as a
-    /// command. From a machine: it is refused unless a reporting agent is in front.
+    /// refused when `id` started it and its agent is not known to be in front: at a command line
+    /// the text would run as a command. From a machine: it is refused unless a reporting agent is in front.
     pub(crate) async fn send_from(
         &self,
         from: Option<Asker>,
@@ -426,7 +426,7 @@ impl Core {
                 {
                     return Err(RpcError::new(
                         "at_shell",
-                        format!("{} is at its command line, its agent has ended", crate::terminals::address(id)),
+                        format!("{} is not known to have its agent in front", crate::terminals::address(id)),
                         "the report is kept; nothing was typed",
                     ));
                 }

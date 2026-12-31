@@ -701,7 +701,9 @@ fn old_salts(state: &Path) -> Option<PathBuf> {
 
 /// `name` as holders from before a salt change have it.
 pub fn older_names(state: &Path, name: &str) -> Vec<String> {
-    let old = old_salts(state).and_then(|f| std::fs::read_to_string(f).ok()).unwrap_or_default();
+    // Damage costs only the lines it is on: the other salts may still be in use.
+    let bytes = old_salts(state).and_then(|f| std::fs::read(f).ok()).unwrap_or_default();
+    let old = String::from_utf8_lossy(&bytes);
     let Some(salt) = read_pipe_salt(state) else { return Vec::new() };
     old.lines().filter(|s| valid_salt(s) && name.contains(&salt)).map(|s| name.replace(&salt, s)).collect()
 }
@@ -729,7 +731,8 @@ pub fn leave_taken_name(state: &Path, socket: &Path) -> io::Result<()> {
         return Ok(());
     }
     let mut kept = std::fs::OpenOptions::new().create(true).append(true).open(old)?;
-    writeln!(kept, "{salt}")?;
+    // On a line of its own, whatever the list ends in.
+    writeln!(kept, "\n{salt}")?;
     write_salt(state, &file)
 }
 

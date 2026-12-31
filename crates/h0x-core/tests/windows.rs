@@ -1258,7 +1258,7 @@ fn a_childs_report_reaches_the_parents_agent_but_never_its_powershell_prompt() {
     let agent = s.file(
         "agent.ps1",
         r#"$e = [char]27
-[Console]::Out.Write("$e]7501;state=idle$e\"); [Console]::Out.Flush()
+[Console]::Out.Write("$e]7501;state=idle$e\"); [Console]::Out.WriteLine("ready:$args"); [Console]::Out.Flush()
 while ($true) {
   $line = [Console]::In.ReadLine()
   [Console]::Out.WriteLine("got:$line")
@@ -1277,17 +1277,19 @@ while ($true) {
         let t = s.json(&["get", &parent]);
         t["pid"].is_u64() && t["foreground"]["pid"] == t["pid"]
     };
-    let agent_starts = || {
-        s.json(&["send", &parent, &format!("powershell -NoProfile -File '{agent}'")]);
+    // `reported` stays from the agent before: `run` tells this one's own report.
+    let agent_starts = |run: &str| {
+        s.json(&["send", &parent, &format!("powershell -NoProfile -File '{agent}' {run}")]);
         wait_until("the agent in front", || {
             let t = s.json(&["get", &parent]);
             let argv = t["foreground"]["argv"].as_array().cloned().unwrap_or_default();
             t["reported"] == true && argv.iter().any(|a| a.as_str().is_some_and(|a| a.ends_with("agent.ps1")))
         });
+        s.shows(&parent, &format!("ready:{run}"));
     };
     wait_until("the shell in front", shell_in_front);
     s.shows(&parent, "PS ");
-    agent_starts();
+    agent_starts("first");
 
     let path = format!("{};{}", s.root.display(), std::env::var("PATH").unwrap());
     let request = json!({"jsonrpc": "2.0", "id": 1, "method": "terminal.run",
@@ -1326,7 +1328,7 @@ while ($true) {
     wait_until("the forced line", || s.root.join("forced").exists());
     assert!(!s.root.join("refused").exists(), "{}", s.read(&parent));
 
-    agent_starts();
+    agent_starts("second");
     let sent = send("once more", false);
     assert!(sent.0, "{}", sent.1);
     s.shows(&parent, "got:once more");

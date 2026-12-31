@@ -172,10 +172,11 @@ pub(crate) fn at_command_line(t: &crate::terminals::Terminal) -> bool {
     t.is_live() && t.reported && t.foreground.as_ref().is_some_and(at_prompt)
 }
 
-/// Whether the agent that reported is no longer what takes typed text: a shell is at its prompt,
-/// or another program is in front since.
+/// Whether the agent that reported is not known to be what takes typed text: a shell is at its
+/// prompt, another program is in front since, or what is in front is unknown.
 pub(crate) fn agent_left(t: &crate::terminals::Terminal) -> bool {
-    let other = t.foreground.as_ref().zip(t.reporter).is_some_and(|(f, pid)| f.pid != pid);
+    // An agent never seen in front, as one that can't be read, has no `reporter` and is not held back.
+    let other = t.reporter.is_some_and(|pid| t.foreground.as_ref().is_none_or(|f| f.pid != pid));
     at_command_line(t) || t.is_live() && t.reported && other
 }
 
