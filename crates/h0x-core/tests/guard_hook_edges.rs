@@ -293,6 +293,8 @@ fn settings_folders_moved_by_an_environment_variable_are_protected_too() {
         ("Write", json!({"file_path": moved.join("h0x-core").join("guard-rules.json"), "content": "{}"}), "deny"),
         ("Edit", json!({"file_path": claude.join("settings.json")}), "deny"),
         ("Edit", json!({"file_path": claude.join("notes.md")}), ""),
+        ("Read", json!({"file_path": moved.join("h0x-core").join("bridge").join("state.json")}), "deny"),
+        ("Grep", json!({"pattern": "x", "path": moved}), "ask"),
     ]);
 }
 
@@ -1129,6 +1131,8 @@ mod unix {
 fn link_dir(link: &Path, target: &Path) {
     #[cfg(windows)]
     {
+        // `mklink` takes no `/` in a path.
+        let [link, target] = [link, target].map(|path| path.components().collect::<PathBuf>());
         let made = Command::new("cmd").args(["/C", "mklink", "/J"]).arg(link).arg(target).output().unwrap();
         assert!(made.status.success(), "{made:?}");
     }
@@ -1175,6 +1179,9 @@ fn a_search_of_a_folder_that_holds_keys_counts_as_reading_them() {
         ".config/gh",
         ".config/git/credentials",
         ".config/h0x-core/bridge",
+        "_netrc",
+        ".cargo/credentials",
+        ".gem/credentials",
         "AppData/Roaming/gcloud",
         "AppData/Roaming/GitHub CLI",
         "AppData/Roaming/h0x-core/bridge",

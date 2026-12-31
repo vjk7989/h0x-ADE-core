@@ -261,10 +261,12 @@ pub fn forget(core: &Core, st: &mut State, gone: &Machine) {
         core.save(st);
     }
     st.machine_outbox.remove(id);
-    st.afar_notes.retain(|_, notes| {
-        notes.retain(|note| crate::notes::after_machine(note, &gone.name).is_none());
-        !notes.is_empty()
-    });
+    for queues in [&mut st.afar_notes, &mut st.afar_typing] {
+        queues.retain(|_, notes| {
+            notes.retain(|note| crate::notes::after_machine(note, &gone.name).is_none());
+            !notes.is_empty()
+        });
+    }
     for (address, record) in st.mirrors.remove(id).unwrap_or_default() {
         core.deliver(st, "removed", &address, json!({}), &record, Some(&record));
     }
@@ -531,7 +533,7 @@ fn mirror_replace(core: &Core, m: &Machine, terminals: Vec<Value>) {
 
 pub fn rename_mirror(core: &Core, st: &mut State, id: &str, old: &str, new: &str) {
     // Queued notes carry its name, which is how removing it finds them.
-    for note in st.afar_notes.values_mut().flatten() {
+    for note in st.afar_notes.values_mut().chain(st.afar_typing.values_mut()).flatten() {
         if let Some(rest) = crate::notes::after_machine(note, old) {
             *note = format!("<h0x from=\"{new}{rest}");
         }
@@ -682,6 +684,11 @@ fn from_afar(machine: &str, params: &mut Value) {
     }
 }
 
+/// What `m` is called by now: its line stays open through a rename.
+fn name_now(st: &State, m: &Machine) -> String {
+    st.machines.iter().find(|now| now.id == m.id).unwrap_or(m).name.clone()
+}
+
 /// A call or a note from a machine we dialed. It reaches only terminals here
 /// that started work there: adding a machine gives it no say over the rest.
 async fn from_machine(core: Arc<Core>, m: Machine, line: Arc<Line>, message: Value) {
@@ -700,7 +707,8 @@ async fn from_machine(core: Arc<Core>, m: Machine, line: Arc<Line>, message: Val
             let mut st = core.lock();
             // Looked at again under this lock: the machine may just have been removed.
             if st.reg.terminals.get(&id).is_some_and(|t| t.afar.contains(&m.id)) {
-                crate::notes::queue_afar(st.afar_notes.entry(id).or_default(), crate::notes::afar_notes(&m.name, text));
+                let notes = crate::notes::afar_notes(&name_now(&st, &m), text);
+                crate::notes::queue_afar(st.afar_notes.entry(id).or_default(), notes);
                 let _ = core.jobs.send(crate::notes::Job::Notes(id));
             }
         }
@@ -714,7 +722,7 @@ async fn from_machine(core: Arc<Core>, m: Machine, line: Arc<Line>, message: Val
         )),
         Some(id) => {
             params["terminal"] = crate::terminals::address(id).into();
-            from_afar(&m.name, &mut params);
+            from_afar(&name_now(&core.lock(), &m), &mut params);
             let call = crate::api::Call { core: &core, conn: None, plain: None, peer: None };
             match method {
                 "terminal.send" => crate::api::send_back(&call, params).await,

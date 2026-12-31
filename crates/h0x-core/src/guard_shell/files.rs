@@ -5,8 +5,9 @@ use super::paths::{drive, persists, resolve, secret_file, unresolved, whole_tree
 use super::walk::{Cmd, Input, PRIVATE, base_name, program_name};
 use super::words::{Arg, Flow, filled, holed, shown};
 use super::wrappers::{Opts, long, param};
-use super::{MAX_ACTIONS, MAX_INPUT, Shell, walk::Walk};
+use super::{MAX_ACTIONS, MAX_INPUT, Shell, clip, walk::Walk};
 use crate::guard::{Action, Kind, Trait};
+use std::collections::HashSet;
 
 /// A word of cmd switches: `/s`, `/f/s/q`, `/a:h`.
 fn cmd_switches(text: &str) -> bool {
@@ -60,6 +61,18 @@ impl Walk<'_> {
         resolve(&filled(path), &self.cwd, self.place)
     }
 
+    /// Does the command name a file that matters? Then an edit of an unknown file is not waved by.
+    pub(super) fn touchy(&self) -> bool {
+        *self.touchy.get_or_init(|| {
+            let mut seen = HashSet::new();
+            let words = clip(self.command, MAX_INPUT).split(|c: char| c.is_whitespace() || "'\"=;|&<>()".contains(c));
+            words.filter(|word| !word.is_empty() && seen.insert(*word)).any(|word| {
+                let path = resolve(&filled(word), self.start, self.place);
+                secret_file(&path, self.place) || self.protected.guards(&path) || persists(&path)
+            })
+        })
+    }
+
     /// Keeps a target's `..` for whoever follows links.
     fn raw(&mut self, path: &str, target: &Arg) {
         let written = filled(target.value());
@@ -100,8 +113,8 @@ impl Walk<'_> {
                 let path = self.full(target.value());
                 persists(&path) || self.protected.guards(&path) || secret_file(&path, self.place)
             };
-            let loud = self.touchy || ours || home(target.value()) || gapped && matters();
-            if kind == Kind::FileDelete || kind == Kind::FileWrite && loud {
+            let loud = || ours || home(target.value()) || gapped && matters() || self.touchy();
+            if kind == Kind::FileDelete || kind == Kind::FileWrite && loud() {
                 a.traits.insert(Trait::Unreadable);
                 self.mark(at, Trait::Unreadable);
                 self.emit(at, a);

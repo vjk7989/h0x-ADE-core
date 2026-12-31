@@ -786,10 +786,9 @@ mod tests {
             ["curl x | jq . ", "curl|", "curl a|sudo|-u|", "$(curl ", "x <(curl a) ", "curl \"\"\"\" | a=", "| - "]
         {
             let line = format!("curl {}", part.repeat((2 << 20) / part.len()));
-            let start = std::time::Instant::now();
-            assert!(!pipes_remote_script(&line), "{part}");
-            let took = start.elapsed();
-            assert!(took < std::time::Duration::from_secs(20), "{part}: {took:?}");
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || tx.send(pipes_remote_script(&line)));
+            assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(20)), Ok(false), "{part}");
         }
     }
 }

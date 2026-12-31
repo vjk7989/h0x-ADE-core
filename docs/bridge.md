@@ -360,7 +360,7 @@ Common secret shapes become `[redacted]`:
 - API keys and tokens: `sk-…`, `ghp_…` and other GitHub tokens, Slack `xox…-` tokens, AWS `AKIA…` keys;
 - `Bearer` tokens, whatever whitespace follows the word;
 - private key blocks, from -----BEGIN … KEY----- through their END line;
-- long values after names ending in token, secret, password or key (`API_KEY=…`, `"auth_token": "…"`).
+- long values after names ending in token, secret, password or key (`API_KEY=…`, `"auth_token": "…"`). `:=`, `=>` and `==` separate them too, with up to 64 blanks around, and a `Bearer` token or a private key block as the value is cut whole.
 
 Redaction matches known shapes and nothing else, so it is a safety net, not a guarantee.
 A secret in an unusual shape still goes out, and so does one split across lines (a wrapped key, a value on the line after its name): each line is matched on its own terms. Don't read terminals that print secrets you can't afford to send to the chat service.

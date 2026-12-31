@@ -18,8 +18,8 @@ mod words;
 mod wrappers;
 
 use crate::guard::{Action, Kind, Place, Trait};
-pub use paths::{data_in_url, guards, has_secret, host, resolve, secret_file, unresolved};
-use std::collections::{HashMap, HashSet};
+pub use paths::{KEY_FILES, data_in_url, guards, has_secret, host, resolve, secret_file, unresolved};
+use std::collections::HashMap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Shell {
@@ -68,7 +68,9 @@ pub fn read_with_raws(
         vars: HashMap::new(),
         out: Vec::new(),
         made: HashMap::new(),
-        touchy: false,
+        command,
+        start: cwd,
+        touchy: Default::default(),
         raws: Vec::new(),
         items: None,
         in_script: false,
@@ -79,13 +81,6 @@ pub fn read_with_raws(
         loop_secret: false,
         for_var: None,
     };
-    // Does the command name a file that matters? Then an edit of an unknown file is not waved by.
-    let mut seen = HashSet::new();
-    let words = clip(command, MAX_INPUT).split(|c: char| c.is_whitespace() || "'\"=;|&<>()".contains(c));
-    walk.touchy = words.filter(|word| !word.is_empty() && seen.insert(*word)).any(|word| {
-        let path = walk.full(word);
-        secret_file(&path, place) || walk.protected.guards(&path) || paths::persists(&path)
-    });
     walk.run(command, shell, 0);
     let mut out = walk.out;
     let run = out.iter().position(|a| a.kind == Kind::CommandRun);

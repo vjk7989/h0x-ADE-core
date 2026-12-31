@@ -27,22 +27,18 @@ const MAX_LINKS: usize = 40;
 const MAX_LOOKUPS: usize = 256;
 /// The most relative texts of one add-on call that are tried as a file name.
 const MAX_NAMES: usize = 4096;
-/// Places under the home folder that hold keys: a search of a folder above one would show them.
+/// The usual name of the remote-control bridge's folder.
+const BRIDGE: &str = ".config/h0x-core/bridge";
+/// Places under the home folder that hold keys, besides `KEY_FILES`: a search of a folder above one
+/// would show them.
 const KEY_PLACES: &[&str] = &[
     ".ssh",
     ".aws",
     ".azure",
     ".kube",
-    ".docker",
-    ".claude/.credentials.json",
-    ".netrc",
     ".npmrc",
-    ".pypirc",
-    ".git-credentials",
     ".config/gcloud",
-    ".config/gh",
-    ".config/git/credentials",
-    ".config/h0x-core/bridge",
+    BRIDGE,
     "AppData/Roaming/gcloud",
     "AppData/Roaming/GitHub CLI",
     "AppData/Roaming/h0x-core/bridge",
@@ -296,9 +292,9 @@ fn actions(call: &Call, links: &Links, raws: &mut Vec<(String, String)>) -> Opti
             if tool == "Grep" {
                 // A search shows what files hold, also when the folder it is given is a link.
                 let from = guard_shell::unresolved(path.unwrap_or(cwd), cwd, place);
-                let mut roots = links.spellings(&base, &from, false)?;
+                let mut roots = links.names(&from, false)?;
                 roots.push(base.clone());
-                if roots.iter().any(|root| holds_keys(root, place)) {
+                if roots.iter().any(|root| links.holds_keys(root)) {
                     let mut read = file_read(base.clone(), place);
                     read.traits.insert(Trait::Secret);
                     found.push(read);
@@ -352,12 +348,6 @@ fn actions(call: &Call, links: &Links, raws: &mut Vec<(String, String)>) -> Opti
     Some(found)
 }
 
-/// Is one of the places that hold keys the folder `root` or inside it?
-fn holds_keys(root: &str, place: &Place) -> bool {
-    let root = format!("{}/", root.trim_end_matches('/').to_lowercase());
-    KEY_PLACES.iter().any(|name| format!("{}/{name}/", place.home).to_lowercase().starts_with(&root))
-}
-
 /// `action`, marked when the text it is made from can disguise itself.
 fn disguised(mut action: Action, text: &str) -> Action {
     if hidden(text) {
@@ -405,7 +395,12 @@ fn add_on_text(value: &str, call: &Call, links: &Links, looks: &mut Looks, found
         found.push(write);
     }
     // A network share is not looked at: the check makes no network calls.
-    if path.starts_with("//") || path.len() > MAX_PATH {
+    if path.starts_with("//") {
+        return Some(());
+    }
+    if path.len() > MAX_PATH {
+        // Not walked, but Windows may open it, through a link too.
+        looks.missed |= Path::new(&path).symlink_metadata().is_ok();
         return Some(());
     }
     let named = value.starts_with(['/', '~']) || Path::new(value).is_absolute();
@@ -679,14 +674,46 @@ impl<'a> Links<'a> {
                 bases.push((found, name));
             }
         }
+        // The bridge's folder moved by the environment goes by its usual name.
+        let bridge = config.parent().map(|dir| dir.join("bridge"));
+        if let Some(bridge) = bridge.as_deref().and_then(Path::to_str)
+            && !guard_shell::secret_file(bridge, place)
+            && let Ok(Some(found)) = real(&guard_shell::resolve(bridge, &place.home, place), place)
+        {
+            bases.push((found, format!("{}/{BRIDGE}", place.home)));
+        }
         bases.sort_by_key(|(real, _)| std::cmp::Reverse(real.len()));
         Some(Links { place, bases })
+    }
+
+    /// Is one of the places that hold keys, by its usual name or where it really is, the folder
+    /// `root` or inside it?
+    fn holds_keys(&self, root: &str) -> bool {
+        let root = format!("{}/", root.trim_end_matches('/').to_lowercase());
+        let usual = KEY_PLACES.iter().chain(guard_shell::KEY_FILES).map(|name| format!("{}/{name}", self.place.home));
+        let moved = self.bases.iter().filter(|(_, name)| guard_shell::secret_file(name, self.place));
+        usual.chain(moved.map(|(real, _)| real.clone())).any(|at| format!("{at}/").to_lowercase().starts_with(&root))
     }
 
     /// The other names of the file `from` leads to that the rules must see, besides `path`: the
     /// one by the deepest usual folder, and any that names something secret or protected. A delete
     /// removes a link, not its target, so only the folder is followed.
     fn spellings(&self, path: &str, from: &str, delete: bool) -> Option<Vec<String>> {
+        let mut all = self.names(from, delete)?;
+        let mut first = true;
+        all.retain(|name| {
+            let primary = std::mem::replace(&mut first, false);
+            name != path
+                && (primary
+                    || guard_shell::secret_file(name, self.place)
+                    || !written(name, self.place).traits.is_empty())
+        });
+        all.dedup();
+        Some(all)
+    }
+
+    /// Every name of what `from` leads to: by each usual folder, the deepest first, then its own.
+    fn names(&self, from: &str, delete: bool) -> Option<Vec<String>> {
         let target = match from.rsplit_once('/') {
             Some((folder, name)) if delete => {
                 real(&format!("{folder}/"), self.place).ok()?.map(|f| format!("{}/{name}", f.trim_end_matches('/')))
@@ -699,17 +726,7 @@ impl<'a> Links<'a> {
             let rest = &target[head.len()..];
             (rest.is_empty() || rest.starts_with('/')).then(|| format!("{name}{rest}"))
         });
-        let mut all: Vec<String> = usual.chain([target.clone()]).collect();
-        let mut first = true;
-        all.retain(|name| {
-            let primary = std::mem::replace(&mut first, false);
-            name != path
-                && (primary
-                    || guard_shell::secret_file(name, self.place)
-                    || !written(name, self.place).traits.is_empty())
-        });
-        all.dedup();
-        Some(all)
+        Some(usual.chain([target.clone()]).collect())
     }
 
     /// Adds, for each file that has another name, the same action under it. None when a row of

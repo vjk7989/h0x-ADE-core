@@ -394,7 +394,12 @@ impl Core {
             .and_then(crate::config::span)
             .unwrap_or_else(crate::input::quiet);
         // Notes from other machines arrive already tagged and escaped (see afar_note).
-        let afar = self.lock().afar_notes.remove(&parent).unwrap_or_default();
+        {
+            let mut st = self.lock();
+            if let Some(notes) = st.afar_notes.remove(&parent) {
+                st.afar_typing.insert(parent, notes);
+            }
+        }
         let mut told: Vec<(u32, u64)> = Vec::new();
         let mut pasted = false;
         let typed = self
@@ -403,6 +408,8 @@ impl Core {
                     return Err(RpcError::new("busy", "the parent got busy", ""));
                 }
                 let kids = self.unseen(st, &crate::terminals::address(parent));
+                // Read only now: their machine may have been renamed or removed during the wait.
+                let afar = st.afar_typing.get(&parent).map_or(&[][..], Vec::as_slice);
                 if kids.is_empty() && afar.is_empty() {
                     return Ok(((), Vec::new()));
                 }
@@ -420,18 +427,20 @@ impl Core {
                 Ok(((), steps))
             })
             .await;
+        let mut st = self.lock();
+        let afar = st.afar_typing.remove(&parent);
         // Refused after the paste (the parent became blocked): the note is in its
         // input, so it counts as told. Enter is not pressed later either: after a
         // dialog, nothing says what it would confirm.
         if let Err(e) = typed
             && !pasted
         {
-            if !afar.is_empty() {
-                self.lock().afar_notes.entry(parent).or_default().splice(0..0, afar);
+            if let Some(mut notes) = afar {
+                queue_afar(&mut notes, st.afar_notes.remove(&parent).unwrap_or_default());
+                st.afar_notes.insert(parent, notes);
             }
             return Err(e);
         }
-        let mut st = self.lock();
         for (id, news) in &told {
             if let Some(t) = st.reg.terminals.get_mut(id) {
                 t.noted = t.noted.max(*news);

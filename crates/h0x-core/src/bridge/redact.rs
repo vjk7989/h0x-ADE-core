@@ -75,7 +75,7 @@ pub(crate) fn cuts(text: &str) -> Vec<(usize, usize)> {
         } else {
             None
         })
-        .or_else(|| if matches!(b[i], b'=' | b':') { assigned(b, i) } else { None })
+        .or_else(|| if matches!(b[i], b'=' | b':') { assigned(text, i) } else { None })
         .or_else(|| pem(b, i))
         .or_else(|| pem_tail(b, i));
         match cut {
@@ -190,8 +190,10 @@ fn bearer(text: &str, i: usize) -> Option<(usize, usize)> {
 
 /// The value after `api_key=`, `"token": "..."`, `PASSWORD = ...` and the like,
 /// at the `=`, `:`, `:=`, `=>` or `==` at `i`: all of it, up to whitespace, a closing quote
-/// (escaped or not), `,`, `;` or `}`. Spaces and tabs may surround the separator.
-fn assigned(b: &[u8], i: usize) -> Option<(usize, usize)> {
+/// (escaped or not), `,`, `;` or `}`, but a bearer token and a key block whole. Spaces and tabs
+/// may surround the separator.
+fn assigned(text: &str, i: usize) -> Option<(usize, usize)> {
+    let b = text.as_bytes();
     let blank = |c: &&u8| matches!(c, b' ' | b'\t');
     let mut end = i - b[i.saturating_sub(BLANKS)..i].iter().rev().take_while(blank).count();
     if end > 0 && matches!(b[end - 1], b'"' | b'\'') {
@@ -221,9 +223,18 @@ fn assigned(b: &[u8], i: usize) -> Option<(usize, usize)> {
         }
         at += step;
     }
+    if at < b.len() {
+        at += quote(at); // the one right after the last blank
+    }
     let ends = |k: usize| b[k].is_ascii_whitespace() || b",;}".contains(&b[k]) || quote(k) > 0;
-    let run = (at..b.len()).take_while(|k| !ends(*k)).count();
-    (run > 0).then_some((at, at + run))
+    let end = at + (at..b.len()).take_while(|k| !ends(*k)).count();
+    // `Bearer <token>` and a key block hold blanks: the value goes on to their end.
+    let more = (at..end).rev().find_map(|k| {
+        let bearer = if is_word(b[k - 1]) { None } else { bearer(text, k) };
+        bearer.or_else(|| pem(b, k))
+    });
+    let end = more.map_or(end, |(_, more)| end.max(more));
+    (end > at).then_some((at, end))
 }
 
 /// A `-----BEGIN ... KEY-----` block at `i`, through its END line (or the
@@ -722,7 +733,7 @@ mod tests {
             "eyJ",
             "eyJ-",
             "eyJ.",
-            "eyJ-eyJ-eyJ.",
+            "eyJ-eyJ-eyJ.x.",
             "=",
             ":",
             ":=",

@@ -8,6 +8,7 @@ use super::words::{Arg, Flow, holed, shown, source};
 use super::wrappers::unwrap;
 use super::{MAX_ACTIONS, MAX_DEPTH, MAX_INPUT, Shell};
 use crate::guard::{Action, Kind, Place, Trait};
+use std::cell::OnceCell;
 use std::collections::HashMap;
 
 /// Stands for the new, private place `mktemp` hands out.
@@ -25,8 +26,11 @@ pub(super) struct Walk<'a> {
     pub out: Vec<Action>,
     /// Files this command makes.
     pub made: HashMap<String, Made>,
-    /// The command names a secret, protected or startup file.
-    pub touchy: bool,
+    /// The whole command, and the folder it starts in.
+    pub command: &'a str,
+    pub start: &'a str,
+    /// See `touchy()`: worked out when first asked for, as a long command takes a while.
+    pub touchy: OnceCell<bool>,
     /// File targets with a `..`: resolved, and as written.
     pub raws: Vec<(String, String)>,
     /// What PowerShell's last listing gave, for `$_`.
