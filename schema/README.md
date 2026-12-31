@@ -129,6 +129,7 @@ Each event's `data`, and how to apply it to a snapshot:
 | `created` | the whole `Terminal` record | add it |
 | `lost` | `{reason, exit_code, signal, finished_ms: null}` | kept terminal remains `live`; set these, clear `pid` and drop `foreground` |
 | `restarted` | the whole `Terminal` record | replace it; reattach to the new shell |
+| `asleep` | `{asleep}` | set `asleep`; true: the program ended and attach streams closed, drop `pid` and `foreground`; false follows `restarted` |
 | `keep` | `{keep}` | set `keep` |
 | `finished` | `{reason, exit_code, signal, finished_ms}` | set `state: "finished"` and these, and drop `foreground`; status is cleared just before (a `status` event) |
 | `removed` | `{}` | drop it |
@@ -169,6 +170,12 @@ or Windows reports session shutdown. During recovery, send/keys/interrupt/attach
 return `unavailable`: "lost, waiting for its new shell"; retry after `restarted`.
 Server stop parks kept terminals; the next core start gives them fresh shells.
 Waits end on `lost` as on `finished`: they follow the program, not the kept record.
+
+`terminal.sleep {terminals?}` ends programs but keeps their records live, with
+`asleep: true`, no `pid` and `reason: "asleep"`, until `terminal.wake
+{terminal}` gives one a new shell as recovery does. send, keys, interrupt,
+attach, put and restart_agent return `asleep`; read shows the last screen; kill
+and rm close it. A core restart leaves it asleep.
 
 An initial spawn that times out remains claimed with `reason: "spawn_pending"`;
 input/attach are unavailable until the holder answers. It may already be running,
