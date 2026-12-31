@@ -543,7 +543,7 @@ fn mirror_event(core: &Core, m: &Machine, p: Value) {
         }
         return;
     }
-    if !own {
+    if !own || (matches!(kind, "created" | "restarted") && !data.is_object()) {
         return;
     }
     let mirror = st.mirrors.entry(m.id.clone()).or_default();

@@ -1055,3 +1055,426 @@ async fn a_wait_there_gets_the_default_time_when_the_configured_one_is_no_time_a
     let _ = std::fs::remove_dir_all(root);
     assert_eq!(got, [("nan", 30 + 180), ("-1.0", 30 + 180), ("0.0", 30)]);
 }
+
+/// A new terminal here that `rohan` may call back, with `argv` in front and the state it reported,
+/// if any; what is typed into it arrives on the returned channel.
+fn reachable_from_rohan(
+    core: &Core,
+    state: Option<&'static str>,
+    argv: &[&str],
+) -> (u32, std::sync::mpsc::Receiver<Vec<u8>>) {
+    let mut st = core.lock();
+    let new = crate::terminals::NewTerminal { argv: vec!["sh".into()], ..Default::default() };
+    let id = st.reg.create(new, 0).unwrap();
+    st.screens.insert(id, ghostty_vt::Terminal::new(80, 24, 1 << 16));
+    let (link, typed) = crate::runtime::Link::fake(&format!("fake-{id}"));
+    st.holders.push(link);
+    let t = st.reg.terminals.get_mut(&id).unwrap();
+    t.holder = Some(format!("fake-{id}"));
+    t.afar.insert("remote".into());
+    t.foreground = front(argv);
+    if let Some(state) = state {
+        core.report_status(&mut st, id, &[state_report(state)]);
+    }
+    (id, typed)
+}
+
+fn front(argv: &[&str]) -> Option<crate::foreground::Foreground> {
+    // The OS names a login shell (`-zsh`) without its dash.
+    let name = argv.first()?.rsplit(['/', '\\']).next()?.trim_start_matches('-').to_string();
+    let argv = argv.iter().map(|a| a.to_string()).collect();
+    Some(crate::foreground::Foreground { pid: 20, name, argv, cwd: "/".into() })
+}
+
+fn state_report(state: &'static str) -> ghostty_vt::StatusReport {
+    ghostty_vt::StatusReport {
+        state,
+        kind: None,
+        progress: None,
+        id: String::new(),
+        app: String::new(),
+        title: String::new(),
+        message: String::new(),
+    }
+}
+
+/// `method` called by `machine` over the line this core dialed; its reply.
+async fn call_back(core: &Arc<Core>, machine: &Machine, method: &str, params: Value) -> Value {
+    let (frames, mut rx) = mpsc::unbounded_channel();
+    let line = Line::new(frames, &json!({}));
+    let call = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
+    from_machine(core.clone(), machine.clone(), line, call).await;
+    serde_json::from_slice(&rx.try_recv().expect("a reply")[wire::HEADER..]).unwrap()
+}
+
+/// The agent takes the message up once Enter arrives; returns everything typed.
+async fn takes_it_up(core: &Core, id: u32, typed: &std::sync::mpsc::Receiver<Vec<u8>>) -> Vec<Vec<u8>> {
+    let mut frames = Vec::new();
+    let enter = crate::holder_proto::frame(crate::holder_proto::INPUT, id, b"\r");
+    let start = std::time::Instant::now();
+    while frames.last() != Some(&enter) {
+        assert!(start.elapsed() < Duration::from_secs(10), "typed so far: {frames:?}");
+        frames.extend(typed.try_recv());
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    core.report_status(&mut core.lock(), id, &[state_report("working")]);
+    frames
+}
+
+fn typed_and_sent(id: u32, text: &str) -> Vec<Vec<u8>> {
+    [text.as_bytes(), b"\r"].map(|b| crate::holder_proto::frame(crate::holder_proto::INPUT, id, b)).to_vec()
+}
+
+#[tokio::test]
+async fn a_send_from_a_dialed_machine_never_reaches_a_command_line() {
+    let (core, root, machine) = here_with_rohan("send-back-shell");
+    for (state, argv) in [
+        (None, &["-zsh"][..]),
+        (None, &["vim"]), // no shell, but no agent either
+        (None, &[]),      // what is in front is not known
+        (Some("idle"), &["-zsh"]),
+        (Some("working"), &["/usr/bin/bash", "-li"]),
+        (Some("blocked"), &["sh", "-m"]),
+        (Some("idle"), &[r"C:\Program Files\PowerShell\7\pwsh.exe", "-NoLogo"]),
+        (Some("idle"), &[r"C:\Windows\System32\cmd.exe"]),
+    ] {
+        let (id, typed) = reachable_from_rohan(&core, state, argv);
+        let address = crate::terminals::address(id);
+        core.lock().reg.terminals.get_mut(&1).unwrap().parent = Some(address.clone());
+        for extra in [
+            json!({}),
+            json!({"force": true}),
+            json!({"caller": null, "force": true}),
+            json!({"caller": "", "force": true}),
+            json!({"caller": "t1", "force": true}), // also the name of a child here
+            json!({"caller": "t3"}),
+            json!({"caller": "here/t1", "force": true}),
+            json!({"caller": "remote/t3", "force": true}),
+            json!({"caller": "rohan/t3", "force": true}),
+            json!({"caller": 7, "force": true}),
+            json!({"only_if": state.unwrap_or("idle"), "force": true}),
+        ] {
+            for terminal in [address.clone(), format!("here/{address}")] {
+                let mut params = json!({"terminal": terminal, "text": "echo x"});
+                params.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+                let reply = call_back(&core, &machine, "terminal.send", params).await;
+                assert_eq!(reply["error"]["data"]["kind"], "at_shell", "{state:?} {argv:?} {extra}: {reply}");
+            }
+        }
+        assert!(typed.try_recv().is_err(), "{state:?} {argv:?}: something was typed");
+        assert!(core.lock().reg.terminals[&1].last_report.is_none(), "not a report of the child here");
+    }
+    drop(core);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn a_send_from_a_dialed_machine_reaches_a_reporting_agent_tagged() {
+    let (core, root, machine) = here_with_rohan("send-back-agent");
+    for (state, argv, caller, from) in [
+        ("idle", &["claude"][..], json!("t7"), "rohan/t7"),
+        ("working", &[r"C:\Tools\codex.exe", "resume"], json!("t7"), "rohan/t7"),
+        ("idle", &["sh", "-c", "claude; true"], Value::Null, "rohan/?"), // an agent's own launcher
+        ("done", &["node", "/x/bin/codex.js"], json!("ppid:12"), "rohan/ppid:12"),
+    ] {
+        let (id, typed) = reachable_from_rohan(&core, Some(state), argv);
+        let params = json!({"terminal": crate::terminals::address(id), "text": "hi", "caller": caller});
+        let (reply, frames) =
+            tokio::join!(call_back(&core, &machine, "terminal.send", params), takes_it_up(&core, id, &typed));
+        assert_eq!(reply["result"]["started"], true, "{state} {argv:?}: {reply}");
+        assert_eq!(frames, typed_and_sent(id, &format!("<h0x from=\"{from}\">hi</h0x>")), "{state} {argv:?}");
+    }
+    let (id, typed) = reachable_from_rohan(&core, Some("blocked"), &["claude"]);
+    for force in [false, true] {
+        let params = json!({"terminal": crate::terminals::address(id), "text": "y", "caller": "t7", "force": force});
+        let reply = call_back(&core, &machine, "terminal.send", params).await;
+        assert_eq!(reply["error"]["data"]["kind"], "blocked", "force {force}: {reply}");
+    }
+    assert!(typed.try_recv().is_err(), "nothing answers the dialog");
+    // With notes off, the text as it is.
+    std::fs::write(&core.paths.config, "notes = false\n").unwrap();
+    let (id, typed) = reachable_from_rohan(&core, Some("working"), &["claude"]);
+    let params = json!({"terminal": crate::terminals::address(id), "text": "hi", "caller": "t7"});
+    let reply = call_back(&core, &machine, "terminal.send", params).await;
+    assert!(reply["error"].is_null(), "{reply}");
+    assert_eq!(typed.try_iter().collect::<Vec<_>>(), typed_and_sent(id, "hi"));
+    drop(core);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// Starts a send from rohan while a person's draft is in `id`, lets `meanwhile` happen, then sends the draft.
+async fn send_back_during_a_draft(core: &Arc<Core>, machine: &Machine, id: u32, meanwhile: impl FnOnce()) -> Value {
+    core.lock().gates.entry(id).or_default().viewer(b"half a line", true);
+    let params = json!({"terminal": crate::terminals::address(id), "text": "hi", "caller": "t7"});
+    let sending = call_back(core, machine, "terminal.send", params);
+    tokio::pin!(sending);
+    let waits = tokio::time::timeout(Duration::from_millis(50), &mut sending).await.is_err();
+    assert!(waits, "it waits for the draft");
+    meanwhile();
+    core.lock().gates.get_mut(&id).unwrap().viewer(b"\r", true);
+    sending.await
+}
+
+#[tokio::test]
+async fn an_agent_that_ends_while_a_send_from_a_dialed_machine_waits_counts_as_ended() {
+    let (core, root, machine) = here_with_rohan("send-back-ended");
+    let (id, typed) = reachable_from_rohan(&core, Some("idle"), &["claude"]);
+    let ends = || core.lock().reg.terminals.get_mut(&id).unwrap().foreground = front(&["-zsh"]);
+    let reply = send_back_during_a_draft(&core, &machine, id, ends).await;
+    assert_eq!(reply["error"]["data"]["kind"], "at_shell", "{reply}");
+    assert!(typed.try_recv().is_err(), "nothing was typed");
+    drop(core);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn an_agent_that_starts_while_a_send_from_a_dialed_machine_waits_gets_it_tagged() {
+    let (core, root, machine) = here_with_rohan("send-back-started");
+    let (id, typed) = reachable_from_rohan(&core, None, &["-zsh"]);
+    let starts = || {
+        let mut st = core.lock();
+        st.reg.terminals.get_mut(&id).unwrap().foreground = front(&["claude"]);
+        core.report_status(&mut st, id, &[state_report("working")]);
+    };
+    let reply = send_back_during_a_draft(&core, &machine, id, starts).await;
+    assert!(reply["error"].is_null(), "{reply}");
+    let frames: Vec<_> = typed.try_iter().collect();
+    assert_eq!(frames, typed_and_sent(id, "<h0x from=\"rohan/t7\">hi</h0x>"));
+    drop(core);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn a_plain_shell_still_takes_other_sends_and_answers_a_dialed_machines_questions() {
+    let (core, root, machine) = here_with_rohan("send-back-others");
+    let (id, typed) = reachable_from_rohan(&core, None, &["-zsh"]);
+    let address = crate::terminals::address(id);
+    // Asked here, or by a person on a machine that dialed in.
+    for caller in [Value::Null, json!("t2"), json!("desk/ppid:12"), json!("desk/t3")] {
+        let call = crate::api::Call { core: &core, conn: None, plain: None, peer: None };
+        let params = json!({"terminal": address, "text": "ls", "caller": caller});
+        crate::api::dispatch(&call, "terminal.send", params).await.unwrap_or_else(|e| panic!("{caller}: {}", e.kind));
+        assert_eq!(typed.try_iter().collect::<Vec<_>>(), typed_and_sent(id, "ls"), "{caller}");
+    }
+    for method in ["terminal.get", "terminal.read", "terminal.wait"] {
+        let mut params = json!({"terminal": address});
+        if method == "terminal.wait" {
+            params["timeout"] = json!(0.05);
+        }
+        let reply = call_back(&core, &machine, method, params).await;
+        assert!(reply["result"].is_object(), "{method}: {reply}");
+    }
+    drop(core);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// `here_with_rohan`, with an id apart from its name, and a third machine `other` (id `third`).
+fn here_with_rohan_and_other(tag: &str) -> (Arc<Core>, std::path::PathBuf, Machine) {
+    let (mut core, root, machine) = here_with_rohan(tag);
+    Arc::get_mut(&mut core).unwrap().info.id = "our-id".into();
+    let other = Machine { name: "other".into(), id: "third".into(), ..machine.clone() };
+    core.lock().machines.push(other);
+    (core, root, machine)
+}
+
+/// Every way a machine may write one of its answers' addresses, and what it is here.
+const ANSWERED: &[(&str, &str)] = &[
+    ("t5", "rohan/t5"),
+    ("our-id/t5", "rohan/t5"),
+    ("here/t5", "rohan/t5"),
+    ("desk/t5", "rohan/t5"), // what it calls us
+    ("remote/t5", "rohan/t5"),
+    ("rohan/t5", "rohan/t5"),
+    ("third/t5", "rohan/t5"),
+    ("other/t5", "rohan/t5"),
+    ("nobody/t5", "rohan/t5"),
+    ("our-id/other/t5", "rohan/t5"),
+    ("rohan//here/t5", "rohan/t5"),
+    ("/t5", "rohan/t5"),
+    ("", "rohan/"),
+    ("here/", "rohan/"),
+    ("/", "rohan/"),
+];
+
+#[test]
+fn the_terminals_in_a_machines_answer_are_always_its_own() {
+    let (core, root, _) = here_with_rohan_and_other("answers");
+    for key in ["address", "terminal", "removed"] {
+        for (sent, seen) in ANSWERED {
+            let answer =
+                |a: &str| json!({key: a, "terminals": [{key: a, "wait": {key: a}}, [{key: a}]], "text": a, "name": a});
+            let mut expected = answer(seen);
+            (expected["text"], expected["name"]) = ((*sent).into(), (*sent).into());
+            assert_eq!(localize(&core, "rohan", &["desk"], answer(sent)), expected, "{key} {sent:?}");
+        }
+        for value in [Value::Null, json!(5), json!(true), json!([]), json!({})] {
+            assert_eq!(localize(&core, "rohan", &["desk"], json!({key: value})), json!({key: value}), "{key}");
+        }
+        assert_eq!(
+            localize(&core, "rohan", &["desk"], json!({key: {"address": "here/t1"}})),
+            json!({key: {"address": "rohan/t1"}}),
+            "{key}"
+        );
+    }
+    for value in [Value::Null, json!("here/t1"), json!([])] {
+        assert_eq!(localize(&core, "rohan", &[], value.clone()), value, "an answer without keys");
+    }
+    drop(core);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_parent_or_sender_in_a_machines_answer_keeps_its_own_machine() {
+    let (core, root, _) = here_with_rohan_and_other("answered-parents");
+    for key in ["parent", "from"] {
+        for (sent, seen) in [
+            ("our-id/t1", "t1"),
+            ("here/t1", "t1"),
+            ("desk/t1", "t1"),
+            ("t1", "rohan/t1"),
+            ("third/t1", "other/t1"),
+            ("other/t1", "other/t1"),
+            ("nobody/t1", "nobody/t1"),
+        ] {
+            let answer = json!({"terminals": [{"address": "t9", key: sent}]});
+            let expected = json!({"terminals": [{"address": "rohan/t9", key: seen}]});
+            assert_eq!(localize(&core, "rohan", &["desk"], answer), expected, "{key} {sent}");
+        }
+        assert_eq!(localize(&core, "rohan", &[], json!({key: null})), json!({key: null}));
+    }
+    drop(core);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_machines_lists_and_events_change_only_its_own_terminals() {
+    let (core, root, machine) = here_with_rohan_and_other("mirror-own");
+    let other = core.lock().machines[1].clone();
+    mirror_replace(&core, &machine, vec![json!({"address": "t1", "state": "live"})]);
+    mirror_replace(&core, &other, vec![json!({"address": "t1", "state": "live", "title": "theirs"})]);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    core.subscribe(&mut core.lock(), Filter::default(), Sink::Waiter(tx));
+    let before = json!(core.lock().reg.terminals);
+    let theirs_before = core.lock().mirrors["third"].clone();
+    for name in ["rohan", "renamed"] {
+        if name == "renamed" {
+            let mut st = core.lock();
+            st.machines[0].name = name.into();
+            rename_mirror(&core, &mut st, &machine.id, "rohan", name);
+            drop(st);
+            while rx.try_recv().is_ok() {}
+        }
+        let own = format!("{name}/t1");
+        for foreign in ["our-id/t1", "here/t1", "third/t1", "other/t1", "nobody/t1", "here//t1", "/t1", ""] {
+            for (kind, data) in [
+                ("created", json!({"address": foreign, "state": "live"})),
+                ("restarted", json!({"address": "t1", "state": "live"})),
+                ("status", json!({"status": {"state": "blocked"}})),
+                ("title", json!({"title": "x"})),
+                ("finished", json!({"exit_code": 0})),
+                ("removed", json!({})),
+            ] {
+                mirror_event(&core, &machine, json!({"type": kind, "terminal": foreign, "data": data}));
+                assert!(rx.try_recv().is_err(), "{name}: {kind} for {foreign:?} was passed on");
+            }
+        }
+        for unnamed in [Value::Null, json!(1), json!(["t1"]), json!({"address": "t1"})] {
+            mirror_event(&core, &machine, json!({"type": "removed", "terminal": unnamed, "data": {}}));
+            assert!(rx.try_recv().is_err(), "{name}: {unnamed}");
+        }
+        let foreign = ["our-id/t1", "here/t2", "third/t1", "other/t1", "a/b/t1", ""].map(|a| json!({"address": a}));
+        let list = [json!({"address": "t1", "state": "live"}), json!({}), json!({"address": 1}), Value::Null];
+        mirror_replace(&core, &machine, foreign.into_iter().chain(list).collect());
+        while let Ok(event) = rx.try_recv() {
+            assert_eq!(event["terminal"], own, "{event}");
+        }
+        assert_eq!(core.lock().mirrors[&machine.id].keys().collect::<Vec<_>>(), [&own]);
+
+        // Its own, also when the record inside gives another address.
+        mirror_event(&core, &machine, json!({"type": "created", "terminal": "t2", "data": {"address": "here/t2"}}));
+        let created = rx.try_recv().expect("its own terminal");
+        assert_eq!(
+            (&created["terminal"], &created["data"]["address"]),
+            (&json!(format!("{name}/t2")), &json!(format!("{name}/t2")))
+        );
+        mirror_event(&core, &machine, json!({"type": "title", "terminal": "t1", "data": {"title": name}}));
+        assert_eq!(rx.try_recv().expect("its own event")["terminal"], own);
+        assert_eq!(core.lock().mirrors[&machine.id][&own]["title"], name);
+        mirror_event(&core, &machine, json!({"type": "removed", "terminal": "t2", "data": {}}));
+        assert_eq!(rx.try_recv().expect("its own removal")["terminal"], format!("{name}/t2"));
+    }
+    assert_eq!(json!(core.lock().reg.terminals), before, "ours are as they were");
+    assert_eq!(core.lock().mirrors["third"], theirs_before, "a third computer's are as they were");
+    drop(core);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_new_terminals_event_without_a_record_is_ignored() {
+    let (core, root, machine) = here_with_rohan("mirror-no-record");
+    mirror_replace(&core, &machine, vec![json!({"address": "t1", "state": "live", "title": "kept"})]);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    core.subscribe(&mut core.lock(), Filter::default(), Sink::Waiter(tx));
+    let before = core.lock().mirrors[&machine.id].clone();
+    let event = |kind: &str, terminal: &str, data: Value| {
+        mirror_event(&core, &machine, json!({"type": kind, "terminal": terminal, "data": data}));
+    };
+    for kind in ["created", "restarted"] {
+        for data in [json!("t2"), json!(""), json!(["t2"]), json!([]), json!(2), Value::Null] {
+            event(kind, "t1", data.clone()); // known already: its record stays
+            event(kind, "t2", data.clone());
+            event("status", "t2", json!({"status": {"state": "blocked"}}));
+            event("finished", "t2", json!({"exit_code": 0}));
+            event("foreground", "t2", json!({"name": "sh"}));
+            assert!(rx.try_recv().is_err(), "{kind} with {data} was passed on");
+            assert_eq!(core.lock().mirrors[&machine.id], before, "{kind} with {data}");
+        }
+        event(kind, "t2", json!({"address": "t2", "state": "live"}));
+        event("status", "t2", json!({"status": {"state": "blocked"}}));
+        for passed_on in [kind, "status"] {
+            let got = rx.try_recv().expect("a correct event");
+            assert_eq!((&got["type"], &got["terminal"]), (&json!(passed_on), &json!("rohan/t2")));
+        }
+        assert_eq!(core.lock().mirrors[&machine.id]["rohan/t2"]["status"]["state"], "blocked");
+        event("removed", "t2", json!({}));
+        rx.try_recv().expect("its removal");
+    }
+    drop(core);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// What the phone and Telegram do: ask for the terminal, then act on the address answered.
+#[tokio::test]
+async fn acting_on_the_address_a_machine_answered_stays_on_that_machine() {
+    let (core, root, machine) = here_with_rohan_and_other("answer-then-act");
+    let (frames, mut rx) = mpsc::unbounded_channel();
+    let line = Line::new(frames, &json!({}));
+    {
+        let mut st = core.lock();
+        st.lines.insert(machine.id.clone(), LineState::Connected(line.clone()));
+        let peer = Peer { name: "desk".into(), calls_me: "mine".into(), outbox: Vec::new() };
+        st.peers.insert("desk-id".into(), peer);
+        st.peer_lines.insert("desk-id".into(), (1, line.clone()));
+    }
+    for answered in ["t2", "t5", "our-id/t1", "here/t1", "mine/t1", "third/t1", "other/t1", "here/other/t1", ""] {
+        for name in ["rohan", "desk"] {
+            let asked = json!({"terminal": format!("{name}/t2")});
+            let (to, params) = route(&core, "terminal.get", &asked).unwrap().expect("another machine's");
+            let answer = async {
+                let request: Value = serde_json::from_slice(&rx.recv().await.unwrap()[wire::HEADER..]).unwrap();
+                assert_eq!(request["params"]["terminal"], "t2");
+                line.take_reply(crate::rpc::response(request["id"].clone(), Ok(json!({"address": answered}))));
+            };
+            let (got, ()) = tokio::join!(forward_to(&core, &to, "terminal.get", params), answer);
+            let act = json!({"terminal": got.unwrap()["address"], "text": "y"});
+            let to = match route(&core, "terminal.send", &act).unwrap() {
+                Some((To::Machine(m), _)) => m.name,
+                Some((To::Peer { name, .. }, _)) => name,
+                None => "this core".into(),
+            };
+            assert_eq!(to, name, "{name} answered {answered:?}: {act}");
+        }
+    }
+    drop(core);
+    let _ = std::fs::remove_dir_all(root);
+}

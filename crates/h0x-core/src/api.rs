@@ -643,7 +643,11 @@ pub(crate) async fn send_back(core: Ctx<'_>, params: serde_json::Value) -> Resul
 async fn send(core: Ctx<'_>, p: SendParams, agent_only: bool) -> Result<SendResult, RpcError> {
     let timeout = wait_timeout(core, p.timeout)?; // checked before anything is typed
     let id = resolve(core, &p.terminal)?;
-    let text = core.tagged(p.caller.as_deref(), id, &p.text, false);
+    let text = if agent_only {
+        core.tagged_afar(p.caller.as_deref().unwrap_or_default(), &p.text)
+    } else {
+        core.tagged(p.caller.as_deref(), id, &p.text, false)
+    };
     let child = p.caller.as_deref().and_then(crate::terminals::parse_id);
     // The sender's turn now: the send may wait for the parent until after it ends.
     let turn = child.and_then(|c| core.lock().reg.terminals.get(&c).map(|t| t.turn)).unwrap_or_default();

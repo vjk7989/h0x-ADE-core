@@ -10,6 +10,8 @@ Text appears at once after a cancelled control sequence, and a failed start says
 - Output after a cancelled or unfinished title or device sequence appears at once. Before, up to 512 characters could stay hidden until more output came, for example after a program was stopped halfway or a binary file was printed.
 - When core can't start, the message names the reason and the log file, not only that it did not start within 15 seconds.
 - Windows PowerShell opens in the right folder when the folder's name has square brackets.
+- A connected computer names only its own terminals, and what it sends to a session here goes only to an agent, always with its name.
+- A new session reported without its details by a connected computer is ignored.
 
 ## [0.1.34] - 2026-12-30
 

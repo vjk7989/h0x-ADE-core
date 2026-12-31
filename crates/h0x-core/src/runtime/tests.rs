@@ -1735,3 +1735,12 @@ async fn a_finished_rm_terminal_stays_for_its_waits_and_goes_with_the_last_even_
     remove_root(&root);
     assert_eq!(waiting, 0);
 }
+
+impl Link {
+    /// A holder that only shows what it is sent.
+    pub(crate) fn fake(instance: &str) -> (Link, mpsc::Receiver<Vec<u8>>) {
+        let (writer, frames) = mpsc::channel();
+        let (bye, _) = mpsc::channel();
+        (Link { writer, pid: 0, instance: instance.into(), current: true, bye, bye_rx: None }, frames)
+    }
+}
