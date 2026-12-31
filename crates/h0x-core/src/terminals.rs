@@ -549,6 +549,10 @@ impl Serialize for Public {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         let mut value = serde_json::to_value(&self.0).map_err(serde::ser::Error::custom)?;
         if let Some(fields) = value.as_object_mut() {
+            // The folder it wakes in.
+            if let Some(cwd) = self.0.last_cwd.as_ref().filter(|_| self.0.asleep) {
+                fields.insert("cwd".into(), cwd.as_str().into());
+            }
             PRIVATE.iter().for_each(|k| drop(fields.remove(*k)));
         }
         value.serialize(s)
@@ -604,6 +608,22 @@ mod tests {
 
     fn new(name: Option<&str>) -> NewTerminal {
         NewTerminal { name: name.map(Into::into), argv: vec!["true".into()], cwd: "/".into(), ..Default::default() }
+    }
+
+    #[test]
+    fn a_sleeping_terminal_is_shown_in_the_folder_it_wakes_in() {
+        let mut r = Registry::default();
+        let new = NewTerminal { argv: vec!["x".into()], cwd: "/start".into(), ..Default::default() };
+        let id = r.create(new, 0).unwrap();
+        let t = r.terminals.get_mut(&id).unwrap();
+        let shown = |t: &Terminal| serde_json::to_value(Public(t.clone())).unwrap();
+        t.last_cwd = Some("/later".into());
+        assert_eq!(shown(t)["cwd"], "/start");
+        t.asleep = true;
+        assert_eq!(shown(t)["cwd"], "/later");
+        assert!(shown(t).get("last_cwd").is_none());
+        t.last_cwd = None;
+        assert_eq!(shown(t)["cwd"], "/start");
     }
 
     #[test]

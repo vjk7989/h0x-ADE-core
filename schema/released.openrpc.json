@@ -576,6 +576,21 @@
         ],
         "type": "object"
       },
+      "LeftAwake": {
+        "properties": {
+          "terminal": {
+            "type": "string"
+          },
+          "why": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "terminal",
+          "why"
+        ],
+        "type": "object"
+      },
       "ListResult": {
         "properties": {
           "hidden_finished": {
@@ -684,6 +699,20 @@
               "$ref": "#/components/schemas/MachineView"
             },
             "type": "array"
+          },
+          "save_error": {
+            "description": "Only while this core can't save its state: what fails, why, and what a person can do. Gone once saving works.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "set_aside": {
+            "description": "Saved spaces and tabs were damaged and start empty: a sentence for a person, with the full path of the file\nthat keeps the old content. Stays until this core stops.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -986,6 +1015,10 @@
             },
             "type": "array"
           },
+          "asleep": {
+            "description": "Put to sleep: live with no program until `terminal.wake`.",
+            "type": "boolean"
+          },
           "cols": {
             "format": "uint16",
             "maximum": 65535,
@@ -1111,7 +1144,7 @@
             ]
           },
           "reason": {
-            "description": "Why its program ended or is pending (`spawn_pending` means its initial\nspawn timed out, but the holder may still be starting it):\nexited, killed, server_stop, host_shutdown (Windows\nis ending the session, including logout), signaled (a kept program\ndied by signal without an exit code), holder_lost (its holder\ndied), stopped_by_restart (nothing ran it any more after a restart).",
+            "description": "Why its program ended or is pending (`spawn_pending` means its initial\nspawn timed out, but the holder may still be starting it):\nexited, killed, server_stop, host_shutdown (Windows\nis ending the session, including logout), signaled (a kept program\ndied by signal without an exit code), holder_lost (its holder\ndied), stopped_by_restart (nothing ran it any more after a restart),\nasleep.",
             "type": [
               "string",
               "null"
@@ -1394,6 +1427,29 @@
         ],
         "type": "object"
       },
+      "SleepResult": {
+        "properties": {
+          "left": {
+            "description": "Not put to sleep.",
+            "items": {
+              "$ref": "#/components/schemas/LeftAwake"
+            },
+            "type": "array"
+          },
+          "slept": {
+            "description": "Asleep now.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "slept",
+          "left"
+        ],
+        "type": "object"
+      },
       "Status": {
         "description": "One 7501 record. Words are the program's own; nothing is translated.",
         "properties": {
@@ -1597,6 +1653,10 @@
             },
             "type": "array"
           },
+          "asleep": {
+            "description": "Put to sleep: live with no program until `terminal.wake`.",
+            "type": "boolean"
+          },
           "cols": {
             "format": "uint16",
             "maximum": 65535,
@@ -1715,7 +1775,7 @@
             ]
           },
           "reason": {
-            "description": "Why its program ended or is pending (`spawn_pending` means its initial\nspawn timed out, but the holder may still be starting it):\nexited, killed, server_stop, host_shutdown (Windows\nis ending the session, including logout), signaled (a kept program\ndied by signal without an exit code), holder_lost (its holder\ndied), stopped_by_restart (nothing ran it any more after a restart).",
+            "description": "Why its program ended or is pending (`spawn_pending` means its initial\nspawn timed out, but the holder may still be starting it):\nexited, killed, server_stop, host_shutdown (Windows\nis ending the session, including logout), signaled (a kept program\ndied by signal without an exit code), holder_lost (its holder\ndied), stopped_by_restart (nothing ran it any more after a restart),\nasleep.",
             "type": [
               "string",
               "null"
@@ -2045,7 +2105,7 @@
       "name": "Apache-2.0"
     },
     "title": "h0x-core",
-    "version": "0.1.35"
+    "version": "0.1.36"
   },
   "methods": [
     {
@@ -2486,7 +2546,15 @@
     },
     {
       "description": "What the Token Saver has saved on this machine: tokens, replaced outputs, bytes in and bytes shown (zeros when it never ran).",
-      "errors": [],
+      "errors": [
+        {
+          "code": -32000,
+          "data": {
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
+        }
+      ],
       "name": "gate.stats",
       "paramStructure": "by-name",
       "params": [],
@@ -2841,7 +2909,116 @@
       }
     },
     {
-      "description": "Remove a finished terminal.",
+      "description": "End the programs of terminals here (all live ones without `terminals`, sub-agents too) as `terminal.kill` does, all at once, but keep their records live and asleep until `terminal.wake`, across core restarts. `left` names those that were not put to sleep, and why; one that did not end in time keeps running.",
+      "errors": [
+        {
+          "code": -32000,
+          "data": {
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
+        }
+      ],
+      "name": "terminal.sleep",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "The terminals to put to sleep; every live one on this computer when absent.",
+          "name": "terminals",
+          "required": false,
+          "schema": {
+            "default": null,
+            "description": "The terminals to put to sleep; every live one on this computer when absent.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/SleepResult"
+        }
+      }
+    },
+    {
+      "description": "Give a sleeping terminal a shell in its last folder and type the line that resumes its agent's session (not with the label `h0x.resume=off`). An awake one is left as it is.",
+      "errors": [
+        {
+          "code": -32000,
+          "data": {
+            "kind": "not_found"
+          },
+          "message": "not_found"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "machine_unknown"
+          },
+          "message": "machine_unknown"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "finished"
+          },
+          "message": "finished"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "spawn_failed"
+          },
+          "message": "spawn_failed"
+        }
+      ],
+      "name": "terminal.wake",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Who is calling; a parent looking at its child has seen its news.",
+          "name": "caller",
+          "required": false,
+          "schema": {
+            "description": "Who is calling; a parent looking at its child has seen its news.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "The terminal: `t7`, a name, or `machine/t7`.",
+          "name": "terminal",
+          "required": true,
+          "schema": {
+            "description": "The terminal: `t7`, a name, or `machine/t7`.",
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/Terminal"
+        }
+      }
+    },
+    {
+      "description": "Remove a finished or sleeping terminal.",
       "errors": [
         {
           "code": -32000,
@@ -3119,6 +3296,13 @@
             "kind": "needs_framed"
           },
           "message": "needs_framed"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "asleep"
+          },
+          "message": "asleep"
         }
       ],
       "name": "terminal.attach",
@@ -3298,6 +3482,13 @@
             "kind": "config"
           },
           "message": "config"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "asleep"
+          },
+          "message": "asleep"
         }
       ],
       "name": "terminal.send",
@@ -3549,6 +3740,13 @@
             "kind": "invalid_params"
           },
           "message": "invalid_params"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "asleep"
+          },
+          "message": "asleep"
         }
       ],
       "name": "terminal.keys",
@@ -3630,6 +3828,13 @@
             "kind": "invalid_params"
           },
           "message": "invalid_params"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "asleep"
+          },
+          "message": "asleep"
         }
       ],
       "name": "terminal.interrupt",
@@ -3730,6 +3935,13 @@
             "kind": "agent_did_not_exit"
           },
           "message": "agent_did_not_exit"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "asleep"
+          },
+          "message": "asleep"
         }
       ],
       "name": "terminal.restart_agent",
@@ -3782,6 +3994,13 @@
             "kind": "invalid_params"
           },
           "message": "invalid_params"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "asleep"
+          },
+          "message": "asleep"
         }
       ],
       "name": "terminal.put",
@@ -5116,7 +5335,7 @@
       }
     },
     {
-      "description": "Snapshot of matching terminals, then every fact change in order (created, lost, restarted, keep, finished, removed, status, turn, title, labels, report, size, doc) as `event` notifications, `heartbeat` every 15 s, and `missed` + fresh snapshot for a subscriber that fell behind.",
+      "description": "Snapshot of matching terminals, then every fact change in order (created, lost, restarted, asleep, keep, finished, removed, status, turn, title, labels, report, size, doc) as `event` notifications, `heartbeat` every 15 s, and `missed` + fresh snapshot for a subscriber that fell behind.",
       "errors": [
         {
           "code": -32000,
@@ -5225,6 +5444,13 @@
             "kind": "incompatible"
           },
           "message": "incompatible"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
         }
       ],
       "name": "machine.add",
@@ -5297,7 +5523,7 @@
       }
     },
     {
-      "description": "The machines this core has added.",
+      "description": "The machines this core has added, and `save_error` while its state can't be saved.",
       "errors": [],
       "name": "machine.list",
       "paramStructure": "by-name",
@@ -5363,6 +5589,13 @@
             "kind": "machine_unknown"
           },
           "message": "machine_unknown"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
         }
       ],
       "name": "machine.rename",
@@ -5403,6 +5636,13 @@
             "kind": "machine_unknown"
           },
           "message": "machine_unknown"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
         }
       ],
       "name": "machine.rm",

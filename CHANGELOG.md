@@ -2,7 +2,7 @@
 
 ## [Unreleased]
 
-## [0.1.36]
+## [0.1.36] - 2026-12-31
 
 Closing the app can free the memory its terminals use.
 
@@ -13,6 +13,7 @@ Closing the app can free the memory its terminals use.
 
 ### Changed
 
+- `cwd` of a sleeping terminal is the folder it wakes in, not the one it started in.
 - Five wrong Telegram pairing codes now refuse only the account that sent them for 10 minutes; 50 wrong codes from all accounts together end the code.
 - Approve in Telegram and in the web panel answers only the question that was shown. If it changed, nothing is pressed and you are told. The panel shows the question beside Approve.
 - A long reply in Telegram arrives as its last 4 messages and says that it was cut.
