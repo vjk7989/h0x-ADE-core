@@ -52,7 +52,9 @@ Tests should also use scratch XDG directories so they do not touch your real sta
 
 SSH handles login, host keys, and encryption. Core carries its protocol through that connection.
 A custom connection command must provide its own trust and transport guarantees.
-Core does not add another encryption layer or authenticate a remote user itself.
+Core adds its own encryption layer inside that connection when both computers have it.
+It does not replace SSH and does not authenticate a remote user itself.
+See [encryption between two computers](machines.md#encryption-between-two-computers).
 
 Adding a machine gives local clients access to its h0x-core account's commands, files, and terminals.
 Trust the destination, the SSH target, and any custom connection command.

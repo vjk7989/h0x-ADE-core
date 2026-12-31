@@ -102,6 +102,52 @@ Edit requires the old text exactly once. Add context if it is missing or repeate
 Repeat old/new pairs for several edits; all succeed or none do.
 `h0x-core put box/build ./report.txt` sends a local file beside that terminal and prints where it landed.
 
+## Encryption between two computers
+
+Core adds its own layer inside the SSH connection. It uses a quantum-safe key exchange
+(MLKEM768-X25519, added to P-256) and AES-256-GCM.
+It is on by itself when both computers have it. There is nothing to set up.
+
+SSH stays in charge of who is who, together with the P-256 key each computer keeps.
+The very first connection trusts SSH. From then on the other computer is only reached with the same key.
+The layer protects recorded traffic from being read later.
+It does not protect against somebody who already has a quantum computer in the middle at that moment.
+Neither of the two cryptography libraries behind it had an independent audit.
+That is why the layer is only added to SSH and never replaces it.
+
+It covers the connection core keeps to an added computer. It does not cover:
+
+- the SSH login itself
+- adding, installing and updating a computer
+- `ssh` or `scp` you type yourself, and git over SSH
+
+A computer with an older h0x-core works through SSH alone, as long as it never had the layer.
+After it had it, core refuses to connect in the cases below, and `machine ls` says which:
+
+- `box has another key than before`: if you reinstalled h0x-core there, run `h0x-core machine rm box`
+  and add it again with the command shown. Otherwise someone may be in between.
+- `box runs an older h0x-core without the encryption used before`: run `h0x-core machine update box`.
+  If h0x-core there is not older, someone may be in between.
+
+Core also refuses when the layer cannot be set up, for example because a key file is damaged.
+Going back to an older h0x-core on this computer forgets the learnt keys: it drops them when it saves its list.
+
+`h0x-core machine ls` shows both parts for a connected computer:
+
+```text
+connected (quantum-safe key exchange; ssh: mlkem768x25519-sha256, quantum-safe)
+connected (quantum-safe key exchange; ssh: curve25519-sha256, standard)
+connected (ssh only; ssh: not known)
+```
+
+The first part is our layer: `quantum-safe key exchange` or `ssh only`. For `ssh only`, update h0x-core there.
+The second part is the key exchange SSH itself used.
+`not known` appears with a custom connection command, and when the connection rides a shared login (macOS and Linux).
+
+If it says `standard`, you can update OpenSSH on both computers.
+The OpenSSH built into Windows may not offer a quantum-safe key exchange yet.
+If the first part shows our layer, the connection is protected either way.
+
 ## When something goes wrong
 
 - Check `h0x-core machine ls` first. It shows the connection state and the last observed h0x-core version.

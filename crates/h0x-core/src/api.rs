@@ -993,7 +993,7 @@ async fn machine_add(core: Ctx<'_>, p: MachineAddParams) -> Result<crate::machin
             return Err(RpcError::new(
                 "already_added",
                 format!("{} answers as {}'s core: it looks like a copy of {}", machine.target, m.name, m.name),
-                "on the copy, stop h0x-core and delete its core.json in h0x-core's state folder, then add it again",
+                "on the copy, stop h0x-core and delete its core.json and line.key in h0x-core's state folder, then add it again",
             ));
         }
         return Err(RpcError::new(

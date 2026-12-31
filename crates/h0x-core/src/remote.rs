@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{Semaphore, mpsc, oneshot};
@@ -60,6 +60,8 @@ pub struct Line {
     closed: AtomicBool,
     /// Our encryption layer is on, not only ssh.
     encrypted: AtomicBool,
+    /// The key exchange ssh itself used.
+    ssh_kex: OnceLock<String>,
 }
 
 impl Line {
@@ -70,6 +72,7 @@ impl Line {
             frames,
             closed: AtomicBool::new(false),
             encrypted: AtomicBool::new(false),
+            ssh_kex: OnceLock::new(),
             pending: Mutex::default(),
             streams: Mutex::default(),
             next: AtomicU64::new(2),
@@ -223,6 +226,9 @@ pub struct MachineView {
     /// While connected: `quantum-safe` (our encryption layer is on) or `ssh` (only ssh: an older core there).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub encryption: Option<String>,
+    /// While connected: the key exchange ssh itself used, when known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ssh_kex: Option<String>,
 }
 
 pub fn view(st: &State, m: &Machine) -> MachineView {
@@ -238,7 +244,11 @@ pub fn view(st: &State, m: &Machine) -> MachineView {
         Some(LineState::NeedsUpdate { since_ms }) => ("needs_update", Some(*since_ms), None),
         Some(LineState::Unreachable { since_ms, why }) => ("unreachable", Some(*since_ms), Some(why.clone())),
     };
-    MachineView { machine: m.clone(), state: state.into(), since_ms, why, encryption }
+    let ssh_kex = match st.lines.get(&m.id) {
+        Some(LineState::Connected(line)) => line.ssh_kex.get().cloned(),
+        _ => None,
+    };
+    MachineView { machine: m.clone(), state: state.into(), since_ms, why, encryption, ssh_kex }
 }
 
 fn reconnect_max() -> Duration {
@@ -347,7 +357,8 @@ async fn supervise(core: Arc<Core>, id: String) {
                     let mut st = core.lock();
                     // A dial whose task was replaced (removed, added anew) teaches no key.
                     let current = st.line_tasks.get(&id).map(|task| task.id()) == tokio::task::try_id();
-                    if let Some(saved) = st.machines.iter_mut().find(|x| x.id == id) {
+                    let mut machines = st.machines.clone();
+                    if let Some(saved) = machines.iter_mut().find(|x| x.id == id) {
                         if let Some(v) = version {
                             saved.version = v.into();
                         }
@@ -355,7 +366,10 @@ async fn supervise(core: Arc<Core>, id: String) {
                             saved.line_key = Some(key.clone());
                         }
                     }
-                    let _ = crate::machines::save(&core.paths.state, &st.machines);
+                    // Kept only once saved, so that after a failed save the next dial learns it again.
+                    if crate::machines::save(&core.paths.state, &machines).is_ok() {
+                        st.machines = machines;
+                    }
                 }
                 hold(&core, &m, d).await;
                 // Dial again at once: most drops are a restart there. Calls meanwhile
@@ -408,6 +422,9 @@ async fn hold(core: &Arc<Core>, m: &Machine, mut d: crate::machines::Dialed) {
     let (frames, mut out) = mpsc::unbounded_channel::<Vec<u8>>();
     let line = Line::new(frames, &d.hello);
     line.encrypted.store(d.key.is_some(), Ordering::Relaxed);
+    if let Some(kex) = d.ssh_kex.take() {
+        let _ = line.ssh_kex.set(kex);
+    }
     {
         let mut st = core.lock();
         st.lines.insert(m.id.clone(), LineState::Connected(line.clone()));
@@ -429,9 +446,6 @@ async fn hold(core: &Arc<Core>, m: &Machine, mut d: crate::machines::Dialed) {
             }
         }
     });
-    // ssh's own messages must not fill its pipe.
-    let mut stderr = d.stderr;
-    let drain = tokio::spawn(async move { tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await });
     // It sends heartbeats: a machine silent this long is stuck, not quiet.
     let silence = crate::config::load(&core.paths.config).unwrap_or_default().machine_timeout()
         + crate::server::heartbeat_every();
@@ -526,7 +540,6 @@ async fn hold(core: &Arc<Core>, m: &Machine, mut d: crate::machines::Dialed) {
         }
     }
     writer.abort();
-    drain.abort();
     // No longer the line to use, before anyone waiting hears it is lost (a
     // retry must not pick this dead line up again).
     {

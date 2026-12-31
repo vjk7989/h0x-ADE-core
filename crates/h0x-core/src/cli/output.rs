@@ -269,6 +269,17 @@ pub(super) fn line_state(m: &Value) -> String {
         Some("needs_update") => {
             format!("needs an h0x-core update: h0x-core machine update {}", m["name"].as_str().unwrap_or("?"))
         }
+        Some("connected") if m["encryption"].is_string() => {
+            let layer = if m["encryption"] == "quantum-safe" { "quantum-safe key exchange" } else { "ssh only" };
+            let kex = match m["ssh_kex"].as_str() {
+                Some(name) if name.starts_with("mlkem") || name.starts_with("sntrup") => {
+                    format!("{name}, quantum-safe")
+                }
+                Some(name) => format!("{name}, standard"),
+                None => "not known".into(),
+            };
+            format!("connected ({layer}; ssh: {kex})")
+        }
         Some(state) => format!("{state}{}{why}", since.unwrap_or_default()),
         None => "?".into(),
     }
@@ -339,6 +350,42 @@ mod tests {
             assert_eq!(agent(program), name, "{program}");
         }
         assert_eq!(super::agent(&json!({"argv": ["x"], "status": {"app": "claude-code"}})), "claude-code");
+    }
+
+    #[test]
+    fn a_connected_computer_shows_both_parts_of_its_encryption() {
+        let docs = include_str!("../../../../docs/machines.md");
+        for (encryption, kex, documented, row) in [
+            (
+                "quantum-safe",
+                Some("mlkem768x25519-sha256"),
+                true,
+                "quantum-safe key exchange; ssh: mlkem768x25519-sha256, quantum-safe",
+            ),
+            (
+                "quantum-safe",
+                Some("curve25519-sha256"),
+                true,
+                "quantum-safe key exchange; ssh: curve25519-sha256, standard",
+            ),
+            ("ssh", None, true, "ssh only; ssh: not known"),
+            ("quantum-safe", None, false, "quantum-safe key exchange; ssh: not known"),
+            (
+                "ssh",
+                Some("sntrup761x25519-sha512@openssh.com"),
+                false,
+                "ssh only; ssh: sntrup761x25519-sha512@openssh.com, quantum-safe",
+            ),
+            ("ssh", Some("ecdh-sha2-nistp256"), false, "ssh only; ssh: ecdh-sha2-nistp256, standard"),
+        ] {
+            let row = format!("connected ({row})");
+            let shown = line_state(&json!({"state": "connected", "encryption": encryption, "ssh_kex": kex}));
+            assert_eq!(shown, row);
+            assert_eq!(docs.lines().any(|line| line == row), documented, "{row}");
+        }
+        // From a core that does not say.
+        assert_eq!(line_state(&json!({"state": "connected"})), "connected");
+        assert_eq!(line_state(&json!({"state": "connecting", "ssh_kex": null})), "connecting");
     }
 
     const RAW: &str = "a\u{202e}b\tc\nd\r\u{1b}[31me\u{9b}\u{2067}f";

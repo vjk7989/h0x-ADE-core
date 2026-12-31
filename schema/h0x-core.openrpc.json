@@ -772,6 +772,13 @@
               "null"
             ]
           },
+          "ssh_kex": {
+            "description": "While connected: the key exchange ssh itself used, when known.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "state": {
             "description": "connecting, connected, needs_login or unreachable.",
             "type": "string"

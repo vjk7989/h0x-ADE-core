@@ -1520,9 +1520,13 @@ impl There {
             child,
             stdin: Box::new(writing(stdin)),
             stdout: tokio::io::BufReader::new(Box::new(reading(out))),
-            stderr: tokio::process::ChildStderr::from_std(std::process::ChildStderr::from(Owned::from(err))).unwrap(),
+            stderr: crate::machines::Stderr::read(
+                tokio::process::ChildStderr::from_std(std::process::ChildStderr::from(Owned::from(err))).unwrap(),
+                false,
+            ),
             hello: json!({}),
             key: None,
+            ssh_kex: None,
         };
         let (c, m) = (core.clone(), machine.clone());
         let task = tokio::spawn(async move { hold(&c, &m, dialed).await });

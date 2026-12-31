@@ -12,8 +12,10 @@ use tokio::sync::oneshot;
 
 const MAX_CONTENT: usize = 16 * 1024;
 const TAG: usize = 16;
-/// Per direction; a new dial brings new keys.
-const RECORD_LIMIT: u64 = 1 << 24;
+/// Bytes per direction; a new dial brings new keys.
+const KEY_BUDGET: u64 = 1 << 38;
+/// Added to each record's content: keeps the count of small records far from any limit.
+const RECORD_COST: u64 = 64;
 const BUFFER: usize = 64 * 1024;
 const LOCK_WAIT: Duration = Duration::from_secs(10);
 
@@ -123,7 +125,7 @@ fn cut() -> io::Error {
 }
 
 fn spent() -> io::Error {
-    io::Error::other("this line has carried all the records one key may; dial again")
+    io::Error::other("this line has carried all that one key may; dial again")
 }
 
 /// The length of the sealed bytes that follow, checked before room is made for them.
@@ -135,6 +137,12 @@ fn length(head: [u8; 4]) -> io::Result<usize> {
     Ok(len)
 }
 
+fn spend(left: &mut u64, content: usize) -> io::Result<()> {
+    let rest = left.checked_sub(content as u64 + RECORD_COST);
+    *left = rest.unwrap_or(0);
+    rest.map(drop).ok_or_else(spent)
+}
+
 struct Seals {
     sealer: Sealer,
     left: u64,
@@ -143,7 +151,7 @@ struct Seals {
 impl Seals {
     /// `content` is 1 byte to `MAX_CONTENT`.
     fn record(&mut self, content: &[u8]) -> io::Result<Vec<u8>> {
-        self.left = self.left.checked_sub(1).ok_or_else(spent)?;
+        spend(&mut self.left, content.len())?;
         let sealed = self.sealer.seal(content).map_err(invalid)?;
         let mut record = (sealed.len() as u32).to_be_bytes().to_vec();
         record.extend_from_slice(&sealed);
@@ -158,7 +166,7 @@ struct Opens {
 
 impl Opens {
     fn content(&mut self, sealed: &[u8]) -> io::Result<Vec<u8>> {
-        self.left = self.left.checked_sub(1).ok_or_else(spent)?;
+        spend(&mut self.left, sealed.len() - TAG)?;
         self.opener.open(sealed).map_err(invalid)
     }
 }
@@ -183,7 +191,7 @@ pub struct Sealing<W> {
 
 /// Both directions for blocking threads, one reading and one writing.
 pub fn blocking<R: Read, W: Write>(channel: Channel, from: R, to: W) -> (Opening<R>, Sealing<W>) {
-    let (opens, seals) = sides(channel, RECORD_LIMIT);
+    let (opens, seals) = sides(channel, KEY_BUDGET);
     let opening = Opening { from, records: opens, content: Cursor::default(), failed: false };
     (opening, Sealing { to, records: seals })
 }
@@ -251,7 +259,7 @@ where
     R: AsyncRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin + Send + 'static,
 {
-    spawn_limited(channel, from, to, RECORD_LIMIT)
+    spawn_limited(channel, from, to, KEY_BUDGET)
 }
 
 fn spawn_limited<R, W>(channel: Channel, from: R, to: W, limit: u64) -> (DuplexStream, DuplexStream)
@@ -560,7 +568,7 @@ mod tests {
         assert_eq!(far.open(&record).unwrap(), b"x");
 
         for side in [near, far] {
-            let (opens, seals) = sides(side, RECORD_LIMIT);
+            let (opens, seals) = sides(side, KEY_BUDGET);
             let own = sealed(seals, &[b"mine"]);
             assert!(reading(opens, Cursor::new(own)).read(&mut [0; 8]).is_err(), "sent back to its sender");
         }
@@ -632,8 +640,8 @@ mod tests {
     fn a_changed_byte_or_an_end_inside_the_first_two_records_is_an_error() {
         let (near, far) = pair();
         let contents: [&[u8]; 2] = [b"first", b"second"];
-        let wire = split(&sealed(sides(near, RECORD_LIMIT).1, &contents));
-        let (mut opens, _) = sides(far, RECORD_LIMIT);
+        let wire = split(&sealed(sides(near, KEY_BUDGET).1, &contents));
+        let (mut opens, _) = sides(far, KEY_BUDGET);
         for (record, content) in wire.iter().zip(contents) {
             for at in 0..record.len() {
                 for bit in [1, 0x80] {
@@ -662,7 +670,7 @@ mod tests {
         let orders: [(&[usize], usize); 4] = [(&[0, 0, 1], 1), (&[1, 0, 2], 0), (&[0, 2, 1], 1), (&[2], 0)];
         for (order, good) in orders {
             let (near, far) = pair();
-            let records = split(&sealed(sides(near, RECORD_LIMIT).1, &[b"one", b"two", b"three"]));
+            let records = split(&sealed(sides(near, KEY_BUDGET).1, &[b"one", b"two", b"three"]));
             let wire: Vec<u8> = order.iter().flat_map(|&i| records[i].clone()).collect();
             let (mut opening, _) = blocking(far, Cursor::new(wire), io::sink());
             for _ in 0..good {
@@ -680,7 +688,7 @@ mod tests {
 
     #[test]
     fn a_bad_length_is_refused_before_anything_more_is_read() {
-        let (mut opens, _) = sides(pair().1, RECORD_LIMIT);
+        let (mut opens, _) = sides(pair().1, KEY_BUDGET);
         for len in [0, 1, 16, 16401, 1 << 24, u32::MAX] {
             let mut wire = len.to_be_bytes().to_vec();
             wire.extend_from_slice(&[0; 64]);
@@ -696,8 +704,10 @@ mod tests {
         for swap in [false, true] {
             let (near, far) = pair();
             let (one, two) = if swap { (far, near) } else { (near, far) };
-            let (one_opens, one_seals) = sides(one, 3);
-            let (two_opens, two_seals) = sides(two, 4);
+            let small = 1 + RECORD_COST;
+            let (one_opens, one_seals) = sides(one, 3 * small);
+            let (two_opens, two_seals) = sides(two, 4 * small);
+            assert!(sides(pair().0, 3 * small).1.record(&[0; MAX_CONTENT]).is_err(), "a full one costs more");
 
             let mut sealing = Sealing { to: Vec::new(), records: one_seals };
             for i in 0..3 {
@@ -797,7 +807,7 @@ mod tests {
         soon(async {
             for how in ["closed", "cut in the length", "cut in the body", "changed", "bad length"] {
                 let (near, far) = pair();
-                let mut records = split(&sealed(sides(far, RECORD_LIMIT).1, &[b"good", b"next"]));
+                let mut records = split(&sealed(sides(far, KEY_BUDGET).1, &[b"good", b"next"]));
                 let last = &mut records[1];
                 match how {
                     "closed" => last.clear(),
@@ -806,7 +816,7 @@ mod tests {
                     "changed" => last[10] ^= 1,
                     _ => last[0] = 0xff,
                 }
-                let mut line = line(near, RECORD_LIMIT, 1024);
+                let mut line = line(near, KEY_BUDGET, 1024);
                 line.from.write_all(&records.concat()).await.unwrap();
                 if how.starts_with('c') && how != "changed" {
                     line.from.shutdown().await.unwrap();
@@ -824,7 +834,7 @@ mod tests {
         soon(async {
             for waits_in in ["inner read", "inner write", "full reader"] {
                 let (near, far) = pair();
-                let Line { reader, mut writer, mut from, mut to } = line(near, RECORD_LIMIT, 8);
+                let Line { reader, mut writer, mut from, mut to } = line(near, KEY_BUDGET, 8);
                 match waits_in {
                     "inner read" => tokio::task::yield_now().await,
                     "inner write" => {
@@ -832,7 +842,7 @@ mod tests {
                         to.read_exact(&mut [0; 1]).await.unwrap();
                     }
                     _ => {
-                        let flood = sealed(sides(far, RECORD_LIMIT).1, &[&bytes(5 * MAX_CONTENT)]);
+                        let flood = sealed(sides(far, KEY_BUDGET).1, &[&bytes(5 * MAX_CONTENT)]);
                         from.write_all(&flood).await.unwrap();
                     }
                 }
@@ -849,11 +859,11 @@ mod tests {
     async fn an_unread_flood_leaves_the_other_direction_working_and_a_dropped_writer_only_ends_its_own() {
         soon(async {
             let (near, far) = pair();
-            let (far_opens, far_seals) = sides(far, RECORD_LIMIT);
+            let (far_opens, far_seals) = sides(far, KEY_BUDGET);
             let flood = bytes(6 * MAX_CONTENT);
             let wire = sealed(far_seals, &[&flood]);
             let (first, last) = wire.split_at(5 * (4 + MAX_CONTENT + TAG));
-            let Line { mut reader, mut writer, mut from, mut to } = line(near, RECORD_LIMIT, 1000);
+            let Line { mut reader, mut writer, mut from, mut to } = line(near, KEY_BUDGET, 1000);
             // The fifth record does not fit the reader's buffer any more.
             from.write_all(first).await.unwrap();
 
@@ -888,7 +898,7 @@ mod tests {
     #[tokio::test]
     async fn a_failing_inner_write_ends_the_line() {
         soon(async {
-            let Line { mut reader, mut writer, from, to } = line(pair().0, RECORD_LIMIT, 1024);
+            let Line { mut reader, mut writer, from, to } = line(pair().0, KEY_BUDGET, 1024);
             drop(to);
             writer.write_all(b"x").await.unwrap();
             assert_eq!(reader.read_to_end(&mut Vec::new()).await.unwrap(), 0);
@@ -904,7 +914,7 @@ mod tests {
             for swap in [false, true] {
                 let sorted = |(near, far)| if swap { (far, near) } else { (near, far) };
                 let (one, two): (Channel, Channel) = sorted(pair());
-                let mut sending = line(one, 3, 1024);
+                let mut sending = line(one, 3 * (1 + RECORD_COST), 1024);
                 let mut wire = Vec::new();
                 for i in 0..3 {
                     sending.writer.write_all(&[i]).await.unwrap();
@@ -915,12 +925,12 @@ mod tests {
                 sending.writer.write_all(b"x").await.unwrap();
                 assert_eq!(over(sending).await, (Vec::new(), Vec::new()), "no fourth record");
                 let mut got = Vec::new();
-                reading(sides(two, RECORD_LIMIT).0, Cursor::new(wire)).read_to_end(&mut got).unwrap();
+                reading(sides(two, KEY_BUDGET).0, Cursor::new(wire)).read_to_end(&mut got).unwrap();
                 assert_eq!(got, [0, 1, 2]);
 
                 let (one, two) = sorted(pair());
-                let mut receiving = line(one, 3, 1024);
-                let wire = sealed(sides(two, RECORD_LIMIT).1, &[&[0], &[1], &[2], &[3]]);
+                let mut receiving = line(one, 3 * (1 + RECORD_COST), 1024);
+                let wire = sealed(sides(two, KEY_BUDGET).1, &[&[0], &[1], &[2], &[3]]);
                 receiving.from.write_all(&wire).await.unwrap();
                 assert_eq!(over(receiving).await.0, [0, 1, 2]);
             }

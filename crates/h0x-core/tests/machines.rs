@@ -766,6 +766,34 @@ fn an_older_core_there_works_through_ssh_alone_until_it_has_shown_a_key() {
 }
 
 #[test]
+fn a_key_that_cannot_be_saved_is_not_shown_and_is_learnt_again_at_the_next_dial() {
+    let rohan = Session::new();
+    let mut s = Session::new();
+    relayed(&mut s, &rohan);
+    mode(&s, "older");
+    s.json(&["machine", "add", "rohan"]);
+    connected(&s, "ssh");
+    let before = saved_machines(&s);
+
+    // A folder where the list is written first: that fails for every user, and only for this file.
+    let blocked = s.root.join("state/h0x-core/test/machines.tmp");
+    std::fs::create_dir(&blocked).unwrap();
+    mode(&s, "");
+    rohan.core(&["server", "restart"]);
+    connected(&s, "quantum-safe");
+    assert!(machine(&s).get("line_key").is_none(), "{}", machine(&s));
+    assert_eq!(saved_machines(&s), before);
+    let out = s.core(&["exec", "--on", "rohan", "echo", "works"]);
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "works\n");
+
+    std::fs::remove_dir(&blocked).unwrap();
+    rohan.core(&["server", "restart"]);
+    wait_until("the key is learnt", || machine(&s)["line_key"].is_string());
+    assert_eq!(saved_machines(&s)[0]["line_key"], machine(&s)["line_key"]);
+    connected(&s, "quantum-safe");
+}
+
+#[test]
 fn a_computer_with_another_key_is_refused_until_it_is_added_again() {
     let rohan = Session::new();
     let mut s = Session::new();
@@ -870,6 +898,77 @@ fn a_computer_removed_while_it_is_dialed_leaves_no_key_and_no_process() {
     assert!(saved_machines(&s)[0].get("line_key").is_none());
 }
 
+/// What ssh writes to stderr at `LogLevel=DEBUG1` until it is logged in.
+fn ssh_says(kex: &str) -> String {
+    format!(
+        "debug1: Connecting to 192.0.2.7 [192.0.2.7] port 22.\ndebug1: kex: algorithm: {kex}\n\
+         Authenticated to 192.0.2.7 ([192.0.2.7]:22) using \"publickey\".\ndebug1: pledge: fork\n"
+    )
+}
+
+/// `command` with the file `said` written to stderr first; it stops there while the file `broken` exists.
+fn speaking(s: &Session, command: &str) -> String {
+    let root = s.root.display();
+    std::fs::write(s.root.join("said"), "").unwrap();
+    executable(s, &format!("#!/bin/sh\ncat {root}/said >&2\n[ -e {root}/broken ] && exit 255\nexec {command} \"$@\"\n"))
+}
+
+/// Waits until the only machine is connected with `encryption` over `kex`. The text of
+/// `machine ls` is checked in src/cli/output.rs: piped stdout is JSON.
+fn connected_over(s: &Session, encryption: &str, kex: Option<&str>) {
+    wait_until(&format!("connected with {encryption} over {kex:?}"), || {
+        let m = machine(s);
+        m["state"] == "connected"
+            && m["encryption"] == encryption
+            && m.get("ssh_kex").map(|name| name.as_str().unwrap()) == kex
+    });
+}
+
+#[test]
+fn the_key_exchange_of_ssh_is_shown_for_as_long_as_its_connection_lasts() {
+    let rohan = Session::new();
+    let mut s = Session::new();
+    relayed(&mut s, &rohan);
+    let ssh = s.env.iter().position(|(name, _)| name == "H0X_CORE_SSH").unwrap();
+    s.env[ssh].1 = speaking(&s, &s.env[ssh].1);
+    let says = |text: &str| std::fs::write(s.root.join("said"), text).unwrap();
+
+    mode(&s, "older");
+    s.json(&["machine", "add", "rohan"]);
+    connected_over(&s, "ssh", None);
+
+    mode(&s, "");
+    says(&ssh_says("mlkem768x25519-sha256"));
+    rohan.core(&["server", "restart"]);
+    connected_over(&s, "quantum-safe", Some("mlkem768x25519-sha256"));
+
+    says(&ssh_says("curve25519-sha256"));
+    touch(&s, "down");
+    rohan.core(&["server", "restart"]);
+    let why = refused(&s, "Connection refused");
+    assert!(!why.contains("debug1"), "{why}");
+    assert!(machine(&s).get("ssh_kex").is_none(), "{}", machine(&s));
+    std::fs::remove_file(s.root.join("down")).unwrap();
+    connected_over(&s, "quantum-safe", Some("curve25519-sha256"));
+}
+
+#[test]
+fn nothing_a_connection_command_says_is_taken_for_ssh() {
+    let rohan = Session::new();
+    let mut s = Session::new();
+    s.env.push(("H0X_CORE_RECONNECT_MS".into(), "100".into()));
+    let (_, command) = fake_ssh(&s, &[("rohan", &rohan)]);
+    let via = format!("{} rohan", speaking(&s, &command));
+    std::fs::write(s.root.join("said"), ssh_says("mlkem768x25519-sha256") + "debug1: tunnel closed\n").unwrap();
+    s.json(&["machine", "add", "--via", &via, "--name", "box"]);
+    connected_over(&s, "quantum-safe", None);
+
+    touch(&s, "broken");
+    rohan.core(&["server", "restart"]);
+    let why = refused(&s, "debug1: tunnel closed");
+    assert!(why.ends_with(": debug1: tunnel closed"), "{why}");
+}
+
 #[test]
 #[ignore = "set H0X_CORE_OLD_CORE to a released h0x-core binary without the encryption layer"]
 fn a_released_core_works_in_both_directions_and_shares_its_key_once_updated() {
@@ -881,7 +980,8 @@ fn a_released_core_works_in_both_directions_and_shares_its_key_once_updated() {
     let mut rohan = Session::new();
     rohan.bin = old.clone().into();
     let mut s = Session::new();
-    s.env.push(fake_ssh(&s, &[("rohan", &rohan)]));
+    let (var, ssh) = fake_ssh(&s, &[("rohan", &rohan)]);
+    s.env.push((var, ssh.clone()));
     s.env.push(("H0X_CORE_RECONNECT_MS".into(), "100".into()));
     let added = s.json(&["machine", "add", "rohan"]);
     assert!(added.get("line_key").is_none(), "{added}");
@@ -898,6 +998,13 @@ fn a_released_core_works_in_both_directions_and_shares_its_key_once_updated() {
     // The older core here reads the list with the key, and dials without `secure`.
     s.core(&["server", "stop"]);
     s.bin = old.into();
+    // A released core knows no `H0X_CORE_SSH`: it finds the stand-in as `ssh`, with ssh's options.
+    let bin = s.root.join("ssh-bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let script =
+        executable(&s, &format!("#!/bin/sh\nwhile [ \"$1\" != -- ]; do shift; done\nshift\nexec {ssh} \"$@\"\n"));
+    std::fs::rename(script, bin.join("ssh")).unwrap();
+    s.env.push(("PATH".into(), format!("{}:/usr/bin:/bin", bin.display())));
     wait_until("connected by the older core", || machine(&s)["state"] == "connected");
     hears(&s);
 }
