@@ -180,9 +180,7 @@ fn spawn(program: &Path, dir: &Path, args: &[String], env: &[(&str, String)]) ->
         cmd.env_remove(var);
     }
     cmd.env("NO_COLOR", "1").env("LC_ALL", "C").env("LANGUAGE", "C");
-    cmd.env("GIT_CONFIG_COUNT", "2").env("GIT_CONFIG_KEY_0", "core.quotePath").env("GIT_CONFIG_VALUE_0", "false");
-    // A folder that only looks like a git store is not taken for one (its config could run programs).
-    cmd.env("GIT_CONFIG_KEY_1", "safe.bareRepository").env("GIT_CONFIG_VALUE_1", "explicit");
+    cmd.env("GIT_CONFIG_COUNT", "1").env("GIT_CONFIG_KEY_0", "core.quotePath").env("GIT_CONFIG_VALUE_0", "false");
     for (k, v) in env {
         cmd.env(k, v);
     }
@@ -201,12 +199,32 @@ fn spawn(program: &Path, dir: &Path, args: &[String], env: &[(&str, String)]) ->
 }
 
 fn run_tool(dir: &Path, args: &[String], env: &[(&str, String)]) -> Result<Out, Error> {
-    spawn(&tool()?, dir, args, env)
+    let tool = tool()?;
+    // Checked here: the tool runs git inside `.git/modules/<name>`, which that rule refuses too.
+    let probe = own_git(dir, &["rev-parse", "--git-dir"])?;
+    if !probe.ok && probe.stderr.contains("safe.bareRepository") {
+        return Err(Error::NotGit(format!(
+            "{} is a bare git store, not a checkout: open the project folder or a worktree of it",
+            dir.display()
+        )));
+    }
+    spawn(&tool, dir, args, env)
+}
+
+/// Core's own git. A folder that only looks like a git store is not taken for one (its config could
+/// run programs).
+fn own_git(dir: &Path, args: &[&str]) -> Result<Out, Error> {
+    let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+    let env = [
+        ("GIT_CONFIG_COUNT", "2".to_string()),
+        ("GIT_CONFIG_KEY_1", "safe.bareRepository".to_string()),
+        ("GIT_CONFIG_VALUE_1", "explicit".to_string()),
+    ];
+    spawn(Path::new("git"), dir, &args, &env)
 }
 
 fn git(dir: &Path, args: &[&str]) -> Option<Out> {
-    let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
-    spawn(Path::new("git"), dir, &args, &[]).ok().filter(|o| o.ok)
+    own_git(dir, args).ok().filter(|o| o.ok)
 }
 
 fn args(list: &[&str]) -> Vec<String> {

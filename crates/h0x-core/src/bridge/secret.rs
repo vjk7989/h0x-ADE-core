@@ -70,9 +70,15 @@ pub(super) fn get(b: &Bridge, name: &str) -> io::Result<Option<Vec<u8>>> {
 pub(super) fn put(b: &Bridge, name: &str, value: &[u8]) -> io::Result<()> {
     check(name)?;
     crate::platform::private_dir(&b.dir)?;
+    let (path, newer) = (b.dir.join(name), b.dir.join(newer(name)));
+    // A file left from before gets the new value first, so a crash below cannot bring the old one back.
+    if path.exists() || newer.exists() {
+        b.write_private(name, value).map_err(|e| io::Error::other(e.message))?;
+        b.write_private(&self::newer(name), b"").map_err(|e| io::Error::other(e.message))?;
+    }
     if imp::put(b, name, value)? {
-        remove_file(&b.dir.join(name))?;
-        remove_file(&b.dir.join(newer(name)))?;
+        remove_file(&path)?;
+        remove_file(&newer)?;
     }
     Ok(())
 }
@@ -459,8 +465,13 @@ mod imp {
         };
         let deleted = match lookup(&acct) {
             Ok(Some(_)) => {
+                // The note goes first: left behind by a crash, it would refuse every later deletion.
+                remove_file(&b.dir.join(marker(name)))?;
                 let args = ["clear", "service", "h0x-core bridge", "account", &acct];
-                run("secret-tool", &args, b"", NOT_FOUND)?.ok_or_else(refused)?;
+                if let Err(e) = run("secret-tool", &args, b"", NOT_FOUND).and_then(|out| out.ok_or_else(refused)) {
+                    let _ = mark(b, name); // the next read notes it again if this fails
+                    return Err(e);
+                }
                 true
             }
             // Noted as in the keyring but not found there: locked, or removed by hand (see `get`).

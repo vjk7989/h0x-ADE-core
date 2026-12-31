@@ -486,15 +486,22 @@ fn claude_telemetry_env(env: &mut BTreeMap<String, String>, port: Option<u16>, t
     ] {
         env.entry(key.into()).or_insert_with(|| value.into());
     }
-    // The token goes only with our own endpoint, after any headers already set.
-    if env["OTEL_EXPORTER_OTLP_ENDPOINT"] == endpoint {
-        let ours = format!("x-h0x-token={}", crate::telemetry::token());
-        let headers = env.entry("OTEL_EXPORTER_OTLP_HEADERS".into()).or_default();
-        if !headers.is_empty() {
-            headers.push(',');
-        }
-        headers.push_str(&ours);
+    let set = |key: &str| env.get(key).is_some_and(|v| !v.is_empty());
+    // The token goes only to our own receiver, after any headers already set.
+    if env["OTEL_EXPORTER_OTLP_ENDPOINT"] != endpoint || set("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT") {
+        return;
     }
+    const COMMON: &str = "OTEL_EXPORTER_OTLP_HEADERS";
+    const LOGS: &str = "OTEL_EXPORTER_OTLP_LOGS_HEADERS";
+    // The logs' own headers override the common ones; another signal's endpoint must not get the token.
+    let logs_only =
+        set(LOGS) || set("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT") || set("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT");
+    let mut headers = env.get(if set(LOGS) { LOGS } else { COMMON }).cloned().unwrap_or_default();
+    if !headers.is_empty() {
+        headers.push(',');
+    }
+    headers.push_str(&format!("x-h0x-token={}", crate::telemetry::token()));
+    env.insert(if logs_only { LOGS } else { COMMON }.into(), headers);
 }
 
 /// The core's environment with its own terminal identity and explicit client overrides.
