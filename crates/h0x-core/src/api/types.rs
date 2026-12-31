@@ -882,6 +882,10 @@ pub struct MachineListResult {
     /// Only while this core can't save its state: what fails, why, and what a person can do. Gone once saving works.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub save_error: Option<String>,
+    /// Saved spaces and tabs were damaged and start empty: a sentence for a person, with the full path of the file
+    /// that keeps the old content. Stays until this core stops.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub set_aside: Option<String>,
 }
 
 #[derive(Serialize, JsonSchema)]

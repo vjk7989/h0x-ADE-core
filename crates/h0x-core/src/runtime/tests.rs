@@ -1557,6 +1557,35 @@ async fn a_failing_save_is_unavailable_keeps_results_retries_and_clears_on_recov
 }
 
 #[tokio::test]
+async fn damaged_documents_are_told_with_the_path_they_are_kept_at_and_good_ones_are_not() {
+    for (text, damaged) in [(r#"{"app": {"value": 1, "version": 1}}"#, false), ("{broken", true)] {
+        let (core, root) = test_core();
+        drop(core);
+        std::fs::write(root.join("state/docs.json"), text).unwrap();
+        let paths = Paths {
+            state: root.join("state"),
+            config: root.join("config.toml"),
+            socket: root.join("run/core.sock"),
+            holder_socket: root.join("run/core.holder.sock"),
+        };
+        let core = Core::start(paths, CoreInfo { id: "test".into(), name: "test".into() }).unwrap();
+        let call = crate::api::Call { core: &core, conn: None, plain: None, peer: None };
+        let list = crate::api::dispatch(&call, "machine.list", json!({})).await.unwrap();
+        assert!(list.get("save_error").is_none(), "{list}");
+        match list.get("set_aside") {
+            Some(told) => {
+                let kept = root.join("state").join("docs.json.bad");
+                assert!(damaged && told.as_str().unwrap().ends_with(&kept.display().to_string()), "{list}");
+                assert_eq!(std::fs::read_to_string(kept).unwrap(), text);
+            }
+            None => assert!(!damaged, "{list}"),
+        }
+        drop(core);
+        remove_root(&root);
+    }
+}
+
+#[tokio::test]
 async fn unread_documents_are_neither_shown_empty_nor_replaced_until_they_can_be_read() {
     let (core, root) = test_core();
     drop(core);

@@ -197,6 +197,10 @@ reconnecting.
 read its saved documents: a sentence for a person, with the reason, what helps
 and the state folder. Core keeps trying; the field is absent once it works.
 
+`set_aside` is there when the saved documents had broken content (see Documents):
+a sentence for a person that ends with the full path of the file that keeps the
+old content. It stays until this core stops, so show it once.
+
 `machine.add`, `machine.rename` and `machine.rm` answer `unavailable`, and
 change nothing, when the new list can't be saved. `terminal.run` answers with
 the started terminal even when it can't be saved yet.

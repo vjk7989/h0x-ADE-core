@@ -19,6 +19,7 @@ Closing the app can free the memory its terminals use.
 
 ### Fixed
 
+- When the saved spaces and tabs are damaged, `machine.list` now says that they start empty and where the old file is kept (`set_aside`).
 - Text that leaves this machine: a `Bearer` token or a private key after a name such as `auth_token :=` or `"ssh_key":` is blanked whole.
 - Messages from a connected computer that wait for your unfinished input are dropped when you remove that computer, and carry its new name after a rename.
 - The checker for Claude Code also asks when a search starts in a linked folder that leads to keys, when a very long path exists that it cannot follow, and for a settings folder moved with `XDG_CONFIG_HOME`.

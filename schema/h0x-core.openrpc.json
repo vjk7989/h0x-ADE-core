@@ -706,6 +706,13 @@
               "string",
               "null"
             ]
+          },
+          "set_aside": {
+            "description": "Saved spaces and tabs were damaged and start empty: a sentence for a person, with the full path of the file\nthat keeps the old content. Stays until this core stops.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [

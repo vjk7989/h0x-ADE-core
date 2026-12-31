@@ -92,12 +92,22 @@ pub fn read_state<T: serde::de::DeserializeOwned + Default>(path: &Path) -> io::
     }
 }
 
+/// Files `read_or_put_aside` moved since this process started: (file, kept as).
+static KEPT: std::sync::Mutex<Vec<(PathBuf, PathBuf)>> = std::sync::Mutex::new(Vec::new());
+
+/// Where the last broken content of `path` was put, if it was since this process started.
+pub(crate) fn kept_aside(path: &Path) -> Option<PathBuf> {
+    let all = KEPT.lock().unwrap_or_else(|p| p.into_inner());
+    all.iter().rfind(|(file, _)| file == path).map(|(_, kept)| kept.clone())
+}
+
 /// `read_state`, but broken content is put aside and the default returned. Any other error leaves the file alone.
 pub(crate) fn read_or_put_aside<T: serde::de::DeserializeOwned + Default>(path: &Path) -> io::Result<T> {
     match read_state(path) {
         Err(e) if e.kind() == io::ErrorKind::InvalidData => {
             let kept = put_aside(path)?;
             let _ = writeln!(io::stderr(), "core: broken file kept as {}, starting empty: {e}", kept.display());
+            KEPT.lock().unwrap_or_else(|p| p.into_inner()).push((path.to_path_buf(), kept));
             Ok(T::default())
         }
         read => read,

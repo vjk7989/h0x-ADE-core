@@ -1015,6 +1015,12 @@ async fn machine_list(core: Ctx<'_>, _: Empty) -> Result<MachineListResult, RpcE
     Ok(MachineListResult {
         machines: st.machines.iter().map(|m| crate::remote::view(&st, m)).collect(),
         save_error: core.save_error(&st),
+        set_aside: crate::paths::kept_aside(&core.paths.state.join("docs.json")).map(|kept| {
+            format!(
+                "Saved spaces and tabs were damaged, so they start empty. The old file is kept at {}",
+                kept.display()
+            )
+        }),
     })
 }
 
