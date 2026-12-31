@@ -2,11 +2,13 @@
 //! receiver. Only `api_request` events count, and only the model, session, token counts and cost are
 //! kept, keyed by terminal and agent. Identity (email, account, organization) and prompts are never read.
 
-use crate::gate::write_unique;
+use crate::paths::{read_or_put_aside, write_atomic_unique};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::io::Write;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::{Mutex, OnceLock};
 
 const FILE: &str = "agent-usage.json";
@@ -47,6 +49,8 @@ pub struct AgentUsage {
 
 static STATE: Mutex<AgentUsage> = Mutex::new(AgentUsage { rows: Vec::new() });
 static PORT: OnceLock<u16> = OnceLock::new();
+/// The saved totals could not be read: this run's are not written over them.
+static UNREAD: AtomicBool = AtomicBool::new(false);
 
 /// Whether `config.toml` at `config` turns telemetry on (only a real `true`).
 pub fn telemetry_on(config: &Path) -> bool {
@@ -70,12 +74,19 @@ pub fn stats() -> AgentUsage {
 
 /// Reads the totals saved in `state_dir` into the process state; a missing or broken file is empty.
 pub fn load(state_dir: &Path) {
-    *lock() = read(state_dir);
+    let read = read(state_dir);
+    if let Err(e) = &read {
+        let _ = writeln!(std::io::stderr(), "core: cannot read agent usage, not saving it in this run: {e}");
+    }
+    UNREAD.store(read.is_err(), SeqCst);
+    *lock() = read.unwrap_or_default();
 }
 
 /// Writes the process totals to `state_dir`.
 pub fn save(state_dir: &Path) {
-    write(state_dir, &lock());
+    if !UNREAD.load(SeqCst) {
+        write(state_dir, &lock());
+    }
 }
 
 /// Adds the `api_request` records of an OTLP/HTTP JSON logs export to the process totals and returns
@@ -88,13 +99,13 @@ fn lock() -> std::sync::MutexGuard<'static, AgentUsage> {
     STATE.lock().unwrap_or_else(|p| p.into_inner())
 }
 
-fn read(dir: &Path) -> AgentUsage {
-    std::fs::read(dir.join(FILE)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+fn read(dir: &Path) -> std::io::Result<AgentUsage> {
+    read_or_put_aside(&dir.join(FILE))
 }
 
 fn write(dir: &Path, usage: &AgentUsage) {
     let _ = std::fs::create_dir_all(dir);
-    let _ = write_unique(&dir.join(FILE), &serde_json::to_vec(usage).unwrap_or_default());
+    let _ = write_atomic_unique(&dir.join(FILE), &serde_json::to_vec(usage).unwrap_or_default());
 }
 
 /// The value of attribute `key` in an OTLP attribute list.
@@ -353,7 +364,7 @@ mod tests {
         apply(&mut st, &body(Some("t"), vec![api("m", "s", dbl(0.5), 9)])).unwrap();
         let dir = tmp();
         write(&dir, &st);
-        let back = read(&dir);
+        let back = read(&dir).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(back, st);
     }
@@ -361,11 +372,11 @@ mod tests {
     #[test]
     fn missing_or_broken_file_is_empty() {
         let dir = tmp();
-        assert_eq!(read(&dir), AgentUsage::default());
+        assert_eq!(read(&dir).unwrap(), AgentUsage::default());
         std::fs::create_dir_all(&dir).unwrap();
         for junk in [&b"not json"[..], b"[1,2]", b"{\"rows\": 5}", b""] {
             std::fs::write(dir.join(FILE), junk).unwrap();
-            assert_eq!(read(&dir), AgentUsage::default());
+            assert_eq!(read(&dir).unwrap(), AgentUsage::default());
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -455,7 +466,7 @@ mod tests {
         }
         let dir = tmp();
         write(&dir, &st);
-        let back = read(&dir);
+        let back = read(&dir).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(back, st);
     }
@@ -529,7 +540,7 @@ mod tests {
         assert!(cost.is_finite(), "the cost sum overflowed to {cost}");
         let dir = tmp();
         write(&dir, &st);
-        let back = read(&dir);
+        let back = read(&dir).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(back, st, "a save must not lose the totals");
     }
@@ -560,7 +571,7 @@ mod tests {
         write(&dir, &st);
         let names: Vec<_> =
             std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
-        let back = read(&dir);
+        let back = read(&dir).unwrap();
         let _ = std::fs::remove_dir_all(&root);
         assert_eq!(names, [FILE]);
         assert_eq!(back, st);
@@ -577,7 +588,7 @@ mod tests {
         write(&file, &st);
         let names: Vec<_> =
             std::fs::read_dir(&root).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
-        let (kept, back) = (std::fs::read(&file).unwrap(), read(&file));
+        let (kept, back) = (std::fs::read(&file).unwrap(), read(&file).unwrap_or_default());
         let _ = std::fs::remove_dir_all(&root);
         assert_eq!(names, ["not-a-dir"]);
         assert_eq!((kept, back), (b"x".to_vec(), AgentUsage::default()));

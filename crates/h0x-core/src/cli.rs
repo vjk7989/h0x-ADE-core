@@ -554,7 +554,10 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
             // Never starts a core: without one the counter file says the same.
             let json = match client::connect_existing(&paths) {
                 Some(stream) => client::call(&stream, "gate.stats", json!({}))?,
-                None => serde_json::to_value(crate::gate::read_stats(&paths.state)).unwrap_or_default(),
+                None => {
+                    let stats = crate::gate::read_stats(&paths.state).map_err(|e| RpcError::internal(e.to_string()))?;
+                    serde_json::to_value(stats).unwrap_or_default()
+                }
             };
             let n = |k: &str| json[k].as_u64().unwrap_or(0);
             let human = format!(

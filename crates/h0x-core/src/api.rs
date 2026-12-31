@@ -77,7 +77,7 @@ methods! { Ctx<'_>;
         errors [];
     "gate.stats" => gate_stats, Empty => crate::gate::GateStats,
         "What the Token Saver has saved on this machine: tokens, replaced outputs, bytes in and bytes shown (zeros when it never ran).",
-        errors [];
+        errors ["unavailable"];
     "telemetry.stats" => telemetry_stats, Empty => crate::telemetry::AgentUsage,
         "Cost and tokens the coding agents in Hyper-0x terminals reported to this core (only while telemetry is on; empty otherwise). No prompts or account details are kept.",
         errors [];
@@ -181,19 +181,19 @@ methods! { Ctx<'_>;
         errors ["not_found", "machine_unknown"];
     "machine.add" => machine_add, MachineAddParams => crate::machines::Machine,
         "Add another machine: dial it over ssh, check that h0x-core answers there, and keep it under a name.",
-        errors ["invalid_params", "name_taken", "already_added", "unreachable", "h0x_core_missing", "incompatible"];
+        errors ["invalid_params", "name_taken", "already_added", "unreachable", "h0x_core_missing", "incompatible", "unavailable"];
     "machine.list" => machine_list, Empty => MachineListResult,
-        "The machines this core has added.",
+        "The machines this core has added, and `save_error` while its state can't be saved.",
         errors [];
     "machine.connect" => machine_connect, MachineParams => crate::remote::MachineView,
         "Dial a machine now instead of at its next retry (after a login), and report its line.",
         errors ["machine_unknown"];
     "machine.rename" => machine_rename, MachineRenameParams => crate::machines::Machine,
         "Give a machine a new name here. Only this core's name for it changes.",
-        errors ["invalid_params", "name_taken", "machine_unknown"];
+        errors ["invalid_params", "name_taken", "machine_unknown", "unavailable"];
     "machine.rm" => machine_rm, MachineParams => RemoveResult,
         "Forget a machine. Its terminals keep running there.",
-        errors ["machine_unknown"];
+        errors ["machine_unknown", "unavailable"];
     "rpc.discover" => rpc_discover, Empty => serde_json::Value,
         "The whole API as an OpenRPC document: every method with its params, result and errors in JSON Schema.",
         errors [];
@@ -381,7 +381,8 @@ async fn vouch_ok(core: Ctx<'_>, terminal: &str, scope: &str) -> bool {
 }
 
 async fn gate_stats(core: Ctx<'_>, _: Empty) -> Result<crate::gate::GateStats, RpcError> {
-    Ok(crate::gate::read_stats(&core.paths.state))
+    crate::gate::read_stats(&core.paths.state)
+        .map_err(|e| RpcError::new("unavailable", format!("cannot read the Token Saver counter: {e}"), "try again"))
 }
 
 async fn telemetry_stats(_: Ctx<'_>, _: Empty) -> Result<crate::telemetry::AgentUsage, RpcError> {
@@ -935,8 +936,10 @@ async fn machine_add(core: Ctx<'_>, p: MachineAddParams) -> Result<crate::machin
             format!("rename it: h0x-core machine rename {} <name>", m.name),
         ));
     }
-    st.machines.push(machine.clone());
-    crate::machines::save(&core.paths.state, &st.machines);
+    let mut machines = st.machines.clone();
+    machines.push(machine.clone());
+    crate::machines::save(&core.paths.state, &machines)?;
+    st.machines = machines;
     drop(st);
     crate::remote::keep_up(core.core, machine.id.clone());
     Ok(machine)
@@ -944,7 +947,10 @@ async fn machine_add(core: Ctx<'_>, p: MachineAddParams) -> Result<crate::machin
 
 async fn machine_list(core: Ctx<'_>, _: Empty) -> Result<MachineListResult, RpcError> {
     let st = core.lock();
-    Ok(MachineListResult { machines: st.machines.iter().map(|m| crate::remote::view(&st, m)).collect() })
+    Ok(MachineListResult {
+        machines: st.machines.iter().map(|m| crate::remote::view(&st, m)).collect(),
+        save_error: core.save_error(&st),
+    })
 }
 
 async fn machine_connect(core: Ctx<'_>, p: MachineParams) -> Result<crate::remote::MachineView, RpcError> {
@@ -975,11 +981,13 @@ async fn machine_rename(core: Ctx<'_>, p: MachineRenameParams) -> Result<crate::
         free_name(core, &st, &p.new_name)?;
     }
     let id = st.machines[i].id.clone();
-    st.machines[i].name = p.new_name.clone();
+    let mut machines = st.machines.clone();
+    machines[i].name = p.new_name.clone();
+    crate::machines::save(&core.paths.state, &machines)?;
+    st.machines = machines;
     if p.new_name != p.machine {
         crate::remote::rename_mirror(core, &mut st, &id, &p.machine, &p.new_name);
     }
-    crate::machines::save(&core.paths.state, &st.machines);
     Ok(st.machines[i].clone())
 }
 
@@ -990,9 +998,11 @@ async fn machine_rm(core: Ctx<'_>, p: MachineParams) -> Result<RemoveResult, Rpc
         .iter()
         .position(|m| m.name == p.machine)
         .ok_or_else(|| crate::machines::unknown(&st.machines, &p.machine))?;
-    let gone = st.machines.remove(i);
+    let mut machines = st.machines.clone();
+    let gone = machines.remove(i);
+    crate::machines::save(&core.paths.state, &machines)?;
+    st.machines = machines;
     crate::remote::forget(core, &mut st, &gone);
-    crate::machines::save(&core.paths.state, &st.machines);
     let last_on_target = !st.machines.iter().any(|m| m.target == gone.target);
     drop(st);
     if last_on_target {

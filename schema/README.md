@@ -184,6 +184,16 @@ gets `missed` with a fresh snapshot: drop events whose `seq` is not above
 it. `seq` restarts with each core process; take a fresh snapshot after
 reconnecting.
 
+## When core can't save
+
+`machine.list` answers with `save_error` while core can't save its terminals or
+read its saved documents: a sentence for a person, with the reason, what helps
+and the state folder. Core keeps trying; the field is absent once it works.
+
+`machine.add`, `machine.rename` and `machine.rm` answer `unavailable`, and
+change nothing, when the new list can't be saved. `terminal.run` answers with
+the started terminal even when it can't be saved yet.
+
 ## Documents
 
 `doc.get {name, on?}` reads opaque JSON and its version. An unwritten name
@@ -196,9 +206,12 @@ an old writer cannot recreate it unnoticed.
 Names follow the terminal name rules. Each value is limited to 1 MiB of
 serialized JSON. Documents persist atomically in `docs.json` in core state,
 survive restart and handover, and disappear when that state is wiped. Core
-never interprets their contents. A broken document file is warned about and
-renamed to `docs.json.bad`; the core starts with empty documents rather than
-making terminals unavailable. These methods are API-only, with no CLI verb.
+never interprets their contents. A document file with broken content is warned
+about and renamed to `docs.json.bad` (`docs.json.bad-2`, ... when that exists);
+the core starts with empty documents rather than making terminals unavailable.
+A file that can't be read (locked, access denied) is left as it is: `doc.get`
+and `doc.set` answer `unavailable` until it can be read again.
+These methods are API-only, with no CLI verb.
 
 Unfiltered event subscribers receive changes as:
 

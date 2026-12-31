@@ -331,6 +331,14 @@ fn an_update_in_a_folder_with_spaces_keeps_the_previous_exe_and_records_last_goo
     assert!(!dir.join("h0x-core.previous.exe").exists(), "it is kept in the previous folder, not as a file beside it");
     let good: Value = serde_json::from_slice(&std::fs::read(dir.join("last-good.json")).unwrap()).unwrap();
     assert_eq!(good, json!({"version": env!("CARGO_PKG_VERSION")}));
+    assert!(r.get("warning").is_none(), "{r}");
+    // The update is done even when that note can't be written.
+    std::fs::remove_file(dir.join("last-good.json")).unwrap();
+    std::fs::create_dir(dir.join("last-good.json")).unwrap();
+    let out = hc_at(&s, &exe, &["--json", "update", "--from", new.to_str().unwrap()]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let r: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(r["warning"].as_str().unwrap().contains("last-good.json"), "{r}");
 }
 
 #[test]

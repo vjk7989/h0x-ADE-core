@@ -1530,6 +1530,8 @@ async fn a_failing_save_is_unavailable_keeps_results_retries_and_clears_on_recov
         let got = crate::api::dispatch(&call, "terminal.get", json!({"terminal": address})).await;
         assert_eq!(got.unwrap()["labels"]["disk"], value, "an observed read is not failed by the disk");
         assert!(core.flush_saved().await.is_err(), "the failure is still pending after {value}");
+        let list = crate::api::dispatch(&call, "machine.list", json!({})).await.unwrap();
+        assert!(list["save_error"].as_str().unwrap().contains("No space left on device"), "{list}");
     }
     // Retried without another mutation.
     let seen = attempts.load(SeqCst);
@@ -1545,8 +1547,59 @@ async fn a_failing_save_is_unavailable_keeps_results_retries_and_clears_on_recov
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     let labels = json!({"terminal": address, "labels": {"disk": "restored"}});
+    let list = crate::api::dispatch(&call, "machine.list", json!({})).await.unwrap();
+    assert!(list.get("save_error").is_none(), "{list}");
     assert_eq!(crate::api::dispatch(&call, "terminal.label", labels).await.unwrap()["labels"]["disk"], "restored");
     core.flush_saved().await.unwrap();
+    drop(core);
+    remove_root(&root);
+}
+
+#[tokio::test]
+async fn unread_documents_are_neither_shown_empty_nor_replaced_until_they_can_be_read() {
+    let (core, root) = test_core();
+    drop(core);
+    let docs = root.join("state/docs.json");
+    std::fs::create_dir(&docs).unwrap();
+    let paths = Paths {
+        state: root.join("state"),
+        config: root.join("config.toml"),
+        socket: root.join("run/core.sock"),
+        holder_socket: root.join("run/core.holder.sock"),
+    };
+    let core = Core::start(paths, CoreInfo { id: "test".into(), name: "test".into() }).unwrap();
+    let call = crate::api::Call { core: &core, conn: None, plain: None, peer: None };
+    let set = json!({"name": "app", "value": 1, "version": 0});
+    for (method, params) in [("doc.get", json!({"name": "app"})), ("doc.set", set)] {
+        assert_eq!(crate::api::dispatch(&call, method, params).await.unwrap_err().kind, "unavailable");
+    }
+    let list = crate::api::dispatch(&call, "machine.list", json!({})).await.unwrap();
+    assert!(list["save_error"].as_str().unwrap().contains("can't be read"), "{list}");
+    std::fs::remove_dir(&docs).unwrap();
+    std::fs::write(&docs, r#"{"app": {"value": "kept", "version": 7}}"#).unwrap();
+    let got = crate::api::dispatch(&call, "doc.get", json!({"name": "app"})).await.unwrap();
+    assert_eq!(got, json!({"value": "kept", "version": 7}));
+    let list = crate::api::dispatch(&call, "machine.list", json!({})).await.unwrap();
+    assert_eq!(list, json!({"machines": []}));
+    drop(core);
+    remove_root(&root);
+}
+
+#[tokio::test]
+async fn a_machine_is_not_renamed_or_removed_when_that_cannot_be_saved() {
+    let (core, root) = test_core();
+    let machine =
+        json!({"name": "box", "target": "me@box", "session": null, "id": "m1", "host": "box", "version": "1"});
+    core.lock().machines.push(serde_json::from_value(machine).unwrap());
+    std::fs::create_dir(root.join("state/machines.json")).unwrap();
+    let call = crate::api::Call { core: &core, conn: None, plain: None, peer: None };
+    let rename = json!({"machine": "box", "new_name": "vps"});
+    for (method, params) in [("machine.rename", rename), ("machine.rm", json!({"machine": "box"}))] {
+        let err = crate::api::dispatch(&call, method, params).await.unwrap_err();
+        assert_eq!((err.kind.as_str(), err.message.contains("cannot save machines")), ("unavailable", true));
+        let names: Vec<_> = core.lock().machines.iter().map(|m| m.name.clone()).collect();
+        assert_eq!(names, ["box"], "{method}");
+    }
     drop(core);
     remove_root(&root);
 }
