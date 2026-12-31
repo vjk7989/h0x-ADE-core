@@ -42,6 +42,10 @@ enum Row {
 /// `fold`, parents not in it fold their children.
 fn layout(items: &[Item], shown: &[usize], fold: Option<&HashSet<usize>>) -> Vec<(Row, String)> {
     let kids = |i: usize| -> Vec<usize> {
+        // Of rows with one value only the first has children, so no walk can come round again.
+        if shown.iter().find(|&&s| items[s].value == items[i].value) != Some(&i) {
+            return Vec::new();
+        }
         shown.iter().copied().filter(|&k| items[k].parent.as_deref() == Some(items[i].value.as_str())).collect()
     };
     fn count(k: usize, kids: &dyn Fn(usize) -> Vec<usize>) -> usize {
@@ -138,7 +142,10 @@ fn visible(items: &[Item], query: &str) -> Vec<usize> {
         }
         let mut parent = items[i].parent.as_deref();
         while let Some(p) = parent.and_then(|p| items.iter().position(|it| it.value == p)) {
-            keep[p] = true;
+            // Kept already: its own walk does the rest, and a parent loop ends here.
+            if std::mem::replace(&mut keep[p], true) {
+                break;
+            }
             parent = items[p].parent.as_deref();
         }
     }

@@ -991,7 +991,7 @@ async fn machine_rm(core: Ctx<'_>, p: MachineParams) -> Result<RemoveResult, Rpc
         .position(|m| m.name == p.machine)
         .ok_or_else(|| crate::machines::unknown(&st.machines, &p.machine))?;
     let gone = st.machines.remove(i);
-    crate::remote::forget(core, &mut st, &gone.id);
+    crate::remote::forget(core, &mut st, &gone);
     crate::machines::save(&core.paths.state, &st.machines);
     let last_on_target = !st.machines.iter().any(|m| m.target == gone.target);
     drop(st);

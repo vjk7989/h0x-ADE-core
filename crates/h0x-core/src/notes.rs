@@ -5,8 +5,13 @@ use crate::input::{Step, paste};
 use crate::rpc::RpcError;
 use crate::runtime::{Core, State, now_ms};
 use crate::terminals::{Terminal, parse_id};
+use std::io::{self, Write};
 use std::sync::Arc;
 use std::time::Duration;
+
+// Notes from machines waiting for one parent: a burst of its children's ends fits.
+const MAX_QUEUED_NOTES: usize = 200;
+const MAX_QUEUED_NOTE_BYTES: usize = 1 << 20;
 
 /// Work that can't happen on the thread that noticed it.
 pub enum Job {
@@ -120,6 +125,28 @@ pub fn afar_notes(machine: &str, text: &str) -> Vec<String> {
             .collect(),
         None => vec![afar_note(machine, text)],
     }
+}
+
+/// Queues a machine's notes for a parent: over the limits, the oldest go.
+pub fn queue_afar(queue: &mut Vec<String>, new: Vec<String>) {
+    queue.extend(new);
+    let mut bytes = 0;
+    let fits = |note: &&String| {
+        bytes += note.len();
+        bytes <= MAX_QUEUED_NOTE_BYTES
+    };
+    let kept = queue.iter().rev().take(MAX_QUEUED_NOTES).take_while(fits).count();
+    let dropped = queue.len() - kept;
+    if dropped > 0 {
+        queue.drain(..dropped);
+        let _ = writeln!(io::stderr(), "core: too many notes waiting: dropped the {dropped} oldest");
+    }
+}
+
+/// What follows the machine's name in the tag of a note from `machine`.
+pub fn after_machine<'a>(note: &'a str, machine: &str) -> Option<&'a str> {
+    let rest = note.strip_prefix("<h0x from=\"")?.strip_prefix(&attribute(machine))?;
+    rest.starts_with(['"', '/']).then_some(rest)
 }
 
 /// `(sender, body)` of every block of `text`, if all of it is blocks in the

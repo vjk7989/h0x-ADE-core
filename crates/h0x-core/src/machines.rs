@@ -2,12 +2,13 @@
 
 use crate::addr::check_name;
 use crate::rpc::RpcError;
+use crate::wire::MAX_PAYLOAD;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::io::{self, Write};
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
 #[derive(Serialize, Deserialize, JsonSchema, Clone)]
@@ -362,33 +363,38 @@ async fn dial_once(
     // A login may print a banner first: the reply is the first line that is one.
     let mut lines = BufReader::new(stdout);
     let reply = async {
-        let mut line = String::new();
+        let mut line = Vec::new();
         loop {
             line.clear();
-            match lines.read_line(&mut line).await {
-                Ok(1..) => match serde_json::from_str::<Value>(&line) {
-                    Ok(reply) if reply["id"] == 1 => return Some(reply),
+            match (&mut lines).take(MAX_PAYLOAD as u64).read_until(b'\n', &mut line).await {
+                Ok(n @ 1..) if n == MAX_PAYLOAD && !line.ends_with(b"\n") => {
+                    return Err(unreachable(to, "its greeting has a line too long to read"));
+                }
+                Ok(1..) => match serde_json::from_slice::<Value>(&line) {
+                    Ok(reply) if reply["id"] == 1 => return Ok(Some(reply)),
                     _ => continue,
                 },
-                _ => return None,
+                _ => return Ok(None),
             }
         }
     };
     let reply = tokio::time::timeout(Duration::from_secs(20), reply).await;
     let reply = match reply {
         Err(_) => return Err(unreachable(to, "no answer within 20 s")),
-        Ok(Some(reply)) => reply,
-        Ok(None) => {
+        Ok(Err(e)) => return Err(e),
+        Ok(Ok(Some(reply))) => reply,
+        Ok(Ok(None)) => {
             // Bounded: something it started may hold stderr open, and a dial
             // that never ends leaves the machine "connecting" for good.
-            let mut err = String::new();
+            let mut err = Vec::new();
             let status = tokio::time::timeout(Duration::from_secs(5), async {
-                let _ = stderr.read_to_string(&mut err).await;
+                let _ = (&mut stderr).take(MAX_PAYLOAD as u64).read_to_end(&mut err).await;
                 child.wait().await.ok().and_then(|s| s.code())
             })
             .await
             .ok()
             .flatten();
+            let err = String::from_utf8_lossy(&err);
             if !windows {
                 // Windows may find Git's sh but fail in its shim or mangle
                 // the script's quoting. Only our marker proves the script ran.
@@ -421,7 +427,7 @@ async fn dial_once(
                 ));
             }
             let why = err.lines().rfind(|l| !l.trim().is_empty()).unwrap_or("the connection closed");
-            return Err(unreachable(to, why.trim()));
+            return Err(unreachable(to, &shown(why.trim())));
         }
     };
     if windows && !is_windows(target) {
@@ -433,8 +439,21 @@ async fn dial_once(
             format!("h0x-core on {target} speaks another protocol generation"),
             format!("in a terminal, `{}` offers to update it", to.add()),
         )),
-        Some(e) => Err(RpcError::from_json(e)),
-        None => Ok(Dialed { child, stdin, stdout: lines, stderr, hello: reply["result"].clone() }),
+        Some(e) => {
+            let e = RpcError::from_json(e);
+            Err(RpcError { message: shown(&e.message), hint: shown(&e.hint), ..e })
+        }
+        None => {
+            let mut hello = reply["result"].clone();
+            for field in ["/version", "/core/name"] {
+                if let Some(v) = hello.pointer_mut(field)
+                    && let Some(text) = v.as_str()
+                {
+                    *v = shown(text).into();
+                }
+            }
+            Ok(Dialed { child, stdin, stdout: lines, stderr, hello })
+        }
     }
 }
 
@@ -470,7 +489,54 @@ fn run_there(paths: &crate::paths::Paths, to: Reach, command: &str, input: &[u8]
 }
 
 fn last_line(b: &[u8]) -> String {
-    String::from_utf8_lossy(b).lines().rfind(|l| !l.trim().is_empty()).unwrap_or_default().trim().to_string()
+    shown(String::from_utf8_lossy(b).lines().rfind(|l| !l.trim().is_empty()).unwrap_or_default().trim())
+}
+
+/// Text from the other computer, fit to print here and not endless.
+fn shown(text: &str) -> String {
+    crate::status::plain(&text.replace('\t', " ")).chars().take(500).collect()
+}
+
+/// One command run there: long enough to copy h0x-core over a slow link.
+const RUN_LIMIT: Duration = Duration::from_secs(30 * 60);
+
+/// Reads a pipe on its own thread, one byte past the limit at most.
+fn collect(pipe: impl std::io::Read + Send + 'static) -> std::sync::mpsc::Receiver<Vec<u8>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut kept = Vec::new();
+        let _ = std::io::Read::read_to_end(&mut std::io::Read::take(pipe, MAX_PAYLOAD as u64 + 1), &mut kept);
+        let _ = tx.send(kept);
+    });
+    rx
+}
+
+fn output(mut child: std::process::Child) -> Result<std::process::Output, &'static str> {
+    let deadline = Instant::now() + RUN_LIMIT;
+    let out = collect(child.stdout.take().expect("piped"));
+    let err = collect(child.stderr.take().expect("piped"));
+    let read = |pipe: std::sync::mpsc::Receiver<Vec<u8>>| match pipe
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+    {
+        Ok(bytes) if bytes.len() > MAX_PAYLOAD => Err("it printed too much"),
+        Ok(bytes) => Ok(bytes),
+        Err(_) => Err("it did not finish in time"),
+    };
+    let result = read(out).and_then(|stdout| {
+        let stderr = read(err)?;
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => return Ok(std::process::Output { status, stdout, stderr }),
+                Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
+                _ => return Err("it did not finish in time"),
+            }
+        }
+    });
+    if result.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    result
 }
 
 fn run_raw(
@@ -486,7 +552,7 @@ fn run_raw(
     let mut stdin = child.stdin.take().expect("piped");
     let input = input.to_vec();
     let feeder = std::thread::spawn(move || stdin.write_all(&input));
-    let out = child.wait_with_output().map_err(|e| unreachable(to, &e.to_string()))?;
+    let out = output(child).map_err(|why| unreachable(to, why))?;
     let _ = feeder.join();
     Ok(out)
 }

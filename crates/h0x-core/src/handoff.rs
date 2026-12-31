@@ -211,7 +211,8 @@ fn prompt_text(content: &Value) -> Option<String> {
 /// Files a tool touched and shell commands it ran (first `FILES` / `COMMANDS` kept).
 fn tool_use(input: &Value, files: &mut Vec<String>, commands: &mut Vec<String>) {
     let mut add = |f: &str| {
-        let f = clean(f).replace('\\', "/");
+        // A file name stays on its line.
+        let f = crate::status::plain(&f.replace(['\r', '\n', '\t', '\u{2028}', '\u{2029}'], " ")).replace('\\', "/");
         if !files.contains(&f) {
             files.push(f);
         }

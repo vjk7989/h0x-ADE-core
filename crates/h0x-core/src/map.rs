@@ -135,15 +135,16 @@ fn scan(mode: Mode, word: &str, rel: &str, text: &str) -> Vec<String> {
     let mut enclosing = String::from("-");
     // A byte order mark is not part of the first line.
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let rel = shown_text(rel);
     for (i, raw) in text.lines().enumerate() {
         let decl = parse_decl(raw);
         if let Some(d) = &decl {
-            enclosing.clone_from(&d.label);
+            enclosing = cut(&shown_text(&d.label));
         }
         if !has_word(raw, word, &[""]) {
             continue;
         }
-        let shown = cut(raw.trim());
+        let shown = cut(&shown_text(raw.trim()));
         let n = i + 1;
         match mode {
             Mode::Grep => out.push(format!("{rel}:{n}  {shown}")),
@@ -231,6 +232,11 @@ fn impl_label(after: &str) -> String {
         Some((tr, ty)) => format!("impl {} for {}", last(tr), last(ty)),
         None => format!("impl {}", last(&bare)).trim_end().to_string(),
     }
+}
+
+/// Fit to print, the tabs of source code kept.
+fn shown_text(s: &str) -> String {
+    s.split('\t').map(crate::status::plain).collect::<Vec<_>>().join("\t")
 }
 
 fn cut(s: &str) -> String {
