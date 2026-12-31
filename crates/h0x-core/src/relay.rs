@@ -9,6 +9,8 @@ use ghostty_vt::Terminal as Screen;
 
 const ESC: u8 = 0x1b;
 const BEL: u8 = 0x07;
+const CAN: u8 = 0x18;
+const SUB: u8 = 0x1a;
 /// Queries are short; anything longer is passed through unexamined.
 const MAX_CSI: usize = 64;
 const MAX_STRING: usize = 512;
@@ -17,6 +19,8 @@ const MAX_STRING: usize = 512;
 pub struct Relay {
     /// An escape sequence still arriving, kept back until it can be judged.
     held: Vec<u8>,
+    /// Viewers got a sequence an ESC cut off, and nothing that ends it yet.
+    open: bool,
     /// Inside an APC: how many reply bytes were waiting when it began.
     apc: Option<usize>,
     /// The program's latest win32-input-mode request (DEC 9001, ConPTY's ask
@@ -26,7 +30,11 @@ pub struct Relay {
 
 enum Seq {
     Pending,
-    Done { maybe_query: bool },
+    Done {
+        maybe_query: bool,
+    },
+    /// An ESC ended what came before: a new sequence starts at this index.
+    Restart(usize),
 }
 
 impl Relay {
@@ -64,36 +72,71 @@ impl Relay {
                 continue;
             }
             self.held.push(b);
-            if let Seq::Done { maybe_query } = self.judge() {
-                let seq = std::mem::take(&mut self.held);
-                if maybe_query {
-                    let before = screen.pending_responses();
-                    screen.write(&seq);
-                    if screen.pending_responses() == before {
-                        out.extend_from_slice(&seq); // not answered here: the viewer may
+            loop {
+                match self.judge() {
+                    Seq::Pending => break,
+                    Seq::Restart(at) => {
+                        let next = self.held.split_off(at);
+                        let cut = std::mem::replace(&mut self.held, next);
+                        self.cut_off(screen, &mut out, &cut);
                     }
-                } else {
-                    if let Some(on) = win32_input(&seq) {
-                        self.win32_input = Some(on);
-                    }
-                    if seq == b"\x1b_" {
-                        self.apc = Some(screen.pending_responses());
-                    }
-                    pass(screen, &mut out, &seq);
-                    // An APC ends with ST; whatever the screen answered to it goes.
-                    if seq == b"\x1b\\"
-                        && let Some(keep) = self.apc.take()
-                    {
-                        screen.drop_responses_after(keep);
+                    Seq::Done { maybe_query } => {
+                        self.release(screen, &mut out, maybe_query);
+                        run = i + 1;
+                        break;
                     }
                 }
-                run = i + 1;
             }
         }
         if self.held.is_empty() {
             pass(screen, &mut out, &input[run..]);
         }
         out
+    }
+
+    /// Passes on the held sequence, now that it is complete.
+    fn release(&mut self, screen: &mut Screen, out: &mut Vec<u8>, maybe_query: bool) {
+        let seq = std::mem::take(&mut self.held);
+        let open = std::mem::take(&mut self.open);
+        if maybe_query {
+            let before = screen.pending_responses();
+            screen.write(&seq);
+            if screen.pending_responses() == before {
+                out.extend_from_slice(&seq); // not answered here: the viewer may
+            } else if open {
+                out.extend_from_slice(b"\x1b\\"); // the dropped query's ESC would have ended it
+            }
+        } else {
+            if let Some(on) = win32_input(&seq) {
+                self.win32_input = Some(on);
+            }
+            if seq == b"\x1b_" {
+                self.apc = Some(screen.pending_responses());
+            }
+            pass(screen, out, &seq);
+            // An APC ends with ST; whatever the screen answered to it goes.
+            if seq == b"\x1b\\"
+                && let Some(keep) = self.apc.take()
+            {
+                screen.drop_responses_after(keep);
+            }
+        }
+    }
+
+    /// Passes on a sequence an ESC cut off; that ESC stays held.
+    fn cut_off(&mut self, screen: &mut Screen, out: &mut Vec<u8>, cut: &[u8]) {
+        if cut.get(1).is_some_and(|&kind| is_query(kind, &cut[2..])) {
+            let before = screen.pending_responses();
+            screen.write(cut);
+            screen.write(&[ESC]); // the screen answers once it sees the string ended
+            if screen.pending_responses() != before {
+                return;
+            }
+            out.extend_from_slice(cut);
+        } else {
+            pass(screen, out, cut);
+        }
+        self.open = true;
     }
 
     /// A viewer missed a sequence too large to replay. Consume just its tail,
@@ -128,6 +171,13 @@ impl Relay {
         let last = *h.last().expect("held starts with ESC");
         match h.get(1) {
             None => Seq::Pending,
+            Some(&ESC) if h.len() == 2 => Seq::Restart(1),
+            Some(b']' | b'P') if h.len() > 3 && h[h.len() - 2] == ESC && last != b'\\' => Seq::Restart(h.len() - 2),
+            Some(b'[') if h.len() > 2 && last == ESC => Seq::Restart(h.len() - 1),
+            // Ghostty answers a cancelled DCS query too.
+            Some(&kind) if last == CAN || last == SUB => {
+                Seq::Done { maybe_query: h.len() > 2 && is_query(kind, &h[2..h.len() - 1]) }
+            }
             Some(b'[') if h.len() > 2 && (0x40..=0x7e).contains(&last) => {
                 Seq::Done { maybe_query: b"cnpqtu".contains(&last) }
             }
@@ -136,13 +186,8 @@ impl Relay {
             Some(b']') | Some(b'P') => {
                 let ended = last == BEL && h[1] == b']' || h.ends_with(b"\x1b\\") && h.len() > 3;
                 if ended {
-                    let body = &h[2..];
-                    let query = match h[1] {
-                        b']' => body.contains(&b'?'),
-                        _ => body.starts_with(b"$q") || body.starts_with(b"+q"),
-                    };
-                    Seq::Done { maybe_query: query }
-                } else if h.len() > MAX_STRING {
+                    Seq::Done { maybe_query: is_query(h[1], &h[2..]) }
+                } else if h.len() > MAX_STRING && last != ESC {
                     Seq::Done { maybe_query: false }
                 } else {
                     Seq::Pending
@@ -150,6 +195,15 @@ impl Relay {
             }
             Some(_) => Seq::Done { maybe_query: false },
         }
+    }
+}
+
+/// Whether an OSC (`]`) or DCS (`P`) string asks for something.
+fn is_query(kind: u8, body: &[u8]) -> bool {
+    match kind {
+        b']' => body.contains(&b'?'),
+        b'P' => body.starts_with(b"$q") || body.starts_with(b"+q"),
+        _ => false,
     }
 }
 
@@ -280,11 +334,248 @@ mod tests {
     }
 
     #[test]
+    fn a_cancelled_string_is_passed_on_at_once() {
+        for input in [b"\x1b]2;t\x18after".as_slice(), b"\x1bPq\x1aafter", b"\x1b]11;?\x18after"] {
+            let mut screen = Screen::new(80, 24, 1 << 20);
+            let mut relay = Relay::default();
+            assert_eq!(feed_bytewise(&mut relay, &mut screen, input), input);
+            assert!(relay.idle());
+        }
+        let mut screen = Screen::new(80, 24, 1 << 20);
+        let mut relay = Relay::default();
+        assert_eq!(feed_bytewise(&mut relay, &mut screen, b"\x1bP$qm\x18after"), b"after");
+    }
+
+    #[test]
+    fn a_bare_esc_ends_a_string_and_starts_the_next_sequence() {
+        for split in [false, true] {
+            for (input, expected) in [
+                (b"\x1b]2;t\x1b[1mbold".as_slice(), b"\x1b]2;t\x1b[1mbold".as_slice()),
+                (b"\x1b]2;t\x1b[c.", b"\x1b]2;t\x1b\\."),
+                (b"\x1b]11;?\x1b[1m.", b"\x1b[1m."),
+                (b"\x1b[1\x1b[c.", b"\x1b[1\x1b\\."),
+            ] {
+                let mut screen = Screen::new(80, 24, 1 << 20);
+                let mut relay = Relay::default();
+                let out =
+                    if split { feed_bytewise(&mut relay, &mut screen, input) } else { relay.feed(&mut screen, input) };
+                assert_eq!(String::from_utf8_lossy(&out), String::from_utf8_lossy(expected), "split={split}");
+                assert!(relay.idle());
+            }
+        }
+    }
+
+    #[test]
     fn long_strings_pass_through_untouched() {
         let mut screen = Screen::new(80, 24, 1 << 20);
         let mut relay = Relay::default();
         let long = format!("\x1b]52;c;{}?\x07after", "A".repeat(2000));
         let out = feed_bytewise(&mut relay, &mut screen, long.as_bytes());
         assert_eq!(out, long.as_bytes());
+    }
+
+    /// Feeds the reads; returns what viewers got and the core's screen. A viewer
+    /// that answers too would make the program see an answer twice.
+    fn relayed(reads: &[&[u8]]) -> (Vec<u8>, Screen) {
+        let mut screen = Screen::new(80, 24, 1 << 20);
+        let mut relay = Relay::default();
+        let out: Vec<u8> = reads.iter().flat_map(|r| relay.feed(&mut screen, r)).collect();
+        let mut viewer = Screen::new(80, 24, 1 << 20);
+        viewer.write(&out);
+        let input = || String::from_utf8_lossy(&reads.concat()).into_owned();
+        assert!(relay.idle(), "held back: {:?}", input());
+        assert!(viewer.take_responses().is_empty(), "answered twice: {:?}", input());
+        assert_eq!(viewer.plain_text(), screen.plain_text(), "{:?}", input());
+        assert_eq!(viewer.title(), screen.title(), "{:?}", input());
+        (out, screen)
+    }
+
+    /// The input whole, cut in two at every position, and byte by byte.
+    fn every_split(input: &[u8]) -> Vec<Vec<&[u8]>> {
+        let mut all: Vec<Vec<&[u8]>> = (0..input.len()).map(|at| vec![&input[..at], &input[at..]]).collect();
+        all.push(input.chunks(1).collect());
+        all
+    }
+
+    #[test]
+    fn viewers_get_exactly_the_input_without_a_query_however_it_is_read() {
+        for (input, text, title) in [
+            ("", "", ""),
+            ("\x1b\x18a", "a", ""),
+            ("\x1b\x1aa", "a", ""),
+            ("\x1b[31\x18ma", "ma", ""),
+            ("\x1b[\x1aca", "ca", ""),
+            ("\x1b[31\x1b[1ma", "a", ""),
+            ("\x1b[\x1b\\a", "a", ""),
+            ("\x1b[3\x1b]2;t\x07a", "a", "t"),
+            ("\x1b]\x18a", "a", ""),
+            ("\x1bP\x1aa", "a", ""),
+            ("\x1b]\x1b\\a", "a", ""),
+            ("\x1bP\x1b\\a", "a", ""),
+            ("\x1b\x1b\\a", "a", ""),
+            ("\x1b\x1b\x1b[1ma", "a", ""),
+            ("\x1b]2;t\x1b\x1b\\a", "a", "t"),
+            ("\x1b]2;t\x1b\x18a", "a", "t"),
+            ("\x1b]11;?\x18a", "a", ""),
+            ("\x1b]2;one\x1b]2;two\x1bPq\x1b]2;three\x07a", "a", "three"),
+            ("\x1b]2;\u{dc}ber \u{5708}\x07a", "a", "\u{dc}ber \u{5708}"),
+            ("\x1b]2;\u{dc}\x1b[1ma\u{dc}", "a\u{dc}", "\u{dc}"),
+        ] {
+            for reads in every_split(input.as_bytes()) {
+                let (out, mut screen) = relayed(&reads);
+                assert_eq!(String::from_utf8_lossy(&out), input);
+                assert!(screen.take_responses().is_empty(), "{input:?}");
+                assert_eq!((screen.plain_text().trim_end(), screen.title().as_str()), (text, title), "{input:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_answered_query_after_cut_off_sequences_never_reaches_viewers() {
+        for (input, expected) in [
+            ("\x1b\x1b[c.", "\x1b\x1b\\."),
+            ("\x1b[1\x1b[c.", "\x1b[1\x1b\\."),
+            ("\x1b[\x1b]11;?\x07.", "\x1b[\x1b\\."),
+            ("\x1b[1\x1b]2;t\x1b[c.", "\x1b[1\x1b]2;t\x1b\\."),
+            ("\x1b]\x1b[c.", "\x1b]\x1b\\."),
+            ("\x1bPq\x1b[6n.", "\x1bPq\x1b\\."),
+            ("\x1b]2;t\x18\x1b[c.", "\x1b]2;t\x18."),
+            ("\x1b[1\x18\x1b[c.", "\x1b[1\x18."),
+            ("\x1b]2;a\x1b]2;b\x1b]2;c\x1b[c.", "\x1b]2;a\x1b]2;b\x1b]2;c\x1b\\."),
+            // The title stays open across a dropped query that was itself cut off.
+            ("\x1b]2;t\x1b]11;?\x1b[6n.", "\x1b]2;t\x1b\\."),
+            ("\x1b]2;t\x1b]11;?\x1b[1m.", "\x1b]2;t\x1b[1m."),
+            ("\x1b]11;?\x1b\x1b\\.", "\x1b\x1b\\."),
+            ("\x1bP$qm\x1b[1m.", "\x1b[1m."),
+            ("\x1bP$qm\x1b\\.", "."),
+            // Not answered here, so the viewer may.
+            ("\x1bP+q544e\x1b[1m.", "\x1bP+q544e\x1b[1m."),
+            ("\x1bP+q544e\x1b[c.", "\x1bP+q544e\x1b\\."),
+        ] {
+            let mut bare = Screen::new(80, 24, 1 << 20);
+            bare.write(input.as_bytes());
+            let answers = bare.take_responses();
+            for reads in every_split(input.as_bytes()) {
+                let (out, mut screen) = relayed(&reads);
+                assert_eq!(String::from_utf8_lossy(&out), expected, "{input:?}");
+                assert_eq!(screen.take_responses(), answers, "each answered once: {input:?}");
+                assert_eq!(screen.plain_text().trim_end(), ".", "{input:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_cancelled_query_is_never_answered_twice() {
+        for query in ["\x1bP$qm", "\x1bP$q q", "\x1bP+q544e", "\x1b]11;?", "\x1b]2;t\x1bP$qm"] {
+            for cancel in ["\x18", "\x1a"] {
+                let input = format!("{query}{cancel}after");
+                for reads in every_split(input.as_bytes()) {
+                    let (_, screen) = relayed(&reads);
+                    assert_eq!(screen.plain_text().trim_end(), "after", "{input:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_sequence_may_end_right_at_the_length_limit() {
+        for len in MAX_STRING - 1..=MAX_STRING + 2 {
+            for opener in ["\x1b]2;", "\x1bPq"] {
+                let string = format!("{opener}{}", "A".repeat(len - opener.len()));
+                for end in ["\x18", "\x1a", "\x1b\\", "\x1b[1m", "\x1b\x1b\\", "\x1b\x18"] {
+                    let input = format!("{string}{end}after");
+                    for reads in [vec![input.as_bytes()], input.as_bytes().chunks(1).collect()] {
+                        let (out, screen) = relayed(&reads);
+                        assert!(out == input.as_bytes(), "{len} {end:?}");
+                        assert_eq!(screen.plain_text().trim_end(), "after", "{len} {end:?}");
+                    }
+                }
+                if len <= MAX_STRING {
+                    let input = format!("{string}\x1b[cafter");
+                    let (out, _) = relayed(&input.as_bytes().chunks(1).collect::<Vec<_>>());
+                    assert!(out == format!("{string}\x1b\\after").as_bytes(), "{len}");
+                }
+            }
+        }
+        for len in MAX_CSI - 1..=MAX_CSI + 2 {
+            for end in ["\x18", "\x1b[1m", "\x1b\\"] {
+                let input = format!("\x1b[{}{end}after", "1".repeat(len - 2));
+                let (out, screen) = relayed(&input.as_bytes().chunks(1).collect::<Vec<_>>());
+                assert_eq!(String::from_utf8_lossy(&out), input);
+                assert_eq!(screen.plain_text().trim_end(), "after", "{len} {end:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_image_and_a_status_report_right_after_a_cut_off_string_still_work() {
+        for cut in ["\x1b]2;t\x18", "\x1b]2;t\x1a", "\x1b]2;t", "\x1bPq", "\x1b[1", "\x1b"] {
+            let input = format!("{cut}\x1b_Gi=1,a=q,s=1,v=1,f=24;AAAA\x1b\\{cut}\x1b]7501;state=working\x1b\\.\x1b[6n");
+            for reads in every_split(input.as_bytes()) {
+                let mut screen = Screen::new(80, 24, 1 << 20);
+                let mut relay = Relay::default();
+                let out: Vec<u8> = reads.iter().flat_map(|r| relay.feed(&mut screen, r)).collect();
+                assert_eq!(String::from_utf8_lossy(&out), input[..input.len() - 4]);
+                let replies = screen.take_responses();
+                assert_eq!(String::from_utf8_lossy(&replies), "\x1b[1;2R", "no image reply: {input:?}");
+                let states: Vec<_> = screen.take_status_reports().iter().map(|r| r.state).collect();
+                assert_eq!(states, ["working"], "{input:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_viewer_shows_what_the_core_shows_for_mixed_up_sequences() {
+        let pieces = [
+            "a",
+            "b\u{dc}\u{5708}",
+            "\r\n",
+            "\\",
+            "\x18",
+            "\x1a",
+            "\x1b",
+            "\x1b\\",
+            "\x1b[1m",
+            "\x1b[",
+            "\x1b[1",
+            "\x1b[c",
+            "\x1b[6n",
+            "\x1b]",
+            "\x1b]2;t\u{dc}",
+            "\x1b]2;u\x07",
+            "\x1b]11;?",
+            "\x1b]11;?\x07",
+            "\x1bPq",
+            "\x1bP+q544e",
+            "\x1bP$qm",
+            "\x1b_Gi=1,q=2;AAAA\x1b\\",
+            "\x1b]7501;state=working\x1b\\",
+        ];
+        let mut seed = 57u64;
+        let mut below = |n: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % n
+        };
+        for _ in 0..1000 {
+            let mut input: String = (0..=below(10)).map(|_| pieces[below(pieces.len())]).collect();
+            input.push_str(".\x1b\\end");
+            let mut reads = Vec::new();
+            let mut rest = input.as_bytes();
+            while !rest.is_empty() {
+                let (read, later) = rest.split_at(1 + below(rest.len().min(12)));
+                reads.push(read);
+                rest = later;
+            }
+            let (out, mut screen) = relayed(&reads);
+            let mut bare = Screen::new(80, 24, 1 << 20);
+            bare.write(input.as_bytes());
+            let answers = screen.take_responses();
+            assert_eq!(answers, bare.take_responses(), "{input:?}");
+            assert_eq!(screen.plain_text(), bare.plain_text(), "{input:?}");
+            assert_eq!(screen.take_status_reports().len(), bare.take_status_reports().len(), "{input:?}");
+            if answers.is_empty() {
+                assert_eq!(String::from_utf8_lossy(&out), input);
+            }
+        }
     }
 }
