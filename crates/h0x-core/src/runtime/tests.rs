@@ -466,7 +466,7 @@ fn a_new_holder_of_another_build_reports_both_identities() {
         io::Write::write_all(&mut holder, &proto::json_frame(proto::WELCOME, 0, &welcome)).unwrap();
         assert_eq!(proto::read(&mut holder).unwrap().unwrap().0, proto::DRAIN);
     });
-    let err = core.take_over(stream, true, &root.join("run/core.holder.x.sock"), None).unwrap_err().to_string();
+    let err = core.take_over(stream, true, &root.join("run/core.holder.x.sock"), HOLDER_WAIT).unwrap_err().to_string();
     assert!(err.contains("other-build"), "{err}");
     assert!(err.contains(&crate::client::build_id()), "{err}");
     assert!(core.lock().holders.is_empty());
@@ -555,7 +555,7 @@ fn on_fake_holder(root: &std::path::Path, answers: &[&str]) -> (Arc<Core>, u32, 
             });
         }
     });
-    core.take_over(platform::connect(&socket).unwrap(), false, &socket, None).unwrap();
+    core.take_over(platform::connect(&socket).unwrap(), false, &socket, HOLDER_WAIT).unwrap();
     (core, id, reports)
 }
 

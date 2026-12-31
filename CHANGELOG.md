@@ -22,7 +22,7 @@
 - The panel closes a connection that stops taking data.
 - `tailscale serve`, cloudflared and ssh end with the panel, even when the panel is killed.
 
-- Release downloads now stop when they stall, run too long or are far larger than expected, also in the install scripts.
+- Release downloads now stop when they stall for a minute or are far larger than expected, and a slow one still finishes, also in the install scripts.
 - On Linux and macOS the temporary download folder is readable by its owner only.
 - `update --force` without `--version` no longer installs a "latest" release older than the running one.
 - Worktree commands no longer treat a folder as a bare git repository on their own; open a project through a checkout or its `.git` file.
@@ -40,6 +40,15 @@
 - A terminal that started is reported as started when the disk is full.
 - A finished update is no longer reported as failed when `last-good.json` can't be written; the answer has a `warning`.
 - The Token Saver total and the agent usage totals no longer restart from zero when their file can't be read for a moment. A file with broken content is kept beside the new one.
+
+### Fixed
+- A terminal whose folder or program is on a drive that does not answer holds up only itself. Starting one there says after 8 seconds that the folder does not answer.
+- Core starts even when the background process of earlier terminals does not answer. Those terminals stay listed, and core reaches them again by itself when it answers.
+- A terminal that lost its connection twice in a row is reconnected by itself. Until then it says that it does not answer, instead of taking keys that go nowhere.
+- Kept terminals in a folder on a missing network drive start in the home folder instead of holding up core.
+- Agents on a connected computer that is off or out of reach no longer count as working.
+- Locking, unpairing or resetting remote control always wins over a sign-in that is being checked, also from another h0x-core.
+- A parent agent is told about a child that finished before core restarted, once.
 
 ## [0.1.35] - 2026-12-31
 

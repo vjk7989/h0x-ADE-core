@@ -1569,7 +1569,7 @@ fn note_from(id: u32, sender: &str, text: &str) -> Value {
 }
 
 fn waiting_notes(core: &Core, id: u32) -> Vec<String> {
-    core.lock().afar_notes.get(&id).cloned().unwrap_or_default()
+    core.lock().reg.afar_notes.get(&id).cloned().unwrap_or_default()
 }
 
 #[tokio::test]
@@ -1760,10 +1760,10 @@ async fn notes_of_two_machines_share_one_limit_and_none_wait_with_notes_off() {
     let first = (50..100).map(|n| format!("<h0x from=\"rohan/t7\">a{n}</h0x>"));
     let then = (0..150).map(|n| format!("<h0x from=\"rohan2/t7\">b{n}</h0x>"));
     assert_eq!(waiting_notes(&core, id), first.chain(then).collect::<Vec<_>>());
-    core.lock().afar_notes.clear();
+    core.lock().reg.afar_notes.clear();
     std::fs::write(&core.paths.config, "notes = false\n").unwrap();
     note(&machine, "off".into()).await;
-    assert!(core.lock().afar_notes.is_empty());
+    assert!(core.lock().reg.afar_notes.is_empty());
     std::fs::write(&core.paths.config, "notes = true\n").unwrap();
     note(&machine, "on".into()).await;
     assert_eq!(waiting_notes(&core, id), ["<h0x from=\"rohan/t7\">on</h0x>"]);
@@ -1867,12 +1867,13 @@ async fn removing_a_renamed_machine_takes_its_waiting_notes_and_calls_along() {
 /// A note from rohan that is on its way to be typed, but waits for a person's draft.
 async fn note_held_by_a_draft(core: &Arc<Core>, id: u32) {
     core.lock().gates.entry(id).or_default().viewer(b"half a line", true);
-    core.lock().afar_notes.insert(id, vec!["<h0x from=\"rohan/t7\">0</h0x>".into()]);
+    core.lock().reg.afar_notes.insert(id, vec!["<h0x from=\"rohan/t7\">0</h0x>".into()]);
     let jobs = core.jobs_rx.lock().unwrap().take().unwrap();
     tokio::spawn(core.clone().run_jobs(jobs));
     core.jobs.send(crate::notes::Job::Notes(id)).ok().unwrap();
     let start = std::time::Instant::now();
-    while core.lock().afar_notes.contains_key(&id) {
+    // It stays in the queue until it is typed; the attempt holds the turn to send.
+    while core.lock().sends.get(&id).is_none_or(|turn| turn.try_lock().is_ok()) {
         assert!(start.elapsed() < Duration::from_secs(10), "the note is taken up");
         tokio::time::sleep(Duration::from_millis(5)).await;
     }

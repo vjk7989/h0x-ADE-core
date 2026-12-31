@@ -86,11 +86,11 @@ pub(crate) fn curl(url: &str, to: &Path, max: u64) -> Result<(), RpcError> {
     // arguments in the ANSI code page, which cannot spell every user name.
     let (Some(dir), Some(name)) = (to.parent(), to.file_name()) else { return Err(failed()) };
     // Quiet: our error says what failed, and piped stderr is one JSON error.
+    // A limit on silence, not on the whole time: a slow download may take as long as it needs.
     let ok = Command::new("curl")
         .current_dir(dir)
         .args(["-fsL", "--proto", proto, "--proto-redir", proto, "--retry", "2", "--connect-timeout", "10"])
-        .args(["--speed-limit", "1024", "--speed-time", "60", "--max-time", "3600"])
-        .args(["--max-filesize", &max.to_string(), "-o"])
+        .args(["--speed-limit", "1024", "--speed-time", "60", "--max-filesize", &max.to_string(), "-o"])
         .arg(name)
         .arg(url)
         .stderr(std::process::Stdio::null())
@@ -1082,7 +1082,6 @@ exec curl "$@"
         for pair in [
             ["--speed-limit", "1024"],
             ["--speed-time", "60"],
-            ["--max-time", "3600"],
             ["--max-filesize", "1000"],
             ["--connect-timeout", "10"],
             ["--retry", "2"],

@@ -45,9 +45,9 @@ trap 'rm -rf "$tmp" "$bin/h0x-core.staged"' EXIT
 proto='=https'
 [ -n "${H0X_CORE_RELEASES_URL:-}" ] && proto='=https,http'
 
-# get <most bytes> <url> <file>: a download that stalls, never ends or is too large fails.
+# get <most bytes> <url> <file>: a minute at almost nothing or a file that is too large fails; slow may take its time.
 get() {
-  curl -fsSL --proto "$proto" --proto-redir "$proto" --speed-limit 1024 --speed-time 60 --max-time 3600 \
+  curl -fsSL --proto "$proto" --proto-redir "$proto" --speed-limit 1024 --speed-time 60 \
     --max-filesize "$1" "$2" -o "$3"
 }
 

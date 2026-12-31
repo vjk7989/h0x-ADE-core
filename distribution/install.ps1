@@ -52,8 +52,9 @@ New-Item -ItemType Directory -Force $tmp | Out-Null
 # A download that stalls, never ends or is over $max bytes fails.
 function Get-File($url, $name, $max = 1048576) {
     Push-Location -LiteralPath $tmp
+    # A minute at almost nothing ends it; a slow download may take as long as it needs.
     try {
-        curl.exe -fsSL --proto "=https" --proto-redir "=https" --speed-limit 1024 --speed-time 60 --max-time 3600 --max-filesize $max $url -o $name
+        curl.exe -fsSL --proto "=https" --proto-redir "=https" --speed-limit 1024 --speed-time 60 --max-filesize $max $url -o $name
     } finally { Pop-Location }
 }
 try {

@@ -191,6 +191,10 @@ fn totp_step(seed: &[u8], code: &str, now_ms: u64) -> Option<u64> {
     found
 }
 
+pub(super) fn locked() -> RpcError {
+    RpcError::new("bridge", "remote control is locked", "unlock it on that machine")
+}
+
 impl Bridge {
     /// Turns the login on for `user` (replacing any earlier one: new seed, new
     /// recovery codes) and signs out the browsers that had signed in. A `None`
@@ -267,6 +271,9 @@ impl Bridge {
         let created_ms = login.created_ms;
         let _held = self.exclusive()?;
         let mut st = self.load()?;
+        if st.locked {
+            return Err(locked());
+        }
         let Some(login) = st.login.as_mut().filter(|l| l.created_ms == created_ms) else { return Ok(false) };
         let recovery = login.recovery.iter().position(|h| same(h.as_bytes(), used.as_bytes()));
         match (step, recovery) {
@@ -281,6 +288,7 @@ impl Bridge {
 
 /// Removes the web sessions made by a login: how many.
 fn revoke(st: &mut State) -> usize {
+    st.revokes += 1;
     let gone: Vec<String> = st
         .identities
         .iter()

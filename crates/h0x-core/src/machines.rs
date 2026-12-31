@@ -950,7 +950,6 @@ mod tests {
         assert_eq!(collect(io::repeat(b'x')).recv().unwrap().len(), MAX_PAYLOAD + 1);
     }
 
-
     #[test]
     fn text_from_the_other_computer_is_fit_to_print_and_at_most_500_characters() {
         assert_eq!(shown(""), "");

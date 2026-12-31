@@ -186,24 +186,27 @@ fn emit(line: &Value) {
 }
 
 impl Bridge {
-    /// A web device that signed in with the login `name`: its identity, session token (hashed) and device key.
+    /// A web device that signed in with the login: its identity, session token (hashed) and device key.
     fn add_login_session(
         &self,
         label: String,
-        set_ms: Option<u64>,
         user: &str,
         token: &str,
         device: &[u8],
         now: u64,
+        epoch: (u64, u64),
     ) -> Result<super::Identity, RpcError> {
         let _held = self.exclusive()?;
         let mut st = self.load()?;
         if st.locked {
-            return Err(RpcError::new("bridge", "remote control is locked", "unlock it on that machine"));
+            return Err(super::login::locked());
         }
-        // `login set` or `login off` since the password was checked: that check is void.
-        if st.login.as_ref().map(|l| l.created_ms) != set_ms {
-            return Err(RpcError::new("bridge", "the browser login changed; nothing was signed in", "sign in again"));
+        if (st.locks, st.revokes) != epoch {
+            return Err(RpcError::new(
+                "bridge",
+                "remote control was locked or its login changed meanwhile",
+                "sign in again",
+            ));
         }
         st.last_id += 1;
         let identity =
@@ -220,6 +223,12 @@ impl Bridge {
     fn add_session(&self, user: &str, token: &str, device: &[u8], now: u64) -> Result<(), RpcError> {
         let _held = self.exclusive()?;
         let mut st = self.load()?;
+        if st.locked {
+            return Err(super::login::locked());
+        }
+        if !st.identities.iter().any(|i| i.transport == "web" && i.user_id == user) {
+            return Err(RpcError::new("bridge", "this device was unpaired meanwhile", "pair it again"));
+        }
         st.sessions.insert(user.into(), sha::hex(&sha::sha256(token.as_bytes())));
         st.session_times.insert(user.into(), now);
         st.devices.insert(user.into(), e2e::b64(device));
@@ -809,8 +818,8 @@ impl Web {
             let _ = if failed { bridge.audit_failed(entry) } else { bridge.audit(entry) };
         };
         let status = self.bridge.lock().unwrap().login_status();
-        let set_ms = match status {
-            Ok(s) if s.enabled => s.created_ms,
+        match status {
+            Ok(s) if s.enabled => {}
             Ok(_) => return refuse_code("login_off", "browser login is off", None),
             Err(e) => return refuse(&e.message),
         };
@@ -827,7 +836,15 @@ impl Web {
             return locked_out(left);
         }
         // A locked bridge signs no one in, and must not spend a code finding out.
-        let bridge_locked = self.bridge.lock().unwrap().locked();
+        // Both read before the password check: a lock, a reset or a new login after this voids it.
+        let (epoch, bridge_locked) = {
+            let bridge = self.bridge.lock().unwrap();
+            (bridge.epoch(), bridge.locked())
+        };
+        let epoch = match epoch {
+            Ok(epoch) => epoch,
+            Err(e) => return refuse(&e.message),
+        };
         match bridge_locked {
             Ok(false) => {}
             Ok(true) => return refuse("remote control is locked"),
@@ -870,7 +887,7 @@ impl Web {
         let mut secret = [0u8; 32];
         crate::platform::random_bytes(&mut secret);
         let session = sha::hex(&secret);
-        let added = self.bridge.lock().unwrap().add_login_session(label, set_ms, &user, &session, &device_key, now);
+        let added = self.bridge.lock().unwrap().add_login_session(label, &user, &session, &device_key, now, epoch);
         let me = match added {
             Ok(me) => me,
             Err(e) => return refuse(&e.message),

@@ -337,7 +337,8 @@ async fn skills_scan(core: Ctx<'_>, p: SkillsScanParams) -> Result<SkillsScanRes
     }
     let on = crate::config::load(&core.paths.config).map(|c| c.skill_scan == Some(true)).unwrap_or(false);
     let cwd = std::path::PathBuf::from(&p.cwd);
-    if !on || !cwd.is_absolute() || !cwd.is_dir() {
+    let folder = cwd.clone();
+    if !on || !cwd.is_absolute() || crate::exec::look(move || folder.is_dir()).await != Some(true) {
         return Ok(no);
     }
     if SCAN_RUNNING.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
@@ -444,6 +445,9 @@ async fn terminal_get(core: Ctx<'_>, p: TerminalParams) -> Result<Public, RpcErr
 async fn terminal_kill(core: Ctx<'_>, p: TerminalParams) -> Result<Public, RpcError> {
     let id = resolve(core, &p.terminal)?;
     if core.lock().reg.terminals.get(&id).is_some_and(|t| t.is_live()) {
+        // A link that just broke is usually back at once.
+        core.wait_for(Duration::from_secs(3), |st| st.reachable(id).is_ok()).await;
+        core.lock().reachable(id)?;
         core.lock().killing.insert(id);
         core.kill(&[id]).await;
     }

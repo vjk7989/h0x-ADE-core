@@ -73,7 +73,13 @@ pub fn serve() -> io::Result<()> {
     // env var that is removed here so terminals never inherit it.
     let handed = std::env::var_os(crate::exec::LAUNCH_DIR_VAR).map(std::path::PathBuf::from);
     unsafe { std::env::remove_var(crate::exec::LAUNCH_DIR_VAR) };
-    if let Some(start) = crate::exec::pick_launch_dir(handed, std::env::current_dir().ok()) {
+    let current = std::env::current_dir().ok();
+    let (found, picked) = std::sync::mpsc::channel();
+    let (h, c) = (handed.clone(), current.clone());
+    std::thread::spawn(move || found.send(crate::exec::pick_launch_dir(h, c)));
+    // On a drive that does not answer now: kept unchecked, it may answer when used.
+    let start = picked.recv_timeout(std::time::Duration::from_secs(3)).unwrap_or_else(|_| handed.or(current));
+    if let Some(start) = start {
         let _ = crate::exec::LAUNCH_DIR.set(start);
     }
     if let Err(e) = std::env::set_current_dir(&paths.state) {
@@ -86,7 +92,8 @@ pub fn serve() -> io::Result<()> {
     let core = Core::start(paths, info)?;
     let bound = AsyncListener::bind(&socket)?;
 
-    tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    let served = runtime.block_on(async {
         let mut listener = AsyncListener::serve(bound)?;
         crate::restart::discard(&core.paths);
         let kept = core.clone();
@@ -100,6 +107,7 @@ pub fn serve() -> io::Result<()> {
         if let Some(jobs) = core.jobs_rx.lock().unwrap_or_else(|p| p.into_inner()).take() {
             tokio::spawn(core.clone().run_jobs(jobs));
         }
+        core.resume_notes();
         crate::remote::start_all(&core);
         tokio::spawn(core.clone().watch_foreground());
         tokio::spawn(core.clone().watch_awake());
@@ -129,7 +137,10 @@ pub fn serve() -> io::Result<()> {
         }
         platform::remove_endpoint(&socket);
         finish(&core).await
-    })
+    });
+    // Blocking work on a dead drive would otherwise keep this core, and its lock, for ever.
+    runtime.shutdown_timeout(std::time::Duration::from_secs(5));
+    served
 }
 
 /// Finish queued registry work before the runtime cancels its tasks (which still own Core).

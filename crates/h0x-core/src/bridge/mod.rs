@@ -103,6 +103,9 @@ struct State {
     /// whichever process locked (ADR-061 addendum).
     #[serde(default)]
     locks: u64,
+    /// Times everyone was unpaired or the login changed: a sign-in begun before is void.
+    #[serde(default)]
+    revokes: u64,
     /// Web devices: their user id and the SHA-256 of their session token.
     #[serde(default)]
     sessions: BTreeMap<String, String>,
@@ -160,6 +163,12 @@ impl Bridge {
 
     pub fn at(dir: PathBuf, config: BridgeConfig) -> Bridge {
         Bridge { dir, config, recent: HashMap::new(), tokens: HashMap::new(), failures: Mutex::default() }
+    }
+
+    /// What voids a sign-in in progress when it changes: a lock, unpairing everyone, a new login.
+    fn epoch(&self) -> Result<(u64, u64), RpcError> {
+        let st = self.load()?;
+        Ok((st.locks, st.revokes))
     }
 
     /// The state, or empty when there is none. A file that isn't a JSON
@@ -310,6 +319,9 @@ impl Bridge {
     pub fn unpair(&self, id: Option<u32>) -> Result<usize, RpcError> {
         let _held = self.exclusive()?;
         let mut st = self.load()?;
+        if id.is_none() {
+            st.revokes += 1;
+        }
         let before = st.identities.len();
         st.identities.retain(|i| id.is_some_and(|id| i.id != id));
         // An unpaired device's session goes with it.

@@ -3327,7 +3327,7 @@ const WRITERS: [(&str, Writer); 12] = [
     ("session_user", |b| b.session_user("token", &[1; 65], T).map(drop)),
     ("login_set", |b| b.login_set("ana", Some(PASSWORD), T).map(drop)),
     ("login_check", |b| b.login_check("ana", PASSWORD, "no code", T).map(drop)),
-    ("add_login_session", |b| b.add_login_session("login:ana".into(), Some(T), "u2", "t2", &[2; 65], T).map(drop)),
+    ("add_login_session", |b| b.add_login_session("login:ana".into(), "u2", "t2", &[2; 65], T, b.epoch()?).map(drop)),
     ("unpair", |b| b.unpair(None).map(drop)),
     ("login_off", |b| b.login_off(T).map(drop)),
 ];
@@ -3474,12 +3474,14 @@ fn a_full_lockout_table_takes_a_new_key_only_once_an_entry_has_ended() {
 fn a_login_changed_or_off_since_the_password_was_checked_signs_nobody_in() {
     let (f, _) = login_fixture();
     let bridge = f.web.bridge.lock().unwrap();
-    let add = |set_ms| bridge.add_login_session("login:ana".into(), set_ms, "u1", "token", &[1; 65], T + 5);
-    assert!(add(Some(T)).is_ok(), "unchanged");
+    let add = |checked| bridge.add_login_session("login:ana".into(), "u1", "token", &[1; 65], T + 5, checked);
+    let first = bridge.epoch().unwrap();
+    assert!(add(first).is_ok(), "unchanged");
     bridge.login_set("ana", Some(PASSWORD), T + 1).unwrap();
-    assert!(add(Some(T)).unwrap_err().message.contains("login changed"));
+    let second = bridge.epoch().unwrap();
+    assert!(add(first).unwrap_err().message.contains("login changed"));
     bridge.login_off(T + 2).unwrap();
-    assert!(add(Some(T + 1)).unwrap_err().message.contains("login changed"));
+    assert!(add(second).unwrap_err().message.contains("login changed"));
     let st = bridge.load().unwrap();
     assert!(st.identities.is_empty() && st.sessions.is_empty() && st.devices.is_empty());
 }

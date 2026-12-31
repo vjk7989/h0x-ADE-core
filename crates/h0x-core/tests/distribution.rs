@@ -1210,7 +1210,7 @@ fn every_download_of_the_install_script_has_an_end_and_a_limit() {
     let calls: Vec<&str> = log.lines().collect();
     assert_eq!(calls.len(), 2, "the list and the archive: {log}");
     for (call, most) in calls.iter().zip([1u64 << 20, 512 << 20]) {
-        for want in ["--speed-limit 1024", "--speed-time 60", "--max-time 3600", &format!("--max-filesize {most}")] {
+        for want in ["--speed-limit 1024", "--speed-time 60", &format!("--max-filesize {most}")] {
             assert!(call.contains(&format!(" {want} ")), "{want}: {call}");
         }
     }
