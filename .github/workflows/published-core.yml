@@ -7,7 +7,7 @@ permissions:
   contents: read
 env:
   URL: https://github.com/hyper-0x/h0x-ADE-Core-Releases/releases/latest/download
-  WANT: h0x-core 0.1.33
+  WANT: h0x-core 0.1.35
 jobs:
   unix:
     strategy:
@@ -22,8 +22,8 @@ jobs:
           curl -fsSL "$URL/install.sh" -o i.sh
           H0X_CORE_INSTALL_DIR=$HOME/a sh i.sh
           test "$($HOME/a/h0x-core --version)" = "$WANT"
-          H0X_CORE_VERSION=0.1.32 H0X_CORE_INSTALL_DIR=$HOME/b sh i.sh
-          test "$($HOME/b/h0x-core --version)" = "h0x-core 0.1.32"
+          H0X_CORE_VERSION=0.1.34 H0X_CORE_INSTALL_DIR=$HOME/b sh i.sh
+          test "$($HOME/b/h0x-core --version)" = "h0x-core 0.1.34"
           H0X_CORE_INSTALL_DIR=$HOME/b sh i.sh
           test "$($HOME/b/h0x-core --version)" = "$WANT"
           test -x $HOME/b/h0x-core-tools/h0x-wt
@@ -39,8 +39,8 @@ jobs:
       - run: |
           $ErrorActionPreference = "Stop"
           $exe = "$env:LOCALAPPDATA\Programs\h0x-core\h0x-core.exe"
-          $env:H0X_CORE_VERSION = "0.1.32"; irm "$env:URL/install.ps1" | iex
-          if ((& $exe --version) -ne "h0x-core 0.1.32") { throw "0.1.32 expected" }
+          $env:H0X_CORE_VERSION = "0.1.34"; irm "$env:URL/install.ps1" | iex
+          if ((& $exe --version) -ne "h0x-core 0.1.34") { throw "0.1.34 expected" }
           Remove-Item Env:H0X_CORE_VERSION; irm "$env:URL/install.ps1" | iex
           if ((& $exe --version) -ne $env:WANT) { throw "update: $(& $exe --version)" }
           if (-not (Test-Path (Join-Path (Split-Path $exe) "h0x-core-tools\h0x-wt.exe"))) { throw "h0x-wt missing" }
