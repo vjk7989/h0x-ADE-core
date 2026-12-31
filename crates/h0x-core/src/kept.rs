@@ -727,6 +727,29 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// The foreground is asked for twice a second, for as long as it sleeps.
+    #[tokio::test]
+    async fn asking_a_sleeping_terminal_for_its_foreground_leaves_nothing_behind() {
+        let root = std::env::temp_dir().join(format!("h0x-core-front-{}", crate::platform::random_hex()));
+        let paths = crate::paths::Paths {
+            state: root.join("state"),
+            config: root.join("config.toml"),
+            socket: root.join("run/core.sock"),
+            holder_socket: root.join("run/core.holder.sock"),
+        };
+        paths.create_dirs().unwrap();
+        let core = Core::start(paths, crate::api::CoreInfo { id: "test".into(), name: "test".into() }).unwrap();
+        let id = lost(&mut core.lock().reg, "codex", Some(UUID));
+        core.sleep(&[id]).await;
+        for _ in 0..3 {
+            assert_eq!(core.foreground(id).await, -1);
+        }
+        let kept = core.lock().foreground.get(&id).map_or(0, Vec::len);
+        drop(core);
+        let _ = std::fs::remove_dir_all(root);
+        assert_eq!(kept, 0, "one more for every question");
+    }
+
     #[test]
     fn auto_resume_types_the_table_resume_words_for_the_recorded_id() {
         let mut reg = Registry::default();
