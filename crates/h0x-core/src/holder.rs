@@ -137,11 +137,12 @@ pub fn run(socket: std::path::PathBuf) -> io::Result<()> {
     });
     let supervisor = holder.clone();
     std::thread::spawn(move || supervisor.supervise());
-    for stream in listener.incoming() {
+    // Numbered as they come: a busy holder can read their hellos in another order.
+    for (stream, generation) in listener.incoming().zip(1..) {
         let holder = holder.clone();
         let stream = stream?;
         std::thread::spawn(move || {
-            if let Err(e) = holder.serve(stream) {
+            if let Err(e) = holder.serve(stream, generation) {
                 let _ = writeln!(io::stderr(), "holder: core connection: {e}");
             }
         });
@@ -257,19 +258,23 @@ impl Holder {
         }
     }
 
-    fn serve(self: &Arc<Self>, mut stream: Stream) -> io::Result<()> {
+    fn serve(self: &Arc<Self>, mut stream: Stream, generation: u64) -> io::Result<()> {
         let hello = match proto::read(&mut stream)? {
             Some((proto::HELLO, _, payload)) => proto::parse::<proto::Hello>(&payload)?,
             _ => return Ok(()),
         };
-        let generation = {
+        {
             let mut st = self.settle_starts(self.lock());
+            // A later connection said hello first: core gave this one up.
+            if generation < st.generation {
+                return Ok(());
+            }
             // Its core can't take these up: they are not in the welcome.
             let given_up: Vec<u32> = st.starting.drain().map(|(id, _)| id).collect();
             if st.core.is_some() {
                 self.core_gone(&mut st, "crash");
             }
-            st.generation += 1;
+            st.generation = generation;
             let mut ids: Vec<u32> = st.terms.keys().copied().collect();
             ids.sort();
             // An older core replays all it gets onto the saved screen after a handover.
@@ -312,7 +317,7 @@ impl Holder {
             let (frames, queued) = std::sync::mpsc::channel();
             let backlog = Arc::new(Backlog { bytes: Mutex::new(Some(0)), changed: Condvar::new() });
             let (writer, kept) = (stream.try_clone()?, stream.try_clone()?);
-            let (holder, written, generation) = (self.clone(), backlog.clone(), st.generation);
+            let (holder, written) = (self.clone(), backlog.clone());
             std::thread::spawn(move || holder.write_to_core(generation, writer, queued, written));
             st.core = Some(Core { generation, frames, backlog, stream: kept });
             self.to_core(&mut st, out);
@@ -320,8 +325,7 @@ impl Holder {
                 let error = "it was still starting when the core came back".to_string();
                 self.to_core(&mut st, proto::json_frame(proto::SPAWN_FAILED, id, &proto::SpawnFailed { error }));
             }
-            generation
-        };
+        }
 
         let result = self.commands(&mut stream, generation);
         let mut st = self.lock();
@@ -1023,8 +1027,9 @@ mod tests {
     fn join(holder: &Arc<Holder>, hello: &str, printed: &[u8], told: (&str, usize, usize)) -> Stream {
         let (mut core, theirs) = linked();
         let serving = holder.clone();
+        let generation = holder.lock().generation + 1;
         std::thread::spawn(move || {
-            let _ = serving.serve(theirs);
+            let _ = serving.serve(theirs, generation);
         });
         core.write_all(&proto::frame(proto::HELLO, 0, hello.as_bytes())).unwrap();
         let (kind, _, payload) = proto::read(&mut core).unwrap().unwrap();
@@ -1052,6 +1057,19 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_hello_read_after_that_of_a_later_connection_changes_nothing() {
+        let holder = holder_with_a_terminal();
+        holder.lock().generation = 1; // the first connection is only read below
+        let _core = join(&holder, NEW_CORE, &[], ("", 0, 0));
+        let (mut given_up, theirs) = linked();
+        given_up.write_all(&proto::frame(proto::HELLO, 0, NEW_CORE.as_bytes())).unwrap();
+        holder.serve(theirs, 1).unwrap();
+        let st = holder.lock();
+        assert_eq!((st.generation, st.core.as_ref().map(|c| c.generation), st.previous), (2, Some(2), ""));
     }
 
     #[cfg(unix)]
