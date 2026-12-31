@@ -54,6 +54,8 @@ pub fn serve() -> io::Result<()> {
     if !platform::try_lock(&lock) {
         return Ok(());
     }
+    platform::leave_taken_name(&paths.state, &paths.socket)?;
+    let paths = Paths::from_env().map_err(|e| io::Error::other(e.message))?;
     // A core of another state on this socket (another HOME or XDG_STATE_HOME):
     // adopting would take its holders and end their programs.
     if crate::client::connect_existing(&paths).is_some() {

@@ -158,6 +158,9 @@ pub struct Terminal {
     /// The agent in front now, for auto-resume after a loss (private).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<AgentRun>,
+    /// What was in front just after the last status report (private).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reporter: Option<i32>,
 }
 
 /// What a child sent to its parent, to show: known secret shapes redacted (a
@@ -411,6 +414,7 @@ impl Registry {
                 foreground: None,
                 afar: Default::default(),
                 agent: None,
+                reporter: None,
                 template: new.template.map(|t| t.name),
                 first_message: None,
                 holder: None,
@@ -533,6 +537,7 @@ const PRIVATE: &[&str] = &[
     "restart_delay_ms",
     "program_started_ms",
     "agent",
+    "reporter",
 ];
 
 /// A terminal as clients see it (API results, events): its facts, without

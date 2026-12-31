@@ -211,6 +211,7 @@ pub fn apply(t: &mut Terminal, r: &StatusReport) -> Change {
     let (was_working, was_word) = (working(t), word(t));
     let was = stuck(t).map(String::from);
     t.reported = true;
+    t.reporter = None; // the next look at the foreground says who it was
     if r.state == "clear" {
         if r.id.is_empty() {
             t.status = None;

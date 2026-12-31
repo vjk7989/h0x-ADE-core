@@ -89,7 +89,11 @@ fn connect_starting(paths: &Paths, explicit: bool) -> Result<Stream, RpcError> {
     match platform::connect(&paths.socket) {
         Ok(stream) => return Ok(stream),
         Err(e) => {
-            if let Some(error) = platform::connect_error(&e, false) {
+            // Another account holding the name looks like this too: with no core
+            // of ours running, one is started and moves off it.
+            if let Some(error) = platform::connect_error(&e, false)
+                && core_runs(paths)
+            {
                 return Err(error);
             }
         }
@@ -186,6 +190,11 @@ fn a_start_timeout_names_the_reason_in_words() {
 pub fn require_existing(paths: &Paths) -> Result<Stream, RpcError> {
     platform::connect(&paths.socket)
         .map_err(|e| platform::connect_error(&e, true).unwrap_or_else(|| unavailable(e.to_string())))
+}
+
+fn core_runs(paths: &Paths) -> bool {
+    let lock = std::fs::OpenOptions::new().write(true).open(paths.state.join("core.lock"));
+    lock.is_ok_and(|f| !platform::try_lock(&f))
 }
 
 /// This session's core runs, but on a socket this env doesn't point at.

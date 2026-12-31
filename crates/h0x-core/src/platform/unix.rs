@@ -137,6 +137,29 @@ pub fn endpoints(state: &Path) -> (PathBuf, String) {
     (run.map_or_else(|| state.to_path_buf(), |run| run.join("h0x-core")), String::new())
 }
 
+/// A Unix connect never waits on a busy peer.
+pub fn connect_by(path: &Path, _until: std::time::Instant) -> io::Result<Stream> {
+    connect(path)
+}
+
+/// Sockets have no salt: no older names, and nobody else can take one.
+pub fn older_names(_state: &Path, _name: &str) -> Vec<String> {
+    Vec::new()
+}
+
+pub fn leave_taken_name(_state: &Path, _socket: &Path) -> io::Result<()> {
+    Ok(())
+}
+
+/// Tool folders sit under this user's state here.
+pub fn only_ours(_dir: &Path) -> bool {
+    true
+}
+
+pub fn make_own_dir(dir: &Path) -> io::Result<()> {
+    std::fs::create_dir_all(dir)
+}
+
 /// Pipe names are Windows' only; sockets sit in the user's own directory.
 pub fn ensure_pipe_salt(_state: &Path) -> io::Result<()> {
     Ok(())
@@ -199,6 +222,15 @@ pub fn private_file(path: &Path) -> io::Result<File> {
 /// Takes the lock on `file` unless someone else holds it.
 pub fn try_lock(file: &File) -> bool {
     unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0 }
+}
+
+/// Gives `new`, about to replace `old`, its group and owner as far as this account may.
+pub fn keep_access(old: &Path, new: &File) -> io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, fchown};
+    let old = std::fs::metadata(old)?;
+    let _ = fchown(new, None, Some(old.gid()));
+    let _ = fchown(new, Some(old.uid()), None);
+    Ok(())
 }
 
 pub fn make_executable(path: &Path) -> io::Result<()> {

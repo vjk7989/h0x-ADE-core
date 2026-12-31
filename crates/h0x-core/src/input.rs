@@ -422,7 +422,7 @@ impl Core {
                 };
                 if !force
                     && child.is_some_and(|c| c.parent.as_deref() == Some(t.address.as_str()))
-                    && crate::foreground::at_command_line(t)
+                    && crate::foreground::agent_left(t)
                 {
                     return Err(RpcError::new(
                         "at_shell",
@@ -430,7 +430,7 @@ impl Core {
                         "the report is kept; nothing was typed",
                     ));
                 }
-                if matches!(from, Some(Asker::Machine)) && (!t.reported || crate::foreground::at_command_line(t)) {
+                if matches!(from, Some(Asker::Machine)) && (!t.reported || crate::foreground::agent_left(t)) {
                     return Err(RpcError::new(
                         "at_shell",
                         format!("{} has no reporting agent in front to take this", crate::terminals::address(id)),

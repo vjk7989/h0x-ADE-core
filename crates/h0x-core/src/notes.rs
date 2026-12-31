@@ -57,11 +57,11 @@ fn last_lines(text: &str) -> Vec<String> {
 }
 
 /// A parent can take a note: a live agent not on a dialog (typing could answer
-/// it), with a program to type into, and not a shell's prompt left by an agent
-/// that ended (it would run the note). A working agent takes typed text as a
+/// it), with a program to type into, and not a shell's prompt or another program
+/// left by an agent that ended (it would take the note). A working agent takes typed text as a
 /// message, like any steer.
 fn can_take_note(t: &Terminal) -> bool {
-    t.is_live() && t.reported && !blocked(t) && !crate::foreground::at_command_line(t) && t.check_program().is_ok()
+    t.is_live() && t.reported && !blocked(t) && !crate::foreground::agent_left(t) && t.check_program().is_ok()
 }
 
 /// `t7 reviewer`: address, then name or template.
@@ -771,6 +771,26 @@ mod tests {
         assert!(!can_take_note(t));
         t.reported = true;
         assert!(can_take_note(t), "its new program reported");
+    }
+
+    #[test]
+    fn a_program_that_took_the_agent_s_place_takes_no_note() {
+        let mut r = Registry::default();
+        let id = r.create(NewTerminal { argv: vec!["x".into()], ..Default::default() }, 0).unwrap();
+        let t = r.terminals.get_mut(&id).unwrap();
+        t.reported = true;
+        t.pid = Some(42);
+        let front = |pid, name: &str| {
+            let argv = vec![name.to_string()];
+            Some(crate::foreground::Foreground { pid, name: name.into(), argv, cwd: "/".into() })
+        };
+        t.foreground = front(7, "claude");
+        t.reporter = Some(7);
+        assert!(can_take_note(t));
+        t.foreground = front(8, "cat");
+        assert!(!can_take_note(t));
+        t.reporter = None; // it reported itself
+        assert!(can_take_note(t));
     }
 
     #[test]
