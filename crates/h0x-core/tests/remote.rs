@@ -945,3 +945,72 @@ fn a_waited_rm_run_on_another_machine_brings_its_output_back_and_leaves_nothing_
     assert!(said.starts_with("from afar"), "{said}");
     assert_eq!(rohan.json(&["ls", "--all"])["terminals"], json!([]));
 }
+
+#[test]
+fn a_send_back_reaches_only_a_reporting_agent_never_the_shell_it_ran_in() {
+    let (rohan, s) =
+        with_rohan_env(&[("H0X_CORE_QUIET_MS", "0"), ("H0X_CORE_FOREGROUND_MS", "50"), ("H0X_CORE_STARTED_MS", "300")]);
+    let body = "r state=idle; while read -r l; do echo \"got:$l\"; case $l in *leave*) exit;; esac; done";
+    let agent = executable(&s, &format!("#!/bin/sh\n{}", script(&s, body)));
+    let parent = run(&s, &["sh", "-m"]);
+    let out = s
+        .cmd()
+        .env("H0X_TERMINAL_ID", &parent)
+        .args(["--json", "run", "--bg", "--on", "rohan", "sleep", "100"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let parent_there = get(&rohan, "t1")["parent"].as_str().unwrap().to_string();
+    let shell_in_front = || get(&s, &parent)["foreground"]["pid"] == get(&s, &parent)["pid"];
+    let creates = |name: &str| format!("touch {}", s.root.join(name).display());
+    let send_back = |text: &str, args: &[&str]| {
+        let mut cmd = rohan.cmd();
+        cmd.env("H0X_TERMINAL_ID", "t1").args(["--json", "send"]).args(args).args([parent_there.as_str(), text]);
+        let out = cmd.output().unwrap();
+        (out.status.success(), String::from_utf8_lossy(&out.stderr).into_owned())
+    };
+    let refused_at_the_shell = |marker: &str| {
+        for args in [&[][..], &["--force"]] {
+            let (sent, error) = send_back(&creates(marker), args);
+            assert!(!sent && error.contains("at_shell"), "{args:?}: {error}");
+        }
+        let mut api = rohan.connect();
+        for caller in [Value::Null, json!(""), json!("t1"), json!("rohan/t1"), json!(parent_there)] {
+            let params = json!({"terminal": parent_there, "text": creates(marker), "caller": caller, "force": true});
+            let reply = api.call(1, "terminal.send", params);
+            assert_eq!(reply["error"]["data"]["kind"], "at_shell", "{caller}: {reply}");
+        }
+        // The shell runs its lines in order: this one after anything typed before it.
+        let after = format!("after-{marker}");
+        s.json(&["send", &parent, &creates(&after)]);
+        wait_until("a line sent here", || s.root.join(&after).exists());
+        assert!(!s.root.join(marker).exists(), "{}", text(&s, &parent));
+    };
+
+    wait_until("the shell in front", shell_in_front);
+    refused_at_the_shell("never-an-agent");
+
+    s.json(&["send", &parent, &agent]);
+    wait_until("the agent in front", || get(&s, &parent)["reported"] == true && !shell_in_front());
+    let (sent, error) = send_back("hello", &[]);
+    assert!(sent, "{error}");
+    wait_until("the agent reads it", || text(&s, &parent).contains("got:<h0x from=\"rohan/t1\">hello</h0x>"));
+    s.json(&["send", &parent, "leave"]);
+    wait_until("the shell in front again", shell_in_front);
+    refused_at_the_shell("agent-ended");
+}
+
+#[test]
+fn a_person_on_a_computer_that_dialed_in_still_types_into_a_plain_shell_there() {
+    let (rohan, s) = with_rohan();
+    let shell = run(&s, &["--on", "rohan", "sh", "-m"]);
+    let here = run(&s, &["sleep", "100"]);
+    wait_until("its prompt", || !text(&s, &shell).trim().is_empty());
+    let creates = |name: &str| format!("touch {}", rohan.root.join(name).display());
+    s.json(&["send", &shell, &creates("by-a-person")]);
+    wait_until("the person's line", || rohan.root.join("by-a-person").exists());
+    let out =
+        s.cmd().env("H0X_TERMINAL_ID", &here).args(["send", &shell, &creates("from-a-terminal")]).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    wait_until("the terminal's line", || rohan.root.join("from-a-terminal").exists());
+}

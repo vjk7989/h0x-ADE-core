@@ -466,9 +466,9 @@ fn mirror_replace(core: &Core, m: &Machine, terminals: Vec<Value>) {
     let Some(name) = st.machines.iter().find(|current| current.id == m.id).map(|m| m.name.clone()) else { return };
     let fresh: std::collections::BTreeMap<String, Value> = terminals
         .into_iter()
+        .filter(|t| theirs(&t["address"]))
         .map(|t| localize_in(core, &st, &name, &[], t))
         .map(|t| (t["address"].as_str().unwrap_or_default().to_string(), t))
-        .filter(|(address, _)| theirs(address))
         .collect();
     let old = st.mirrors.remove(&m.id).unwrap_or_default();
     for (address, record) in old.iter().filter(|(a, _)| !fresh.contains_key(*a)) {
@@ -485,7 +485,7 @@ pub fn rename_mirror(core: &Core, st: &mut State, id: &str, old: &str, new: &str
     let mut renamed = std::collections::BTreeMap::new();
     for record in records.values() {
         let mut record = record.clone();
-        map_addresses(&mut record, &|s| match s.split_once('/') {
+        map_addresses(&mut record, &|_, s| match s.split_once('/') {
             Some((prefix, rest)) if prefix == old => format!("{new}/{rest}"),
             _ => s.to_owned(),
         });
@@ -501,10 +501,10 @@ pub fn rename_mirror(core: &Core, st: &mut State, id: &str, old: &str, new: &str
     }
 }
 
-/// A mirrored terminal must be one there: a machine naming ours (`<our id>/t5`,
-/// localized to `t5`) would pass its records and events off as local.
-fn theirs(address: &str) -> bool {
-    address.contains('/')
+/// A mirrored terminal must be the sender's own, which it names bare: any
+/// prefix would pass its records and events off as another core's.
+fn theirs(address: &Value) -> bool {
+    address.as_str().is_some_and(|a| !a.is_empty() && !a.contains('/'))
 }
 
 /// Event lines from a machine: applied to its mirror, passed on as seen from here.
@@ -532,6 +532,7 @@ fn mirror_events(core: &Core, m: &Machine, line: &Line, payload: &[u8]) {
 fn mirror_event(core: &Core, m: &Machine, p: Value) {
     let mut st = core.lock();
     let Some(name) = st.machines.iter().find(|current| current.id == m.id).map(|m| m.name.clone()) else { return };
+    let own = theirs(&p["terminal"]); // as sent, before it takes the sender's name
     let p = localize_in(core, &st, &name, &[], p);
     let (kind, address, data) =
         (p["type"].as_str().unwrap_or_default(), p["terminal"].as_str().unwrap_or_default(), p["data"].clone());
@@ -542,7 +543,7 @@ fn mirror_event(core: &Core, m: &Machine, p: Value) {
         }
         return;
     }
-    if !theirs(address) {
+    if !own || (matches!(kind, "created" | "restarted") && !data.is_object()) {
         return;
     }
     let mirror = st.mirrors.entry(m.id.clone()).or_default();
@@ -630,7 +631,10 @@ async fn from_machine(core: Arc<Core>, m: Machine, line: Arc<Line>, message: Val
             params["terminal"] = crate::terminals::address(id).into();
             from_afar(&m.name, &mut params);
             let call = crate::api::Call { core: &core, conn: None, plain: None, peer: None };
-            crate::api::dispatch(&call, method, params).await
+            match method {
+                "terminal.send" => crate::api::send_back(&call, params).await,
+                _ => crate::api::dispatch(&call, method, params).await,
+            }
         }
     };
     if let Some(id) = message.get("id") {
@@ -1180,19 +1184,19 @@ pub async fn forward_to(core: &Core, to: &To, method: &str, params: Value) -> Re
     }
 }
 
-/// Addresses from the core called `name`: its `t7` is `name/t7` here; ours
-/// (by our id, our name, or an `alias` it calls us) are bare again.
+/// Addresses from the core called `name`: its `t7` is `name/t7` here; a `parent`
+/// or `from` of ours (by our id, our name, or an `alias` it calls us) is bare again.
 pub fn localize(core: &Core, name: &str, aliases: &[&str], v: Value) -> Value {
     localize_in(core, &core.lock(), name, aliases, v)
 }
 
-fn map_addresses(v: &mut Value, map: &dyn Fn(&str) -> String) {
+fn map_addresses(v: &mut Value, map: &dyn Fn(&str, &str) -> String) {
     match v {
         Value::Object(o) => {
             for (k, v) in o.iter_mut() {
                 match v {
                     Value::String(s) if ["address", "parent", "terminal", "from", "removed"].contains(&k.as_str()) => {
-                        *s = map(s)
+                        *s = map(k, s)
                     }
                     _ => map_addresses(v, map),
                 }
@@ -1204,15 +1208,21 @@ fn map_addresses(v: &mut Value, map: &dyn Fn(&str) -> String) {
 }
 
 fn localize_in(core: &Core, st: &State, name: &str, aliases: &[&str], mut v: Value) -> Value {
-    let map = |s: &str| match s.split_once('/') {
-        None => format!("{name}/{s}"),
-        Some((prefix, rest)) if prefix == core.info.id || prefix == core.info.name || aliases.contains(&prefix) => {
-            rest.to_string()
+    let map = |key: &str, s: &str| {
+        // These name the sender's own terminals, whatever it wrote in front.
+        if matches!(key, "address" | "terminal" | "removed") {
+            return format!("{name}/{}", s.rsplit_once('/').map_or(s, |(_, t)| t));
         }
-        Some((prefix, rest)) => match st.machines.iter().find(|m| m.id == prefix) {
-            Some(m) => format!("{}/{rest}", m.name),
-            None => s.to_string(),
-        },
+        match s.split_once('/') {
+            None => format!("{name}/{s}"),
+            Some((prefix, rest)) if prefix == core.info.id || prefix == core.info.name || aliases.contains(&prefix) => {
+                rest.to_string()
+            }
+            Some((prefix, rest)) => match st.machines.iter().find(|m| m.id == prefix) {
+                Some(m) => format!("{}/{rest}", m.name),
+                None => s.to_string(),
+            },
+        }
     };
     map_addresses(&mut v, &map);
     v

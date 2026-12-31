@@ -421,7 +421,8 @@ pub fn fake_core(
 pub fn no_answers() -> Vec<(&'static str, Option<(u64, String)>)> {
     let now = |text: &str| Some((0, text.to_owned()));
     vec![
-        ("after the limit", Some((600, format!("{TOP_LEVEL}\n")))),
+        // Far past the 500 ms limit: a stalled machine must not find it already there.
+        ("after the limit", Some((2000, format!("{TOP_LEVEL}\n")))),
         ("never", None),
         ("closed without a word", now("")),
         ("no JSON", now("not json\n")),

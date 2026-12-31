@@ -67,6 +67,10 @@ pub fn who(t: &Terminal) -> String {
     }
 }
 
+fn from_afar(from: &str, text: &str) -> String {
+    format!("<h0x from=\"{}\">{}</h0x>", attribute(from), body(text))
+}
+
 /// What a child can't say itself: it is blocked, it hit an error, or it is
 /// gone. Everything else it reports with h0x-core send. `address`: the child as
 /// its parent calls it (`rohan/t7` from another machine). `last`: the last
@@ -224,6 +228,11 @@ impl Core {
         }
     }
 
+    /// `text` tagged as from `from` on another machine, whatever its target is by now.
+    pub fn tagged_afar(&self, from: &str, text: &str) -> String {
+        if self.notes_on() { from_afar(from, text) } else { text.to_string() }
+    }
+
     /// Text from the agent `from` (a caller address) to the agent `to`, wrapped in
     /// a tag that says who sent it. As is when either isn't an agent: a person,
     /// a shell, a dialog. `reach`: also say how to answer (a worker's first message).
@@ -241,7 +250,7 @@ impl Core {
         if let Some(afar) = from.filter(|f| f.contains('/'))
             && target.is_some_and(|t| t.reported)
         {
-            return format!("<h0x from=\"{}\">{}</h0x>", attribute(afar), body(text));
+            return from_afar(afar, text);
         }
         match sender.filter(|s| s.reported && target.is_some_and(|t| t.reported)) {
             Some(s) if reach => {

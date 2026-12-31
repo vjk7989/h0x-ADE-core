@@ -232,6 +232,14 @@ pub enum Interrupted {
     Unknown,
 }
 
+/// Who a send is from, when that limits where it may be typed.
+#[derive(Clone, Copy)]
+pub(crate) enum Asker {
+    Child(u32),
+    /// A machine this core dialed.
+    Machine,
+}
+
 impl Core {
     /// Types `steps` (built by `prepare` from the live state) into terminal `id`.
     /// `quiet`: how long a person must have stopped typing first.
@@ -348,11 +356,12 @@ impl Core {
         self.send_message(id, text, force, only_if, false, None).await
     }
 
-    /// `send` asked by terminal `from`, if one: unless `force`, it is refused when `id` started
-    /// `from` and is at its command line, where the text would run as a command.
+    /// `send` asked by `from`, if a terminal or a machine. From a child: unless `force`, it is
+    /// refused when `id` started it and is at its command line, where the text would run as a
+    /// command. From a machine: it is refused unless a reporting agent is in front.
     pub(crate) async fn send_from(
         &self,
-        from: Option<u32>,
+        from: Option<Asker>,
         id: u32,
         text: &str,
         force: bool,
@@ -372,7 +381,7 @@ impl Core {
         force: bool,
         only_if: Option<&str>,
         first_task: bool,
-        from: Option<u32>,
+        from: Option<Asker>,
     ) -> Result<Sent, RpcError> {
         if let Some(t) = self.lock().reg.terminals.get(&id) {
             t.check_program()?;
@@ -381,7 +390,10 @@ impl Core {
         let (status, turn, reported) = self
             .type_in(id, quiet(), true, |st, t| {
                 // Looked at when about to type: the agent may have ended during the wait.
-                let child = from.and_then(|c| st.reg.terminals.get(&c));
+                let child = match from {
+                    Some(Asker::Child(c)) => st.reg.terminals.get(&c),
+                    _ => None,
+                };
                 if !force
                     && child.is_some_and(|c| c.parent.as_deref() == Some(t.address.as_str()))
                     && crate::foreground::at_command_line(t)
@@ -390,6 +402,13 @@ impl Core {
                         "at_shell",
                         format!("{} is at its command line, its agent has ended", crate::terminals::address(id)),
                         "the report is kept; nothing was typed",
+                    ));
+                }
+                if matches!(from, Some(Asker::Machine)) && (!t.reported || crate::foreground::at_command_line(t)) {
+                    return Err(RpcError::new(
+                        "at_shell",
+                        format!("{} has no reporting agent in front to take this", crate::terminals::address(id)),
+                        "nothing was typed",
                     ));
                 }
                 let word = state_word(t);
