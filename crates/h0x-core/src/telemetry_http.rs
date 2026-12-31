@@ -173,7 +173,10 @@ mod tests {
     }
 
     async fn send(addr: std::net::SocketAddr, raw: &str) -> String {
-        let raw = signed(raw);
+        exchange(addr, &signed(raw)).await
+    }
+
+    async fn exchange(addr: std::net::SocketAddr, raw: &str) -> String {
         let mut s = TcpStream::connect(addr).await.unwrap();
         s.write_all(raw.as_bytes()).await.unwrap();
         let mut out = String::new();
@@ -364,5 +367,65 @@ mod tests {
         for secret in ["example.com", "org-9999", "secret"] {
             assert!(!saved.contains(secret), "{secret} saved");
         }
+    }
+
+    #[tokio::test]
+    async fn telemetry_http_counts_only_with_the_right_token_and_without_an_origin() {
+        let (addr, dir) = up("token").await;
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("agent-usage.json");
+        let token = crate::telemetry::token();
+        assert!(token.len() == 32 && token == crate::telemetry::token(), "made once");
+        let post = |path: &str, headers: &str, body: &str| {
+            format!("POST {path} HTTP/1.1\r\n{headers}content-length: {}\r\n\r\n{body}", body.len())
+        };
+        let right = format!("x-h0x-token: {token}\r\n");
+        let refused_logs = LOGS.replace(r#""stringValue":"m""#, r#""stringValue":"refused-model""#);
+        assert_ne!(refused_logs, LOGS);
+        for headers in [
+            String::new(),
+            "x-h0x-token:\r\n".into(),
+            "x-h0x-token: \r\n".into(),
+            format!("x-h0x-token: {}\r\n", "0".repeat(32)),
+            format!("x-h0x-token: {}\r\n", &token[..31]),
+            format!("x-h0x-token: {token}0\r\n"),
+            format!("x-h0x-token: {}\r\n", token.to_uppercase()),
+            format!("x-h0x-token: \"{token}\"\r\n"),
+            format!("x-h0x-token: {} {}\r\n", &token[..16], &token[16..]),
+            "x-h0x-token: wrong\r\n".repeat(2),
+            format!("x-h0x-tokens: {token}\r\n"),
+            format!("authorization: Bearer {token}\r\n"),
+            format!("{right}origin: https://example.com\r\n"),
+            format!("Origin: http://127.0.0.1\r\n{right}"),
+            format!("{right}ORIGIN: null\r\n"),
+            format!("{right}oRiGiN:\r\n"),
+            format!("{right}origin:   \r\n"),
+            format!("{right}origin: a\r\norigin: b\r\n"),
+        ] {
+            std::fs::write(&file, "as it was").unwrap();
+            for path in ["/v1/logs", "/v1/metrics", "/v1/traces"] {
+                let out = exchange(addr, &post(path, &headers, &refused_logs)).await;
+                assert!(out.starts_with("HTTP/1.1 403 Forbidden\r\n"), "{path} {headers:?}: {out}");
+                assert!(!out.contains(token), "{out}");
+            }
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), "as it was", "{headers:?}");
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "{headers:?}");
+        }
+        for headers in [
+            right.clone(),
+            format!("X-H0X-Token: {token}\r\n"),
+            format!("x-h0x-token:{token}\r\n"),
+            format!("x-h0x-token: \t {token} \t\r\n"),
+            right.repeat(2),
+            format!("{right}original: x\r\nx-origin: y\r\n"),
+        ] {
+            std::fs::write(&file, "as it was").unwrap();
+            let out = exchange(addr, &post("/v1/logs", &headers, LOGS)).await;
+            assert!(out.starts_with("HTTP/1.1 200"), "{headers:?}: {out}");
+            let saved = std::fs::read_to_string(&file).unwrap();
+            assert!(saved.contains("\"m\""), "{headers:?}: {saved}");
+            assert!(!saved.contains("refused-model") && !saved.contains(token), "{saved}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

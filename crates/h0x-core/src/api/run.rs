@@ -1207,4 +1207,67 @@ mod tests {
         }
         std::fs::remove_dir_all(&root).unwrap();
     }
+
+    #[test]
+    fn the_usage_token_goes_after_the_callers_headers_and_only_to_our_own_endpoint() {
+        const HEADERS: &str = "OTEL_EXPORTER_OTLP_HEADERS";
+        const ENDPOINT: &str = "OTEL_EXPORTER_OTLP_ENDPOINT";
+        let token = crate::telemetry::token();
+        let ours = format!("x-h0x-token={token}");
+        let env = |endpoint: Option<&str>, headers: Option<&str>, port: Option<u16>| {
+            let given = [(ENDPOINT, endpoint), (HEADERS, headers)];
+            let mut env: BTreeMap<String, String> =
+                given.iter().filter_map(|(k, v)| Some((k.to_string(), v.as_ref()?.to_string()))).collect();
+            super::claude_telemetry_env(&mut env, port, "t1");
+            env
+        };
+        for endpoint in [None, Some("http://127.0.0.1:4318")] {
+            assert_eq!(env(endpoint, None, Some(4318))[HEADERS], ours);
+            assert_eq!(env(endpoint, Some(""), Some(4318))[HEADERS], ours);
+            for theirs in ["a=b", "a=b,c=d%20e", " a = b "] {
+                assert_eq!(env(endpoint, Some(theirs), Some(4318))[HEADERS], format!("{theirs},{ours}"));
+            }
+        }
+        for endpoint in [
+            "",
+            "http://collector:4318",
+            "https://127.0.0.1:4318",
+            "http://127.0.0.1:43181",
+            "http://127.0.0.1:4318.example.com",
+            "http://127.0.0.1:4318@example.com",
+            "http://example.com/http://127.0.0.1:4318",
+        ] {
+            for theirs in [None, Some(""), Some("a=b")] {
+                let env = env(Some(endpoint), theirs, Some(4318));
+                assert_eq!(env[ENDPOINT], endpoint);
+                assert_eq!(env.get(HEADERS).map(String::as_str), theirs, "{endpoint}");
+                assert!(!env.values().any(|v| v.contains(token)), "{endpoint}: {env:?}");
+            }
+        }
+        let off = env(None, Some("a=b"), None);
+        assert_eq!(off, BTreeMap::from([(HEADERS.to_string(), "a=b".to_string())]));
+    }
+
+    /// OpenTelemetry sends a signal to its own endpoint, with the common headers, when one is set.
+    #[test]
+    fn the_usage_token_stays_away_from_an_endpoint_set_for_one_signal() {
+        let token = crate::telemetry::token();
+        let mut wrong = Vec::new();
+        for signal in ["LOGS", "METRICS", "TRACES"] {
+            let (endpoint, own) =
+                (format!("OTEL_EXPORTER_OTLP_{signal}_ENDPOINT"), format!("OTEL_EXPORTER_OTLP_{signal}_HEADERS"));
+            let mut env = BTreeMap::from([
+                (endpoint.clone(), "https://collector.example.com/v1".to_string()),
+                (format!("OTEL_{signal}_EXPORTER"), "otlp".to_string()),
+            ]);
+            super::claude_telemetry_env(&mut env, Some(4318), "t1");
+            assert_eq!(env[&endpoint], "https://collector.example.com/v1");
+            for name in ["OTEL_EXPORTER_OTLP_HEADERS", own.as_str()] {
+                if env.get(name).is_some_and(|headers| headers.contains(token)) {
+                    wrong.push(format!("{endpoint} gets the token of {name}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
 }

@@ -654,4 +654,285 @@ mod tests {
         assert!(!b.dir.join("d.dpapi").exists(), "a damaged entry can still be deleted");
         let _ = std::fs::remove_dir_all(&b.dir);
     }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_file_marked_as_newer_outranks_the_store_and_moves_into_it() {
+        let b = scratch();
+        let large = vec![7u8; 1 << 20];
+        for value in [&b"two"[..], b"", &large] {
+            b.secret_put("s", b"one").unwrap();
+            std::fs::write(b.dir.join("s"), value).unwrap();
+            std::fs::write(b.dir.join("s.newer"), b"").unwrap();
+            for read in ["first", "second"] {
+                assert!(b.secret_get("s").unwrap().as_deref() == Some(value), "{read}, {} bytes", value.len());
+                assert!(!b.dir.join("s").exists() && !b.dir.join("s.newer").exists(), "{read}");
+            }
+        }
+        // The note alone: the write it was made for never came.
+        b.secret_put("s", b"one").unwrap();
+        std::fs::write(b.dir.join("s.newer"), b"").unwrap();
+        assert_eq!(b.secret_get("s").unwrap().as_deref(), Some(&b"one"[..]));
+        b.secret_put("s", b"three").unwrap();
+        assert!(!b.dir.join("s.newer").exists());
+        assert_eq!(b.secret_get("s").unwrap().as_deref(), Some(&b"three"[..]));
+        assert!(b.secret_del("s").unwrap());
+        assert!(!b.secret_del("s").unwrap(), "nothing is left to delete");
+        // Only the file and its note.
+        std::fs::write(b.dir.join("s"), b"two").unwrap();
+        std::fs::write(b.dir.join("s.newer"), b"").unwrap();
+        assert!(b.secret_del("s").unwrap());
+        assert_eq!(std::fs::read_dir(&b.dir).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(&b.dir);
+    }
+
+    /// Runs `test` again in a process of its own that reaches no real store: HOME is a new folder
+    /// (no keychain) and PATH holds nothing but its `bin`. There, that folder; here, None.
+    #[cfg(unix)]
+    fn apart(test: &str) -> Option<std::path::PathBuf> {
+        if let Some(root) = std::env::var_os("H0X_TEST_APART") {
+            return Some(root.into());
+        }
+        let root = std::env::temp_dir().join(format!("h0x-core-secret-{}", crate::platform::random_hex()));
+        std::fs::create_dir_all(root.join("bin")).unwrap();
+        let ran = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("bridge::secret::tests::{test}")])
+            .env("H0X_TEST_APART", &root)
+            .env("HOME", &root)
+            .env("TMPDIR", &root)
+            .env("PATH", root.join("bin"))
+            .env("RUST_TEST_NOCAPTURE", "1")
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        let (out, err) = (String::from_utf8_lossy(&ran.stdout), String::from_utf8_lossy(&ran.stderr));
+        assert!(ran.status.success() && out.contains("1 passed"), "{out}{err}");
+        None
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn without_a_store_the_owner_only_file_keeps_the_latest_value() {
+        if apart("without_a_store_the_owner_only_file_keeps_the_latest_value").is_none() {
+            return;
+        }
+        let b = scratch();
+        assert_eq!(b.secret_get("s").unwrap(), None);
+        assert!(!b.secret_del("s").unwrap(), "never there");
+        let large = vec![7u8; 1 << 20];
+        for value in [&b"one"[..], b"two", b"", &large, b"three"] {
+            b.secret_put("s", value).unwrap();
+            for read in ["first", "second"] {
+                assert!(b.secret_get("s").unwrap().as_deref() == Some(value), "{read}, {} bytes", value.len());
+            }
+            let mode = std::fs::metadata(b.dir.join("s")).unwrap().permissions();
+            assert_eq!(std::os::unix::fs::PermissionsExt::mode(&mode) & 0o777, 0o600);
+        }
+        // Left by a write that was cut short.
+        std::fs::write(b.dir.join("s.tmp"), b"half").unwrap();
+        assert_eq!(b.secret_get("s").unwrap().as_deref(), Some(&b"three"[..]));
+        b.secret_put("s", b"four").unwrap();
+        assert_eq!(b.secret_get("s").unwrap().as_deref(), Some(&b"four"[..]));
+        assert!(b.secret_del("s").unwrap());
+        assert_eq!(b.secret_get("s").unwrap(), None);
+        assert!(!b.secret_del("s").unwrap());
+        assert_eq!(std::fs::read_dir(&b.dir).unwrap().count(), 0, "the note goes too");
+    }
+
+    /// Against a stand-in for `secret-tool` that keeps one value in a file.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    mod keyring {
+        use super::super::{Bridge, to_text};
+        use super::{apart, folder_holds, scratch};
+        use std::path::Path;
+
+        const TOOL: &str = r#"#!/bin/sh
+PATH=/usr/bin:/bin
+cd "$H0X_TEST_APART" || exit 9
+mode=$(cat mode)
+case $mode:$1 in
+broken:*) exit 9 ;;
+locked:* | full:store | kept:clear) exit 1 ;;
+early-store:store) kill -9 $PPID; sleep 1; exit 9 ;;
+esac
+case $1 in
+store) cat > value ;;
+lookup) cat value 2> /dev/null || exit 1 ;;
+clear) rm value 2> /dev/null || exit 1 ;;
+esac
+case $mode:$1 in late-store:store | late-clear:clear) kill -9 $PPID; sleep 1 ;; esac
+"#;
+
+        /// How the keyring behaves from now on; `missing` is no `secret-tool` at all.
+        fn keyring(root: &Path, mode: &str) {
+            std::fs::write(root.join("mode"), mode).unwrap();
+            let tool = root.join("bin/secret-tool");
+            if mode == "missing" {
+                let _ = std::fs::remove_file(tool);
+            } else if !tool.exists() {
+                std::fs::write(&tool, TOOL).unwrap();
+                std::fs::set_permissions(&tool, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+            }
+        }
+
+        fn read(b: &Bridge) -> Option<Vec<u8>> {
+            b.secret_get("s").unwrap()
+        }
+
+        #[test]
+        fn a_working_keyring_holds_the_value_and_no_file_does() {
+            let Some(root) = apart("keyring::a_working_keyring_holds_the_value_and_no_file_does") else { return };
+            keyring(&root, "ok");
+            let b = scratch();
+            assert_eq!(read(&b), None);
+            assert!(!b.secret_del("s").unwrap(), "never there");
+            let large = vec![7u8; 1 << 20];
+            for value in [&b"one"[..], b"two", b"", &large, b"three"] {
+                b.secret_put("s", value).unwrap();
+                assert!(read(&b).as_deref() == Some(value), "{} bytes", value.len());
+                assert!(!b.dir.join("s").exists() && !b.dir.join("s.newer").exists());
+            }
+            assert!(!folder_holds(&b, b"three"));
+            assert!(b.secret_del("s").unwrap());
+            assert_eq!(read(&b), None);
+            assert!(!b.secret_del("s").unwrap());
+        }
+
+        #[test]
+        fn a_value_the_keyring_did_not_take_wins_once_it_works_again() {
+            let Some(root) = apart("keyring::a_value_the_keyring_did_not_take_wins_once_it_works_again") else {
+                return;
+            };
+            let large = vec![7u8; 1 << 20];
+            for mode in ["broken", "locked", "full", "missing"] {
+                for value in [&b"two"[..], b"", &large] {
+                    let (b, why) = (scratch(), format!("{mode}, {} bytes", value.len()));
+                    keyring(&root, "ok");
+                    b.secret_put("s", b"one").unwrap();
+                    keyring(&root, mode);
+                    b.secret_put("s", value).unwrap();
+                    assert!(read(&b).as_deref() == Some(value), "{why}: before");
+                    assert!(read(&b).as_deref() == Some(value), "{why}: before, again");
+                    keyring(&root, "ok");
+                    assert!(read(&b).as_deref() == Some(value), "{why}: after");
+                    assert!(std::fs::read(root.join("value")).unwrap() == to_text(value).as_bytes(), "{why}: moved");
+                    assert!(!b.dir.join("s").exists() && !b.dir.join("s.newer").exists(), "{why}: no file");
+                    assert!(read(&b).as_deref() == Some(value), "{why}: after, again");
+                    b.secret_put("s", b"three").unwrap();
+                    assert_eq!(read(&b).as_deref(), Some(&b"three"[..]), "{why}: a later value");
+                }
+            }
+        }
+
+        #[test]
+        fn a_deletion_the_keyring_refuses_fails_and_deletes_nothing() {
+            let Some(root) = apart("keyring::a_deletion_the_keyring_refuses_fails_and_deletes_nothing") else { return };
+            for mode in ["broken", "locked", "kept", "missing"] {
+                let b = scratch();
+                keyring(&root, "ok");
+                b.secret_put("s", b"one").unwrap();
+                keyring(&root, mode);
+                assert!(b.secret_del("s").is_err(), "{mode}");
+                keyring(&root, "ok");
+                assert_eq!(read(&b).as_deref(), Some(&b"one"[..]), "{mode}");
+                // The latest value is still in the file.
+                keyring(&root, "full");
+                b.secret_put("s", b"two").unwrap();
+                keyring(&root, mode);
+                assert!(b.secret_del("s").is_err(), "{mode}, with a file");
+                keyring(&root, "ok");
+                assert_eq!(read(&b).as_deref(), Some(&b"two"[..]), "{mode}, with a file");
+                assert!(b.secret_del("s").unwrap(), "{mode}");
+                assert_eq!(read(&b), None, "{mode}");
+                assert!(!b.secret_del("s").unwrap(), "{mode}: nothing is left to delete");
+            }
+        }
+
+        #[test]
+        fn a_value_only_ever_in_the_file_is_deleted_without_the_keyring() {
+            let Some(root) = apart("keyring::a_value_only_ever_in_the_file_is_deleted_without_the_keyring") else {
+                return;
+            };
+            for mode in ["broken", "locked", "missing"] {
+                let b = scratch();
+                keyring(&root, mode);
+                b.secret_put("s", b"one").unwrap();
+                assert!(b.secret_del("s").unwrap(), "{mode}");
+                assert_eq!(std::fs::read_dir(&b.dir).unwrap().count(), 0, "{mode}");
+                keyring(&root, "ok");
+                assert_eq!(read(&b), None, "{mode}");
+            }
+        }
+
+        /// The process is ended by the stand-in, right before or right after the keyring changes.
+        #[test]
+        fn a_secret_is_never_an_older_one_after_a_crash_at_any_step() {
+            const NAME: &str = "keyring::a_secret_is_never_an_older_one_after_a_crash_at_any_step";
+            let Some(root) = apart(NAME) else { return };
+            if let (Some(dir), Ok(call)) = (std::env::var_os("H0X_TEST_DIR"), std::env::var("H0X_TEST_CALL")) {
+                let b = Bridge::at(dir.into(), crate::config::BridgeConfig::default());
+                match call.as_str() {
+                    "get" => drop(b.secret_get("s")),
+                    "delete" => drop(b.secret_del("s")),
+                    value => drop(b.secret_put("s", value.as_bytes())),
+                }
+                std::process::exit(0);
+            }
+            let mut wrong = Vec::new();
+            for (in_file, ends, call, may_be) in [
+                (false, "early-store", "three", &["one", "three"][..]),
+                (false, "late-store", "three", &["three"][..]),
+                (true, "early-store", "get", &["two"][..]),
+                (true, "late-store", "get", &["two"][..]),
+                (true, "early-store", "three", &["two", "three"][..]),
+                (true, "late-store", "three", &["three"][..]),
+                (true, "late-clear", "delete", &["two", "nothing"][..]),
+            ] {
+                let b = scratch();
+                keyring(&root, "ok");
+                b.secret_put("s", b"one").unwrap();
+                if in_file {
+                    keyring(&root, "full");
+                    b.secret_put("s", b"two").unwrap();
+                }
+                keyring(&root, ends);
+                let ran = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", &format!("bridge::secret::tests::{NAME}")])
+                    .env("H0X_TEST_DIR", &b.dir)
+                    .env("H0X_TEST_CALL", call)
+                    .output()
+                    .unwrap();
+                let signal = std::os::unix::process::ExitStatusExt::signal(&ran.status);
+                assert_eq!(signal, Some(9), "{ends} {call}: {ran:?}");
+                keyring(&root, "ok");
+                for _ in 0..2 {
+                    let got = b.secret_get("s").map(|v| v.map(|v| String::from_utf8(v).unwrap()));
+                    let got = got.unwrap_or_else(|e| Some(e.to_string())).unwrap_or("nothing".into());
+                    if !may_be.contains(&got.as_str()) {
+                        wrong.push(format!("in the file: {in_file}, {ends} of {call}: {got}, not one of {may_be:?}"));
+                    }
+                }
+            }
+            assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        }
+
+        #[test]
+        fn what_a_cut_short_write_leaves_does_not_hide_the_stored_value() {
+            let Some(root) = apart("keyring::what_a_cut_short_write_leaves_does_not_hide_the_stored_value") else {
+                return;
+            };
+            keyring(&root, "ok");
+            let b = scratch();
+            b.secret_put("s", b"one").unwrap();
+            // The note is there, its file is not, or only half of it under its first name.
+            std::fs::write(b.dir.join("s.newer"), b"").unwrap();
+            std::fs::write(b.dir.join("s.tmp"), b"tw").unwrap();
+            std::fs::write(b.dir.join("s.newer.tmp"), b"").unwrap();
+            assert_eq!(read(&b).as_deref(), Some(&b"one"[..]));
+            keyring(&root, "full");
+            b.secret_put("s", b"two").unwrap();
+            keyring(&root, "ok");
+            assert_eq!(read(&b).as_deref(), Some(&b"two"[..]));
+        }
+    }
 }
