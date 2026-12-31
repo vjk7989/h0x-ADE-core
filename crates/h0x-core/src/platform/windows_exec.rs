@@ -183,8 +183,10 @@ mod tests {
 
     /// Nothing before the state, `$?` true, no error, no history, no variable of ours, and then the folder.
     fn clean_in(folder: &std::path::Path) -> String {
-        use std::os::windows::ffi::OsStrExt;
-        let hex: String = folder.as_os_str().encode_wide().map(|unit| format!("{unit:04x}")).collect();
+        // PowerShell gives the long names, TEMP may hold short ones (`RUNNER~1`).
+        let long = folder.canonicalize().unwrap();
+        let long = long.to_str().unwrap().trim_start_matches(r"\\?\");
+        let hex: String = long.encode_utf16().map(|unit| format!("{unit:04x}")).collect();
         format!("True 0 0 0|\r\n{hex}\r\n")
     }
 
