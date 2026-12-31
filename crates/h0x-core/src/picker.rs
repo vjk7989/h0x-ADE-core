@@ -458,8 +458,9 @@ mod tests {
         assert_eq!(visible(&items, "below"), [1, 2, 3]);
         assert_eq!(visible(&items, "own"), [0]);
         assert_eq!(visible(&items, ""), [0, 1, 2, 3, 4]);
-        let rows = table(&items, usize::MAX);
-        assert!(rows.len() <= items.len() && rows.contains(&"o t5  alone".to_string()), "{rows:?}");
+        let want =
+            ["o t1     own", "o t2     left", "o \u{2514}\u{2500} t4  below", "o t3     right", "o t5     alone"];
+        assert_eq!(table(&items, usize::MAX), want);
     }
 
     #[test]
@@ -488,5 +489,21 @@ mod tests {
         assert_eq!(visible(&items, "deepest").len(), 300);
         assert_eq!(table(&items, usize::MAX).len(), 300);
         assert!(table(&[], usize::MAX).is_empty() && visible(&[], "x").is_empty());
+    }
+
+    #[test]
+    fn a_circle_of_three_is_three_top_rows_and_what_leads_into_it_hangs_below() {
+        let items = [
+            item("t1", "", Some("t3")),
+            item("t2", "", Some("t1")),
+            item("t3", "", Some("t2")),
+            item("t4", "", Some("t1")),
+            item("t5", "", Some("t4")),
+        ];
+        let want = ["o t1", "o \u{2514}\u{2500} t4", "o    \u{2514}\u{2500} t5", "o t2", "o t3"];
+        assert_eq!(table(&items, usize::MAX), want);
+        assert_eq!(visible(&items, "t5"), [0, 1, 2, 3, 4], "a match keeps its parents, the circle too");
+        let all: Vec<usize> = (0..items.len()).collect();
+        assert_eq!(layout(&items, &all, Some(&HashSet::new())).len(), items.len());
     }
 }

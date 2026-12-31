@@ -513,3 +513,29 @@ fn adding_says_what_went_wrong_and_saves_nothing() {
     assert_eq!(kind(&["rm", "nope"]), "machine_unknown");
     assert_eq!(s.json(&["machine", "ls"])["machines"].as_array().unwrap().len(), 1);
 }
+
+#[test]
+fn the_id_of_another_core_is_shown_clean_and_cut_to_80_characters() {
+    let s = Session::new();
+    let answer = |id: &str| {
+        json!({"jsonrpc": "2.0", "id": 1, "result": {"version": "0.0.1", "core": {"id": id, "name": "away"}}})
+            .to_string()
+    };
+    let at = |name: &str| s.root.join(name).display().to_string();
+    std::fs::write(at("first"), answer("away-id") + "\n").unwrap();
+    std::fs::write(at("later"), answer(&format!("a\u{202e}b\u{9b}{}", "x".repeat(200))) + "\n").unwrap();
+    // The first dial adds the machine; every later one meets another core.
+    std::fs::write(
+        at("dial"),
+        format!("if [ -e {0} ]; then cat {1}; else : > {0}; cat {2}; fi\n", at("added"), at("later"), at("first")),
+    )
+    .unwrap();
+    s.json(&["machine", "add", "--via", &format!("sh {} #", at("dial")), "--name", "box"]);
+    let want = format!("a different core answers there (\"ab{})", "x".repeat(77));
+    let mut why = json!(null);
+    wait_until("the other core is noticed", || {
+        why = s.json(&["machine", "ls"])["machines"][0]["why"].clone();
+        !why.is_null()
+    });
+    assert_eq!(why, want);
+}

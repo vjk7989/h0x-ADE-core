@@ -75,7 +75,8 @@ impl Relay {
             // A long OSC sheds the bytes terminals ignore in it, so they cannot pad a question past the limit.
             if self.held.len() > MAX_STRING && self.held[1] == b']' {
                 self.held.retain(|&b| b >= 0x20 || matches!(b, BEL | ESC | CAN | SUB));
-                if b >= 0x20 {
+                // After an ESC, `b` belongs to what ends the string.
+                if b >= 0x20 && self.held[self.held.len() - 2] != ESC {
                     shorten_clipboard(&mut self.held);
                 }
             }
@@ -646,6 +647,78 @@ mod tests {
             let input = format!("a{text}b");
             for reads in every_split(input.as_bytes()) {
                 assert_eq!(String::from_utf8_lossy(&relayed(&reads).0), input);
+            }
+        }
+    }
+
+    #[test]
+    fn zeros_and_many_letters_do_not_bring_a_clipboard_question_to_viewers() {
+        let (zeros, letters) = ("0".repeat(2000), "cpqs".repeat(500));
+        let mut asks = vec![
+            "\x1b]052;c;?\x07".to_string(),
+            "\x1b]000052;;?\x1b\\".into(),
+            format!("\x1b]{zeros}52;c;?\x07"),
+            format!("\x1b]52;{letters};?\x1b\\"),
+            format!("\x1b]{zeros}52;{letters};?\x07"),
+            format!("\x1b]52;{letters};?\x18"),
+        ];
+        // Every byte of a question once lands right at the length limit.
+        for n in MAX_STRING - 12..=MAX_STRING + 2 {
+            for end in ["\x07", "\x1b\\"] {
+                asks.push(format!("\x1b]52;{};?{end}", "c".repeat(n)));
+                asks.push(format!("\x1b]{}52;c;?{end}", "0".repeat(n)));
+            }
+        }
+        for ask in asks {
+            let input = format!("a{ask}b\x1b]052;c;aGk=\x07c");
+            for size in [1, 7, input.len()] {
+                let (out, _) = relayed(&input.as_bytes().chunks(size).collect::<Vec<_>>());
+                let start: String = ask.chars().take(12).collect();
+                assert_eq!(
+                    String::from_utf8_lossy(&out),
+                    "ab\x1b]052;c;aGk=\x07c",
+                    "{start:?}, {} bytes, {size} at a time",
+                    ask.len()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn numbers_with_zeros_that_ask_nothing_pass_unchanged() {
+        let data = "QUJD".repeat(500);
+        for text in [
+            "\x1b]052;c;aGk=\x07".to_string(),
+            "\x1b]0052;c;\x1b\\".into(),
+            "\x1b]052\x07".into(),
+            "\x1b]02;title\x07".into(),
+            "\x1b]00;what?\x07".into(),
+            "\x1b]0520;c;?\x07".into(),
+            "\x1b]520;c;?\x07".into(),
+            format!("\x1b]52;c;{data}\x07"),
+        ] {
+            let input = format!("a{text}b");
+            for size in [1, 7, input.len()] {
+                let (out, _) = relayed(&input.as_bytes().chunks(size).collect::<Vec<_>>());
+                assert_eq!(String::from_utf8_lossy(&out), input, "{size} at a time");
+            }
+        }
+        // A long one may lose zeros that say nothing, never its text.
+        let title = "x".repeat(600);
+        let (out, _) = relayed(&[format!("a\x1b]0002;{title}\x07b").as_bytes()]);
+        assert!(String::from_utf8_lossy(&out).ends_with(&format!("2;{title}\x07b")));
+    }
+
+    #[test]
+    fn what_ends_long_selection_letters_is_never_lost() {
+        for n in MAX_STRING - 12..=MAX_STRING + 2 {
+            for end in ["\x1b\\", "\x1b[31m", "\x07"] {
+                let input = format!("a\x1b]52;{}{end}b", "c".repeat(n));
+                let mut screen = Screen::new(80, 24, 1 << 20);
+                let mut relay = Relay::default();
+                let out = feed_bytewise(&mut relay, &mut screen, input.as_bytes());
+                assert!(relay.idle() && out.ends_with(format!("{end}b").as_bytes()), "{n} letters, then {end:?}");
+                assert_eq!(screen.plain_text().trim_end(), "ab", "{n} letters, then {end:?}");
             }
         }
     }

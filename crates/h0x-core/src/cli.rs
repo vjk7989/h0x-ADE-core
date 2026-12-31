@@ -2010,4 +2010,41 @@ mod tests {
             assert_eq!(worktree_prints(s), worktree_prints("a b"), "{s:?}");
         }
     }
+
+    #[test]
+    fn a_record_is_printed_from_a_clean_copy_and_its_json_stays_exact() {
+        // The commands that need a running core are in tests/printed.rs.
+        let printed = |s: &str| {
+            let r = json!({
+                "path": s, "argv": [s, s], "trashed": [s, s], "sessions": [{"agent": s, "id": s, "title": s}],
+            });
+            let mut lines = Vec::new();
+            for args in [
+                &["session", "list", "--on", "m"][..],
+                &["session", "resume", "claude", "id"],
+                &["session", "trash", "claude", "id"],
+                &["file", "edit", "f", "--old", "a", "--new", "b", "--on", "m"],
+            ] {
+                let out = match parsed(args) {
+                    Cmd::Session { action } => session(action, |_, _| Ok(r.clone())),
+                    Cmd::File { action } => file(action, false, |_, _| Ok(r.clone())).map(Option::unwrap),
+                    _ => panic!(),
+                };
+                let Ok(out) = out else { panic!("{args:?}") };
+                assert_eq!(out.json, r, "{args:?}");
+                lines.push(out.human);
+            }
+            lines
+        };
+        let fit = |s: &str| {
+            let trashed = format!("moved to the trash:\n{s}\n{s}");
+            [format!("{s:<9} {s:<36} {s}"), format!("{s} {s}"), trashed, format!("edited {s}")].to_vec()
+        };
+        assert_eq!(printed("a\u{202e}b\tc\nd\r\u{1b}[31me\u{9b}\u{2067}f"), fit("ab c d [31mef"));
+        for same in ["", r"C:\w\new\table", r"\\srv\share\w", "\u{65e5}\u{672c} e\u{301}"] {
+            assert_eq!(printed(same), fit(same));
+        }
+        let none = Out::of(Value::Null, |r| r["path"].as_str().unwrap_or("?").to_string());
+        assert_eq!((none.json, none.human.as_str()), (Value::Null, "?"));
+    }
 }
