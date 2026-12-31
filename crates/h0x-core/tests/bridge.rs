@@ -60,6 +60,52 @@ fn pairing_locking_and_the_log_through_the_cli() {
 }
 
 #[test]
+fn ls_shows_the_key_exchange_of_web_devices_only_as_json_and_as_text() {
+    let s = Session::new();
+    let dir = s.root.join("config/h0x-core/bridge");
+    std::fs::create_dir_all(&dir).unwrap();
+    // The chat account has the same user id as a web device: it still gets no key exchange.
+    let account = |id: u32, transport: &str, user: &str, label: &str| {
+        let mut account = json!({"id": id, "transport": transport, "user_id": user, "label": label});
+        account["paired_at_ms"] = json!(0);
+        account
+    };
+    let identities =
+        [account(1, "telegram", "a1", "chat"), account(2, "web", "a1", "phone"), account(3, "web", "b2", "tablet")];
+    let mut state = json!({"identities": identities, "last_id": 3, "quantum_safe": ["a1"]});
+
+    for phone in ["quantum-safe", "standard"] {
+        std::fs::write(dir.join("state.json"), state.to_string()).unwrap();
+        let mut listed = identities.clone();
+        listed[1]["key_exchange"] = json!(phone);
+        listed[2]["key_exchange"] = json!("standard");
+        assert_eq!(
+            s.json(&["bridge", "ls"]),
+            json!({"identities": listed, "locked": false, "telegram_token": "unset"})
+        );
+
+        // The text is for a terminal, so it runs in one.
+        let root = s.root.display();
+        let line = format!("HOME={root} XDG_CONFIG_HOME={root}/config {BIN} bridge ls; sleep 100");
+        let t = run(&s, &["sh", "-c", &line]);
+        wait_until("the list", || text(&s, &t).contains("telegram token: unset"));
+        let shown = text(&s, &t);
+        let rows: Vec<&str> = shown.lines().map(str::trim_end).collect();
+        let row =
+            |start: &str| *rows.iter().find(|r| r.starts_with(start)).unwrap_or_else(|| panic!("{start}: {shown}"));
+        let chat = row("1    telegram  a1               chat                 paired ");
+        assert!(chat.ends_with("d ago"), "{chat}");
+        let web = row("2    web       a1               phone                paired ");
+        assert!(web.ends_with(&format!("d ago · {phone} key exchange")), "{web}");
+        let web = row("3    web       b2               tablet               paired ");
+        assert!(web.ends_with("d ago · standard key exchange"), "{web}");
+
+        // The next round reads a file from before the field.
+        state.as_object_mut().unwrap().remove("quantum_safe");
+    }
+}
+
+#[test]
 fn a_paired_account_drives_real_terminals() {
     let s = Session::new();
     let mut b = bridge(&s);

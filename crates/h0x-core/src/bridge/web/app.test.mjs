@@ -1443,6 +1443,28 @@ test('a page that worked before stops the same way when the core went back a ver
   }
 });
 
+test('the message does not wait for the connection to close', async () => {
+  const core = {};
+  const w = await connected({ core });
+  core.c = () => undefined;
+  await w.ws().close();
+  w.reconnect();
+  w.ws().close = () => {};
+  await w.ws().open();
+  assert.equal(w.$('unfit').hidden, false);
+  assert.equal(w.$('unfit').textContent, MISFIT);
+});
+
+test('a connection keeps no secret of the handshake', async () => {
+  const w = await connected();
+  w.run('globalThis.kept = null; { const real = begin; begin = async (be) => (kept = await real(be)); }');
+  await w.ws().close();
+  w.reconnect();
+  await w.ws().open();
+  assert.equal(w.run('chan !== null'), true);
+  assert.equal(w.run('kept.secretKey.length > 0 && kept.secretKey.every((b) => b === 0)'), true);
+});
+
 test('a typed code or sign-in that a core without version 2 could not take is named and forgotten', async () => {
   for (const [name, core] of OLD_CORES) {
     const code = load({ core });

@@ -8,8 +8,8 @@
 //!   Server hello: `{"v":1,"s":b64(S_pub),"e":b64(Es_pub),"n":b64(32 random bytes)}`.
 //!   `transcript` = the exact client hello bytes then the exact server hello bytes.
 //!   Unknown hello fields are accepted on purpose (the exact bytes are in the
-//!   transcript); duplicate fields are rejected. A reformatted hello is caught at
-//!   the first frame, so the caller must close on the first `open` error.
+//!   transcript); duplicate fields are rejected. A changed hello is caught at the
+//!   first frame (only spaces around one can pass), so the caller must close on the first `open` error.
 //! - The client checks `b64(SHA-256(S_pub)) == pinned fp` (constant time).
 //! - `ikm = ECDH(Ec,Es) || ECDH(Ec,S) || ECDH(D,Es)` (each the 32-byte x coordinate);
 //!   the server computes the mirror `ECDH(Es,Ec) || ECDH(S,Ec) || ECDH(Es,D)`.
@@ -245,6 +245,8 @@ pub struct Accepted {
     pub channel: Channel,
     /// The client's device key D_pub (65 bytes); auth must be bound to it.
     pub device: [u8; PUB_LEN],
+    /// Whether the hello carried the quantum-safe key exchange.
+    pub quantum_safe: bool,
 }
 
 /// Server side: validate the client hello and answer with a fresh ephemeral.
@@ -288,9 +290,10 @@ fn accept_with(
     )
     .into_bytes();
     let ikm = [ecdh(&es, &ec), ecdh(&key.0, &ec), ecdh(&es, &device)];
+    let quantum_safe = shared.is_some();
     let channel = channel(ikm, shared, &c_nonce, &s_nonce, client_hello, &server_hello, true);
     let device = d_bytes.try_into().expect("length checked");
-    Ok(Accepted { server_hello, channel, device })
+    Ok(Accepted { server_hello, channel, device, quantum_safe })
 }
 
 #[cfg(test)]

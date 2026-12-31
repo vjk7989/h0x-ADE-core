@@ -299,6 +299,7 @@ fn revoke(st: &mut State) -> usize {
     st.sessions.retain(|user, _| !gone.contains(user));
     st.session_times.retain(|user, _| !gone.contains(user));
     st.devices.retain(|user, _| !gone.contains(user));
+    st.quantum_safe.retain(|user| !gone.contains(user));
     gone.len()
 }
 

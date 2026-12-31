@@ -3460,11 +3460,13 @@ const WRITERS: [(&str, Writer); 12] = [
     ("pair_verify", |b| b.pair_verify("telegram", "666", "", "AAAAAAAA", T).map(drop)),
     ("lock", |b| b.set_locked(true)),
     ("unlock", |b| b.set_locked(false)),
-    ("add_session", |b| b.add_session("u1", "token", &[1; 65], T)),
-    ("session_user", |b| b.session_user("token", &[1; 65], T).map(drop)),
+    ("add_session", |b| b.add_session("u1", "token", &[1; 65], false, T)),
+    ("session_user", |b| b.session_user("token", &[1; 65], false, T).map(drop)),
     ("login_set", |b| b.login_set("ana", Some(PASSWORD), T).map(drop)),
     ("login_check", |b| b.login_check("ana", PASSWORD, "no code", T).map(drop)),
-    ("add_login_session", |b| b.add_login_session("login:ana".into(), "u2", "t2", &[2; 65], T, b.epoch()?).map(drop)),
+    ("add_login_session", |b| {
+        b.add_login_session("login:ana".into(), "u2", "t2", (&[2; 65], false), T, b.epoch()?).map(drop)
+    }),
     ("unpair", |b| b.unpair(None).map(drop)),
     ("login_off", |b| b.login_off(T).map(drop)),
 ];
@@ -3502,7 +3504,7 @@ fn a_writer_that_cannot_get_the_lock_says_so_and_changes_nothing() {
     let b = crate::bridge::scratch();
     b.login_set("ana", Some(PASSWORD), T).unwrap();
     paired(&b, &["u1".into()]);
-    b.add_session("u1", "token", &[1; 65], T).unwrap();
+    b.add_session("u1", "token", &[1; 65], false, T).unwrap();
     let kept = || (std::fs::read(b.dir.join("state.json")).unwrap(), b.secret_get("web.login").unwrap());
     let before = kept();
     // A folder in the lock file's place: it can never be opened.
@@ -3539,9 +3541,10 @@ fn writers_at_the_same_moment_never_undo_each_other() {
                     let user = format!("u{n}-{i}");
                     match n % 2 {
                         0 => drop(
-                            own.add_login_session("login:ana".into(), &user, "token", &[1; 65], T, (0, 0)).unwrap(),
+                            own.add_login_session("login:ana".into(), &user, "token", (&[1; 65], false), T, (0, 0))
+                                .unwrap(),
                         ),
-                        _ => own.add_session(&user, "token", &[1; 65], T).unwrap(),
+                        _ => own.add_session(&user, "token", &[1; 65], false, T).unwrap(),
                     }
                 }
             });
@@ -3636,7 +3639,7 @@ fn a_full_lockout_table_takes_a_new_key_only_once_an_entry_has_ended() {
 fn a_login_changed_or_off_since_the_password_was_checked_signs_nobody_in() {
     let (f, _) = login_fixture();
     let bridge = f.web.bridge.lock().unwrap();
-    let add = |checked| bridge.add_login_session("login:ana".into(), "u1", "token", &[1; 65], T + 5, checked);
+    let add = |checked| bridge.add_login_session("login:ana".into(), "u1", "token", (&[1; 65], false), T + 5, checked);
     let first = bridge.epoch().unwrap();
     assert!(add(first).is_ok(), "unchanged");
     bridge.login_set("ana", Some(PASSWORD), T + 1).unwrap();
@@ -3646,6 +3649,164 @@ fn a_login_changed_or_off_since_the_password_was_checked_signs_nobody_in() {
     assert!(add(second).unwrap_err().message.contains("login changed"));
     let st = bridge.load().unwrap();
     assert!(st.identities.is_empty() && st.sessions.is_empty() && st.devices.is_empty());
+}
+
+/// The web users recorded with the quantum-safe key exchange, as `bridge ls` reads them.
+fn quantum_safe_users(f: &Fixture) -> Vec<String> {
+    f.web.bridge.lock().unwrap().identities_and_quantum_safe().unwrap().1.into_iter().collect()
+}
+
+#[test]
+fn the_key_exchange_of_each_devices_last_connection_is_kept_over_the_socket() {
+    let (f, addr) = start();
+    let connect = |v2: bool| {
+        let mut client = ws(addr, &format!("http://{addr}"));
+        client.shake(&f, if v2 { start_v2(&PHONE) } else { e2e::client_start(&PHONE).unwrap() });
+        client
+    };
+    let mut expected = Vec::new();
+    for paired_v2 in [true, false] {
+        let mut phone = connect(paired_v2);
+        phone.send("pair", json!({"token": f.code(crate::runtime::now_ms()), "label": "phone"}));
+        let session = phone.recv().unwrap()["data"]["session"].as_str().unwrap().to_string();
+        let user = f.web.bridge.lock().unwrap().identities().unwrap().pop().unwrap().user_id;
+        assert_eq!(quantum_safe_users(&f).contains(&user), paired_v2, "on pairing");
+
+        for v2 in [!paired_v2, paired_v2, paired_v2] {
+            let before = quantum_safe_users(&f);
+            let mut phone = connect(v2);
+            assert_eq!(quantum_safe_users(&f), before, "a hello alone records nothing");
+            phone.send("auth", json!({"session": session}));
+            assert_eq!(phone.recv().unwrap()["name"], "hello");
+            assert_eq!(quantum_safe_users(&f).contains(&user), v2, "paired over version 2: {paired_v2}");
+        }
+        if paired_v2 {
+            expected.push(user);
+        }
+    }
+    assert_eq!(quantum_safe_users(&f), expected, "each device has its own");
+}
+
+#[test]
+fn a_login_records_its_key_exchange_and_a_removed_device_leaves_none_behind() {
+    let (f, recovery) = login_fixture();
+    let over = |quantum_safe: bool| Conn { quantum_safe, ..from("192.168.1.7") };
+    let login = |quantum_safe: bool, code: &str| {
+        let mut conn = over(quantum_safe);
+        let data = json!({"user": "ana", "password": PASSWORD, "code": code});
+        let step = f.say(&mut conn, "login", data, T);
+        (conn.device.unwrap().user_id, step.out[0]["data"]["session"].as_str().unwrap().to_string())
+    };
+    let pair = || {
+        let mut conn = over(true);
+        assert!(!f.say(&mut conn, "pair", json!({"token": f.code(T)}), T).close);
+        conn.device.unwrap().user_id
+    };
+    let sorted = |users: &[&String]| {
+        let mut users: Vec<String> = users.iter().map(|user| user.to_string()).collect();
+        users.sort();
+        users
+    };
+    let (new, session) = login(true, &recovery[0]);
+    let (old, _) = login(false, &recovery[1]);
+    let (kept, other) = (pair(), pair());
+    assert_eq!(quantum_safe_users(&f), sorted(&[&new, &kept, &other]), "not {old}");
+
+    for (quantum_safe, users) in [(false, sorted(&[&kept, &other])), (true, sorted(&[&new, &kept, &other]))] {
+        assert!(!f.say(&mut over(quantum_safe), "auth", json!({"session": session}), T + 1).close);
+        assert_eq!(quantum_safe_users(&f), users);
+    }
+
+    assert_eq!(f.web.bridge.lock().unwrap().login_off(T + 2).unwrap(), 2);
+    assert_eq!(quantum_safe_users(&f), sorted(&[&kept, &other]), "signed out");
+    let last = f.web.bridge.lock().unwrap().identities().unwrap().pop().unwrap();
+    assert_eq!(last.user_id, other);
+    f.web.bridge.lock().unwrap().unpair(Some(last.id)).unwrap();
+    assert_eq!(quantum_safe_users(&f), [kept], "only the unpaired one went");
+    f.web.bridge.lock().unwrap().unpair(None).unwrap();
+    let state: Value = serde_json::from_slice(&std::fs::read(f.dir.join("state.json")).unwrap()).unwrap();
+    assert_eq!(state["quantum_safe"], json!([]), "{state}");
+}
+
+#[test]
+fn only_a_good_auth_that_changes_the_key_exchange_writes_the_state() {
+    let f = fixture(Vec::new());
+    let (removed, removed_session) = f.paired();
+    f.web.bridge.lock().unwrap().unpair(None).unwrap();
+    let (mine, session) = f.paired();
+    let user = mine.device.unwrap().user_id;
+    let path = f.dir.join("state.json");
+    let on_disk = || std::fs::read_to_string(&path).unwrap();
+    // The bridge saves indented JSON: a file put on one line shows any later write.
+    let flatten = || {
+        let flat = serde_json::from_str::<Value>(&on_disk()).unwrap().to_string();
+        std::fs::write(&path, &flat).unwrap();
+        flat
+    };
+    let blocked: Option<IpAddr> = Some("192.168.1.7".parse().unwrap());
+    for n in 0..5 {
+        assert!(f.say(&mut from("192.168.1.7"), "auth", json!({"session": "0"}), T + n).close);
+    }
+
+    for recorded in [true, false] {
+        let auth = |quantum_safe: bool, conn: Conn, session: &str, now: u64| {
+            f.say(&mut Conn { quantum_safe, ..conn }, "auth", json!({"session": session}), now)
+        };
+        assert!(!auth(recorded, phone(), &session, T).close);
+        let flat = flatten();
+        let unknown = "0".repeat(64);
+        for (what, conn, token, now) in [
+            ("no token", phone(), "", T),
+            ("an unknown token", phone(), unknown.as_str(), T),
+            ("an unpaired device", phone(), removed_session.as_str(), T),
+            ("another device key", with_device(&STRANGER), session.as_str(), T),
+            ("a blocked address", Conn { peer: blocked, ..phone() }, session.as_str(), T + 10),
+            ("an expired session", phone(), session.as_str(), T + SESSION_MS),
+        ] {
+            assert!(auth(!recorded, conn, token, now).close, "{what}");
+            assert_eq!(on_disk(), flat, "{what} wrote the state");
+        }
+        assert!(!auth(recorded, phone(), &session, T + SESSION_MS - 1).close);
+        assert_eq!(on_disk(), flat, "nothing changed, nothing written");
+
+        assert!(!auth(!recorded, phone(), &session, T + 1).close);
+        assert_ne!(on_disk(), flat, "a change is written");
+        assert_eq!(quantum_safe_users(&f).contains(&user), !recorded);
+        let flat = flatten();
+        assert!(!auth(!recorded, phone(), &session, T + 2).close);
+        assert_eq!(on_disk(), flat, "and only once");
+
+        let in_the_way = f.dir.join("state.json.tmp");
+        std::fs::create_dir(&in_the_way).unwrap();
+        assert!(!auth(recorded, phone(), &session, T + 3).close, "a save that fails refuses no good session");
+        assert_eq!(on_disk(), flat);
+        std::fs::remove_dir(&in_the_way).unwrap();
+    }
+    assert!(!quantum_safe_users(&f).contains(&removed.device.unwrap().user_id));
+}
+
+#[test]
+fn a_state_without_key_exchanges_reads_as_standard_and_one_with_them_keeps_them() {
+    let f = fixture(Vec::new());
+    let (conn, session) = f.paired();
+    let user = conn.device.unwrap().user_id;
+    let path = f.dir.join("state.json");
+    let mut state: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let fields = state.as_object_mut().unwrap();
+    assert!(fields.remove("quantum_safe").is_some(), "the new field is saved");
+    assert!(fields.remove("session_times").is_some());
+    std::fs::write(&path, state.to_string()).unwrap();
+
+    let (identities, quantum_safe) = f.web.bridge.lock().unwrap().identities_and_quantum_safe().unwrap();
+    assert_eq!((identities.len(), quantum_safe.len()), (1, 0), "paired, and standard");
+    // The first auth both dates the session and records its key exchange.
+    let mut conn = Conn { quantum_safe: true, ..phone() };
+    assert!(!f.say(&mut conn, "auth", json!({"session": session}), T + 5).close);
+    for locked in [true, false] {
+        f.web.bridge.lock().unwrap().set_locked(locked).unwrap();
+    }
+    let state: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!((&state["quantum_safe"], &state["session_times"][&user]), (&json!([user]), &json!(T + 5)), "{state}");
 }
 
 #[test]

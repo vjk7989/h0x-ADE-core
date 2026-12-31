@@ -25,7 +25,7 @@ use crate::config::BridgeConfig;
 use crate::rpc::RpcError;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -117,6 +117,9 @@ struct State {
     /// without one (from before sessions expired) counts as made when first seen.
     #[serde(default)]
     session_times: BTreeMap<String, u64>,
+    /// Web devices whose last connection used the quantum-safe key exchange.
+    #[serde(default)]
+    quantum_safe: BTreeSet<String>,
     /// The web panel login (its hash and TOTP seed are in the secret store).
     #[serde(default)]
     login: Option<login::LoginState>,
@@ -315,6 +318,12 @@ impl Bridge {
         Ok(self.load()?.identities)
     }
 
+    /// The paired accounts and the web users on the quantum-safe key exchange, from one read.
+    pub fn identities_and_quantum_safe(&self) -> Result<(Vec<Identity>, BTreeSet<String>), RpcError> {
+        let st = self.load()?;
+        Ok((st.identities, st.quantum_safe))
+    }
+
     /// Removes one paired account, or all of them (`None`): how many went.
     pub fn unpair(&self, id: Option<u32>) -> Result<usize, RpcError> {
         let _held = self.exclusive()?;
@@ -329,6 +338,7 @@ impl Bridge {
         st.sessions.retain(|user, _| ids.iter().any(|i| i.transport == "web" && &i.user_id == user));
         st.session_times.retain(|user, _| ids.iter().any(|i| i.transport == "web" && &i.user_id == user));
         st.devices.retain(|user, _| ids.iter().any(|i| i.transport == "web" && &i.user_id == user));
+        st.quantum_safe.retain(|user| ids.iter().any(|i| i.transport == "web" && &i.user_id == user));
         let removed = before - st.identities.len();
         if let (Some(id), 0) = (id, removed) {
             return Err(RpcError::new("not_found", format!("no paired account {id}"), "see `h0x-core bridge ls`"));

@@ -208,7 +208,8 @@ Nothing goes over the WebSocket in the clear. The messages above are the plain c
   The key is made when the panel first starts and kept in the OS secret store as `web.key`, so the fingerprint stays the same across restarts. It is never printed or logged.
   If it is ever damaged, a new one is made and phones must pair again.
 - The first frame from the page is a hello (text) with a device key the phone made for itself. The panel answers with its hello. Both keys are mixed with fresh one-time keys, so each connection has its own session keys.
-  A device that supports it adds a quantum-safe key exchange (MLKEM768-X25519) to this one. The proof of who is who stays as it was.
+  A device that supports it adds a quantum-safe key exchange (MLKEM768-X25519) to this one, so that a recording of the connection stays closed even to a later quantum computer. The proof of who is who stays as it was.
+  `h0x-core bridge ls` shows which one each web device used on its last connection. "standard" is the exchange as before, still end-to-end encrypted (P-256); an open page from before gets the quantum-safe one by reloading, and an app that does not offer it stays on "standard".
   From then on every frame, both ways, is one binary frame: the JSON message sealed with AES-256-GCM, with a counter that never repeats.
   A text frame after the hello, a frame that does not open, or a binary frame before the hello closes the connection. A plain-text client (before this change) is closed at once and its pairing code is not used up.
 - Pairing records the device's key with its session. `auth` only works from that same device key; from any other it fails like a wrong token and counts toward the block.

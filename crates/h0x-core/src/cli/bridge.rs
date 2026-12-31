@@ -289,22 +289,29 @@ pub(super) fn bridge(paths: &Paths, action: BridgeCmd, json: bool) -> Result<Out
             Out { json: json!({"removed": removed}), human: format!("removed {removed} paired account(s)") }
         }
         BridgeCmd::Ls => {
-            let identities = bridge.identities()?;
+            let (identities, quantum_safe) = bridge.identities_and_quantum_safe()?;
             let locked = bridge.locked()?;
-            let mut rows: Vec<String> = identities
-                .iter()
-                .map(|i| {
-                    let when = ago(now, i.paired_at_ms);
-                    format!("{:<4} {:<9} {:<16} {:<20} paired {when}", i.id, i.transport, i.user_id, i.label)
-                })
-                .collect();
+            let mut rows = Vec::new();
+            let mut listed = Vec::new();
+            for i in &identities {
+                let when = ago(now, i.paired_at_ms);
+                let mut row = format!("{:<4} {:<9} {:<16} {:<20} paired {when}", i.id, i.transport, i.user_id, i.label);
+                let mut entry = json!(i);
+                if i.transport == "web" {
+                    let exchange = if quantum_safe.contains(&i.user_id) { "quantum-safe" } else { "standard" };
+                    row.push_str(&format!(" · {exchange} key exchange"));
+                    entry["key_exchange"] = json!(exchange);
+                }
+                rows.push(row);
+                listed.push(entry);
+            }
             if rows.is_empty() {
                 rows.push("no paired accounts (h0x-core bridge pair)".into());
             }
             rows.push(format!("remote control {}", if locked { "locked" } else { "unlocked" }));
             let token = if bridge.telegram_token()?.is_some() { "set" } else { "unset" };
             rows.push(format!("telegram token: {token}"));
-            let json = json!({"identities": identities, "locked": locked, "telegram_token": token});
+            let json = json!({"identities": listed, "locked": locked, "telegram_token": token});
             Out { json, human: rows.join("\n") }
         }
         BridgeCmd::Telegram { action: TelegramCmd::Token { clear: true, .. } } => {

@@ -193,7 +193,7 @@ impl Bridge {
         label: String,
         user: &str,
         token: &str,
-        device: &[u8],
+        (device, quantum_safe): (&[u8], bool),
         now: u64,
         epoch: (u64, u64),
     ) -> Result<super::Identity, RpcError> {
@@ -216,12 +216,20 @@ impl Bridge {
         st.sessions.insert(user.into(), sha::hex(&sha::sha256(token.as_bytes())));
         st.session_times.insert(user.into(), now);
         st.devices.insert(user.into(), e2e::b64(device));
+        note_key_exchange(&mut st, user, quantum_safe);
         self.save(&st)?;
         Ok(identity)
     }
 
     /// Remembers a web device's session token, hashed, and the device key it paired with.
-    fn add_session(&self, user: &str, token: &str, device: &[u8], now: u64) -> Result<(), RpcError> {
+    fn add_session(
+        &self,
+        user: &str,
+        token: &str,
+        device: &[u8],
+        quantum_safe: bool,
+        now: u64,
+    ) -> Result<(), RpcError> {
         let _held = self.exclusive()?;
         let mut st = self.load()?;
         if st.locked {
@@ -233,6 +241,7 @@ impl Bridge {
         st.sessions.insert(user.into(), sha::hex(&sha::sha256(token.as_bytes())));
         st.session_times.insert(user.into(), now);
         st.devices.insert(user.into(), e2e::b64(device));
+        note_key_exchange(&mut st, user, quantum_safe);
         self.save(&st)
     }
 
@@ -242,7 +251,13 @@ impl Bridge {
     /// is compared, each in constant time. A session is good for [`SESSION_MS`]
     /// from the moment it was made: valid until the instant it turns 30 days old.
     /// One from before sessions expired is dated now, the first time it is seen.
-    fn session_user(&self, token: &str, device: &[u8], now: u64) -> Result<Option<String>, RpcError> {
+    fn session_user(
+        &self,
+        token: &str,
+        device: &[u8],
+        quantum_safe: bool,
+        now: u64,
+    ) -> Result<Option<String>, RpcError> {
         let _held = self.exclusive()?;
         let mut st = self.load()?;
         let hash = sha::hex(&sha::sha256(token.as_bytes()));
@@ -263,7 +278,11 @@ impl Bridge {
                 now
             }
         };
-        Ok((now.saturating_sub(made) < SESSION_MS).then_some(user))
+        let live = now.saturating_sub(made) < SESSION_MS;
+        if live && note_key_exchange(&mut st, &user, quantum_safe) {
+            let _ = self.save(&st); // only shown in `bridge ls`: no reason to refuse a good session
+        }
+        Ok(live.then_some(user))
     }
 
     /// Whether `user`'s session still stands at `now`, for a socket that authenticated
@@ -277,6 +296,11 @@ impl Bridge {
             && st.sessions.contains_key(user)
             && st.session_times.get(user).is_none_or(|made| now.saturating_sub(*made) < SESSION_MS)
     }
+}
+
+/// Records which key exchange `user` last connected with: whether that changed anything.
+fn note_key_exchange(st: &mut super::State, user: &str, quantum_safe: bool) -> bool {
+    if quantum_safe { st.quantum_safe.insert(user.into()) } else { st.quantum_safe.remove(user) }
 }
 
 /// The panel's long-term key S, kept in the secret store so the pairing
@@ -604,13 +628,14 @@ impl Drop for Held {
     }
 }
 
-/// One connection's device once it paired or authenticated, the device key from its
-/// hello, whether it came through the Cloudflare tunnel, and its source address
+/// One connection's device once it paired or authenticated, the device key and key exchange
+/// from its hello, whether it came through the Cloudflare tunnel, and its source address
 /// (behind our tunnel the visitor's, from `CF-Connecting-IP`; else the socket's).
 #[derive(Clone, Default)]
 struct Conn {
     device: Option<Sender>,
     device_key: Option<[u8; 65]>,
+    quantum_safe: bool,
     tunnel: bool,
     peer: Option<IpAddr>,
     /// The proxy's headers disagreed ([`tunnel::unverified`]): `peer` says nothing about
@@ -792,7 +817,7 @@ impl Web {
         let mut secret = [0u8; 32];
         crate::platform::random_bytes(&mut secret);
         let session = sha::hex(&secret);
-        if let Err(e) = bridge.add_session(&user, &session, &device_key, now) {
+        if let Err(e) = bridge.add_session(&user, &session, &device_key, conn.quantum_safe, now) {
             return refuse(&e.message);
         }
         drop(bridge);
@@ -889,7 +914,14 @@ impl Web {
         let mut secret = [0u8; 32];
         crate::platform::random_bytes(&mut secret);
         let session = sha::hex(&secret);
-        let added = self.bridge.lock().unwrap().add_login_session(label, &user, &session, &device_key, now, epoch);
+        let added = self.bridge.lock().unwrap().add_login_session(
+            label,
+            &user,
+            &session,
+            (&device_key, conn.quantum_safe),
+            now,
+            epoch,
+        );
         let me = match added {
             Ok(me) => me,
             Err(e) => return refuse(&e.message),
@@ -911,7 +943,7 @@ impl Web {
         if self.strikes.refused(peer, now) {
             return refuse("too many failed attempts; try again later");
         }
-        let user = match bridge.session_user(token, &device_key, now) {
+        let user = match bridge.session_user(token, &device_key, conn.quantum_safe, now) {
             Ok(Some(user)) => user,
             Ok(None) => {
                 self.strikes.add(peer, now, AUTH_BLOCK_MS);
@@ -1129,6 +1161,7 @@ async fn websocket(
                         return;
                     }
                     conn.device_key = Some(accepted.device);
+                    conn.quantum_safe = accepted.quantum_safe;
                     chan = Some(accepted.channel);
                     continue;
                 }

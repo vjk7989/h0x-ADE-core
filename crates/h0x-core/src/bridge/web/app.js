@@ -441,7 +441,7 @@ function stop(sock, e) {
       ? 'This is not the computer this device was paired with, so nothing was sent. If you replaced that computer, forget it below and scan its QR code again; otherwise someone may be impersonating it.'
       : "This link does not match the computer's identity; scan the QR code again.");
   } else if (e.unfit) {
-    sock.unfit = true;
+    misfit();
   } else {
     sock.refused = `secure connection failed (${e.message})`;
     if (failToast) failToast.remove(); // one error at a time
@@ -488,6 +488,8 @@ function connect() {
     if (!chan) {
       if (!hs || typeof event.data !== 'string') throw new Error('unexpected frame during the handshake');
       chan = await establish(hs, event.data, want, logging);
+      hs.secretKey.fill(0);
+      hs = null;
       if (failToast) failToast.remove();
       failToast = null;
       usedFp = chan.fp;
@@ -531,8 +533,9 @@ function connect() {
     for (const [, done] of pending) done({ kind: 'failed', message: 'connection lost' });
     pending.clear();
     $('kex').hidden = true;
+    if (unfit) return;
     // 1008 instead of a server hello: an older core refused our longer one.
-    if (sock.unfit || (!sock.answered && event.code === 1008)) return misfit();
+    if (!sock.answered && event.code === 1008) return misfit();
     if (logging) loginDone();
     if (blocked || sock.keep) return;
     if (!was && logging) return loginFailed(sock.reply, refused);
