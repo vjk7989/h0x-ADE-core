@@ -10,13 +10,15 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::ptr::{null, null_mut};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::*;
-use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+use windows_sys::Win32::Security::{PSID, SECURITY_ATTRIBUTES};
 use windows_sys::Win32::Storage::FileSystem::*;
 use windows_sys::Win32::System::Console::*;
 use windows_sys::Win32::System::IO::*;
 use windows_sys::Win32::System::JobObjects::*;
 use windows_sys::Win32::System::Pipes::*;
+use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows_sys::Win32::System::Threading::*;
 use windows_sys::core::BOOL;
 
@@ -233,17 +235,22 @@ impl Write for &Stream {
 /// squat it, so any failure there (another account, busy) means "no older core"
 /// and the salted name's own NotFound stands (a new core is started on it).
 pub fn connect(path: &Path) -> io::Result<Stream> {
-    match connect_one(path) {
+    connect_by(path, Instant::now() + Duration::from_secs(5))
+}
+
+/// `connect`, waiting for a busy pipe no later than `until`: one try is always made.
+pub fn connect_by(path: &Path, until: Instant) -> io::Result<Stream> {
+    match connect_one(path, until) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            unsalted(path).and_then(|older| connect_one(&older).ok()).ok_or(e)
+            unsalted(path).and_then(|older| connect_one(&older, until).ok()).ok_or(e)
         }
         found => found,
     }
 }
 
-fn connect_one(path: &Path) -> io::Result<Stream> {
+fn connect_one(path: &Path, until: Instant) -> io::Result<Stream> {
     let name = wide(path.as_os_str());
-    for _ in 0..50 {
+    loop {
         let h = unsafe {
             // Identification only: whoever serves this name can't act as us
             // (a fake core can't borrow an elevated h0x-core's rights).
@@ -259,32 +266,157 @@ fn connect_one(path: &Path) -> io::Result<Stream> {
         if unsafe { GetLastError() } != ERROR_PIPE_BUSY {
             return Err(io::Error::last_os_error());
         }
+        if Instant::now() >= until {
+            return Err(io::Error::from(io::ErrorKind::TimedOut));
+        }
         unsafe { WaitNamedPipeW(name.as_ptr(), 100) };
     }
-    Err(io::Error::from(io::ErrorKind::TimedOut))
 }
 
-/// Anyone may create a pipe name before our core does: only talk to one
-/// whose server runs as this account.
+/// Anyone may create a pipe name before our core does: only talk to one this
+/// account made. Administrators: what a core before 0.1.36 has when elevated,
+/// which only an administrator can give a pipe.
 fn served_by_this_account(pipe: &Pipe, path: &Path) -> io::Result<()> {
-    unsafe {
-        let mut pid = 0u32;
-        check(GetNamedPipeServerProcessId(pipe.raw(), &mut pid))?;
-        let server = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if server.is_null() {
-            return Err(io::Error::last_os_error());
-        }
-        let server = OwnedHandle::from_raw_handle(server as RawHandle);
-        let theirs = token_user(server.as_raw_handle() as HANDLE)?;
-        let ours = token_user(GetCurrentProcess())?;
-        if windows_sys::Win32::Security::EqualSid(user_sid(&theirs), user_sid(&ours)) == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!("{} is served by another account (process {pid}); h0x-core won't use it", path.display()),
-            ));
-        }
+    use windows_sys::Win32::Security::Authorization::SE_KERNEL_OBJECT;
+    let security = Security::of(pipe.raw(), SE_KERNEL_OBJECT)?;
+    let me = unsafe { token_user(GetCurrentProcess())? };
+    if !is_ours(security.owner, user_sid(&me)) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("{} is served by another account; h0x-core won't use it", path.display()),
+        ));
     }
     Ok(())
+}
+
+/// This account, or the Administrators group of this computer.
+fn is_ours(sid: PSID, me: PSID) -> bool {
+    use windows_sys::Win32::Security::{EqualSid, IsWellKnownSid, WinBuiltinAdministratorsSid};
+    unsafe { EqualSid(sid, me) != 0 || IsWellKnownSid(sid, WinBuiltinAdministratorsSid) != 0 }
+}
+
+/// An open object's owner and access list.
+struct Security {
+    owner: PSID,
+    dacl: *mut windows_sys::Win32::Security::ACL,
+    descriptor: *mut c_void,
+}
+
+impl Security {
+    fn of(handle: HANDLE, kind: windows_sys::Win32::Security::Authorization::SE_OBJECT_TYPE) -> io::Result<Security> {
+        use windows_sys::Win32::Security::Authorization::GetSecurityInfo;
+        use windows_sys::Win32::Security::{DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION};
+        let mut s = Security { owner: null_mut(), dacl: null_mut(), descriptor: null_mut() };
+        let wanted = OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
+        let failed = unsafe {
+            GetSecurityInfo(handle, kind, wanted, &mut s.owner, null_mut(), &mut s.dacl, null_mut(), &mut s.descriptor)
+        };
+        match failed {
+            0 => Ok(s),
+            code => Err(io::Error::from_raw_os_error(code as i32)),
+        }
+    }
+}
+
+impl Drop for Security {
+    fn drop(&mut self) {
+        unsafe { LocalFree(self.descriptor.cast()) };
+    }
+}
+
+/// Whether `dir` is a real folder that this account, SYSTEM or Administrators
+/// own, and no other account can change.
+pub fn only_ours(dir: &Path) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Security::Authorization::SE_FILE_OBJECT;
+    use windows_sys::Win32::Security::*;
+    const ALLOW: u8 = 0;
+    const DENY: u8 = 1;
+    const CHANGES: u32 = FILE_ADD_FILE
+        | FILE_ADD_SUBDIRECTORY
+        | FILE_DELETE_CHILD
+        | DELETE
+        | WRITE_DAC
+        | WRITE_OWNER
+        | GENERIC_WRITE
+        | GENERIC_ALL;
+    if !std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()) {
+        return false;
+    }
+    let open = std::fs::OpenOptions::new().access_mode(READ_CONTROL).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(dir);
+    let Ok(security) = open.and_then(|f| Security::of(f.as_raw_handle() as HANDLE, SE_FILE_OBJECT)) else {
+        return false;
+    };
+    let Ok(me) = (unsafe { token_user(GetCurrentProcess()) }) else { return false };
+    let trusted = |sid: PSID| unsafe {
+        is_ours(sid, user_sid(&me))
+            || IsWellKnownSid(sid, WinLocalSystemSid) != 0
+            || IsWellKnownSid(sid, WinCreatorOwnerRightsSid) != 0
+    };
+    // No list at all lets everyone in.
+    if !trusted(security.owner) || security.dacl.is_null() {
+        return false;
+    }
+    (0..u32::from(unsafe { (*security.dacl).AceCount })).all(|i| unsafe {
+        let mut ace = null_mut();
+        if GetAce(security.dacl, i, &mut ace) == 0 {
+            return false;
+        }
+        let ace = ace.cast::<ACCESS_ALLOWED_ACE>();
+        let header = (*ace).Header;
+        header.AceType == DENY
+            || u32::from(header.AceFlags) & INHERIT_ONLY_ACE != 0
+            || header.AceType == ALLOW && ((*ace).Mask & CHANGES == 0 || trusted((&raw mut (*ace).SidStart).cast()))
+    })
+}
+
+/// Makes `dir` for this account (with SYSTEM and Administrators) alone; one
+/// already there must be so.
+pub fn make_own_dir(dir: &Path) -> io::Result<()> {
+    use windows_sys::Win32::Security::Authorization::*;
+    if let Some(parent) = dir.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let sid = sid_text()?;
+    let sddl = wide(format!("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{sid})").as_ref());
+    let name = wide(dir.as_os_str());
+    unsafe {
+        let mut sd = null_mut();
+        check(ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            SDDL_REVISION_1,
+            &mut sd,
+            null_mut(),
+        ))?;
+        let sa = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: sd,
+            bInheritHandle: 0,
+        };
+        let made = check(CreateDirectoryW(name.as_ptr(), &sa));
+        LocalFree(sd.cast());
+        match made {
+            Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
+            _ => {}
+        }
+    }
+    if only_ours(dir) {
+        Ok(())
+    } else {
+        Err(io::Error::new(io::ErrorKind::PermissionDenied, "other accounts own or can change it"))
+    }
+}
+
+fn sid_text() -> io::Result<String> {
+    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+    unsafe {
+        let mut sid = null_mut();
+        check(ConvertSidToStringSidW(user_sid(&token_user(GetCurrentProcess())?), &mut sid))?;
+        let text =
+            String::from_utf16_lossy(std::slice::from_raw_parts(sid, (0..).take_while(|&i| *sid.add(i) != 0).count()));
+        LocalFree(sid.cast());
+        Ok(text)
+    }
 }
 
 /// The TOKEN_USER of `process` (in usizes: the SID inside needs alignment).
@@ -307,7 +439,8 @@ fn user_sid(token_user: &[usize]) -> windows_sys::Win32::Security::PSID {
 }
 
 /// Who may open our pipes: this account and SYSTEM (the default also lets
-/// everyone read, and names Administrators as owner when elevated). The
+/// everyone read). The owner is this account, so a client can tell (the
+/// default names Administrators when elevated). The
 /// integrity label keeps lower processes out: an unelevated program can't
 /// drive an elevated h0x-core.
 fn pipe_security() -> io::Result<*const SECURITY_ATTRIBUTES> {
@@ -321,11 +454,7 @@ fn pipe_security() -> io::Result<*const SECURITY_ATTRIBUTES> {
         let mut token = null_mut();
         check(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token))?;
         let token = OwnedHandle::from_raw_handle(token as RawHandle);
-        let mut sid = null_mut();
-        check(ConvertSidToStringSidW(user_sid(&token_user(GetCurrentProcess())?), &mut sid))?;
-        let sid_text =
-            String::from_utf16_lossy(std::slice::from_raw_parts(sid, (0..).take_while(|&i| *sid.add(i) != 0).count()));
-        LocalFree(sid.cast());
+        let sid_text = sid_text()?;
         let mut elevation: TOKEN_ELEVATION = zeroed();
         let mut n = 0u32;
         check(GetTokenInformation(
@@ -336,7 +465,7 @@ fn pipe_security() -> io::Result<*const SECURITY_ATTRIBUTES> {
             &mut n,
         ))?;
         let level = if elevation.TokenIsElevated != 0 { "HI" } else { "ME" };
-        let sddl = wide(format!("D:P(A;;GA;;;SY)(A;;GA;;;{sid_text})S:(ML;;NRNW;;;{level})").as_ref());
+        let sddl = wide(format!("O:{sid_text}D:P(A;;GA;;;SY)(A;;GA;;;{sid_text})S:(ML;;NRNW;;;{level})").as_ref());
         let mut sd = null_mut();
         check(ConvertStringSecurityDescriptorToSecurityDescriptorW(
             sddl.as_ptr(),
@@ -553,11 +682,58 @@ pub fn ensure_pipe_salt(state: &Path) -> io::Result<()> {
     if read_pipe_salt(state).is_some() {
         return Ok(());
     }
+    write_salt(state, &file)
+}
+
+fn write_salt(state: &Path, file: &Path) -> io::Result<()> {
+    let dir = file.parent().unwrap_or(state);
     let tmp = dir.join(format!("pipe-salt.{}.tmp", crate::platform::random_hex()));
     std::fs::write(&tmp, crate::platform::random_hex())?;
-    std::fs::rename(&tmp, &file).inspect_err(|_| {
+    std::fs::rename(&tmp, file).inspect_err(|_| {
         let _ = std::fs::remove_file(&tmp);
     })
+}
+
+/// Salts left behind: holders started under one still listen there.
+fn old_salts(state: &Path) -> Option<PathBuf> {
+    salt_file(state).map(|f| f.with_extension("old"))
+}
+
+/// `name` as holders from before a salt change have it.
+pub fn older_names(state: &Path, name: &str) -> Vec<String> {
+    // Damage costs only the lines it is on: the other salts may still be in use.
+    let bytes = old_salts(state).and_then(|f| std::fs::read(f).ok()).unwrap_or_default();
+    let old = String::from_utf8_lossy(&bytes);
+    let Some(salt) = read_pipe_salt(state) else { return Vec::new() };
+    old.lines().filter(|s| valid_salt(s) && name.contains(&salt)).map(|s| name.replace(&salt, s)).collect()
+}
+
+/// For a core holding its session's lock: a pipe already under its name is not
+/// this session's core, so a new salt moves off it. Not while another session's
+/// core runs: it is found by the salt they share.
+pub fn leave_taken_name(state: &Path, socket: &Path) -> io::Result<()> {
+    let taken = |e: io::Error| matches!(e.kind(), io::ErrorKind::PermissionDenied | io::ErrorKind::TimedOut);
+    let salted = unsalted(socket).is_some();
+    if !salted || !connect_one(socket, Instant::now() + Duration::from_secs(1)).err().is_some_and(taken) {
+        return Ok(());
+    }
+    let (Some(salt), Some(file), Some(old), Some(sessions)) =
+        (read_pipe_salt(state), salt_file(state), old_salts(state), state.parent())
+    else {
+        return Ok(());
+    };
+    let _lock = SaltLock::take(&file)?;
+    let runs = |session: std::fs::DirEntry| {
+        let lock = std::fs::OpenOptions::new().write(true).open(session.path().join("core.lock"));
+        session.path() != state && lock.is_ok_and(|f| !try_lock(&f))
+    };
+    if read_pipe_salt(state).as_ref() != Some(&salt) || std::fs::read_dir(sessions)?.flatten().any(runs) {
+        return Ok(());
+    }
+    let mut kept = std::fs::OpenOptions::new().create(true).append(true).open(old)?;
+    // On a line of its own, whatever the list ends in.
+    writeln!(kept, "\n{salt}")?;
+    write_salt(state, &file)
 }
 
 /// The name an older core (without the salt) listens on, for a salted one.
@@ -599,6 +775,26 @@ pub fn try_lock(file: &File) -> bool {
             0,
             &mut ov,
         ) != 0
+    }
+}
+
+/// Gives `new`, about to replace `old`, its access list, before it has any content.
+pub fn keep_access(old: &Path, new: &File) -> io::Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Security::*;
+    let old = std::fs::OpenOptions::new().access_mode(READ_CONTROL).open(old)?;
+    let old = old.as_raw_handle() as HANDLE;
+    let mut n = 0u32;
+    unsafe {
+        GetKernelObjectSecurity(old, DACL_SECURITY_INFORMATION, null_mut(), 0, &mut n);
+        let mut sd = vec![0usize; (n as usize).div_ceil(size_of::<usize>())];
+        check(GetKernelObjectSecurity(old, DACL_SECURITY_INFORMATION, sd.as_mut_ptr().cast(), n, &mut n))?;
+        let new = new.as_raw_handle() as HANDLE;
+        match check(SetKernelObjectSecurity(new, DACL_SECURITY_INFORMATION, sd.as_mut_ptr().cast())) {
+            // A file system without access lists.
+            Err(e) if matches!(e.raw_os_error(), Some(1 | 50)) => Ok(()),
+            set => set,
+        }
     }
 }
 
@@ -768,7 +964,7 @@ pub fn spawn_detached(cmd: Command, log: File) -> io::Result<()> {
     let parts: Vec<String> =
         std::iter::once(cmd.get_program()).chain(cmd.get_args()).map(|a| quote(&a.to_string_lossy())).collect();
     let mut line = wide(parts.join(" ").as_ref());
-    let mut block = env_block(&env);
+    let mut block = env_block(&env)?;
     let nul = std::fs::OpenOptions::new().read(true).write(true).open("NUL")?;
     unsafe {
         let handles = [nul.as_raw_handle() as HANDLE, log.as_raw_handle() as HANDLE];
@@ -939,10 +1135,9 @@ pub fn random_bytes(bytes: &mut [u8]) {
 /// SHA-256 as lowercase hex, by Windows (no sha256sum there).
 pub fn sha256(bytes: &[u8]) -> Option<String> {
     use windows_sys::Win32::Security::Cryptography::{BCRYPT_SHA256_ALG_HANDLE, BCryptHash};
+    let len = u32::try_from(bytes.len()).ok()?;
     let mut out = [0u8; 32];
-    let status = unsafe {
-        BCryptHash(BCRYPT_SHA256_ALG_HANDLE, null(), 0, bytes.as_ptr(), bytes.len() as u32, out.as_mut_ptr(), 32)
-    };
+    let status = unsafe { BCryptHash(BCRYPT_SHA256_ALG_HANDLE, null(), 0, bytes.as_ptr(), len, out.as_mut_ptr(), 32) };
     (status == 0).then(|| out.iter().map(|b| format!("{b:02x}")).collect())
 }
 
@@ -1090,12 +1285,22 @@ fn command_line(argv: &[String], env: &BTreeMap<String, String>) -> io::Result<V
     Ok(wide(line.join(" ").as_ref()))
 }
 
+/// The system's own cmd.exe, by its full path.
+fn system_cmd() -> io::Result<String> {
+    let mut folder = [0u16; 260];
+    let len = unsafe { GetSystemDirectoryW(folder.as_mut_ptr(), folder.len() as u32) } as usize;
+    match folder.get(..len).filter(|f| !f.is_empty()) {
+        Some(folder) => Ok(format!("{}\\cmd.exe", String::from_utf16_lossy(folder))),
+        None => Err(io::Error::other("cannot find the Windows system folder")),
+    }
+}
+
 /// A .cmd/.bat (how npm installs agents) runs through cmd, which reads
 /// `& | < > ^ %` itself: each argument is quoted, `"` doubled and `%`
 /// defused, so a prompt arrives as one literal argument (the scheme Rust's
 /// std uses since BatBadBut). cmd can't carry a line break in an argument.
 fn batch_line(script: &Path, args: &[String]) -> io::Result<String> {
-    let mut line = format!("cmd.exe /e:ON /v:OFF /d /c \"\"{}\"", script.display());
+    let mut line = format!("\"{}\" /e:ON /v:OFF /d /c \"\"{}\"", system_cmd()?, script.display());
     for arg in args {
         if arg.contains(['\r', '\n', '\0']) {
             return Err(io::Error::new(
@@ -1181,14 +1386,21 @@ fn quote(arg: &str) -> String {
     out
 }
 
-fn env_block(env: &BTreeMap<String, String>) -> Vec<u16> {
+fn env_block(env: &BTreeMap<String, String>) -> io::Result<Vec<u16>> {
     let mut block: Vec<u16> = Vec::new();
     for (k, v) in env {
+        // A block can't hold these. A leading `=` is Windows' own (`=C:`).
+        if k.is_empty() || k.contains('\0') || k.chars().skip(1).any(|c| c == '=') || v.contains('\0') {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("environment variable {k:?}: no zero character, and no `=` in its name"),
+            ));
+        }
         block.extend(format!("{k}={v}").encode_utf16());
         block.push(0);
     }
     block.push(0);
-    block
+    Ok(block)
 }
 
 pub fn spawn_pty(
@@ -1199,7 +1411,7 @@ pub fn spawn_pty(
     rows: u16,
 ) -> io::Result<(Pty, Process)> {
     let mut cmd = command_line(argv, env)?;
-    let mut block = env_block(env);
+    let mut block = env_block(env)?;
     let cwd = wide(cwd.as_ref());
     unsafe {
         // Ctrl+C ignored is inherited (an ssh session sets it): the program
@@ -1772,6 +1984,190 @@ mod tests {
         let _taken = super::connect(&wanted).unwrap();
         let busy = super::connect(&wanted).map(|_| ()).unwrap_err();
         assert_eq!(busy.kind(), std::io::ErrorKind::TimedOut, "{busy}");
+    }
+
+    #[test]
+    fn only_this_account_and_administrators_count_as_the_owner_of_a_pipe() {
+        use windows_sys::Win32::Security::*;
+        let sid = |kind| {
+            let mut sid = vec![0u32; 17];
+            let mut n = 68u32;
+            assert_ne!(unsafe { CreateWellKnownSid(kind, std::ptr::null_mut(), sid.as_mut_ptr().cast(), &mut n) }, 0);
+            sid
+        };
+        let me = unsafe { super::token_user(super::GetCurrentProcess()) }.unwrap();
+        let me = super::user_sid(&me);
+        assert!(super::is_ours(me, me));
+        assert!(super::is_ours(sid(WinBuiltinAdministratorsSid).as_mut_ptr().cast(), me));
+        for other in [WinWorldSid, WinLocalServiceSid, WinBuiltinUsersSid] {
+            assert!(!super::is_ours(sid(other).as_mut_ptr().cast(), me), "{other}");
+        }
+    }
+
+    /// A pipe under `path` with one instance, which a client has taken.
+    fn busy_pipe(path: &Path) -> (super::OwnedHandle, super::Stream) {
+        use std::os::windows::io::FromRawHandle;
+        let name = super::wide(path.as_os_str());
+        let h = unsafe {
+            super::CreateNamedPipeW(
+                name.as_ptr(),
+                super::PIPE_ACCESS_DUPLEX,
+                super::PIPE_TYPE_BYTE,
+                1,
+                512,
+                512,
+                0,
+                std::ptr::null(),
+            )
+        };
+        assert_ne!(h, super::INVALID_HANDLE_VALUE);
+        let server = unsafe { super::OwnedHandle::from_raw_handle(h as _) };
+        (server, super::connect(path).unwrap())
+    }
+
+    #[test]
+    fn busy_pipes_share_one_wait() {
+        let pipes: Vec<_> = (0..3)
+            .map(|_| PathBuf::from(format!(r"\\.\pipe\h0x-core-held-{}.sock", crate::platform::random_hex())))
+            .collect();
+        let _held: Vec<_> = pipes.iter().map(|p| busy_pipe(p)).collect();
+        let start = std::time::Instant::now();
+        let until = start + std::time::Duration::from_millis(500);
+        for pipe in &pipes {
+            let e = super::connect_by(pipe, until).map(|_| ()).unwrap_err();
+            assert_eq!(e.kind(), std::io::ErrorKind::TimedOut, "{e}");
+        }
+        assert!(start.elapsed() < std::time::Duration::from_secs(2), "{:?}", start.elapsed());
+    }
+
+    #[test]
+    fn a_taken_salted_name_is_left_for_a_new_salt_unless_another_session_runs() {
+        let root = std::env::temp_dir().join(format!("h0x-core-salt-{}", crate::platform::random_hex()));
+        let state = root.join("h0x-core").join("default");
+        let other = root.join("h0x-core").join("other");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        ensure_pipe_salt(&state).unwrap();
+        let salt = read_pipe_salt(&state).unwrap();
+        let socket = PathBuf::from(format!(r"\\.\pipe\h0x-core-t-{salt}-{}.sock", crate::platform::random_hex()));
+        super::leave_taken_name(&state, &socket).unwrap();
+        assert_eq!(read_pipe_salt(&state), Some(salt.clone()), "a free name keeps its salt");
+        let _held = busy_pipe(&socket);
+        let lock = std::fs::File::create(other.join("core.lock")).unwrap();
+        assert!(super::try_lock(&lock));
+        super::leave_taken_name(&state, &socket).unwrap();
+        assert_eq!(read_pipe_salt(&state), Some(salt.clone()), "another session is found by this salt");
+        drop(lock);
+        super::leave_taken_name(&state, &socket).unwrap();
+        let fresh = read_pipe_salt(&state).unwrap();
+        assert_ne!(fresh, salt);
+        assert_eq!(super::older_names(&state, &format!("a-{fresh}-b")), [format!("a-{salt}-b")]);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_folder_of_our_own_is_refused_once_others_can_write_it() {
+        let root = std::env::temp_dir().join(format!("h0x-core-own-{}", crate::platform::random_hex()));
+        let dir = root.join("safeagents");
+        super::make_own_dir(&dir).unwrap();
+        assert!(super::only_ours(&dir));
+        super::make_own_dir(&dir).unwrap();
+        // Everyone, by SID: the name differs with the language.
+        let granted = std::process::Command::new("icacls").arg(&dir).args(["/grant", "*S-1-1-0:(OI)(CI)M"]).output();
+        assert!(granted.unwrap().status.success());
+        assert!(!super::only_ours(&dir));
+        assert_eq!(super::make_own_dir(&dir).unwrap_err().kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(!super::only_ours(&root.join("absent")));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn what_stands_in_the_place_of_our_own_folder_is_refused_and_left_as_it_is() {
+        let root = std::env::temp_dir().join(format!("h0x-core-own-{}", crate::platform::random_hex()));
+        let (ours, file, junction) = (root.join("ours"), root.join("file"), root.join("junction"));
+        super::make_own_dir(&ours).unwrap();
+        std::fs::write(&file, "kept").unwrap();
+        // Even to a folder that is this account's alone.
+        let made = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&junction).arg(&ours).output();
+        assert!(made.unwrap().status.success());
+        for taken in [&file, &junction] {
+            assert!(!super::only_ours(taken), "{}", taken.display());
+            let refused = super::make_own_dir(taken).unwrap_err();
+            assert_eq!(refused.kind(), std::io::ErrorKind::PermissionDenied, "{}", taken.display());
+        }
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "kept");
+        std::fs::write(ours.join("tool.exe"), "x").unwrap();
+        super::make_own_dir(&ours).unwrap();
+        assert!(ours.join("tool.exe").exists(), "what an install left in it stays");
+        let _ = std::fs::remove_dir(junction);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn names_from_before_a_salt_change_are_found_whatever_else_the_list_of_old_salts_holds() {
+        let root = std::env::temp_dir().join(format!("h0x-core-salt-{}", crate::platform::random_hex()));
+        let state = root.join("h0x-core").join("default");
+        let old = root.join("h0x-core").join("pipe-salt.old");
+        std::fs::create_dir_all(&state).unwrap();
+        let salt = || read_pipe_salt(&state).unwrap();
+        let older = |tag: &str| super::older_names(&state, &format!("a-{}-{tag}", salt()));
+        assert!(super::older_names(&state, "a-b").is_empty(), "no salt at all");
+        ensure_pipe_salt(&state).unwrap();
+        assert!(older("none").is_empty(), "never changed");
+        let mut found = Vec::new();
+        for (n, damage) in [&b""[..], b"", b"\r\nshort\n\n", b"cut in the midd", b"\xff\xfe\n"].into_iter().enumerate()
+        {
+            let mut list = std::fs::read(&old).unwrap_or_default();
+            list.extend_from_slice(damage);
+            if !damage.is_empty() {
+                std::fs::write(&old, list).unwrap();
+            }
+            let before = salt();
+            let socket = PathBuf::from(format!(r"\\.\pipe\h0x-core-t-{before}-{}.sock", crate::platform::random_hex()));
+            let _held = busy_pipe(&socket);
+            super::leave_taken_name(&state, &socket).unwrap();
+            assert_ne!(salt(), before);
+            found.push(format!("a-{before}-x"));
+            assert_eq!(older("x"), found, "change {n}, after {:?}", String::from_utf8_lossy(damage));
+        }
+        std::fs::remove_file(&old).unwrap();
+        assert!(older("x").is_empty(), "a missing list is no list");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Pipes of others under our holders' names: core starts after one shared wait, and what they may run stays.
+    #[test]
+    fn busy_pipes_under_holder_names_hold_up_a_start_once_and_end_nothing() {
+        use crate::runtime::Core;
+        let tag = crate::platform::random_hex();
+        let root = std::env::temp_dir().join(format!("h0x-core-held-{tag}"));
+        let pipe = |end: &str| PathBuf::from(format!(r"\\.\pipe\h0x-core-held-{tag}{end}.sock"));
+        let paths = || crate::paths::Paths {
+            socket: pipe(""),
+            holder_socket: pipe(".holder"),
+            state: root.join("state"),
+            config: root.join("config.toml"),
+        };
+        paths().create_dirs().unwrap();
+        let mut reg = crate::terminals::Registry::default();
+        let new = crate::terminals::NewTerminal { argv: vec!["x".into()], ..Default::default() };
+        let id = reg.create(new, 0).unwrap();
+        reg.terminals.get_mut(&id).unwrap().holder = Some("out of reach".into());
+        std::fs::write(root.join("state").join("terminals.json"), serde_json::to_vec(&reg).unwrap()).unwrap();
+        let _held: Vec<_> = (0..4).map(|n| busy_pipe(&pipe(&format!(".holder.0000000{n}")))).collect();
+        let start = std::time::Instant::now();
+        let info = crate::api::CoreInfo { id: "test".into(), name: "test".into() };
+        let core = Core::start(paths(), info).unwrap();
+        let took = start.elapsed();
+        assert!(took < Duration::from_secs(4), "four pipes, one wait of 2 s: {took:?}");
+        {
+            let st = core.lock();
+            assert_eq!(st.disconnected.len(), 4, "each is tried again");
+            assert!(st.reg.terminals[&id].is_live());
+            assert_eq!(st.reachable(id).unwrap_err().kind, "unavailable");
+        }
+        drop(core);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     /// The pipe io tests count handles and time reads: one at a time.

@@ -17,12 +17,33 @@ const MAX_SCRIPT: u64 = 256 * 1024;
 const MAX_RULES: u64 = 1024 * 1024;
 /// The longest target shown in a reason, in characters.
 const MAX_TARGET: usize = 120;
-/// The longest string of an add-on tool that is looked at as a file path or web address.
+/// The longest path of an add-on tool that is looked up on disk; longer ones are judged as text.
 const MAX_PATH: usize = 4096;
+/// No system opens a path longer than this (32767 UTF-16 units on Windows).
+const LONGEST_PATH: usize = 128 * 1024;
 /// The most links followed for one path; a longer row is not understood.
 const MAX_LINKS: usize = 40;
 /// The most texts of one add-on call that are looked up on disk; the rest are judged as text.
 const MAX_LOOKUPS: usize = 256;
+/// The most relative texts of one add-on call that are tried as a file name.
+const MAX_NAMES: usize = 4096;
+/// The usual name of the remote-control bridge's folder.
+const BRIDGE: &str = ".config/h0x-core/bridge";
+/// Places under the home folder that hold keys, besides `KEY_FILES`: a search of a folder above one
+/// would show them.
+const KEY_PLACES: &[&str] = &[
+    ".ssh",
+    ".aws",
+    ".azure",
+    ".kube",
+    ".npmrc",
+    ".config/gcloud",
+    BRIDGE,
+    "AppData/Roaming/gcloud",
+    "AppData/Roaming/GitHub CLI",
+    "AppData/Roaming/h0x-core/bridge",
+    "Library/Application Support/h0x-core/bridge",
+];
 
 const FAILED: &str = "Hyper-0x couldn't check this action, so it was blocked. You can turn the checker off in \
                       Settings, or with guard = \"off\" in config.toml.";
@@ -268,6 +289,17 @@ fn actions(call: &Call, links: &Links, raws: &mut Vec<(String, String)>) -> Opti
                 base = path_of(path);
                 found.push(disguised(file_read(base.clone(), place), path));
             }
+            if tool == "Grep" {
+                // A search shows what files hold, also when the folder it is given is a link.
+                let from = guard_shell::unresolved(path.unwrap_or(cwd), cwd, place);
+                let mut roots = links.names(&from, false)?;
+                roots.push(base.clone());
+                if roots.iter().any(|root| links.holds_keys(root)) {
+                    let mut read = file_read(base.clone(), place);
+                    read.traits.insert(Trait::Secret);
+                    found.push(read);
+                }
+            }
             if let Some(names) = names {
                 // The whole text, and each name in a list such as `{.env,*.toml}`.
                 let parts = names.split(['{', '}', ',', ' ']).filter(|part| !part.is_empty() && *part != names);
@@ -294,16 +326,20 @@ fn actions(call: &Call, links: &Links, raws: &mut Vec<(String, String)>) -> Opti
         _ if mcp.is_some() => {
             // A name of another shape is checked all the same, under what there is of it.
             let (server, name) = mcp?.split_once("__").unwrap_or(("", mcp?));
+            let call_at = found.len();
             found.push(tool_call(Some(server), name, secret));
-            let mut lookups = 0;
-            for &(value, _) in texts.iter().filter(|(t, is_value)| *is_value && t.len() <= MAX_PATH) {
+            let mut looks = Looks::default();
+            for &(value, _) in texts.iter().filter(|(_, is_value)| *is_value) {
                 let first = found.len();
-                add_on_text(value, call, links, &mut lookups, &mut found)?;
+                add_on_text(value, call, links, &mut looks, &mut found)?;
                 if hidden(value)
                     && let Some(action) = found.get_mut(first)
                 {
                     action.traits.insert(Trait::Unreadable);
                 }
+            }
+            if looks.missed {
+                found[call_at].traits.insert(Trait::Unreadable);
             }
         }
         _ if QUIET.contains(&tool) => {}
@@ -321,7 +357,7 @@ fn disguised(mut action: Action, text: &str) -> Action {
 }
 
 /// What a string given to an add-on tool points at: a web address, or a secret or protected file.
-fn add_on_text(value: &str, call: &Call, links: &Links, lookups: &mut usize, found: &mut Vec<Action>) -> Option<()> {
+fn add_on_text(value: &str, call: &Call, links: &Links, looks: &mut Looks, found: &mut Vec<Action>) -> Option<()> {
     let &Call { cwd, place, .. } = call;
     let value = value.trim();
     if value.is_empty() || value.contains(['\n', '\r']) {
@@ -345,6 +381,9 @@ fn add_on_text(value: &str, call: &Call, links: &Links, lookups: &mut usize, fou
         value
     };
     let path = guard_shell::resolve(value, cwd, place);
+    if path.len() > LONGEST_PATH {
+        return Some(());
+    }
     if guard_shell::secret_file(&path, place) {
         found.push(file_read(path.clone(), place));
     }
@@ -356,15 +395,32 @@ fn add_on_text(value: &str, call: &Call, links: &Links, lookups: &mut usize, fou
         found.push(write);
     }
     // A network share is not looked at: the check makes no network calls.
-    if path.starts_with("//") || *lookups >= MAX_LOOKUPS {
+    if path.starts_with("//") {
         return Some(());
     }
-    *lookups += 1;
+    if path.len() > MAX_PATH {
+        // Not walked, but Windows may open it, through a link too.
+        looks.missed |= Path::new(&path).symlink_metadata().is_ok();
+        return Some(());
+    }
     let named = value.starts_with(['/', '~']) || Path::new(value).is_absolute();
-    let from = guard_shell::unresolved(value, cwd, place);
-    if !named && Path::new(&from).symlink_metadata().is_err() {
+    // An overlong spelling is not walked part by part.
+    let from = if value.len() > MAX_PATH { path.clone() } else { guard_shell::unresolved(value, cwd, place) };
+    if !named {
+        looks.names += 1;
+        if looks.names > MAX_NAMES {
+            looks.missed = true;
+            return Some(());
+        }
+        if Path::new(&from).symlink_metadata().is_err() {
+            return Some(());
+        }
+    }
+    if looks.disk == MAX_LOOKUPS {
+        looks.missed = true;
         return Some(());
     }
+    looks.disk += 1;
     let mut targets = links.spellings(&path, &from, false)?;
     targets.push(path);
     for target in targets {
@@ -377,6 +433,14 @@ fn add_on_text(value: &str, call: &Call, links: &Links, lookups: &mut usize, fou
         }
     }
     Some(())
+}
+
+/// The disk lookups one add-on call has used, and whether one was left out.
+#[derive(Default)]
+struct Looks {
+    disk: usize,
+    names: usize,
+    missed: bool,
 }
 
 /// The path of a `file:` address, without its `file:`.
@@ -610,14 +674,46 @@ impl<'a> Links<'a> {
                 bases.push((found, name));
             }
         }
+        // The bridge's folder moved by the environment goes by its usual name.
+        let bridge = config.parent().map(|dir| dir.join("bridge"));
+        if let Some(bridge) = bridge.as_deref().and_then(Path::to_str)
+            && !guard_shell::secret_file(bridge, place)
+            && let Ok(Some(found)) = real(&guard_shell::resolve(bridge, &place.home, place), place)
+        {
+            bases.push((found, format!("{}/{BRIDGE}", place.home)));
+        }
         bases.sort_by_key(|(real, _)| std::cmp::Reverse(real.len()));
         Some(Links { place, bases })
+    }
+
+    /// Is one of the places that hold keys, by its usual name or where it really is, the folder
+    /// `root` or inside it?
+    fn holds_keys(&self, root: &str) -> bool {
+        let root = format!("{}/", root.trim_end_matches('/').to_lowercase());
+        let usual = KEY_PLACES.iter().chain(guard_shell::KEY_FILES).map(|name| format!("{}/{name}", self.place.home));
+        let moved = self.bases.iter().filter(|(_, name)| guard_shell::secret_file(name, self.place));
+        usual.chain(moved.map(|(real, _)| real.clone())).any(|at| format!("{at}/").to_lowercase().starts_with(&root))
     }
 
     /// The other names of the file `from` leads to that the rules must see, besides `path`: the
     /// one by the deepest usual folder, and any that names something secret or protected. A delete
     /// removes a link, not its target, so only the folder is followed.
     fn spellings(&self, path: &str, from: &str, delete: bool) -> Option<Vec<String>> {
+        let mut all = self.names(from, delete)?;
+        let mut first = true;
+        all.retain(|name| {
+            let primary = std::mem::replace(&mut first, false);
+            name != path
+                && (primary
+                    || guard_shell::secret_file(name, self.place)
+                    || !written(name, self.place).traits.is_empty())
+        });
+        all.dedup();
+        Some(all)
+    }
+
+    /// Every name of what `from` leads to: by each usual folder, the deepest first, then its own.
+    fn names(&self, from: &str, delete: bool) -> Option<Vec<String>> {
         let target = match from.rsplit_once('/') {
             Some((folder, name)) if delete => {
                 real(&format!("{folder}/"), self.place).ok()?.map(|f| format!("{}/{name}", f.trim_end_matches('/')))
@@ -630,17 +726,7 @@ impl<'a> Links<'a> {
             let rest = &target[head.len()..];
             (rest.is_empty() || rest.starts_with('/')).then(|| format!("{name}{rest}"))
         });
-        let mut all: Vec<String> = usual.chain([target.clone()]).collect();
-        let mut first = true;
-        all.retain(|name| {
-            let primary = std::mem::replace(&mut first, false);
-            name != path
-                && (primary
-                    || guard_shell::secret_file(name, self.place)
-                    || !written(name, self.place).traits.is_empty())
-        });
-        all.dedup();
-        Some(all)
+        Some(usual.chain([target.clone()]).collect())
     }
 
     /// Adds, for each file that has another name, the same action under it. None when a row of
@@ -760,7 +846,7 @@ fn target(action: &Action, keys: &[String]) -> Option<String> {
 
 /// Characters that show as nothing or reorder what is around them: format characters, line and
 /// paragraph separators, fillers and tags. Not the emoji joiner or the variation selectors.
-fn invisible(c: char) -> bool {
+pub(crate) fn invisible(c: char) -> bool {
     matches!(c, '\u{AD}' | '\u{600}'..='\u{605}' | '\u{61C}' | '\u{6DD}' | '\u{70F}' | '\u{890}'..='\u{891}'
         | '\u{8E2}' | '\u{115F}'..='\u{1160}' | '\u{17B4}'..='\u{17B5}' | '\u{180E}' | '\u{200B}'..='\u{200C}'
         | '\u{200E}'..='\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{206F}'

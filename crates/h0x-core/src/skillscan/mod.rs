@@ -101,6 +101,9 @@ pub fn quarantine(state: &Path, given: &Path, now: u64) -> Result<PathBuf, RpcEr
     let quarantine = root.parent().unwrap_or(root).join("skills-quarantine");
     std::fs::create_dir_all(&quarantine)
         .map_err(|e| RpcError::internal(format!("cannot create {}: {e}", quarantine.display())))?;
+    if !std::fs::symlink_metadata(&quarantine).is_ok_and(|m| m.is_dir() && !checks::is_link(&m)) {
+        return Err(refuse("the quarantine folder is a link or not a folder: nothing was moved"));
+    }
     let name = listed.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     for n in 0..1000 {
         let tail = if n == 0 { String::new() } else { format!("-{n}") };

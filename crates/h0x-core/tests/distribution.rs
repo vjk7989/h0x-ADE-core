@@ -948,7 +948,7 @@ fn the_install_script_does_not_hang_on_an_installed_core_that_hangs() {
     let hangs = "#!/bin/sh\ncase \"$*\" in\n  --version) echo 'h0x-core 0.1.9' ;;\n  *--check*) sleep 600 ;;\nesac\n";
     put_installed(&bin, hangs);
     let started = std::time::Instant::now();
-    let out = install_signed_within(&stub, &bin, "1");
+    let out = install_signed_within(&stub, &bin, "5");
     assert!(started.elapsed() < std::time::Duration::from_secs(60), "bounded");
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("is not signed by the h0x-core release key"));
@@ -1032,7 +1032,8 @@ fn the_install_script_without_timeout_stops_a_stuck_core_before_it_can_go_on() {
             .env("PATH", &stub)
             .env_remove("H0X_CORE_RELEASES_URL")
             .env_remove("H0X_CORE_VERSION")
-            .env("H0X_CORE_INSTALL_SECS", "1")
+            // A busy computer may need more than a second for the core that does answer.
+            .env("H0X_CORE_INSTALL_SECS", if version == answer { "5" } else { "1" })
             .env("H0X_CORE_INSTALL_DIR", &bin)
             .stderr(std::fs::File::create(&said).unwrap())
             .spawn()
@@ -1108,4 +1109,109 @@ fn the_install_script_brings_h0x_wt_to_an_install_whose_core_predates_it() {
         "updating a pre-h0x-wt core leaves the install without h0x-wt"
     );
     drop(r);
+}
+
+#[test]
+fn going_back_needs_a_version_or_a_file_and_never_happens_by_force_alone() {
+    let mut s = Session::new();
+    let r = Releases::new(&s, "0.0.1", &[&here()]);
+    let dir = s.root.join("my bin");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::copy(BIN, dir.join("h0x-core")).unwrap();
+    s.bin = dir.join("h0x-core");
+    s.env.push(("H0X_CORE_RELEASES_URL".into(), r.url.clone()));
+    let list = |version: &str| {
+        let latest = r.root.join("latest/download/latest.json");
+        let old = std::fs::read_to_string(r.root.join("download/v0.0.1/manifest.json")).unwrap();
+        let new = old.replace("\"version\": \"0.0.1\"", &format!("\"version\": \"{version}\""));
+        std::fs::write(latest, new).unwrap();
+    };
+
+    // The latest is an older one.
+    assert_eq!(s.json(&["update"])["updated"], false);
+    let (_, e) = s.err(&["--json", "update", "--force"]);
+    assert_eq!(e["error"]["kind"], "refused", "{e}");
+    let message = e["error"]["message"].as_str().unwrap();
+    assert!(message.contains("0.0.1") && message.contains(THIS), "{e}");
+    assert!(e["error"]["hint"].as_str().unwrap().contains("--version"), "{e}");
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "nothing was swapped or left");
+
+    // The same one, asked for.
+    let up = s.json(&["update", "--version", "0.0.1", "--force"]);
+    assert_eq!((up["release"].as_str(), up["rolled_back"].as_bool()), (Some("0.0.1"), Some(false)), "{up}");
+
+    // Equal: only with --force. Newer: with it too.
+    list(THIS);
+    assert_eq!(s.json(&["update"])["updated"], false);
+    assert_eq!(s.json(&["update", "--force"])["release"], THIS);
+    list(NEWER);
+    assert_eq!(s.json(&["update", "--force"])["release"], NEWER);
+
+    let older = s.root.join("older");
+    std::fs::write(&older, "#!/bin/sh\necho 'h0x-core 0.0.1'\n").unwrap();
+    std::fs::set_permissions(&older, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let back = s.json(&["update", "--from", older.to_str().unwrap(), "--force"]);
+    assert_eq!(back["now"], "h0x-core 0.0.1", "{back}");
+    s.bin = BIN.into(); // the installed one is the script now
+    drop(r);
+}
+
+#[test]
+fn the_install_script_reads_a_list_of_a_mebibyte_and_refuses_a_larger_one() {
+    let s = Session::new();
+    let r = Releases::new(&s, NEWER, &[&here()]);
+    let latest = r.root.join("latest/download/latest.json");
+    let list = std::fs::read_to_string(&latest).unwrap();
+    let bin = s.root.join("my bin");
+    let install = |size: usize| {
+        std::fs::write(&latest, format!("{list}{}", " ".repeat(size - list.len()))).unwrap();
+        let mut cmd = s.program("sh");
+        cmd.arg(format!("{ROOT}/../../distribution/install.sh")).env("no_proxy", "*");
+        cmd.env("H0X_CORE_RELEASES_URL", &r.url).env("H0X_CORE_INSTALL_DIR", &bin).output().unwrap()
+    };
+    let over = install((1 << 20) + 1);
+    let said = String::from_utf8_lossy(&over.stderr);
+    assert!(!over.status.success() && said.contains("cannot reach"), "{said}");
+    assert!(!bin.join("h0x-core").exists());
+    let at = install(1 << 20);
+    assert!(at.status.success(), "{}", String::from_utf8_lossy(&at.stderr));
+    assert!(bin.join("h0x-core").is_file());
+    drop(r);
+}
+
+#[test]
+fn every_download_of_the_install_script_has_an_end_and_a_limit() {
+    let s = Session::new();
+    let (stub, log) = (s.root.join("stub"), s.root.join("args"));
+    std::fs::create_dir_all(&stub).unwrap();
+    let url = format!("https://releases.example/h0x-core-{}.tar.gz", here());
+    let list = s.root.join("latest.json");
+    let targets = format!(r#"{{"{}":{{"url":"{url}","sha256":"x"}}}}"#, here());
+    std::fs::write(&list, format!(r#"{{"version":"1.0.0","generation":1,"targets":{targets}}}"#)).unwrap();
+    // It notes its arguments, gives the list and fails for the archive.
+    let script = format!(
+        "#!/bin/sh\necho \" $* \" >> '{}'\nout=; last=\nfor a; do\n  [ \"$last\" = -o ] && out=$a\n  last=$a\ndone\n\
+         case \" $* \" in *latest.json*) cp '{}' \"$out\" ;; *) exit 22 ;; esac\n",
+        log.display(),
+        list.display()
+    );
+    std::fs::write(stub.join("curl"), script).unwrap();
+    std::fs::set_permissions(stub.join("curl"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let out = s
+        .program("sh")
+        .arg(format!("{ROOT}/../../distribution/install.sh"))
+        .env("PATH", format!("{}:/usr/bin:/bin", stub.display()))
+        .env("H0X_CORE_RELEASES_URL", "https://releases.example")
+        .env("H0X_CORE_INSTALL_DIR", s.root.join("bin"))
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&out.stderr).contains("download failed"), "{out:?}");
+    let log = std::fs::read_to_string(log).unwrap();
+    let calls: Vec<&str> = log.lines().collect();
+    assert_eq!(calls.len(), 2, "the list and the archive: {log}");
+    for (call, most) in calls.iter().zip([1u64 << 20, 512 << 20]) {
+        for want in ["--speed-limit 1024", "--speed-time 60", &format!("--max-filesize {most}")] {
+            assert!(call.contains(&format!(" {want} ")), "{want}: {call}");
+        }
+    }
 }

@@ -222,12 +222,12 @@ impl Walk<'_> {
             !addresses.is_empty() && ["urlretrieve", ".get(", "fetch(", "urlopen("].iter().any(|w| lower.contains(w));
         // A write to a file that can't be worked out matters only near home or a file that does.
         let home = ["Path.home", "homedir", "expanduser", "HOME", "USERPROFILE", "Dir.home", "APPDATA"];
-        let loud = self.touchy
-            || home.iter().any(|w| code.contains(w))
+        let loud = home.iter().any(|w| code.contains(w))
             || literals(code).take(500).any(|text| {
                 let path = self.full(text);
                 !text.is_empty() && (secret_file(&path, self.place) || self.protected.guards(&path) || persists(&path))
-            });
+            })
+            || self.touchy();
         let (written, mut secret) = self.code_files(cmd, code, &values, loud, fetching);
         // Some of package.json's scripts run by themselves: at install and publish.
         let hooked = ["preinstall", "postinstall", "prepare", "prepublish", ".install", "'install'", "\"install\""];

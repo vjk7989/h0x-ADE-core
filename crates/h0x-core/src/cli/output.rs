@@ -88,6 +88,8 @@ pub(super) fn place(t: &Value) -> Option<String> {
 /// picker's rows speak for themselves).
 pub(super) fn items(terminals: &[Value], header: bool) -> Vec<picker::Item> {
     const TITLES: [&str; 4] = ["NAME", "AGENT", "TEMPLATE", "WHERE"];
+    // Records may come from another computer; only the color codes added here may reach the screen.
+    let terminals: Vec<Value> = terminals.iter().map(cleaned).collect();
     let cells: Vec<[String; 4]> = terminals
         .iter()
         .map(|t| {
@@ -145,6 +147,16 @@ pub(super) fn items(terminals: &[Value], header: bool) -> Vec<picker::Item> {
     title.into_iter().chain(rows).collect()
 }
 
+/// `v` with every string, keys too, fit to print on one line.
+pub(super) fn cleaned(v: &Value) -> Value {
+    match v {
+        Value::String(s) => crate::status::one_line(s).into(),
+        Value::Array(a) => a.iter().map(cleaned).collect(),
+        Value::Object(o) => Value::Object(o.iter().map(|(k, v)| (crate::status::one_line(k), cleaned(v))).collect()),
+        v => v.clone(),
+    }
+}
+
 /// The facts an agent acts on; `h0x-core get` has the full record.
 pub(super) fn short(t: &Value) -> Value {
     let keep = ["address", "name", "template", "parent", "state", "turn", "exit_code", "signal", "reason", "cwd"];
@@ -162,6 +174,7 @@ pub(super) fn short(t: &Value) -> Value {
 }
 
 pub(super) fn describe_wait(r: &Value) -> String {
+    let r = &cleaned(r);
     let t = r["terminal"].as_str().unwrap_or("?");
     let mut lines: Vec<String> = r["children"].as_array().into_iter().flatten().map(describe_wait).collect();
     if r["reason"] == "message" || !r["from"].is_null() {
@@ -262,6 +275,7 @@ pub(super) fn line_state(m: &Value) -> String {
 }
 
 pub(super) fn describe(t: &Value) -> String {
+    let t = &cleaned(t);
     let labels: Vec<String> = t["labels"]
         .as_object()
         .into_iter()
@@ -310,7 +324,7 @@ pub(super) fn exec_out(r: &Value) -> ! {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
+    use super::*;
 
     #[test]
     fn the_agent_is_the_program_name_without_its_folder() {
@@ -325,5 +339,87 @@ mod tests {
             assert_eq!(agent(program), name, "{program}");
         }
         assert_eq!(super::agent(&json!({"argv": ["x"], "status": {"app": "claude-code"}})), "claude-code");
+    }
+
+    const RAW: &str = "a\u{202e}b\tc\nd\r\u{1b}[31me\u{9b}\u{2067}f";
+    const SHOWN: &str = "ab c d [31mef";
+
+    /// A terminal whose every text is `s`.
+    fn record(s: &str) -> Value {
+        json!({
+            "address": s, "name": s, "template": s, "argv": [s, s], "cwd": format!("/w/{s}"), "state": "live",
+            "status": {"state": s, "app": s}, "turn": 1, "pid": 7, "labels": {"where": s, (s): s},
+            "first_message": {"sent": false, "reason": s},
+        })
+    }
+
+    #[test]
+    fn every_text_of_a_record_is_fit_to_print_in_ls_and_get() {
+        let list = |s: &str| table(&json!({"terminals": [record(s)]}));
+        assert_eq!(list(RAW), list(SHOWN));
+        assert_eq!(list(RAW).lines().count(), 2, "the header and one row");
+        assert_eq!(items(&[record(RAW)], false)[0].value, SHOWN);
+
+        let mut ended = record(RAW);
+        (ended["state"], ended["reason"], ended["parent"]) = ("finished".into(), RAW.into(), RAW.into());
+        for t in [record(RAW), ended] {
+            let text = describe(&t);
+            assert_eq!(text.lines().count(), 8, "{text}");
+            assert!(text.lines().all(|l| crate::status::plain(l) == l), "{text:?}");
+            assert!(text.contains(&format!("  name: {SHOWN}\n")), "{text}");
+        }
+    }
+
+    #[test]
+    fn json_keeps_the_exact_values_of_a_record() {
+        let t = record(RAW);
+        let _ = (describe(&t), items(std::slice::from_ref(&t), true));
+        assert_eq!(t, record(RAW));
+        let row = short(&t);
+        for key in ["address", "name", "template", "status", "agent", "where"] {
+            assert_eq!(row[key], RAW, "{key}");
+        }
+    }
+
+    #[test]
+    fn every_outcome_of_a_wait_is_one_line_fit_to_print() {
+        for reason in ["exit", "timeout", "output", "not_started", "running", "idle", RAW] {
+            let one = |s: &str| json!({"terminal": s, "status": s, "reason": reason, "turn": 1, "exit_code": 0});
+            assert_eq!(describe_wait(&one(RAW)), describe_wait(&one(SHOWN)), "{reason:?}");
+            assert_eq!(describe_wait(&one(RAW)).lines().count(), 1, "{reason:?}");
+            let all = json!({"reason": "children", "children": [one(RAW), one(RAW)]});
+            assert_eq!(describe_wait(&all), [describe_wait(&one(SHOWN)), describe_wait(&one(SHOWN))].join("\n"));
+        }
+        let message = json!({"terminal": "t1", "reason": "message", "from": RAW});
+        assert_eq!(describe_wait(&message), format!("a message from {SHOWN} (already in your input)"));
+    }
+
+    #[test]
+    fn records_with_nothing_in_them_still_print() {
+        assert_eq!(table(&json!({"terminals": []})), "no live terminals");
+        assert_eq!(table(&Value::Null), "no live terminals");
+        let nulls = json!({"address": null, "name": null, "argv": null, "labels": null, "status": null});
+        for t in [Value::Null, json!({}), nulls, record("")] {
+            assert_eq!(items(std::slice::from_ref(&t), true).len(), 2, "{t}");
+            assert!(describe(&t).contains("\n  name: "), "{t}");
+            assert!(!describe_wait(&t).is_empty(), "{t}");
+        }
+    }
+
+    #[test]
+    fn windows_folders_and_readable_text_are_shown_as_they_are() {
+        for text in [
+            r"C:\Users\me\new\table",
+            r"\\srv\share\repo",
+            r"\\?\C:\w",
+            "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467} e\u{301}",
+            "\u{645}\u{6cc}\u{200c}\u{62e}\u{648} \u{5e9}\u{5dc}\u{5d5}\u{5dd}",
+            "\u{65e5}\u{672c}\u{8a9e} \u{d55c}\u{ad6d}\u{c5b4}",
+        ] {
+            let t = json!({"address": "t1", "name": text, "argv": ["pi"], "cwd": text, "state": "live"});
+            let got = describe(&t);
+            assert!(got.contains(&format!("  name: {text}\n")) && got.contains(&format!("  cwd: {text}\n")), "{got}");
+            assert!(items(&[t], false)[0].rest.contains(text), "{text}");
+        }
     }
 }

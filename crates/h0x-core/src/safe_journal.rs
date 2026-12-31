@@ -1398,4 +1398,23 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn a_wide_or_double_separator_and_a_key_block_without_its_first_line_are_masked() {
+        let end = |kind: &str| format!("-----{} {kind}-----", "END");
+        for text in [
+            "echo; api_key := Zq9x; ls".to_string(),
+            format!("echo; password{}=> Zq9x; ls", " ".repeat(64)),
+            format!("echo;\nZq9x\nZq9x\n{}\n; ls", end("PRIVATE KEY")),
+            format!("echo;\r\n  Zq9x\r\n  {}\r\n; ls", end("PGP PRIVATE KEY BLOCK")),
+        ] {
+            for line in both(&text) {
+                let out = masked(&line);
+                assert!(!out.contains("Zq9") && out.contains("echo;") && out.contains("; ls"), "{out}");
+            }
+        }
+        for line in both(&format!("count := 3\nZq9x\n{}", end("PUBLIC KEY"))) {
+            assert_eq!(masked(&line), line);
+        }
+    }
 }

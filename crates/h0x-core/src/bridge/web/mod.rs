@@ -30,6 +30,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 pub const PORT: u16 = 8377;
 /// A request head must arrive this fast.
 const HEAD_TIMEOUT: Duration = Duration::from_secs(10);
+/// One write must be taken this fast, or the connection is closed.
+const WRITE: Duration = Duration::from_secs(30);
 /// A WebSocket that says nothing (not even a ping) for this long is closed.
 const IDLE: Duration = Duration::from_secs(60);
 /// A WebSocket must pair or authenticate within this.
@@ -184,25 +186,29 @@ fn emit(line: &Value) {
 }
 
 impl Bridge {
-    /// A web device that signed in with the login `name`: its identity, session token (hashed) and device key.
+    /// A web device that signed in with the login: its identity, session token (hashed) and device key.
     fn add_login_session(
         &self,
-        name: &str,
-        page_label: &str,
+        label: String,
         user: &str,
         token: &str,
         device: &[u8],
         now: u64,
+        epoch: (u64, u64),
     ) -> Result<super::Identity, RpcError> {
+        let _held = self.exclusive()?;
         let mut st = self.load()?;
         if st.locked {
-            return Err(RpcError::new("bridge", "remote control is locked", "unlock it on that machine"));
+            return Err(super::login::locked());
+        }
+        if (st.locks, st.revokes) != epoch {
+            return Err(RpcError::new(
+                "bridge",
+                "remote control was locked or its login changed meanwhile",
+                "sign in again",
+            ));
         }
         st.last_id += 1;
-        let label = match page_label {
-            "" => format!("{}{name}", super::login::LABEL),
-            page => format!("{}{name} · {page}", super::login::LABEL),
-        };
         let identity =
             super::Identity { id: st.last_id, transport: "web".into(), user_id: user.into(), label, paired_at_ms: now };
         st.identities.push(identity.clone());
@@ -215,7 +221,14 @@ impl Bridge {
 
     /// Remembers a web device's session token, hashed, and the device key it paired with.
     fn add_session(&self, user: &str, token: &str, device: &[u8], now: u64) -> Result<(), RpcError> {
+        let _held = self.exclusive()?;
         let mut st = self.load()?;
+        if st.locked {
+            return Err(super::login::locked());
+        }
+        if !st.identities.iter().any(|i| i.transport == "web" && i.user_id == user) {
+            return Err(RpcError::new("bridge", "this device was unpaired meanwhile", "pair it again"));
+        }
         st.sessions.insert(user.into(), sha::hex(&sha::sha256(token.as_bytes())));
         st.session_times.insert(user.into(), now);
         st.devices.insert(user.into(), e2e::b64(device));
@@ -229,6 +242,7 @@ impl Bridge {
     /// from the moment it was made: valid until the instant it turns 30 days old.
     /// One from before sessions expired is dated now, the first time it is seen.
     fn session_user(&self, token: &str, device: &[u8], now: u64) -> Result<Option<String>, RpcError> {
+        let _held = self.exclusive()?;
         let mut st = self.load()?;
         let hash = sha::hex(&sha::sha256(token.as_bytes()));
         let mut found = None;
@@ -300,6 +314,26 @@ fn record_panel(bridge: &Bridge, base: &str, origin: &str, mode: &str) {
     }
 }
 
+/// The file a panel on `origin` keeps locked while it runs.
+fn panel_lock(bridge: &Bridge, origin: &str) -> Option<std::fs::File> {
+    crate::platform::private_dir(&bridge.dir).ok()?;
+    let path = bridge.dir.join(format!("bridge-web-{}.lock", origin.replace(':', "-")));
+    std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(path).ok()
+}
+
+/// Locks it, retrying past a `pair --link` that is looking at this moment.
+fn hold_panel(bridge: &Bridge, origin: &str) -> Option<std::fs::File> {
+    let file = panel_lock(bridge, origin)?;
+    for _ in 0..40 {
+        if crate::platform::try_lock(&file) {
+            return Some(file);
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    eprintln!("bridge: could not lock the panel record; `bridge pair --link` will not find this panel");
+    None
+}
+
 /// The base and mode the panel recorded, live or not.
 fn recorded(bridge: &Bridge) -> Option<(String, String)> {
     let saved: Value = serde_json::from_slice(&std::fs::read(bridge.dir.join(PANEL)).ok()?).ok()?;
@@ -321,6 +355,10 @@ fn running_panel(bridge: &Bridge) -> Option<(String, String)> {
     let saved: Value = serde_json::from_slice(&std::fs::read(bridge.dir.join(PANEL)).ok()?).ok()?;
     let (base, origin) = (saved["base"].as_str()?, saved["origin"].as_str()?);
     let addr: std::net::SocketAddr = origin.parse().ok()?;
+    // Nobody holds the lock: the panel is gone, whoever listens there now.
+    if crate::platform::try_lock(&panel_lock(bridge, origin)?) {
+        return None;
+    }
     std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(1)).ok()?;
     Some((base.into(), origin.into()))
 }
@@ -403,9 +441,9 @@ pub(crate) struct Web {
     login_users: Lockouts<String, LOGIN_NAME_STRIKES, LOGIN_NAME_WINDOW_MS>,
 }
 
-/// Failures per source address: (strikes, refused until ms).
+/// Failures per source address: (strikes, refused until ms, last failure ms).
 #[derive(Default)]
-struct Strikes(Mutex<std::collections::HashMap<IpAddr, (u32, u64)>>);
+struct Strikes(Mutex<std::collections::HashMap<IpAddr, (u32, u64, u64)>>);
 
 impl Strikes {
     /// Whether `source` is being refused at `now`. An unknown source is never.
@@ -413,22 +451,33 @@ impl Strikes {
         source.is_some_and(|ip| self.0.lock().unwrap().get(&ip).is_some_and(|s| now < s.1))
     }
 
+    /// Whether `source` cannot be counted because the table is full of recent entries.
+    fn full(&self, source: Option<IpAddr>, now: u64, block_ms: u64) -> bool {
+        let Some(ip) = source else { return false };
+        let mut map = self.0.lock().unwrap();
+        if map.contains_key(&ip) || map.len() < MAX_SOURCES {
+            return false;
+        }
+        map.retain(|_, s| now < s.1 || now.saturating_sub(s.2) < block_ms);
+        map.len() >= MAX_SOURCES
+    }
+
     /// One more failure; the [`AUTH_STRIKES`]th refuses the source for `block_ms`.
     fn add(&self, source: Option<IpAddr>, now: u64, block_ms: u64) {
         let Some(ip) = source else { return };
         let mut map = self.0.lock().unwrap();
-        // Never past the cap: room is made only from blocks that have ended; if
+        // Never past the cap: room is made only from entries that have ended; if
         // there is none, this newcomer goes untracked and nobody else's count is touched.
         if !map.contains_key(&ip) && map.len() >= MAX_SOURCES {
-            map.retain(|_, s| s.0 > 0 || now < s.1);
+            map.retain(|_, s| now < s.1 || now.saturating_sub(s.2) < block_ms);
             if map.len() >= MAX_SOURCES {
                 return;
             }
         }
         let strike = map.entry(ip).or_default();
-        strike.0 += 1;
+        (strike.0, strike.2) = (strike.0 + 1, now);
         if strike.0 >= AUTH_STRIKES {
-            *strike = (0, now + block_ms);
+            (strike.0, strike.1) = (0, now + block_ms);
         }
     }
 
@@ -439,11 +488,11 @@ impl Strikes {
     }
 }
 
-/// Wrong logins per key: (failures counted, locks so far, locked until ms, first counted
-/// failure ms). `STRIKES` failures within `WINDOW` ms of the first lock the key.
-struct Lockouts<K, const STRIKES: u32 = LOGIN_STRIKES, const WINDOW: u64 = { u64::MAX }>(
-    Mutex<std::collections::HashMap<K, (u32, u32, u64, u64)>>,
-);
+/// Wrong logins per key. `STRIKES` failures within `WINDOW` ms of the first lock the key.
+struct Lockouts<K, const STRIKES: u32 = LOGIN_STRIKES, const WINDOW: u64 = { u64::MAX }>(Mutex<Logins<K>>);
+
+/// (failures counted, locks so far, locked until ms, first counted failure ms, last failure ms).
+type Logins<K> = std::collections::HashMap<K, (u32, u32, u64, u64, u64)>;
 
 impl<K, const STRIKES: u32, const WINDOW: u64> Default for Lockouts<K, STRIKES, WINDOW> {
     fn default() -> Self {
@@ -454,31 +503,47 @@ impl<K, const STRIKES: u32, const WINDOW: u64> Default for Lockouts<K, STRIKES, 
 impl<K: std::hash::Hash + Eq, const STRIKES: u32, const WINDOW: u64> Lockouts<K, STRIKES, WINDOW> {
     /// How long `key` stays locked from `now`, if it is.
     fn left(&self, key: &K, now: u64) -> Option<u64> {
-        self.0.lock().unwrap().get(key).and_then(|s| s.2.checked_sub(now)).filter(|left| *left > 0)
+        Self::wait(&mut self.0.lock().unwrap(), key, now)
     }
 
-    /// One more failure; the `STRIKES`th locks `key`. Whether it just did.
-    fn add(&self, key: K, now: u64) -> bool {
+    /// A new key is refused while the table is full: it could not be counted.
+    fn wait(map: &mut Logins<K>, key: &K, now: u64) -> Option<u64> {
+        if let Some(s) = map.get(key) {
+            return s.2.checked_sub(now).filter(|left| *left > 0);
+        }
+        if map.len() >= MAX_SOURCES {
+            let kept = WINDOW.min(LOGIN_LOCK_MAX_MS);
+            map.retain(|_, s| now < s.2 || now.saturating_sub(s.4) < kept);
+        }
+        (map.len() >= MAX_SOURCES).then_some(LOGIN_LOCK_MS)
+    }
+
+    /// Counts a try as a failure before it is checked, under the lock that looks for a lock,
+    /// so tries at the same moment cannot all pass; a success clears it. Err: locked, for so
+    /// long. Ok: whether this try locked `key`.
+    fn take(&self, key: K, now: u64) -> Result<bool, u64> {
         let mut map = self.0.lock().unwrap();
-        // Never past the cap, as for [`Strikes`].
-        if !map.contains_key(&key) && map.len() >= MAX_SOURCES {
-            map.retain(|_, s| s.0 > 0 || now < s.2);
-            if map.len() >= MAX_SOURCES {
-                return false;
-            }
+        if let Some(left) = Self::wait(&mut map, &key, now) {
+            return Err(left);
         }
         let state = map.entry(key).or_default();
         if state.0 == 0 || now.saturating_sub(state.3) >= WINDOW {
             (state.0, state.3) = (0, now);
         }
-        state.0 += 1;
+        (state.0, state.4) = (state.0 + 1, now);
         if state.0 < STRIKES {
-            return false;
+            return Ok(false);
         }
         state.1 += 1;
         let ms = (LOGIN_LOCK_MS << (state.1 - 1).min(16)).min(LOGIN_LOCK_MAX_MS);
         (state.0, state.2) = (0, now + ms);
-        true
+        Ok(true)
+    }
+
+    /// One more failure; whether it just locked `key`.
+    #[cfg(test)]
+    fn add(&self, key: K, now: u64) -> bool {
+        self.take(key, now) == Ok(true)
     }
 
     fn clear(&self, key: &K) {
@@ -700,9 +765,6 @@ impl Web {
         }
         let Some(device_key) = conn.device_key else { return refuse("no device key") };
         let source = conn.peer;
-        if self.pair_strikes.refused(source, now) {
-            return refuse("too many wrong codes; try again later");
-        }
         let label = data["label"].as_str().unwrap_or_default().replace(char::is_control, "");
         let label: String = label.trim().chars().take(40).collect();
         // Only a login stores the `login:` prefix; `login set`/`off` sign out by it.
@@ -712,11 +774,14 @@ impl Web {
         }
         let label = if label.is_empty() { "web device".to_string() } else { label.to_string() };
         let user = crate::platform::random_hex()[..16].to_string();
+        // Held from the look at the count to the counting, so tries at once cannot all pass.
         let bridge = self.bridge.lock().unwrap();
+        if self.pair_strikes.refused(source, now) || self.pair_strikes.full(source, now, PAIR_BLOCK_MS) {
+            return refuse("too many wrong codes; try again later");
+        }
         let me = match bridge.pair_verify("web", &user, &label, token, now) {
             Ok(me) => me,
             Err(e) => {
-                drop(bridge);
                 self.pair_strikes.add(source, now, PAIR_BLOCK_MS);
                 return refuse(&e.message);
             }
@@ -752,35 +817,51 @@ impl Web {
             let bridge = self.bridge.lock().unwrap();
             let _ = if failed { bridge.audit_failed(entry) } else { bridge.audit(entry) };
         };
-        let enabled = self.bridge.lock().unwrap().login_status().map(|s| s.enabled);
-        match enabled {
-            Ok(true) => {}
-            Ok(false) => return refuse_code("login_off", "browser login is off", None),
+        let status = self.bridge.lock().unwrap().login_status();
+        match status {
+            Ok(s) if s.enabled => {}
+            Ok(_) => return refuse_code("login_off", "browser login is off", None),
             Err(e) => return refuse(&e.message),
-        }
+        };
         if !(conn.tunnel || !conn.unverified && conn.peer.is_some_and(private_address)) {
             audit("refused: not https or a private address", true);
             return refuse_code("login_insecure", "sign in over https or from your own network", None);
         }
+        let locked_out = |left: u64| {
+            audit("refused: locked", true);
+            refuse_code("login_locked", "too many failed attempts; try again later", Some(left))
+        };
         let locked = [conn.peer.and_then(|ip| self.login_ips.left(&ip, now)), self.login_users.left(&key, now)];
         if let Some(left) = locked.into_iter().flatten().max() {
-            audit("refused: locked", true);
-            return refuse_code("login_locked", "too many failed attempts; try again later", Some(left));
+            return locked_out(left);
         }
         // A locked bridge signs no one in, and must not spend a code finding out.
-        let checked = {
+        // Both read before the password check: a lock, a reset or a new login after this voids it.
+        let (epoch, bridge_locked) = {
             let bridge = self.bridge.lock().unwrap();
-            match bridge.locked() {
-                Ok(false) => bridge.login_check(name, field("password"), field("code"), now),
-                Ok(true) => return refuse("remote control is locked"),
-                Err(e) => return refuse(&e.message),
-            }
+            (bridge.epoch(), bridge.locked())
         };
+        let epoch = match epoch {
+            Ok(epoch) => epoch,
+            Err(e) => return refuse(&e.message),
+        };
+        match bridge_locked {
+            Ok(false) => {}
+            Ok(true) => return refuse("remote control is locked"),
+            Err(e) => return refuse(&e.message),
+        }
+        let locked_ip = match conn.peer.map_or(Ok(false), |ip| self.login_ips.take(ip, now)) {
+            Ok(locked) => locked,
+            Err(left) => return locked_out(left),
+        };
+        let locked_user = match self.login_users.take(key.clone(), now) {
+            Ok(locked) => locked,
+            Err(left) => return locked_out(left),
+        };
+        let checked = self.bridge.lock().unwrap().login_check(name, field("password"), field("code"), now);
         match checked {
             Ok(true) => {}
             Ok(false) => {
-                let locked_ip = conn.peer.is_some_and(|ip| self.login_ips.add(ip, now));
-                let locked_user = self.login_users.add(key, now);
                 audit("refused: wrong login", true);
                 if locked_ip {
                     audit("locked: address", false);
@@ -798,12 +879,15 @@ impl Web {
         self.login_users.clear(&key);
         let page_label = field("label").replace(char::is_control, "");
         let page_label: String = page_label.trim().chars().take(40).collect();
+        let label = match page_label.as_str() {
+            "" => format!("{}{shown}", super::login::LABEL),
+            page => format!("{}{shown} · {page}", super::login::LABEL),
+        };
         let user = crate::platform::random_hex()[..16].to_string();
         let mut secret = [0u8; 32];
         crate::platform::random_bytes(&mut secret);
         let session = sha::hex(&secret);
-        let added =
-            self.bridge.lock().unwrap().add_login_session(&shown, &page_label, &user, &session, &device_key, now);
+        let added = self.bridge.lock().unwrap().add_login_session(label, &user, &session, &device_key, now, epoch);
         let me = match added {
             Ok(me) => me,
             Err(e) => return refuse(&e.message),
@@ -819,16 +903,22 @@ impl Web {
         let Some(device_key) = conn.device_key else { return refuse("no device key") };
         let token = data["session"].as_str().unwrap_or_default();
         let peer = conn.peer;
+        // The guard spans the look at the count and the counting; it must be gone before the
+        // failure is logged.
+        let bridge = self.bridge.lock().unwrap();
         if self.strikes.refused(peer, now) {
             return refuse("too many failed attempts; try again later");
         }
-        // The guard must be gone before a failure takes the lock again.
-        let found = self.bridge.lock().unwrap().session_user(token, &device_key, now);
-        let user = match found {
+        let user = match bridge.session_user(token, &device_key, now) {
             Ok(Some(user)) => user,
-            Ok(None) => return self.auth_failed(peer, "unknown or revoked session; pair again", now),
+            Ok(None) => {
+                self.strikes.add(peer, now, AUTH_BLOCK_MS);
+                drop(bridge);
+                return self.auth_failed(peer, "unknown or revoked session; pair again", now);
+            }
             Err(e) => return refuse(&e.message),
         };
+        drop(bridge);
         self.strikes.clear(peer);
         let from = Sender { transport: "web".into(), user_id: user };
         conn.device = Some(from.clone());
@@ -836,13 +926,11 @@ impl Web {
         Step { out: vec![hello, self.snapshot(conn, &from, now)], close: false }
     }
 
-    /// A failed `auth`: logged (never the token) and counted against the
-    /// peer's address. The connection closes either way.
+    /// A failed `auth`, already counted: logged (never the token). The connection closes.
     fn auth_failed(&self, peer: Option<IpAddr>, why: &str, now: u64) -> Step {
         let who = peer.map_or_else(|| "unknown".to_string(), |ip| ip.to_string());
         let entry = json!({"time_ms": now, "identity": format!("web:{who}"), "command": "auth", "result": format!("refused: {why}")});
         let _ = self.bridge.lock().unwrap().audit_failed(entry);
-        self.strikes.add(peer, now, AUTH_BLOCK_MS);
         refuse(why)
     }
 
@@ -864,6 +952,11 @@ impl Web {
         let data = json!({"terminal": n.terminal, "agent": n.agent, "folder": n.folder, "kind": kind(n.kind), "excerpt": n.excerpt});
         Some(message("notice", data))
     }
+}
+
+/// Writes all of `bytes`; false when that fails or the client does not take them in [`WRITE`].
+async fn write(wr: &mut (impl tokio::io::AsyncWrite + Unpin), bytes: &[u8]) -> bool {
+    matches!(tokio::time::timeout(WRITE, wr.write_all(bytes)).await, Ok(Ok(())))
 }
 
 /// Reads a request head (through the blank line) into `buf`: where it ends.
@@ -891,14 +984,23 @@ async fn connection(mut stream: tokio::net::TcpStream, web: Arc<Web>) {
     if let Some(ip) = peer.filter(|ip| !tunnel::loopback(*ip)) {
         match web.unauthenticated.take(ip) {
             Some(place) => held.push(place),
-            None => return drop(stream.write_all(&http::error(503)).await),
+            None => {
+                write(&mut stream, &http::error(503)).await;
+                return;
+            }
         }
     }
     let mut buf = Vec::new();
     let end = match tokio::time::timeout(HEAD_TIMEOUT, read_head(&mut stream, &mut buf)).await {
         Ok(Ok(end)) => end,
-        Ok(Err(status)) => return drop(stream.write_all(&http::error(status)).await),
-        Err(_) => return drop(stream.write_all(&http::error(408)).await),
+        Ok(Err(status)) => {
+            write(&mut stream, &http::error(status)).await;
+            return;
+        }
+        Err(_) => {
+            write(&mut stream, &http::error(408)).await;
+            return;
+        }
     };
     let tunnel = tunnel::host();
     let answer = http::parse(&buf[..end]).and_then(|mut req| match tunnel::through(&req, tunnel.as_deref())? {
@@ -913,7 +1015,10 @@ async fn connection(mut stream: tokio::net::TcpStream, web: Arc<Web>) {
     });
     let (req, via_tunnel) = match answer {
         Ok(answer) => answer,
-        Err(status) => return drop(stream.write_all(&http::error(status)).await),
+        Err(status) => {
+            write(&mut stream, &http::error(status)).await;
+            return;
+        }
     };
     let page = |body: &str, kind: &str| http::response(200, kind, body.as_bytes());
     let out = match req.path.split(['?', '#']).next().unwrap_or_default() {
@@ -926,13 +1031,17 @@ async fn connection(mut stream: tokio::net::TcpStream, web: Arc<Web>) {
                 let public = web.public.as_deref().or(web.serve.as_deref().map(tailscale::bare));
                 let client = tunnel::client(&req, peer, via_tunnel, public);
                 let unverified = tunnel::unverified(&req, peer, via_tunnel, public);
-                if let Some(ip) = client.filter(|ip| Some(*ip) != peer) {
+                // Disagreeing headers leave the proxy's own address: capped like a visitor's.
+                if let Some(ip) = client.filter(|ip| unverified || Some(*ip) != peer) {
                     match web.unauthenticated.take(ip) {
                         Some(place) => held.push(place),
-                        None => return drop(stream.write_all(&http::error(503)).await),
+                        None => {
+                            write(&mut stream, &http::error(503)).await;
+                            return;
+                        }
                     }
                 }
-                if stream.write_all(&head).await.is_ok() {
+                if write(&mut stream, &head).await {
                     let from = Conn { tunnel: via_tunnel, peer: client, unverified, ..Conn::default() };
                     websocket(stream, buf.split_off(end + 4), web, from, held).await;
                 }
@@ -942,7 +1051,7 @@ async fn connection(mut stream: tokio::net::TcpStream, web: Arc<Web>) {
         },
         _ => http::error(404),
     };
-    let _ = stream.write_all(&out).await;
+    write(&mut stream, &out).await;
 }
 
 /// Seals `msg` as one binary frame. Before the handshake there is no channel
@@ -950,7 +1059,7 @@ async fn connection(mut stream: tokio::net::TcpStream, web: Arc<Web>) {
 async fn send(wr: &mut tokio::net::tcp::OwnedWriteHalf, chan: &mut Option<e2e::Channel>, msg: &Value) -> bool {
     let Some(chan) = chan else { return true };
     let Ok(sealed) = chan.seal(msg.to_string().as_bytes()) else { return false };
-    wr.write_all(&http::encode(2, &sealed)).await.is_ok()
+    write(wr, &http::encode(2, &sealed)).await
 }
 
 /// The client hello is about 200 bytes; this is generous and still small.
@@ -970,7 +1079,7 @@ fn close_code(why: &str) -> u16 {
 /// passes. Dropping the socket with unread data would send a reset that can
 /// erase the close frame.
 async fn hang_up(mut rd: tokio::net::tcp::OwnedReadHalf, mut wr: tokio::net::tcp::OwnedWriteHalf, payload: &[u8]) {
-    let _ = wr.write_all(&http::encode(8, payload)).await;
+    write(&mut wr, &http::encode(8, payload)).await;
     let _ = wr.shutdown().await;
     let mut sink = [0u8; 4096];
     let _ = tokio::time::timeout(LINGER, async { while matches!(rd.read(&mut sink).await, Ok(n) if n > 0) {} }).await;
@@ -1001,6 +1110,10 @@ async fn websocket(
                 Err(why) => return hang_up(rd, wr, &close_code(why).to_be_bytes()).await,
             };
             last = tokio::time::Instant::now();
+            // Also here: a client that keeps sending must not outlast its time to come in.
+            if conn.device.is_none() && opened.elapsed() >= AUTH {
+                return hang_up(rd, wr, &1001u16.to_be_bytes()).await;
+            }
             let text = match frame {
                 // The first frame, and only the first, is the client hello.
                 http::Frame::Text(hello) => {
@@ -1009,7 +1122,7 @@ async fn websocket(
                         _ => None,
                     };
                     let Some(accepted) = accepted else { return hang_up(rd, wr, &1008u16.to_be_bytes()).await };
-                    if wr.write_all(&http::encode(1, &accepted.server_hello)).await.is_err() {
+                    if !write(&mut wr, &http::encode(1, &accepted.server_hello)).await {
                         return;
                     }
                     conn.device_key = Some(accepted.device);
@@ -1025,7 +1138,7 @@ async fn websocket(
                     }
                 }
                 http::Frame::Ping(data) => {
-                    if wr.write_all(&http::encode(10, &data)).await.is_err() {
+                    if !write(&mut wr, &http::encode(10, &data)).await {
                         return;
                     }
                     continue;
@@ -1187,6 +1300,7 @@ pub fn run(
         "local"
     };
     // The base panel is recorded first, always: a tunnel overwrites it while it is up and `manage` puts it back.
+    let _live = hold_panel(&bridge, &hosts[0]);
     record_panel(&bridge, &base, &hosts[0], mode);
     let _record = PanelRecord(bridge.dir.join(PANEL));
     let mut pair = None;

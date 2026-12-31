@@ -5,8 +5,13 @@ use crate::input::{Step, paste};
 use crate::rpc::RpcError;
 use crate::runtime::{Core, State, now_ms};
 use crate::terminals::{Terminal, parse_id};
+use std::io::{self, Write};
 use std::sync::Arc;
 use std::time::Duration;
+
+// Notes from machines waiting for one parent: a burst of its children's ends fits.
+const MAX_QUEUED_NOTES: usize = 200;
+const MAX_QUEUED_NOTE_BYTES: usize = 1 << 20;
 
 /// Work that can't happen on the thread that noticed it.
 pub enum Job {
@@ -52,11 +57,11 @@ fn last_lines(text: &str) -> Vec<String> {
 }
 
 /// A parent can take a note: a live agent not on a dialog (typing could answer
-/// it), with a program to type into, and not a shell's prompt left by an agent
-/// that ended (it would run the note). A working agent takes typed text as a
+/// it), with a program to type into, and not a shell's prompt or another program
+/// left by an agent that ended (it would take the note). A working agent takes typed text as a
 /// message, like any steer.
 fn can_take_note(t: &Terminal) -> bool {
-    t.is_live() && t.reported && !blocked(t) && !crate::foreground::at_command_line(t) && t.check_program().is_ok()
+    t.is_live() && t.reported && !blocked(t) && !crate::foreground::agent_left(t) && t.check_program().is_ok()
 }
 
 /// `t7 reviewer`: address, then name or template.
@@ -120,6 +125,28 @@ pub fn afar_notes(machine: &str, text: &str) -> Vec<String> {
             .collect(),
         None => vec![afar_note(machine, text)],
     }
+}
+
+/// Queues a machine's notes for a parent: over the limits, the oldest go.
+pub fn queue_afar(queue: &mut Vec<String>, new: Vec<String>) {
+    queue.extend(new);
+    let mut bytes = 0;
+    let fits = |note: &&String| {
+        bytes += note.len();
+        bytes <= MAX_QUEUED_NOTE_BYTES
+    };
+    let kept = queue.iter().rev().take(MAX_QUEUED_NOTES).take_while(fits).count();
+    let dropped = queue.len() - kept;
+    if dropped > 0 {
+        queue.drain(..dropped);
+        let _ = writeln!(io::stderr(), "core: too many notes waiting: dropped the {dropped} oldest");
+    }
+}
+
+/// What follows the machine's name in the tag of a note from `machine`.
+pub fn after_machine<'a>(note: &'a str, machine: &str) -> Option<&'a str> {
+    let rest = note.strip_prefix("<h0x from=\"")?.strip_prefix(&attribute(machine))?;
+    rest.starts_with(['"', '/']).then_some(rest)
 }
 
 /// `(sender, body)` of every block of `text`, if all of it is blocks in the
@@ -280,6 +307,17 @@ impl Core {
             .collect()
     }
 
+    /// At start: what a parent was not told before the last core ended.
+    pub fn resume_notes(&self) {
+        let st = self.lock();
+        let parents: std::collections::BTreeSet<&String> =
+            st.reg.terminals.values().filter_map(|t| t.parent.as_ref()).collect();
+        for parent in parents.into_iter().filter(|p| !self.unseen(&st, p).is_empty()) {
+            let _ = self.jobs.send(parse_id(parent).map_or_else(|| Job::NotesAfar(parent.clone()), Job::Notes));
+        }
+        st.reg.afar_notes.keys().for_each(|id| drop(self.jobs.send(Job::Notes(*id))));
+    }
+
     /// Runs jobs for as long as the core runs.
     pub async fn run_jobs(self: Arc<Self>, mut jobs: tokio::sync::mpsc::UnboundedReceiver<Job>) {
         while let Some(job) = jobs.recv().await {
@@ -339,7 +377,8 @@ impl Core {
     async fn deliver_notes(self: Arc<Self>, parent: u32) {
         let enabled = self.notes_on();
         loop {
-            let ready = |st: &State| st.reg.terminals.get(&parent).is_none_or(|t| !t.is_live() || can_take_note(t));
+            let takes = |st: &State, t: &Terminal| can_take_note(t) && st.reachable(parent).is_ok();
+            let ready = |st: &State| st.reg.terminals.get(&parent).is_none_or(|t| !t.is_live() || takes(st, t));
             while !self.wait_for(Duration::from_secs(60), ready).await {}
             let alive = self.lock().reg.terminals.get(&parent).is_some_and(|t| t.is_live());
             if !alive || !enabled {
@@ -351,7 +390,9 @@ impl Core {
                 Err(_) => continue, // it got busy while we waited for quiet: try again
             }
             let mut st = self.lock();
-            if self.unseen(&st, &crate::terminals::address(parent)).is_empty() && !st.afar_notes.contains_key(&parent) {
+            if self.unseen(&st, &crate::terminals::address(parent)).is_empty()
+                && !st.reg.afar_notes.contains_key(&parent)
+            {
                 st.note_tasks.remove(&parent);
                 return;
             }
@@ -367,7 +408,7 @@ impl Core {
             .and_then(crate::config::span)
             .unwrap_or_else(crate::input::quiet);
         // Notes from other machines arrive already tagged and escaped (see afar_note).
-        let afar = self.lock().afar_notes.remove(&parent).unwrap_or_default();
+        let mut afar: Vec<String> = Vec::new();
         let mut told: Vec<(u32, u64)> = Vec::new();
         let mut pasted = false;
         let typed = self
@@ -376,6 +417,8 @@ impl Core {
                     return Err(RpcError::new("busy", "the parent got busy", ""));
                 }
                 let kids = self.unseen(st, &crate::terminals::address(parent));
+                // Read only now: their machine may have been renamed or removed during the wait.
+                afar = st.reg.afar_notes.get(&parent).cloned().unwrap_or_default();
                 if kids.is_empty() && afar.is_empty() {
                     return Ok(((), Vec::new()));
                 }
@@ -399,12 +442,19 @@ impl Core {
         if let Err(e) = typed
             && !pasted
         {
-            if !afar.is_empty() {
-                self.lock().afar_notes.entry(parent).or_default().splice(0..0, afar);
-            }
             return Err(e);
         }
         let mut st = self.lock();
+        if let Some(notes) = st.reg.afar_notes.get_mut(&parent) {
+            for typed in &afar {
+                if let Some(at) = notes.iter().position(|n| n == typed) {
+                    notes.remove(at);
+                }
+            }
+            if notes.is_empty() {
+                st.reg.afar_notes.remove(&parent);
+            }
+        }
         for (id, news) in &told {
             if let Some(t) = st.reg.terminals.get_mut(id) {
                 t.noted = t.noted.max(*news);
@@ -592,6 +642,53 @@ mod tests {
     }
 
     #[test]
+    fn waiting_notes_from_machines_keep_the_newest_in_order_within_both_limits() {
+        let numbered = |r: std::ops::Range<usize>| r.map(|n| n.to_string()).collect::<Vec<_>>();
+        let mut queue = Vec::new();
+        queue_afar(&mut queue, Vec::new());
+        assert!(queue.is_empty());
+        queue_afar(&mut queue, numbered(0..200));
+        assert_eq!(queue, numbered(0..200));
+        queue_afar(&mut queue, numbered(200..201));
+        assert_eq!(queue, numbered(1..201));
+        queue_afar(&mut queue, numbered(201..5000));
+        assert_eq!(queue, numbered(4800..5000), "one long burst");
+
+        let quarter = |c: &str| c.repeat(MAX_QUEUED_NOTE_BYTES / 4);
+        let mut queue = ["a", "b", "c", "d"].map(quarter).to_vec();
+        queue_afar(&mut queue, Vec::new());
+        assert_eq!(queue.len(), 4, "exactly at the limit");
+        queue_afar(&mut queue, vec!["e".into()]);
+        assert!(queue == [quarter("b"), quarter("c"), quarter("d"), "e".into()]);
+        let whole = "w".repeat(MAX_QUEUED_NOTE_BYTES);
+        queue_afar(&mut queue, vec![whole.clone()]);
+        assert!(queue == [whole]);
+        // One that can never fit is not kept, and those after it are.
+        queue_afar(&mut queue, vec!["x".repeat(MAX_QUEUED_NOTE_BYTES + 1), "after".into()]);
+        assert_eq!(queue, ["after"]);
+        queue_afar(&mut queue, vec!["x".repeat(MAX_QUEUED_NOTE_BYTES + 1)]);
+        assert!(queue.iter().all(|n| n == "after"));
+        queue_afar(&mut queue, vec!["last".into()]);
+        assert_eq!(queue.last().unwrap(), "last");
+    }
+
+    #[test]
+    fn a_waiting_note_belongs_to_the_machine_its_tag_names_whole() {
+        let of = |machine: &str, text: &str| afar_notes(machine, text).remove(0);
+        for text in ["plain", "<h0x>t1 exited</h0x>", "<h0x from=\"t7\">hi</h0x>", "<h0x from=\"rohan/t1\">hi</h0x>"] {
+            for machine in ["rohan", "rohan2", "rohan-2", "rohan.lan", "roh", "other"] {
+                let note = of(machine, text);
+                for asked in ["rohan", "rohan2", "rohan-2", "rohan.lan", "roh", "other", "t7", ""] {
+                    assert_eq!(after_machine(&note, asked).is_some(), asked == machine, "{note} for {asked:?}");
+                }
+            }
+        }
+        for own in ["", "<h0x>rohan/t7 exited</h0x>", "rohan/t7", "<h0x from=\"rohan", "x<h0x from=\"rohan\">x</h0x>"] {
+            assert!(after_machine(own, "rohan").is_none(), "{own}");
+        }
+    }
+
+    #[test]
     fn a_caller_from_another_machine_cannot_break_out_of_its_tag() {
         let root = crate::platform::test_scratch().join(format!(
             "h0x-core-notes-tag-{}-{}",
@@ -674,6 +771,26 @@ mod tests {
         assert!(!can_take_note(t));
         t.reported = true;
         assert!(can_take_note(t), "its new program reported");
+    }
+
+    #[test]
+    fn a_program_that_took_the_agent_s_place_takes_no_note() {
+        let mut r = Registry::default();
+        let id = r.create(NewTerminal { argv: vec!["x".into()], ..Default::default() }, 0).unwrap();
+        let t = r.terminals.get_mut(&id).unwrap();
+        t.reported = true;
+        t.pid = Some(42);
+        let front = |pid, name: &str| {
+            let argv = vec![name.to_string()];
+            Some(crate::foreground::Foreground { pid, name: name.into(), argv, cwd: "/".into() })
+        };
+        t.foreground = front(7, "claude");
+        t.reporter = Some(7);
+        assert!(can_take_note(t));
+        t.foreground = front(8, "cat");
+        assert!(!can_take_note(t));
+        t.reporter = None; // it reported itself
+        assert!(can_take_note(t));
     }
 
     #[test]
@@ -771,7 +888,7 @@ mod tests {
                 argv: vec!["-zsh".into()],
                 cwd: "/".into(),
             });
-            st.afar_notes.insert(id, vec!["news".into()]);
+            st.reg.afar_notes.insert(id, vec!["news".into()]);
             st.note_tasks.insert(id);
             id
         };
@@ -785,7 +902,7 @@ mod tests {
         assert!(polls < 10, "looked {polls} times with nothing new");
         {
             let mut st = core.lock();
-            assert_eq!(st.afar_notes[&id], ["news"], "kept, not typed");
+            assert_eq!(st.reg.afar_notes[&id], ["news"], "kept, not typed");
             st.reg.finish(id, Some(0), None, "exited", 1);
         }
         core.changed.notify_waiters();
@@ -921,6 +1038,7 @@ mod tests {
                 size: (80, 24),
                 display: crate::viewers::Display::default(),
                 resumed: false,
+                caller: None,
             };
             let channel = core.attach(&person, parent, look).unwrap();
             let desk = Desk { core, root, parent, kid, typed, person, channel };
@@ -1034,15 +1152,15 @@ mod tests {
         let desk = Desk::new(0.3);
         let queue = |notes: &[&str]| {
             let mut st = desk.core.lock();
-            st.afar_notes.entry(desk.parent).or_default().extend(notes.iter().map(|n| n.to_string()));
+            st.reg.afar_notes.entry(desk.parent).or_default().extend(notes.iter().map(|n| n.to_string()));
         };
-        let queued = || desk.core.lock().afar_notes.get(&desk.parent).cloned().unwrap_or_default();
+        let queued = || desk.core.lock().reg.afar_notes.get(&desk.parent).cloned().unwrap_or_default();
         // Refused before typing: a person just typed, and the parent blocks during that wait.
         desk.press(UP);
         assert_eq!(desk.next(), UP);
         queue(&["one", "two"]);
         let (refused, ()) = tokio::join!(desk.core.type_note(desk.parent), async {
-            assert!(queued().is_empty(), "taken, to be typed");
+            assert_eq!(queued(), ["one", "two"], "kept until typed");
             queue(&["three"]);
             desk.say(desk.parent, "blocked");
         });
@@ -1067,5 +1185,64 @@ mod tests {
         assert!(!desk.delivering());
         desk.press(UP);
         assert_eq!(desk.next(), UP, "neither Enter nor the note again");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn a_note_and_a_report_wait_while_another_program_stands_in_the_agents_place() {
+        let desk = Desk::new(0.0);
+        let front = |pid: i32, name: &str| {
+            let argv = vec![name.to_string()];
+            let now = crate::foreground::Foreground { pid, name: name.into(), argv, cwd: "/".into() };
+            desk.core.foreground_is(&mut desk.core.lock(), desk.parent, Some(now));
+            desk.core.changed.notify_waiters();
+        };
+        let kid = crate::terminals::address(desk.kid);
+        let report =
+            || desk.core.send_from(Some(crate::input::Asker::Child(desk.kid)), desk.parent, "finished", false, None);
+        front(7, "claude"); // who reported idle
+        front(8, "vim");
+        desk.say(desk.kid, "blocked");
+        assert_eq!(report().await.err().map(|e| e.kind).as_deref(), Some("at_shell"));
+        tokio::time::sleep(Duration::from_secs(600)).await;
+        assert!(desk.typed.try_recv().is_err(), "typed into another program");
+        assert!(desk.delivering(), "the note still waits");
+
+        front(9, "codex");
+        tokio::time::sleep(Duration::from_secs(600)).await;
+        assert!(desk.typed.try_recv().is_err(), "an agent that said nothing yet may be anything");
+        desk.say(desk.parent, "working");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(desk.next(), format!("<h0x>{kid} is blocked (waiting). See: h0x-core read {kid}</h0x>"));
+        assert_eq!(desk.next(), "\r");
+        front(9, "codex");
+        assert!(report().await.is_ok());
+        assert_eq!((desk.next(), desk.next()), ("finished".into(), "\r".into()));
+        tokio::time::sleep(Duration::from_secs(600)).await;
+        assert!(desk.typed.try_recv().is_err() && !desk.delivering(), "told once");
+    }
+
+    /// As when its holder is slow to say, or the first program of a pipe has ended.
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn not_knowing_what_is_in_front_does_not_bring_the_agent_back() {
+        let desk = Desk::new(0.0);
+        let front = |pid: Option<i32>| {
+            let argv = vec!["x".to_string()];
+            let now = pid.map(|pid| crate::foreground::Foreground { pid, name: "x".into(), argv, cwd: "/".into() });
+            desk.core.foreground_is(&mut desk.core.lock(), desk.parent, now);
+            desk.core.changed.notify_waiters();
+        };
+        front(Some(7)); // who reported idle
+        front(Some(8));
+        desk.say(desk.kid, "blocked");
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert!(desk.typed.try_recv().is_err() && desk.delivering());
+        front(None);
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert_eq!(desk.typed.try_recv().ok(), None, "typed into whatever runs there");
+        front(Some(7));
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert!(desk.next().contains("is blocked"), "the agent has the terminal back");
     }
 }

@@ -288,7 +288,7 @@ A new code replaces the previous one.
 The account that sends the code to the bridge is paired: it is added to the allow-list (`h0x-core bridge ls`) with its transport, its id there, a label and the time.
 Messages from any other account are refused without reaching core.
 
-Five wrong codes in a row disable chat pairing for 10 minutes and throw the live chat code away, so guessing a code doesn't work. (A live web link is left alone, and wrong codes over the web are limited per source instead; see "Web panel".)
+Five wrong codes in a row refuse that account for 10 minutes, and 50 wrong codes from all accounts together throw the live chat code away, so guessing a code doesn't work. (A live web link is left alone, and wrong codes over the web are limited per source instead; see "Web panel".)
 
 ```sh
 h0x-core bridge ls              # paired accounts, and whether the bridge is locked
@@ -360,7 +360,7 @@ Common secret shapes become `[redacted]`:
 - API keys and tokens: `sk-…`, `ghp_…` and other GitHub tokens, Slack `xox…-` tokens, AWS `AKIA…` keys;
 - `Bearer` tokens, whatever whitespace follows the word;
 - private key blocks, from -----BEGIN … KEY----- through their END line;
-- long values after names ending in token, secret, password or key (`API_KEY=…`, `"auth_token": "…"`).
+- long values after names ending in token, secret, password or key (`API_KEY=…`, `"auth_token": "…"`). `:=`, `=>` and `==` separate them too, with up to 64 blanks around, and a `Bearer` token or a private key block as the value is cut whole.
 
 Redaction matches known shapes and nothing else, so it is a safety net, not a guarantee.
 A secret in an unusual shape still goes out, and so does one split across lines (a wrapped key, a value on the line after its name): each line is matched on its own terms. Don't read terminals that print secrets you can't afford to send to the chat service.
@@ -401,7 +401,7 @@ on this machine. It moves the file aside as `state.json.bad-<time>` and starts e
 The bridge defends against:
 
 - **Someone else messaging the bot.** Only paired accounts get through.
-- **Guessing a pairing code.** A code has 40 random bits and lives 10 minutes; five wrong guesses stop pairing for 10 minutes.
+- **Guessing a pairing code.** A code has 40 random bits and lives 10 minutes; five wrong guesses refuse that account for 10 minutes, and 50 from all accounts end the code.
 - **A slip of the thumb.** Destructive commands wait for a confirmation that works once.
 - **A flood of commands from a paired account.** Each account is held to 30 a minute.
 - **A lost or stolen phone.** Lock from any paired account, or unpair it here. Unlocking takes this machine.

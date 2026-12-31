@@ -3,13 +3,18 @@
 //! per terminal per quiet period (default 10 s); a newer one replaces a
 //! waiting one, and going back to work drops it.
 
-use super::command::label;
+use super::command::{label, prompt_hash};
 use super::redact;
 use crate::cli::output::{cwd, status};
 use crate::paths::Paths;
 use crate::rpc::RpcError;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
+
+/// Most characters of each field; what it says may come from another machine.
+const MAX_AGENT: usize = 64;
+const MAX_FOLDER: usize = 200;
+const MAX_EXCERPT: usize = 200;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Kind {
@@ -31,6 +36,8 @@ pub struct Notice {
     /// What it said about it (its status message or title, else how it
     /// ended), redacted, at most 200 characters.
     pub excerpt: String,
+    /// [`Command::Approve`](super::Command::Approve)'s hash of the status message at this moment.
+    pub prompt: String,
 }
 
 pub struct Notices {
@@ -136,22 +143,32 @@ impl Notices {
         };
         let said =
             [&record["status"]["msg"], &record["title"]].into_iter().filter_map(Value::as_str).find(|s| !s.is_empty());
+        let prompt = prompt_hash(record["status"]["msg"].as_str().unwrap_or_default());
         let excerpt = match (kind, said) {
             (Kind::Finished, _) => match data["reason"].as_str() {
                 Some(reason) if reason != "exited" => reason.into(),
                 _ => status(record).0,
             },
-            (_, Some(said)) => redact(said).chars().take(200).collect(),
-            (_, None) => String::new(),
+            (_, said) => said.unwrap_or_default().into(),
         };
         Some(Notice {
             terminal: address,
-            agent: redact(&label(record)),
-            folder: redact(cwd(record).unwrap_or_default()),
+            agent: short(&label(record), MAX_AGENT),
+            folder: short(cwd(record).unwrap_or_default(), MAX_FOLDER),
             kind,
-            excerpt,
+            excerpt: short(&excerpt, MAX_EXCERPT),
+            prompt,
         })
     }
+}
+
+/// `text` redacted, then cut to at most `max` characters, the last one `…` if cut.
+fn short(text: &str, max: usize) -> String {
+    let mut text = redact(text);
+    if text.chars().nth(max).is_some() {
+        text = text.chars().take(max - 1).chain(['…']).collect();
+    }
+    text
 }
 
 /// Subscribes to every terminal here and on connected machines and calls
@@ -159,9 +176,10 @@ impl Notices {
 pub fn watch(paths: &Paths, quiet_ms: u64, mut on: impl FnMut(Notice)) -> Result<(), RpcError> {
     use std::io::BufRead;
     let stream = crate::client::connect_or_start(paths)?;
-    let snapshot = crate::client::call(&stream, "events.subscribe", json!({}))?;
+    let mut reader = std::io::BufReader::new(&stream);
+    let snapshot = crate::client::call_buffered(&mut reader, "events.subscribe", json!({}))?;
     let mut notices = Notices::new(quiet_ms, &snapshot["terminals"]);
-    for line in std::io::BufReader::new(&stream).lines() {
+    for line in reader.lines() {
         let Ok(line) = line else { break };
         let message = serde_json::from_str(&line).unwrap_or_default();
         notices.line(&message, crate::runtime::now_ms()).into_iter().for_each(&mut on);
@@ -208,6 +226,7 @@ mod tests {
                 folder: r"C:\work\app".into(),
                 kind: Kind::NeedsYou,
                 excerpt: "Allow Bash: rm -rf build? token=[redacted]".into(),
+                prompt: prompt_hash("Allow Bash: rm -rf build? token=abcdef0123456789"),
             }]
         );
         assert!(n.line(&event("status", "t1", status("blocked", "again")), 20_000).is_empty(), "no change");
@@ -287,7 +306,8 @@ mod tests {
                 agent: String::new(),
                 folder: String::new(),
                 kind: Kind::Finished,
-                excerpt: "exit 0".into()
+                excerpt: "exit 0".into(),
+                prompt: prompt_hash(""),
             }
         );
         assert_eq!(ended(json!({"reason": "exited", "signal": 9}), "t8", &mut n).excerpt, "signal 9");
@@ -306,7 +326,7 @@ mod tests {
         let mut n = Notices::new(0, &snapshot());
         let msg = format!("{} sk-abcdefghijklmnopqrstuv", "x".repeat(190));
         let cut = n.line(&event("status", "t1", status("blocked", &msg)), 0).remove(0).excerpt;
-        assert_eq!(cut, format!("{} [redacted", "x".repeat(190)));
+        assert_eq!(cut, format!("{} [redacte…", "x".repeat(190)));
         let wide = n.line(&event("status", "m/t2", status("error", &"é".repeat(500))), 0).remove(0).excerpt;
         assert_eq!(wide.chars().count(), 200, "characters, not bytes");
     }
@@ -335,7 +355,7 @@ mod tests {
         n.line(&missed, 0);
         assert_eq!(n.line(&event("status", "t7", status("error", "")), 0)[0].folder, "/y");
         let long = "x".repeat(500);
-        assert_eq!(n.line(&event("status", "t5", status("blocked", &long)), 0)[0].excerpt.len(), 200);
+        assert_eq!(n.line(&event("status", "t5", status("blocked", &long)), 0)[0].excerpt.chars().count(), 200);
     }
 
     #[test]
@@ -375,5 +395,81 @@ mod tests {
         );
         let said = n.line(&event("status", "t1", status("blocked", "")), 0);
         assert_eq!((said[0].agent.as_str(), said[0].folder.as_str()), ("ssh", "/srv"));
+    }
+
+    #[test]
+    fn each_field_is_cut_one_character_over_its_limit_and_never_at_it() {
+        let notice = |agent: &str, folder: &str, msg: &str| {
+            let record = json!([{"address": "m/t1", "argv": ["claude"], "cwd": folder, "state": "live"}]);
+            let data = json!({"status": {"state": "blocked", "app": agent, "msg": msg}});
+            Notices::new(0, &record).line(&event("status", "m/t1", data), 0).remove(0)
+        };
+        for wide in ["x", "é", "🎉", "\u{301}"] {
+            let of = |n: usize| wide.repeat(n);
+            let cut = |n: usize| format!("{}…", of(n - 1));
+            let whole = notice(&of(64), &of(200), &of(200));
+            assert_eq!((whole.agent, whole.folder, whole.excerpt), (of(64), of(200), of(200)), "{wide}");
+            let over = notice(&of(65), &of(201), &of(201));
+            assert_eq!((over.agent, over.folder, over.excerpt), (cut(64), cut(200), cut(200)), "{wide}");
+        }
+        let empty = notice("", "", "");
+        assert_eq!((empty.agent.as_str(), empty.folder.as_str(), empty.excerpt.as_str()), ("claude", "", ""));
+        let windows = notice("claude-code", &format!(r"C:\work\{}", "é".repeat(300)), "?");
+        assert_eq!(windows.folder, format!(r"C:\work\{}…", "é".repeat(191)));
+        // What counts is the length after the key is blanked, in every field.
+        let key = format!("sk-{}", "Zq9".repeat(60));
+        let folder = format!("/{} {key}", "d".repeat(188));
+        let blanked = notice(&key, &folder, &format!("{} {key}", "m".repeat(189)));
+        assert_eq!(blanked.agent, "[redacted]");
+        assert_eq!(blanked.folder, folder.replace(&key, "[redacted]"));
+        assert_eq!(blanked.excerpt, format!("{} [redacted]", "m".repeat(189)));
+    }
+
+    #[test]
+    fn a_finish_reason_is_blanked_and_cut_and_the_address_never_changes() {
+        let key = format!("sk-{}", "Zq9".repeat(8));
+        let address = format!("{key}/{}", "t".repeat(300));
+        let finished = |reason: &str| {
+            let end = event("finished", &address, json!({"reason": reason}));
+            let notice = Notices::new(0, &Value::Null).line(&end, 0).remove(0);
+            assert_eq!((notice.terminal.as_str(), notice.kind), (address.as_str(), Kind::Finished));
+            notice.excerpt
+        };
+        assert_eq!(finished(&format!("stopped by {key}")), "stopped by [redacted]");
+        assert_eq!(finished(&"é".repeat(200)), "é".repeat(200));
+        assert_eq!(finished(&"é".repeat(201)), format!("{}…", "é".repeat(199)));
+        assert_eq!(finished(&format!("{} {key}", "x".repeat(195))), format!("{} [re…", "x".repeat(195)));
+        assert_eq!(finished(""), "");
+    }
+
+    #[test]
+    fn an_event_that_came_together_with_the_reply_becomes_a_notice() {
+        let name = format!("h0x-core-test-{}", crate::platform::random_hex());
+        let root = crate::platform::test_scratch().join(&name);
+        let socket =
+            if cfg!(windows) { std::path::Path::new(r"\\.\pipe\").join(&name) } else { root.join("core.sock") };
+        let paths = Paths {
+            socket,
+            holder_socket: root.join("holder.sock"),
+            state: root.clone(),
+            config: root.join("config.toml"),
+        };
+        paths.create_dirs().unwrap();
+        let listener = crate::platform::listen(&paths.socket).unwrap();
+        std::thread::spawn(move || {
+            let mut stream = listener.incoming().next().unwrap().unwrap();
+            std::io::BufRead::read_line(&mut std::io::BufReader::new(&stream), &mut String::new()).unwrap();
+            let reply = json!({"jsonrpc": "2.0", "id": 1, "result": {"terminals": snapshot()}});
+            let asks = event("status", "t1", status("blocked", "Allow?"));
+            let fails = event("status", "m/t2", status("error", ""));
+            std::io::Write::write_all(&mut stream, format!("{reply}\n{asks}\n{fails}\n").as_bytes()).unwrap();
+            // Open until the other side has read it all and leaves.
+            let _ = std::io::Read::read(&mut stream, &mut [0]);
+        });
+        let (tell, told) = std::sync::mpsc::channel();
+        std::thread::spawn(move || watch(&paths, 10_000, |notice| tell.send(notice).unwrap()));
+        let next = || told.recv_timeout(std::time::Duration::from_secs(10)).expect("a notice");
+        assert_eq!(kinds(vec![next(), next()]), [("t1".into(), Kind::NeedsYou), ("m/t2".into(), Kind::Error)]);
+        let _ = std::fs::remove_dir_all(root);
     }
 }

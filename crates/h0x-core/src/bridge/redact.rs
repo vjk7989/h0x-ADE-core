@@ -14,8 +14,10 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 const MARK: &str = "[redacted]";
-/// How far a key name, the gap after `Bearer`, or a key block's header line may reach.
+/// How far a key name, the blanks around its separator, the gap after `Bearer`, or a key block's
+/// header line may reach.
 const NAME: usize = 64;
+const BLANKS: usize = 64;
 const GAP: usize = 8;
 const HEADER: usize = 80;
 
@@ -63,18 +65,28 @@ pub fn redact(text: &str) -> String {
 /// The byte ranges `redact` cuts out of `text`: in order, apart, on character boundaries.
 pub(crate) fn cuts(text: &str) -> Vec<(usize, usize)> {
     let b = text.as_bytes();
-    let mut cuts = Vec::new();
+    let mut cuts: Vec<(usize, usize)> = Vec::new();
     let mut i = 0;
+    let mut no_jwt = 0;
     while i < b.len() {
         let word_start = i == 0 || !is_word(b[i - 1]);
-        let cut = (if word_start { prefixed(b, i).map(|end| (i, end)).or_else(|| bearer(text, i)) } else { None })
-            .or_else(|| if matches!(b[i], b'=' | b':') { assigned(b, i) } else { None })
-            .or_else(|| pem(b, i));
+        let cut = (if word_start {
+            prefixed(b, i, &mut no_jwt).map(|end| (i, end)).or_else(|| bearer(text, i))
+        } else {
+            None
+        })
+        .or_else(|| if matches!(b[i], b'=' | b':') { assigned(text, i) } else { None })
+        .or_else(|| pem(b, i))
+        .or_else(|| pem_tail(b, i));
         match cut {
-            Some((start, mut end)) => {
+            Some((mut start, mut end)) => {
                 // A key block's header search stops after so many bytes, maybe inside a character.
                 while !text.is_char_boundary(end) {
                     end += 1;
+                }
+                // A key's lines above its END line may hold earlier cuts.
+                while let Some(earlier) = cuts.pop_if(|c| c.1 > start) {
+                    start = start.min(earlier.0);
                 }
                 cuts.push((start, end));
                 i = end;
@@ -95,12 +107,21 @@ fn is_secret(c: u8) -> bool {
 }
 
 /// A token with a known prefix (sk-, ghp_, xoxb-, AKIA...) starting at `i`: where it ends.
-fn prefixed(b: &[u8], i: usize) -> Option<usize> {
+/// No JWT starts before `no_jwt`.
+fn prefixed(b: &[u8], i: usize, no_jwt: &mut usize) -> Option<usize> {
     let rest = &b[i..];
     let dashed = |c: u8| is_word(c) || c == b'-';
     let upper = |c: u8| c.is_ascii_uppercase() || c.is_ascii_digit();
     if rest.starts_with(b"eyJ") {
-        return jwt(rest).map(|n| i + n);
+        if i < *no_jwt {
+            return None;
+        }
+        let end = jwt(rest).map(|n| i + n);
+        if end.is_none() {
+            // A later start in the same run meets the same bytes and fails too.
+            *no_jwt = i + rest.iter().take_while(|c| dashed(**c)).count();
+        }
+        return end;
     }
     let github = [b"ghp_".as_slice(), b"gho_", b"ghu_", b"ghs_", b"ghr_", b"github_pat_"];
     let stripe = [b"sk_live_".as_slice(), b"sk_test_", b"rk_live_", b"rk_test_"];
@@ -168,11 +189,13 @@ fn bearer(text: &str, i: usize) -> Option<(usize, usize)> {
 }
 
 /// The value after `api_key=`, `"token": "..."`, `PASSWORD = ...` and the like,
-/// at the `=` or `:` at `i`: all of it, up to whitespace, a closing quote
-/// (escaped or not), `,`, `;` or `}`. Spaces and tabs may surround the separator.
-fn assigned(b: &[u8], i: usize) -> Option<(usize, usize)> {
+/// at the `=`, `:`, `:=`, `=>` or `==` at `i`: all of it, up to whitespace, a closing quote
+/// (escaped or not), `,`, `;` or `}`, but a bearer token and a key block whole. Spaces and tabs
+/// may surround the separator.
+fn assigned(text: &str, i: usize) -> Option<(usize, usize)> {
+    let b = text.as_bytes();
     let blank = |c: &&u8| matches!(c, b' ' | b'\t');
-    let mut end = i - b[i.saturating_sub(GAP)..i].iter().rev().take_while(blank).count();
+    let mut end = i - b[i.saturating_sub(BLANKS)..i].iter().rev().take_while(blank).count();
     if end > 0 && matches!(b[end - 1], b'"' | b'\'') {
         end -= 1;
         if end > 0 && b[end - 1] == b'\\' {
@@ -191,17 +214,34 @@ fn assigned(b: &[u8], i: usize) -> Option<(usize, usize)> {
         b'\\' if matches!(b.get(k + 1), Some(b'"' | b'\'')) => 2,
         _ => 0,
     };
-    let mut at = i + 1;
-    while at < b.len() && at < i + 1 + GAP {
+    let from = i + if matches!(b.get(i..i + 2), Some(b":=" | b"=>" | b"==")) { 2 } else { 1 };
+    let mut at = from;
+    while at < b.len() && at < from + BLANKS {
         let step = if matches!(b[at], b' ' | b'\t') { 1 } else { quote(at) };
         if step == 0 {
             break;
         }
         at += step;
     }
+    if at < b.len() {
+        at += quote(at); // the one right after the last blank
+    }
     let ends = |k: usize| b[k].is_ascii_whitespace() || b",;}".contains(&b[k]) || quote(k) > 0;
-    let run = (at..b.len()).take_while(|k| !ends(*k)).count();
-    (run > 0).then_some((at, at + run))
+    let mut end = at + (at..b.len()).take_while(|k| !ends(*k)).count();
+    // `Bearer <token>` and a key block hold blanks: the value goes on to their end, where the
+    // next one may start.
+    let mut from = at;
+    while let Some(more) = (from..end)
+        .rev()
+        .find_map(|k| {
+            let bearer = if is_word(b[k - 1]) { None } else { bearer(text, k) };
+            bearer.or_else(|| pem(b, k))
+        })
+        .filter(|more| more.1 > end)
+    {
+        (from, end) = (end, more.1);
+    }
+    (end > at).then_some((at, end))
 }
 
 /// A `-----BEGIN ... KEY-----` block at `i`, through its END line (or the
@@ -212,13 +252,42 @@ fn pem(b: &[u8], i: usize) -> Option<(usize, usize)> {
     }
     let header = &b[i..b.len().min(i + HEADER)];
     let line_end = i + header.iter().position(|c| *c == b'\n').unwrap_or(header.len());
-    find(&b[i..line_end], b"KEY-----")?;
+    let header = &b[i..line_end];
+    find(header, b"KEY-----").or_else(|| find(header, b"PRIVATE KEY BLOCK-----"))?;
     let Some(p) = find(&b[line_end..], b"-----END ") else { return Some((i, b.len())) };
     let after = line_end + p + 9;
     let tail = &b[after..b.len().min(after + HEADER)];
     let end = find(tail, b"-----").map(|q| after + q + 5);
     let end = end.unwrap_or_else(|| after + tail.iter().position(|c| *c == b'\n').unwrap_or(tail.len()));
     Some((i, end))
+}
+
+/// A private key's END line at `i` whose BEGIN line is not in the text: from
+/// the first of the base64 lines right above it through the line itself.
+fn pem_tail(b: &[u8], i: usize) -> Option<(usize, usize)> {
+    if !b[i..].starts_with(b"-----END ") {
+        return None;
+    }
+    let line_start = i - b[..i].iter().rev().take_while(|c| matches!(c, b' ' | b'\t')).count();
+    if line_start == 0 || b[line_start - 1] != b'\n' {
+        return None;
+    }
+    let tail = &b[i..b.len().min(i + HEADER)];
+    let line = &tail[..tail.iter().position(|c| *c == b'\n').unwrap_or(tail.len())];
+    let end = [b"PRIVATE KEY-----".as_slice(), b"PRIVATE KEY BLOCK-----"]
+        .into_iter()
+        .find_map(|mark| find(line, mark).map(|p| i + p + mark.len()))?;
+    let mut start = line_start;
+    while start > 0 {
+        let above = &b[..start - 1];
+        let from = above.iter().rposition(|c| *c == b'\n').map_or(0, |p| p + 1);
+        let body = above[from..].trim_ascii();
+        if body.is_empty() || !body.iter().all(|c| c.is_ascii_alphanumeric() || b"+/=".contains(c)) {
+            break;
+        }
+        start = from;
+    }
+    (start < line_start).then_some((start, end))
 }
 
 fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
@@ -465,6 +534,269 @@ mod tests {
                 assert!(last <= start && start < end && end <= text.len(), "{start}..{end} after {last}: {text}");
                 assert!(text.is_char_boundary(start) && text.is_char_boundary(end), "{start}..{end}: {text}");
                 last = end;
+            }
+        }
+    }
+
+    /// The first or last line of a made-up key block.
+    fn edge(side: &str, kind: &str) -> String {
+        format!("-----{side} {kind}-----")
+    }
+
+    #[test]
+    fn a_value_after_any_separator_is_cut_with_up_to_64_blanks_on_each_side() {
+        let (blanks, tabs) = (" ".repeat(64), "\t".repeat(64));
+        for name in ["api_key", "DB_PASSWORD", "auth-token", "clientSecret"] {
+            for separator in [":=", "=>", "==", "=", ":"] {
+                for gap in ["", " ", "\t", " \t ", "         ", &blanks, &tabs] {
+                    let start = format!("é {name}{gap}{separator}{gap}");
+                    let text = format!("{start}Zq9/+x, next");
+                    assert_eq!(redact(&text), format!("{start}[redacted], next"), "{text:?}");
+                }
+                let text = format!("'{name}' {separator} \"Zq9 x\"");
+                assert_eq!(redact(&text), format!("'{name}' {separator} \"[redacted] x\""), "{text:?}");
+            }
+        }
+        let table = "db_host      := local\ndb_password  := Zq9x\r\ndb_port      := 5432";
+        assert_eq!(redact(table), "db_host      := local\ndb_password  := [redacted]\r\ndb_port      := 5432");
+    }
+
+    #[test]
+    fn a_quoted_value_after_64_blanks_is_cut() {
+        let start = format!("api_key :={}\"", " ".repeat(64));
+        assert_eq!(redact(&format!("{start}Zq9x\"")), format!("{start}[redacted]\""));
+    }
+
+    #[test]
+    fn separators_without_a_secret_name_or_a_value_near_them_change_nothing() {
+        let wide = " ".repeat(65);
+        for text in [
+            "count := 3",
+            "keys := 3",
+            "'name' => 'demo'",
+            "if left == right { }",
+            "password :=",
+            "password =>\nZq9x",
+            "password ==\r\nZq9x",
+            "password =\t\n\tZq9x",
+            &format!("password{wide}:= Zq9x"),
+            &format!("password :={wide}Zq9x"),
+            &format!("password ={wide}Zq9x"),
+        ] {
+            assert_eq!(redact(text), text);
+        }
+    }
+
+    #[test]
+    fn a_pgp_private_key_block_is_cut_and_a_public_one_or_a_certificate_is_not() {
+        let block = |kind: &str, eol: &str| {
+            let lines = [&edge("BEGIN", kind), "Version: 1", "", "QQQQ+/Q", "=QQQQ", &edge("END", kind)];
+            format!("a{eol}{}{eol}b", lines.join(eol))
+        };
+        for eol in ["\n", "\r\n"] {
+            assert_eq!(redact(&block("PGP PRIVATE KEY BLOCK", eol)), format!("a{eol}[redacted]{eol}b"));
+            for kind in ["PGP PUBLIC KEY BLOCK", "CERTIFICATE", "PGP MESSAGE"] {
+                assert_eq!(redact(&block(kind, eol)), block(kind, eol));
+            }
+        }
+        assert_eq!(redact(&format!("{}\nQQQQ", edge("BEGIN", "PGP PRIVATE KEY BLOCK"))), "[redacted]");
+    }
+
+    #[test]
+    fn base64_lines_right_above_a_lone_end_line_are_cut_with_it() {
+        for kind in ["PRIVATE KEY", "OPENSSH PRIVATE KEY", "PGP PRIVATE KEY BLOCK"] {
+            for eol in ["\n", "\r\n"] {
+                for indent in ["", "    ", "\t"] {
+                    let line = "Q/+q".repeat(16);
+                    let body = format!("{indent}{line}{eol}{indent}{line}{eol}{indent}QQ=={eol}");
+                    let tail = format!("{body}{indent}{}", edge("END", kind));
+                    assert_eq!(redact(&tail), "[redacted]", "{tail:?}");
+                    let text = format!("$ show é{eol}{tail}{eol}$ ");
+                    assert_eq!(redact(&text), format!("$ show é{eol}[redacted]{eol}$ "), "{text:?}");
+                }
+            }
+        }
+        // A line that has a cut of its own already: one mark for all.
+        let token = format!("AKIA{}", "Q".repeat(16));
+        let text = format!("a b\nQQQQ\n{token}/QQ\nQQQQ\n{}", edge("END", "PRIVATE KEY"));
+        assert_eq!(redact(&text), "a b\n[redacted]");
+    }
+
+    #[test]
+    fn an_end_marker_without_a_private_key_above_it_changes_nothing() {
+        let end = edge("END", "PRIVATE KEY");
+        for text in [
+            end.clone(),
+            format!("\n{end}\n"),
+            format!("A key file closes with this line:\n{end}\nand nothing else."),
+            format!("QQQQ\n\n{end}"),
+            format!("const LAST: &str =\n    \"{end}\";"),
+            format!("QQQQ\nprintln!(\"{end}\");"),
+            format!("QQQQ\n{}", edge("END", "PUBLIC KEY")),
+            format!("QQQQ\n{}", edge("END", "CERTIFICATE")),
+            format!("QQQQ\n{}", edge("END", "PGP PUBLIC KEY BLOCK")),
+            "QQQQ\n-----END ".into(),
+            "12:04:05 INFO  build ok in 3.2s\n12:04:06 WARN  2 of 7 skipped".into(),
+            "NAME    STATE    AGE\nweb     running  3d\n-------------------\ntotal   1".into(),
+        ] {
+            assert_eq!(redact(&text), text);
+        }
+    }
+
+    #[test]
+    fn a_key_block_cut_at_any_position_shows_nothing_of_the_key() {
+        // Only the key has a `Q`.
+        let body = format!("{}\n", "Q".repeat(20)).repeat(3);
+        for kind in ["RSA PRIVATE KEY", "PRIVATE KEY", "PGP PRIVATE KEY BLOCK"] {
+            let (begin, end) = (edge("BEGIN", kind), edge("END", kind));
+            let text = format!("é\n{begin}\n{body}{end}\n");
+            let key_end = text.rfind('Q').unwrap() + 1;
+            for at in (0..=text.len()).filter(|at| text.is_char_boundary(*at)) {
+                assert!(!redact(&text[..at]).contains('Q'), "up to {at}: {}", &text[..at]);
+                assert!(!redact(&text[at..]).contains('Q'), "from {at}: {}", &text[at..]);
+                let shown = redact(&text[at..]);
+                assert!(at >= key_end || shown.ends_with("[redacted]\n"), "from {at}: {shown}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_cuts_of_generated_texts_are_in_order_apart_and_on_character_boundaries() {
+        let (sk, akia) = (format!("sk-{}", "Zq9".repeat(8)), format!("AKIA{}", "Q".repeat(16)));
+        let jwt = ["eyJ", "eyJ", ""].map(|head| format!("{head}{}", "Zq9".repeat(4))).join(".");
+        let (begin, end) = (edge("BEGIN", "PRIVATE KEY"), edge("END", "PRIVATE KEY"));
+        let (pgp, public) = (edge("END", "PGP PRIVATE KEY BLOCK"), edge("END", "PUBLIC KEY"));
+        let pieces = [
+            "é",
+            "🎉",
+            "👩\u{200d}💻",
+            "e\u{301}",
+            "\u{a0}",
+            "✓",
+            " ",
+            "\t",
+            "\n",
+            "\n",
+            "\r\n",
+            "\"",
+            "\\\"",
+            "=",
+            ":",
+            ":=",
+            "=>",
+            "==",
+            ",",
+            "key",
+            "password",
+            "token ",
+            "Bearer ",
+            "eyJ",
+            "eyJ-",
+            "QQQQ\n",
+            "  QQ==\n",
+            "-----",
+            "-----BEGIN ",
+            "-----END ",
+            &sk,
+            &akia,
+            &jwt,
+            &begin,
+            &end,
+            &pgp,
+            &public,
+        ];
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next = |below: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % below as u64) as usize
+        };
+        let (mut cut, mut joined) = (0, 0);
+        for round in 0..20_000 {
+            let text: String = (0..next(24)).map(|_| pieces[next(pieces.len())]).collect();
+            let mut last = 0;
+            for (start, end) in super::cuts(&text) {
+                assert!(last <= start && start < end && end <= text.len(), "{round}: {start}..{end}: {text:?}");
+                assert!(
+                    text.is_char_boundary(start) && text.is_char_boundary(end),
+                    "{round}: {start}..{end}: {text:?}"
+                );
+                last = end;
+                cut += 1;
+                joined += usize::from(text[start..end].contains("QQ") && text[start..end].contains("END "));
+            }
+        }
+        assert!(cut > 10_000 && joined > 500, "the texts must have something to cut: {cut}, {joined}");
+    }
+
+    #[test]
+    fn a_megabyte_of_one_repeated_piece_takes_linear_time() {
+        let base64 = format!("{}\n", "Q".repeat(64));
+        let end = format!("QQQQ\n{}\n", edge("END", "PRIVATE KEY"));
+        let public = format!("QQQQ\n{}\n", edge("END", "PUBLIC KEY"));
+        let long = std::time::Duration::from_secs(10);
+        for unit in [
+            "eyJ",
+            "eyJ-",
+            "eyJ.",
+            "eyJ-eyJ-eyJ.x.",
+            "=",
+            ":",
+            ":=",
+            " ",
+            "\t",
+            " =",
+            "key ",
+            "-----END ",
+            "-----BEGIN ",
+            "\n-----END ",
+            &base64,
+            "Q\n",
+            &end,
+            &public,
+        ] {
+            // The smaller one first: time that grows with the square fails there, within minutes.
+            for size in [256 << 10, 1 << 20] {
+                let text = unit.repeat(size / unit.len());
+                let started = std::time::Instant::now();
+                let out = redact(&text);
+                let took = started.elapsed();
+                assert!(took < long, "{unit:?} x {size}: {took:?}");
+                println!("{unit:?} x {size}: {took:?}");
+                if *unit == *end {
+                    assert_eq!(out, "[redacted]\n".repeat(size / unit.len()));
+                } else {
+                    assert!(out == text, "{unit:?} x {size}: nothing to cut");
+                }
+            }
+        }
+        let text = format!("{}{}", base64.repeat((1 << 20) / base64.len()), edge("END", "PRIVATE KEY"));
+        let started = std::time::Instant::now();
+        assert_eq!(redact(&text), "[redacted]");
+        assert!(started.elapsed() < long, "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn a_bearer_token_after_a_secret_name_is_cut() {
+        for separator in [":=", "=>", "==", "=", ":"] {
+            let out = redact(&format!("auth_token {separator} Bearer {}", "Zq9".repeat(8)));
+            assert!(!out.contains("Zq9"), "{out}");
+        }
+    }
+
+    #[test]
+    fn a_key_block_after_a_secret_name_is_cut_whole() {
+        let (begin, end) = (edge("BEGIN", "PRIVATE KEY"), edge("END", "PRIVATE KEY"));
+        for separator in [":=", "=>", "==", "=", ":"] {
+            for block in [
+                format!("{begin}\nQQQQ\nQQQQ\n{end}"),
+                format!("{begin}\nQQQQ\nQQQQ"),
+                // On one line, as in a JSON file.
+                format!(r"{begin}\nQQQQ\nQQQQ\n{end}\n"),
+            ] {
+                let out = redact(&format!("\"ssh_key\" {separator} \"{block}\""));
+                assert!(!out.contains('Q'), "{out}");
             }
         }
     }

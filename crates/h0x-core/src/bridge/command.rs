@@ -233,6 +233,8 @@ pub(super) struct Planned {
     answer: Option<(String, String)>,
     /// The terminal was blocked when this was planned: it must still be when it runs.
     was_blocked: bool,
+    /// A send or keys: the program in front when it was asked, checked again when it runs.
+    front: Option<String>,
 }
 
 /// A destructive command waiting for its confirmation. It is void once the
@@ -320,16 +322,19 @@ fn answerable(t: &Value, address: &str) -> Result<(), RpcError> {
     Ok(())
 }
 
+/// The hash `Command::Approve` takes for a status message: of the text as a client is shown it.
+pub(super) fn prompt_hash(msg: &str) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(redact(msg).as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
+}
+
 /// Refuses an approve whose `expected` hash (lowercase hex SHA-256) is not that of the prompt
 /// text the terminal shows now: the text a client was shown (`Session::msg`, redacted).
 fn check_prompt(expected: &str, t: &Value, address: &str) -> Result<(), RpcError> {
-    use sha2::{Digest, Sha256};
     if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
         return Err(RpcError::invalid_params("prompt_sha256 must be 64 lower-case hex digits"));
     }
-    let shown = redact(t["status"]["msg"].as_str().unwrap_or_default());
-    let now: String = Sha256::digest(shown.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
-    if now != expected {
+    if prompt_hash(t["status"]["msg"].as_str().unwrap_or_default()) != expected {
         return Err(RpcError::new(
             "prompt_changed",
             format!("prompt_changed: the prompt in {address} is not the one you saw; nothing was pressed"),
@@ -439,25 +444,7 @@ impl Bridge {
             Command::Confirm { token } => match self.take(me, locks, token, now) {
                 Some(planned) => {
                     let what = redact(&planned.what);
-                    // The terminal may have changed since the person was asked.
-                    let still = match &planned.answer {
-                        Some(asked) => {
-                            let address = planned.params["terminal"].as_str().unwrap_or_default();
-                            call("terminal.get", json!({"terminal": address})).and_then(|t| {
-                                if planned.was_blocked && t["status"]["state"] != "blocked" {
-                                    return Err(failed(format!("{address} is no longer waiting on you")));
-                                }
-                                answerable(&t, address)?;
-                                if seen(&t) != *asked {
-                                    return Err(failed(format!(
-                                        "{address} changed since you were asked; nothing was pressed"
-                                    )));
-                                }
-                                Ok(())
-                            })
-                        }
-                        None => Ok(()),
-                    };
+                    let still = still_as_asked(call, &planned);
                     (done(still.and_then(|()| perform(call, planned))), Some(what))
                 }
                 None => {
@@ -535,8 +522,35 @@ fn read(
 ) -> Result<String, RpcError> {
     let lines = lines.clamp(1, MAX_LINES);
     let r = call("terminal.read", json!({"terminal": terminal, "lines": lines}))?;
-    let text: Vec<&str> = r["text"].as_str().unwrap_or_default().trim_end().lines().collect();
+    // Blanked before it is cut: a key block may start above the lines shown.
+    let text = redact(r["text"].as_str().unwrap_or_default());
+    let text: Vec<&str> = text.trim_end().lines().collect();
     Ok(text[text.len().saturating_sub(lines)..].join("\n"))
+}
+
+/// The terminal may have changed since the person was asked.
+fn still_as_asked(call: &impl Fn(&str, Value) -> Result<Value, RpcError>, planned: &Planned) -> Result<(), RpcError> {
+    if planned.answer.is_none() && planned.front.is_none() {
+        return Ok(());
+    }
+    let address = planned.params["terminal"].as_str().unwrap_or_default();
+    let t = call("terminal.get", json!({"terminal": address}))?;
+    if let Some(front) = &planned.front {
+        let now = program_name(&t);
+        if now != front {
+            return Err(failed(format!("{address} now runs {now}, not {front}; nothing was typed")));
+        }
+    }
+    if let Some(asked) = &planned.answer {
+        if planned.was_blocked && t["status"]["state"] != "blocked" {
+            return Err(failed(format!("{address} is no longer waiting on you")));
+        }
+        answerable(&t, address)?;
+        if seen(&t) != *asked {
+            return Err(failed(format!("{address} changed since you were asked; nothing was pressed")));
+        }
+    }
+    Ok(())
 }
 
 /// The core call a command makes, and whether a person must confirm it
@@ -546,7 +560,8 @@ fn plan(
     call: &impl Fn(&str, Value) -> Result<Value, RpcError>,
     command: &Command,
 ) -> Result<(Planned, bool), RpcError> {
-    let planned = |method, params, what: String| Planned { method, params, what, answer: None, was_blocked: false };
+    let planned =
+        |method, params, what: String| Planned { method, params, what, answer: None, was_blocked: false, front: None };
     if let Command::Run { folder, command } = command {
         if command.trim().is_empty() {
             return Err(failed("nothing to run"));
@@ -576,20 +591,22 @@ fn plan(
         false => format!("{address} ({} in {})", program_name(&t), cwd(&t).unwrap_or("?")),
     };
     let press = |names: &[&str]| json!({"terminal": address, "keys": names});
+    let typing = |planned| Planned { front: Some(program_name(&t).into()), ..planned };
     Ok(match command {
         Command::Send { text, .. } => {
             if text.is_empty() {
                 return Err(failed("nothing to send"));
             }
             let what = format!("type {} characters into {place} and press enter", text.chars().count());
-            (planned("terminal.send", json!({"terminal": address, "text": text}), what), !known)
+            (typing(planned("terminal.send", json!({"terminal": address, "text": text}), what)), !known)
         }
         Command::Keys { keys, .. } => {
             if keys.is_empty() {
                 return Err(failed("no keys to press"));
             }
             let names: Vec<&str> = keys.iter().map(|k| k.name()).collect();
-            (planned("terminal.keys", press(&names), format!("press {} in {place}", names.join(" "))), !known)
+            let what = format!("press {} in {place}", names.join(" "));
+            (typing(planned("terminal.keys", press(&names), what)), !known)
         }
         Command::Approve { .. } | Command::Deny { .. } => {
             let yes = matches!(command, Command::Approve { .. });
@@ -1799,5 +1816,177 @@ mod tests {
         assert!(log[1]["what"].as_str().unwrap().contains("press y enter in t1"));
         let text = std::fs::read_to_string(f.bridge.dir.join("audit.jsonl")).unwrap();
         assert!(!text.contains("sk-abc") && !text.contains("essay"));
+    }
+
+    /// What a read of `lines` lines sends out when the terminal holds `text`.
+    fn shown(text: &str, lines: usize) -> String {
+        let mut f = fixture(BridgeConfig::default());
+        let core = |method: &str, _: Value| {
+            assert_eq!(method, "terminal.read");
+            Ok(json!({"text": text}))
+        };
+        match f.bridge.execute(&core, &me(), Command::Read { terminal: "t1".into(), lines }, T) {
+            Reply::Done(out) => out,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_read_blanks_a_key_block_that_starts_above_the_lines_shown() {
+        let (begin, end) = (format!("-----{} PRIVATE KEY-----", "BEGIN"), format!("-----{} PRIVATE KEY-----", "END"));
+        let rows = |name: &str| (1..=6).map(|n| format!("{name} {n} ✓")).collect::<Vec<_>>();
+        let (before, after, body) = (rows("before"), rows("after"), vec!["Q".repeat(64); 30]);
+        let mark = || vec!["[redacted]".to_string()];
+        for (parts, want) in [
+            // Whole; no END line yet; its BEGIN line is not in the text at all.
+            (
+                vec![before.clone(), vec![begin.clone()], body.clone(), vec![end.clone()], after.clone()],
+                [before.clone(), mark(), after.clone()].concat(),
+            ),
+            (vec![before.clone(), vec![begin], body.clone()], [before, mark()].concat()),
+            (vec![body, vec![end], after.clone()], [mark(), after].concat()),
+        ] {
+            for eol in ["\n", "\r\n"] {
+                for blank in ["", eol, &eol.repeat(5)] {
+                    let text = parts.concat().join(eol) + blank;
+                    for lines in 1..=want.len() + 1 {
+                        let last = &want[want.len().saturating_sub(lines)..];
+                        assert_eq!(shown(&text, lines), last.join("\n"), "{lines} lines, {eol:?}, {blank:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_read_of_an_empty_or_one_line_terminal_and_of_one_with_nothing_to_blank() {
+        for empty in ["", "\n", "\r\n\r\n", "  \n\t\n"] {
+            assert_eq!(shown(empty, 5), "", "{empty:?}");
+        }
+        for one in ["é $", "é $\n", "é $\r\n\r\n"] {
+            assert_eq!(shown(one, 1), "é $", "{one:?}");
+            assert_eq!(shown(one, 200), "é $", "{one:?}");
+        }
+        assert_eq!(shown("a\n\n  b\nc\n\n", 3), "\n  b\nc", "blank lines in between count");
+        let many: Vec<String> = (0..300).map(|n| n.to_string()).collect();
+        for (asked, given) in [(0, 1), (1, 1), (199, 199), (200, 200), (201, 200)] {
+            assert_eq!(shown(&many.join("\n"), asked), many[300 - given..].join("\n"), "{asked}");
+        }
+    }
+
+    #[test]
+    fn a_confirmation_types_nothing_once_another_program_is_in_front() {
+        let front = |program: &str| k3(program, Value::Null);
+        for terminal in ["k3", "box/k3"] {
+            for command in [
+                Command::Send { terminal: terminal.into(), text: "make".into() },
+                Command::Keys { terminal: terminal.into(), keys: vec![Key::Y, Key::Enter] },
+            ] {
+                let mut f = fixture(BridgeConfig::default());
+                for (asked, then, said) in [
+                    ("bash", front("ssh"), "now runs ssh, not bash; nothing was typed"),
+                    ("pwsh.exe", front("cmd.exe"), "now runs cmd, not pwsh; nothing was typed"),
+                    // A known agent takes text without asking, but the person was asked about the shell.
+                    ("bash", front("claude"), "now runs claude, not bash; nothing was typed"),
+                    ("ssh", front("bash"), "now runs bash, not ssh; nothing was typed"),
+                ] {
+                    *f.k3.borrow_mut() = front(asked);
+                    let token = token(&f.send(command.clone(), T));
+                    *f.k3.borrow_mut() = then;
+                    let reply = f.send(Command::Confirm { token: token.clone() }, T + 1);
+                    assert_eq!(reply, Reply::Failed(format!("{terminal} {said}")));
+                    assert!(f.acted().is_empty(), "{said}");
+                    // Back again: the confirmation is used up.
+                    *f.k3.borrow_mut() = front(asked);
+                    let again = f.send(Command::Confirm { token }, T + 2);
+                    assert!(matches!(&again, Reply::Failed(m) if m.contains("no such confirmation")), "{again:?}");
+                    assert!(f.acted().is_empty(), "{said}");
+                }
+                *f.k3.borrow_mut() = front("bash");
+                let token = token(&f.send(command.clone(), T));
+                *f.k3.borrow_mut() = Value::Null;
+                let gone = f.send(Command::Confirm { token }, T + 1);
+                assert_eq!(gone, Reply::Failed(format!("no terminal {terminal}")));
+                assert!(f.acted().is_empty(), "gone");
+            }
+        }
+    }
+
+    #[test]
+    fn a_confirmation_still_types_when_the_same_program_is_in_front() {
+        let mut f = fixture(BridgeConfig::default());
+        let started = |argv: Value, foreground: Value| json!({"state": "live", "argv": argv, "cwd": "/work", "foreground": foreground});
+        let bash = json!({"name": "bash.exe", "argv": [r"C:\Program Files\Git\bin\bash.exe"], "cwd": r"C:\other"});
+        for (command, method) in [
+            (Command::Send { terminal: "k3".into(), text: "make".into() }, "terminal.send"),
+            (Command::Keys { terminal: "k3".into(), keys: vec![Key::Up] }, "terminal.keys"),
+        ] {
+            // The folder, the prompt and how the program is written may differ; no foreground is what it started with.
+            for then in [
+                k3("bash", Value::Null),
+                k3("bash", json!({"state": "blocked", "kind": "question", "msg": "?"})),
+                started(json!(["pwsh.exe"]), bash.clone()),
+                started(json!(["/bin/bash", "-l"]), Value::Null),
+            ] {
+                *f.k3.borrow_mut() = k3("bash", Value::Null);
+                let token = token(&f.send(command.clone(), T));
+                *f.k3.borrow_mut() = then.clone();
+                let reply = f.send(Command::Confirm { token }, T + 1);
+                assert!(matches!(reply, Reply::Done(_)), "{then}: {reply:?}");
+                let acted: Vec<String> = f.acted().into_iter().map(|(method, _)| method).collect();
+                assert_eq!(acted, [method], "{then}: once");
+            }
+        }
+    }
+
+    /// The same texts and hashes are in `web/app.test.mjs`.
+    #[test]
+    fn the_prompt_hash_is_the_one_the_page_computes() {
+        for (text, hash) in [
+            ("", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"),
+            ("Allow Bash: rm -rf build?", "0b88f98713d366818cd83aed29265cd5a9d0aed6a2dc234c29b950d64d45ed58"),
+            (
+                "\u{c4}rger \u{65e5}\u{672c} \u{1f600} \u{2013} ok?",
+                "20c22abdc02bcf101767740432be37ee0fac0a6406137345ff1b41d362b17a49",
+            ),
+            ("one\r\ntwo\n\tthree\n", "d12e6d149aa8e02d786bc53cddaba2d0c336ef8de02151b82f6d410022dbc990"),
+        ] {
+            assert_eq!(prompt_hash(text), hash, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn an_approve_answers_only_the_question_shown_blanked_very_long_or_absent() {
+        let mut f = fixture(BridgeConfig::default());
+        let long = "Allow this step of the plan?\n".repeat(4000);
+        let blanked = "Allow Bash: deploy token=abcdef0123456789";
+        for (shown, now) in [
+            (long.clone(), format!("{long}And delete it?")),
+            (redact(blanked), format!("{blanked} --force")),
+            ("Run `ls`?".into(), String::new()),
+            (String::new(), "Run `ls`?".into()),
+        ] {
+            let ask = |msg: &str| k3("claude", json!({"state": "blocked", "kind": "permission", "msg": msg}));
+            let what: String = now.chars().rev().take(20).collect();
+            *f.k3.borrow_mut() = ask(&now);
+            let reply = approve_with(&mut f, Some(&sha_hex(&shown)));
+            assert!(matches!(&reply, Reply::Failed(m) if m.starts_with("prompt_changed")), "{what}: {reply:?}");
+            assert!(f.acted().is_empty(), "{what}: nothing pressed");
+            *f.k3.borrow_mut() = ask(&shown);
+            assert!(matches!(approve_with(&mut f, Some(&sha_hex(&shown))), Reply::Done(_)), "{what}: the one shown");
+            assert_eq!(f.acted().len(), 1, "{what}");
+        }
+        // The hash is of the blanked text a client is shown, never of the secret behind it.
+        *f.k3.borrow_mut() = k3("claude", json!({"state": "blocked", "kind": "permission", "msg": blanked}));
+        assert_ne!(redact(blanked), blanked);
+        assert!(matches!(approve_with(&mut f, Some(&sha_hex(blanked))), Reply::Failed(_)));
+        assert!(f.acted().is_empty());
+        assert!(matches!(approve_with(&mut f, Some(&sha_hex(&redact(blanked)))), Reply::Done(_)));
+        // The question was answered at the machine: nothing waits any more.
+        f.acted();
+        *f.k3.borrow_mut() = k3("claude", json!({"state": "working"}));
+        let reply = approve_with(&mut f, Some(&sha_hex("")));
+        assert!(matches!(&reply, Reply::Failed(m) if m.contains("not waiting on you")), "{reply:?}");
+        assert!(f.acted().is_empty());
     }
 }

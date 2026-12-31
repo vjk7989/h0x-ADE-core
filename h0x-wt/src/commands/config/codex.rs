@@ -7,7 +7,7 @@ use h0x_wt::styling::{eprintln, hint_message, progress_message, success_message}
 use super::show::is_codex_available;
 use crate::output::prompt::{PromptResponse, prompt_yes_no_preview};
 
-const MARKETPLACE_SOURCE: &str = "vjk7989/h0x-ADE-core";
+const MARKETPLACE_SOURCE: &str = "max-sixty/worktrunk";
 const MARKETPLACE_NAME: &str = "worktrunk";
 /// `PLUGIN@MARKETPLACE` selector `codex plugin add` / `remove` take.
 const PLUGIN_SELECTOR: &str = "worktrunk@worktrunk";

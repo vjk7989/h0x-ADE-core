@@ -22,30 +22,34 @@ pub(super) fn session(
         SessionCmd::List(p) => p,
         SessionCmd::Resume(p) => {
             let r = call("session.resume_argv", to(&p))?;
-            let words: Vec<&str> = r["argv"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
-            let human = words.join(" ");
-            return Ok(Out { json: r, human });
+            return Ok(Out::of(r, |r| {
+                let words: Vec<&str> = r["argv"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+                words.join(" ")
+            }));
         }
         SessionCmd::Trash(p) => {
             let r = call("session.trash", to(&p))?;
-            let paths: Vec<&str> = r["trashed"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
-            let human = format!("moved to the trash:\n{}", paths.join("\n"));
-            return Ok(Out { json: r, human });
+            return Ok(Out::of(r, |r| {
+                let paths: Vec<&str> =
+                    r["trashed"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+                format!("moved to the trash:\n{}", paths.join("\n"))
+            }));
         }
     };
     if p.on.is_none() {
         p.folder = from_here(Some(p.folder)).unwrap_or_default();
     }
     let r = call("session.list", to(&p))?;
-    let rows: Vec<String> = r["sessions"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(|s| {
-            let field = |key: &str| s[key].as_str().unwrap_or_default().to_string();
-            format!("{:<9} {:<36} {}", field("agent"), field("id"), field("title"))
-        })
-        .collect();
-    let human = if rows.is_empty() { "no agent sessions ran here".into() } else { rows.join("\n") };
-    Ok(Out { json: r, human })
+    Ok(Out::of(r, |r| {
+        let rows: Vec<String> = r["sessions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|s| {
+                let field = |key: &str| s[key].as_str().unwrap_or_default().to_string();
+                format!("{:<9} {:<36} {}", field("agent"), field("id"), field("title"))
+            })
+            .collect();
+        if rows.is_empty() { "no agent sessions ran here".into() } else { rows.join("\n") }
+    }))
 }

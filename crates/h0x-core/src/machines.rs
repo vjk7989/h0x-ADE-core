@@ -2,12 +2,13 @@
 
 use crate::addr::check_name;
 use crate::rpc::RpcError;
+use crate::wire::MAX_PAYLOAD;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::io::{self, Write};
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
 #[derive(Serialize, Deserialize, JsonSchema, Clone)]
@@ -89,11 +90,16 @@ pub fn unknown(machines: &[Machine], name: &str) -> crate::rpc::RpcError {
     crate::rpc::RpcError::new("machine_unknown", format!("unknown machine {name:?}"), hint)
 }
 
-pub fn save(state: &Path, machines: &[Machine]) {
+pub fn save(state: &Path, machines: &[Machine]) -> Result<(), RpcError> {
     let bytes = serde_json::to_vec_pretty(machines).expect("machines serialize");
-    if let Err(e) = crate::paths::write_atomic(&state.join("machines.json"), &bytes) {
+    crate::paths::write_atomic(&state.join("machines.json"), &bytes).map_err(|e| {
         let _ = writeln!(io::stderr(), "core: cannot save machines: {e}");
-    }
+        RpcError::new(
+            "unavailable",
+            format!("cannot save machines: {e}"),
+            format!("free some disk space or check that you may write to {}, then try again", state.display()),
+        )
+    })
 }
 
 /// `can@rohan:2222`, as people write a port, in the form ssh takes it
@@ -212,11 +218,38 @@ fn ssh(paths: &crate::paths::Paths, target: &str, extra: &[&str]) -> std::proces
         ssh.arg("-S").arg(control_path(paths, target)).args(["-o", &format!("ControlMaster={master}")]);
     }
     #[cfg(windows)]
-    let _ = (paths, target); // Windows OpenSSH has no ControlMaster support.
+    let _ = target; // Windows OpenSSH has no ControlMaster support.
     for option in extra {
         ssh.args(["-o", option]);
     }
+    if extra.contains(&"BatchMode=yes")
+        && let Some(config) = batch_config(paths)
+    {
+        ssh.arg("-F").arg(config);
+    }
     ssh
+}
+
+/// A jump host's ssh takes none of our `-o` options, only `-F`: this is how `BatchMode` reaches it.
+/// The usual files still apply, after it. None (no `-F`) when the path has a space: ssh hands it
+/// to the jump host's ssh unquoted.
+fn batch_config(paths: &crate::paths::Paths) -> Option<std::path::PathBuf> {
+    #[cfg(unix)]
+    let (dir, system) = (paths.socket.parent()?, "/etc/ssh/ssh_config".to_string());
+    #[cfg(windows)]
+    let (dir, system) = (
+        paths.state.as_path(),
+        format!("{}/ssh/ssh_config", std::env::var("ProgramData").unwrap_or_else(|_| "C:/ProgramData".into())),
+    );
+    let path = dir.join("ssh_batch_config");
+    if path.to_string_lossy().contains(char::is_whitespace) {
+        return None;
+    }
+    let text = format!("BatchMode yes\nInclude ~/.ssh/config\nInclude \"{system}\"\n");
+    if std::fs::read_to_string(&path).ok().as_deref() != Some(text.as_str()) {
+        let _ = crate::paths::write_atomic_unique(&path, text.as_bytes());
+    }
+    path.is_file().then_some(path)
 }
 
 /// Logs in from this terminal, so ssh can ask for a password or a code. The
@@ -236,7 +269,9 @@ pub fn login(paths: &crate::paths::Paths, to: Reach) -> Result<(), RpcError> {
     }
     cmd.arg(target).arg("exit");
     match cmd.status() {
-        Ok(s) if s.success() => Ok(()),
+        // 255 is ssh's own failure. Any other code comes from the shell there, whose startup
+        // files can set it: the login worked, and what the core there answers decides the rest.
+        Ok(s) if s.code().is_some_and(|code| code != 255) => Ok(()),
         Ok(_) => Err(RpcError::new("needs_login", format!("logging in to {target} failed"), "ssh said why, above")),
         Err(e) => Err(unreachable(to, &format!("cannot run ssh: {e}"))),
     }
@@ -362,33 +397,38 @@ async fn dial_once(
     // A login may print a banner first: the reply is the first line that is one.
     let mut lines = BufReader::new(stdout);
     let reply = async {
-        let mut line = String::new();
+        let mut line = Vec::new();
         loop {
             line.clear();
-            match lines.read_line(&mut line).await {
-                Ok(1..) => match serde_json::from_str::<Value>(&line) {
-                    Ok(reply) if reply["id"] == 1 => return Some(reply),
+            match (&mut lines).take(MAX_PAYLOAD as u64).read_until(b'\n', &mut line).await {
+                Ok(n @ 1..) if n == MAX_PAYLOAD && !line.ends_with(b"\n") => {
+                    return Err(unreachable(to, "its greeting has a line too long to read"));
+                }
+                Ok(1..) => match serde_json::from_slice::<Value>(&line) {
+                    Ok(reply) if reply["id"] == 1 => return Ok(Some(reply)),
                     _ => continue,
                 },
-                _ => return None,
+                _ => return Ok(None),
             }
         }
     };
     let reply = tokio::time::timeout(Duration::from_secs(20), reply).await;
     let reply = match reply {
         Err(_) => return Err(unreachable(to, "no answer within 20 s")),
-        Ok(Some(reply)) => reply,
-        Ok(None) => {
+        Ok(Err(e)) => return Err(e),
+        Ok(Ok(Some(reply))) => reply,
+        Ok(Ok(None)) => {
             // Bounded: something it started may hold stderr open, and a dial
             // that never ends leaves the machine "connecting" for good.
-            let mut err = String::new();
+            let mut err = Vec::new();
             let status = tokio::time::timeout(Duration::from_secs(5), async {
-                let _ = stderr.read_to_string(&mut err).await;
+                let _ = (&mut stderr).take(MAX_PAYLOAD as u64).read_to_end(&mut err).await;
                 child.wait().await.ok().and_then(|s| s.code())
             })
             .await
             .ok()
             .flatten();
+            let err = String::from_utf8_lossy(&err);
             if !windows {
                 // Windows may find Git's sh but fail in its shim or mangle
                 // the script's quoting. Only our marker proves the script ran.
@@ -421,7 +461,7 @@ async fn dial_once(
                 ));
             }
             let why = err.lines().rfind(|l| !l.trim().is_empty()).unwrap_or("the connection closed");
-            return Err(unreachable(to, why.trim()));
+            return Err(unreachable(to, &shown(why.trim())));
         }
     };
     if windows && !is_windows(target) {
@@ -433,8 +473,21 @@ async fn dial_once(
             format!("h0x-core on {target} speaks another protocol generation"),
             format!("in a terminal, `{}` offers to update it", to.add()),
         )),
-        Some(e) => Err(RpcError::from_json(e)),
-        None => Ok(Dialed { child, stdin, stdout: lines, stderr, hello: reply["result"].clone() }),
+        Some(e) => {
+            let e = RpcError::from_json(e);
+            Err(RpcError { message: shown(&e.message), hint: shown(&e.hint), ..e })
+        }
+        None => {
+            let mut hello = reply["result"].clone();
+            for field in ["/version", "/core/name"] {
+                if let Some(v) = hello.pointer_mut(field)
+                    && let Some(text) = v.as_str()
+                {
+                    *v = shown(text).into();
+                }
+            }
+            Ok(Dialed { child, stdin, stdout: lines, stderr, hello })
+        }
     }
 }
 
@@ -470,7 +523,54 @@ fn run_there(paths: &crate::paths::Paths, to: Reach, command: &str, input: &[u8]
 }
 
 fn last_line(b: &[u8]) -> String {
-    String::from_utf8_lossy(b).lines().rfind(|l| !l.trim().is_empty()).unwrap_or_default().trim().to_string()
+    shown(String::from_utf8_lossy(b).lines().rfind(|l| !l.trim().is_empty()).unwrap_or_default().trim())
+}
+
+/// Text from the other computer, fit to print here and not endless.
+fn shown(text: &str) -> String {
+    crate::status::one_line(text).chars().take(500).collect()
+}
+
+/// One command run there: long enough to copy h0x-core over a slow link.
+const RUN_LIMIT: Duration = Duration::from_secs(30 * 60);
+
+/// Reads a pipe on its own thread, one byte past the limit at most.
+fn collect(pipe: impl std::io::Read + Send + 'static) -> std::sync::mpsc::Receiver<Vec<u8>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut kept = Vec::new();
+        let _ = std::io::Read::read_to_end(&mut std::io::Read::take(pipe, MAX_PAYLOAD as u64 + 1), &mut kept);
+        let _ = tx.send(kept);
+    });
+    rx
+}
+
+fn output(mut child: std::process::Child) -> Result<std::process::Output, &'static str> {
+    let deadline = Instant::now() + RUN_LIMIT;
+    let out = collect(child.stdout.take().expect("piped"));
+    let err = collect(child.stderr.take().expect("piped"));
+    let read = |pipe: std::sync::mpsc::Receiver<Vec<u8>>| match pipe
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+    {
+        Ok(bytes) if bytes.len() > MAX_PAYLOAD => Err("it printed too much"),
+        Ok(bytes) => Ok(bytes),
+        Err(_) => Err("it did not finish in time"),
+    };
+    let result = read(out).and_then(|stdout| {
+        let stderr = read(err)?;
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => return Ok(std::process::Output { status, stdout, stderr }),
+                Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
+                _ => return Err("it did not finish in time"),
+            }
+        }
+    });
+    if result.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    result
 }
 
 fn run_raw(
@@ -486,7 +586,7 @@ fn run_raw(
     let mut stdin = child.stdin.take().expect("piped");
     let input = input.to_vec();
     let feeder = std::thread::spawn(move || stdin.write_all(&input));
-    let out = child.wait_with_output().map_err(|e| unreachable(to, &e.to_string()))?;
+    let out = output(child).map_err(|why| unreachable(to, why))?;
     let _ = feeder.join();
     Ok(out)
 }
@@ -586,6 +686,9 @@ fn install_windows(paths: &crate::paths::Paths, target: &str, session: Option<&s
         .arg(format!("ControlPath={}", control_path(paths, target).display()))
         .args(["-o", "ControlMaster=no"]);
     scp.args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]);
+    if let Some(config) = batch_config(paths) {
+        scp.arg("-F").arg(config);
+    }
     scp.arg("--").arg(&zip).args(&sig).arg(&script).arg(format!("{target}:"));
     let to = Reach { target, via: false };
     let out = scp.output().map_err(|e| unreachable(to, &format!("cannot run scp: {e}")))?;
@@ -727,5 +830,181 @@ mod tests {
                 "cmd /d /c \"if exist {WINDOWS_HC} ({WINDOWS_HC} connect --session s1) else (echo {NOT_HERE} 1>&2 & exit /b 127)\""
             )
         );
+    }
+
+    /// No test of its own: started in place of ssh by the tests below, it does what `STAND_IN` says.
+    #[test]
+    fn stand_in_for_ssh() {
+        let Ok(does) = std::env::var("STAND_IN") else { return };
+        let (mut out, mut err) = (io::stdout().lock(), io::stderr());
+        let endless = |pipe: &mut dyn Write| while pipe.write_all(&[b'x'; 1 << 16]).is_ok() {};
+        let mut code = 0;
+        match does.as_str() {
+            "endless output" => endless(&mut out),
+            "endless errors" => endless(&mut err),
+            "errors at the limit" => err.write_all(&vec![b'x'; MAX_PAYLOAD]).unwrap(),
+            "errors over the limit" => err.write_all(&vec![b'x'; MAX_PAYLOAD + 1]).unwrap(),
+            "output" => out.write_all(b"one\ntwo\n").unwrap(),
+            "input" => {
+                let read = io::copy(&mut io::stdin(), &mut io::sink()).unwrap();
+                writeln!(out, "{read}").unwrap();
+            }
+            "failure" => {
+                err.write_all(b"first\nwhy\n").unwrap();
+                code = 3;
+            }
+            "nothing" => {}
+            "banner" => {
+                out.write_all(b"\n\xff\xfe no text\n{\"id\":2}\n{\"id\"\n").unwrap();
+                for n in 0..5000 {
+                    writeln!(out, "Welcome, line {n}").unwrap();
+                }
+                // The longest line there may be.
+                out.write_all(&vec![b'x'; MAX_PAYLOAD - 1]).unwrap();
+                out.write_all(b"\n{\"id\":1,\"result\":{\"version\":\"9\"}}\n").unwrap();
+            }
+            "refusal" => {
+                err.write_all(b"debug\nConnection refused\n").unwrap();
+                code = 255;
+            }
+            "errors after its output ends" => {
+                #[cfg(unix)]
+                drop(unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(1) });
+                #[cfg(windows)]
+                {
+                    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+                    drop(unsafe { OwnedHandle::from_raw_handle(out.as_raw_handle()) });
+                }
+                err.write_all(&vec![b'x'; MAX_PAYLOAD + 1000]).unwrap();
+                code = 255;
+            }
+            other => panic!("{other}"),
+        }
+        let _ = out.flush();
+        std::process::exit(code);
+    }
+
+    /// Runs `test` again for each case, in a process of its own whose ssh is the stand-in; there it returns the case.
+    fn stand_in_case(test: &str, cases: &[&str]) -> Option<String> {
+        if let Ok(case) = std::env::var("STAND_IN") {
+            return Some(case);
+        }
+        let exe = std::env::current_exe().unwrap();
+        for case in cases {
+            let ran = std::process::Command::new(&exe)
+                .args(["--exact", &format!("machines::tests::{test}")])
+                .env("STAND_IN", case)
+                .env("H0X_CORE_SSH", &exe)
+                .env("RUST_TEST_NOCAPTURE", "1")
+                .env("RUST_TEST_THREADS", "2")
+                .output()
+                .unwrap();
+            let (out, err) = (String::from_utf8_lossy(&ran.stdout), String::from_utf8_lossy(&ran.stderr));
+            assert!(ran.status.success() && out.contains("1 passed"), "{case}: {out}{err}");
+        }
+        None
+    }
+
+    const STAND_IN: Reach = Reach { target: "stand_in_for_ssh", via: false };
+
+    fn no_paths() -> crate::paths::Paths {
+        let root = crate::platform::test_scratch().join("h0x-core-no-paths");
+        crate::paths::Paths {
+            socket: root.join("core.sock"),
+            holder_socket: root.join("holder.sock"),
+            state: root.clone(),
+            config: root.join("config.toml"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_greeting_may_follow_a_long_banner_but_never_an_endless_line() {
+        let cases = ["banner", "endless output", "refusal", "errors after its output ends"];
+        let test = "a_greeting_may_follow_a_long_banner_but_never_an_endless_line";
+        let Some(case) = stand_in_case(test, &cases) else { return };
+        let dialed = dial(&no_paths(), STAND_IN, None, json!({})).await;
+        if case == "banner" {
+            let hello = dialed.unwrap_or_else(|e| panic!("{}", e.message)).hello;
+            assert_eq!(hello, json!({"version": "9"}));
+            return;
+        }
+        let e = dialed.err().expect("no greeting");
+        assert_eq!(e.kind, "unreachable");
+        assert!(e.message.len() < 1 << 16, "a reason of {} bytes, kept and shown for the machine", e.message.len());
+        match case.as_str() {
+            "endless output" => {
+                assert!(e.message.ends_with("its greeting has a line too long to read"), "{}", e.message)
+            }
+            "refusal" => assert!(e.message.ends_with(": Connection refused"), "{}", e.message),
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn a_command_run_there_ends_when_it_prints_too_much_and_is_unchanged_otherwise() {
+        let test = "a_command_run_there_ends_when_it_prints_too_much_and_is_unchanged_otherwise";
+        let ends = ["endless output", "endless errors", "errors over the limit"];
+        let cases = [&ends[..], &["errors at the limit", "output", "input", "failure", "nothing"]].concat();
+        let Some(case) = stand_in_case(test, &cases) else { return };
+        let input = if case == "input" { vec![b'i'; 3 << 20] } else { Vec::new() };
+        let ran = run_raw(&no_paths(), STAND_IN, "a command", &input);
+        if ends.contains(&case.as_str()) {
+            let e = ran.expect_err("too much output");
+            assert_eq!(e.kind, "unreachable");
+            assert!(e.message.ends_with(": it printed too much"), "{}", e.message);
+            return;
+        }
+        let ran = ran.unwrap_or_else(|e| panic!("{}", e.message));
+        assert_eq!(ran.status.code(), Some(if case == "failure" { 3 } else { 0 }));
+        match case.as_str() {
+            "errors at the limit" => assert_eq!(ran.stderr.len(), MAX_PAYLOAD),
+            "failure" => assert_eq!(ran.stderr, b"first\nwhy\n"),
+            _ => assert!(ran.stderr.is_empty()),
+        }
+        let last = run_there(&no_paths(), STAND_IN, "a command", &input);
+        match case.as_str() {
+            "output" => {
+                assert!(ran.stdout.ends_with(b"one\ntwo\n"));
+                assert_eq!(last.ok().unwrap(), "two");
+            }
+            "input" => assert_eq!(last.ok().unwrap(), input.len().to_string()),
+            "failure" => assert_eq!(last.unwrap_err().message, "on stand_in_for_ssh: why"),
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn output_is_read_one_byte_past_the_limit_at_most() {
+        use std::io::Read;
+        for (printed, kept) in [(0, 0), (1, 1), (MAX_PAYLOAD, MAX_PAYLOAD), (MAX_PAYLOAD + 5, MAX_PAYLOAD + 1)] {
+            assert_eq!(collect(io::repeat(b'x').take(printed as u64)).recv().unwrap().len(), kept);
+        }
+        assert_eq!(collect(io::repeat(b'x')).recv().unwrap().len(), MAX_PAYLOAD + 1);
+    }
+
+    #[test]
+    fn text_from_the_other_computer_is_fit_to_print_and_at_most_500_characters() {
+        assert_eq!(shown(""), "");
+        assert_eq!(shown("a\tb\u{1b}[31m\u{202e}c\u{9b}\u{7}"), "a b[31mc");
+        assert_eq!(shown(r"\\srv\share\new: C:\table"), r"\\srv\share\new: C:\table");
+        for c in ["x", "\u{e9}", "\u{1f980}"] {
+            assert_eq!(shown(&c.repeat(500)), c.repeat(500));
+            assert_eq!(shown(&c.repeat(501)), c.repeat(500));
+        }
+        assert_eq!(shown(&format!("{}{}", "\u{200b}".repeat(600), "x".repeat(500))), "x".repeat(500));
+    }
+
+    #[test]
+    fn the_last_line_is_the_last_one_with_text() {
+        assert_eq!(last_line(b""), "");
+        assert_eq!(last_line(b"\r\n \n"), "");
+        assert_eq!(last_line(b"first\r\n h0x-core\t1.0 \x1b[0m\r\n\n"), "h0x-core 1.0 [0m");
+        assert_eq!(last_line(b"ok \xff"), "ok \u{fffd}");
+    }
+
+    #[test]
+    fn a_line_break_in_a_message_never_joins_two_words() {
+        let text = shown("first line\nsecond line");
+        assert!(text == "first line\nsecond line" || text == "first line second line", "{text:?}");
     }
 }

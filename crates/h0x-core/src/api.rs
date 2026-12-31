@@ -26,7 +26,7 @@ mod types;
 use doc::*;
 mod waiting;
 use run::*;
-pub(crate) use run::{check_levels, child_env, not_stopping, tail, terminal_env};
+pub(crate) use run::{check_levels, child_env, no_pagers, not_stopping, tail, terminal_env};
 pub use types::*;
 use waiting::*;
 
@@ -77,7 +77,7 @@ methods! { Ctx<'_>;
         errors [];
     "gate.stats" => gate_stats, Empty => crate::gate::GateStats,
         "What the Token Saver has saved on this machine: tokens, replaced outputs, bytes in and bytes shown (zeros when it never ran).",
-        errors [];
+        errors ["unavailable"];
     "telemetry.stats" => telemetry_stats, Empty => crate::telemetry::AgentUsage,
         "Cost and tokens the coding agents in Hyper-0x terminals reported to this core (only while telemetry is on; empty otherwise). No prompts or account details are kept.",
         errors [];
@@ -105,8 +105,14 @@ methods! { Ctx<'_>;
     "terminal.kill" => terminal_kill, TerminalParams => Public,
         "End the program: hangup, then terminate, then kill. Returns the observed result.",
         errors ["not_found", "machine_unknown", "unavailable"];
+    "terminal.sleep" => terminal_sleep, SleepParams => SleepResult,
+        "End the programs of terminals here (all live ones without `terminals`, sub-agents too) as `terminal.kill` does, all at once, but keep their records live and asleep until `terminal.wake`, across core restarts. `left` names those that were not put to sleep, and why; one that did not end in time keeps running.",
+        errors ["unavailable"];
+    "terminal.wake" => terminal_wake, TerminalParams => Public,
+        "Give a sleeping terminal a shell in its last folder and type the line that resumes its agent's session (not with the label `h0x.resume=off`). An awake one is left as it is.",
+        errors ["not_found", "machine_unknown", "finished", "unavailable", "spawn_failed"];
     "terminal.rm" => terminal_rm, TerminalParams => RemoveResult,
-        "Remove a finished terminal.",
+        "Remove a finished or sleeping terminal.",
         errors ["not_found", "machine_unknown", "live", "unavailable"];
     "terminal.keep" => terminal_keep, KeepParams => Public,
         "Set whether a live terminal restarts as a shell after loss, including death by signal without an exit code. Exit with a code and explicit kill close it. Recovery runs on every OS after a grace delay, except while the core stops/restarts or Windows reports session shutdown. Streams end on loss; reattach after restarted.", errors ["not_found", "invalid_params", "unavailable"];
@@ -118,25 +124,25 @@ methods! { Ctx<'_>;
         errors ["not_found", "machine_unknown"];
     "terminal.attach" => terminal_attach, AttachParams => AttachResult,
         "Open a raw stream to a live terminal on this framed connection (see `hello` with `framed`). Loss ends the stream even when kept; reattach after the restarted event.",
-        errors ["not_found", "machine_unknown", "finished", "unavailable", "needs_framed"];
+        errors ["not_found", "machine_unknown", "finished", "unavailable", "needs_framed", "asleep"];
     "terminal.send" => terminal_send, SendParams => SendResult,
         "Paste text and press Enter after a person sends or clears their draft (at most 60 s since their last key), otherwise after ~3 s of quiet. Keys pressed during delivery are held, then delivered. Refuses a blocked program unless `force`.",
-        errors ["not_found", "machine_unknown", "finished", "unavailable", "blocked", "status_mismatch", "at_shell", "invalid_params", "config"];
+        errors ["not_found", "machine_unknown", "finished", "unavailable", "blocked", "status_mismatch", "at_shell", "invalid_params", "config", "asleep"];
     "terminal.wait" => terminal_wait, WaitParams => crate::wait::WaitResult,
         "Wait until the program is not working (any word but working, or it exited/was lost); already not working returns at once. A program that never reported status is working until it exits. After a send from the same caller, waits for the turn that send started. A message to the caller also ends it: ended false, reason message, from = sender. A timeout is a check-in: ended false, current status.",
         errors ["not_found", "machine_unknown", "invalid_params", "needs_target", "config", "unavailable"];
     "terminal.keys" => terminal_keys, KeysParams => KeysResult,
         "Press named keys, encoded for the program's current keyboard modes, after ~3 s of quiet. Does not wait for an unsent draft.",
-        errors ["not_found", "machine_unknown", "finished", "unavailable", "invalid_params"];
+        errors ["not_found", "machine_unknown", "finished", "unavailable", "invalid_params", "asleep"];
     "terminal.interrupt" => terminal_interrupt, InterruptParams => InterruptResult,
         "Press the stop key (esc if it reports status, else ctrl+c), then report what was observed. Never escalates.",
-        errors ["not_found", "machine_unknown", "finished", "unavailable", "invalid_params"];
+        errors ["not_found", "machine_unknown", "finished", "unavailable", "invalid_params", "asleep"];
     "terminal.restart_agent" => terminal_restart_agent, RestartAgentParams => RestartAgentResult,
         "Restart the coding agent in a terminal and resume the same session (for example after Claude Code updates itself). Only while the agent is idle.",
-        errors ["not_found", "machine_unknown", "finished", "unavailable", "no_agent", "status_mismatch", "cannot_resume", "restarting", "agent_did_not_exit"];
+        errors ["not_found", "machine_unknown", "finished", "unavailable", "no_agent", "status_mismatch", "cannot_resume", "restarting", "agent_did_not_exit", "asleep"];
     "terminal.put" => terminal_put, PutParams => PutResult,
         "Write bytes to a file beside a live terminal, on its machine, for its program to read (a pasted image). Lands in a folder of its own, removed with the terminal; the name is kept (a suffix when taken). Types nothing: paste the path yourself.",
-        errors ["not_found", "machine_unknown", "finished", "invalid_params"];
+        errors ["not_found", "machine_unknown", "finished", "invalid_params", "asleep"];
     "machine.exec" => machine_exec, ExecParams => ExecResult,
         "Run one program here or on a machine (`on`) without a terminal; return its exit code and exactly what it wrote (base64). `argv` runs as given, `line` in that machine's shell. Everything it started ends with it: at its exit, at `timeout` (default 60 s), or when the caller goes away. A nonzero exit or a timeout is a result, not an error.",
         errors ["invalid_params", "spawn_failed", "machine_unknown", "unavailable", "needs_update"];
@@ -177,23 +183,23 @@ methods! { Ctx<'_>;
         "Merge a worktree's branch into the default branch (or `target`), squashed unless `squash` is false (then rebased and fast-forwarded), and remove the worktree and branch, here or on a machine (`on`). `conflict` lists the conflicting files and leaves both branches as they were. Never runs hooks.",
         errors ["not_git", "missing_tool", "conflict", "unpushed", "main_checkout", "failed", "invalid_params", "machine_unknown", "unavailable", "needs_update"];
     "events.subscribe" => events_subscribe, SubscribeParams => SubscribeResult,
-        "Snapshot of matching terminals, then every fact change in order (created, lost, restarted, keep, finished, removed, status, turn, title, labels, report, size, doc) as `event` notifications, `heartbeat` every 15 s, and `missed` + fresh snapshot for a subscriber that fell behind.",
+        "Snapshot of matching terminals, then every fact change in order (created, lost, restarted, asleep, keep, finished, removed, status, turn, title, labels, report, size, doc) as `event` notifications, `heartbeat` every 15 s, and `missed` + fresh snapshot for a subscriber that fell behind.",
         errors ["not_found", "machine_unknown"];
     "machine.add" => machine_add, MachineAddParams => crate::machines::Machine,
         "Add another machine: dial it over ssh, check that h0x-core answers there, and keep it under a name.",
-        errors ["invalid_params", "name_taken", "already_added", "unreachable", "h0x_core_missing", "incompatible"];
+        errors ["invalid_params", "name_taken", "already_added", "unreachable", "h0x_core_missing", "incompatible", "unavailable"];
     "machine.list" => machine_list, Empty => MachineListResult,
-        "The machines this core has added.",
+        "The machines this core has added, and `save_error` while its state can't be saved.",
         errors [];
     "machine.connect" => machine_connect, MachineParams => crate::remote::MachineView,
         "Dial a machine now instead of at its next retry (after a login), and report its line.",
         errors ["machine_unknown"];
     "machine.rename" => machine_rename, MachineRenameParams => crate::machines::Machine,
         "Give a machine a new name here. Only this core's name for it changes.",
-        errors ["invalid_params", "name_taken", "machine_unknown"];
+        errors ["invalid_params", "name_taken", "machine_unknown", "unavailable"];
     "machine.rm" => machine_rm, MachineParams => RemoveResult,
         "Forget a machine. Its terminals keep running there.",
-        errors ["machine_unknown"];
+        errors ["machine_unknown", "unavailable"];
     "rpc.discover" => rpc_discover, Empty => serde_json::Value,
         "The whole API as an OpenRPC document: every method with its params, result and errors in JSON Schema.",
         errors [];
@@ -234,7 +240,7 @@ async fn hello(core: Ctx<'_>, p: HelloParams) -> Result<HelloResult, RpcError> {
 
 async fn server_status(core: Ctx<'_>, _: Empty) -> Result<StatusResult, RpcError> {
     let st = core.lock();
-    let live = st.reg.terminals.values().filter(|t| t.is_live()).count();
+    let live = st.reg.terminals.values().filter(|t| t.is_live() && !t.asleep).count();
     let holders: Vec<HolderInfo> = st
         .holders
         .iter()
@@ -337,7 +343,8 @@ async fn skills_scan(core: Ctx<'_>, p: SkillsScanParams) -> Result<SkillsScanRes
     }
     let on = crate::config::load(&core.paths.config).map(|c| c.skill_scan == Some(true)).unwrap_or(false);
     let cwd = std::path::PathBuf::from(&p.cwd);
-    if !on || !cwd.is_absolute() || !cwd.is_dir() {
+    let folder = cwd.clone();
+    if !on || !cwd.is_absolute() || crate::exec::look(move || folder.is_dir()).await != Some(true) {
         return Ok(no);
     }
     if SCAN_RUNNING.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
@@ -381,7 +388,8 @@ async fn vouch_ok(core: Ctx<'_>, terminal: &str, scope: &str) -> bool {
 }
 
 async fn gate_stats(core: Ctx<'_>, _: Empty) -> Result<crate::gate::GateStats, RpcError> {
-    Ok(crate::gate::read_stats(&core.paths.state))
+    crate::gate::read_stats(&core.paths.state)
+        .map_err(|e| RpcError::new("unavailable", format!("cannot read the Token Saver counter: {e}"), "try again"))
 }
 
 async fn telemetry_stats(_: Ctx<'_>, _: Empty) -> Result<crate::telemetry::AgentUsage, RpcError> {
@@ -443,6 +451,9 @@ async fn terminal_get(core: Ctx<'_>, p: TerminalParams) -> Result<Public, RpcErr
 async fn terminal_kill(core: Ctx<'_>, p: TerminalParams) -> Result<Public, RpcError> {
     let id = resolve(core, &p.terminal)?;
     if core.lock().reg.terminals.get(&id).is_some_and(|t| t.is_live()) {
+        // A link that just broke is usually back at once.
+        core.wait_for(Duration::from_secs(3), |st| st.reachable(id).is_ok()).await;
+        core.lock().reachable(id)?;
         core.lock().killing.insert(id);
         core.kill(&[id]).await;
     }
@@ -452,10 +463,70 @@ async fn terminal_kill(core: Ctx<'_>, p: TerminalParams) -> Result<Public, RpcEr
     result
 }
 
+async fn terminal_sleep(core: Ctx<'_>, p: SleepParams) -> Result<SleepResult, RpcError> {
+    let mut left = Vec::new();
+    let mut ids = Vec::new();
+    not_stopping(&core.lock())?;
+    match p.terminals {
+        None => {
+            let mut st = core.lock();
+            st.waking.clear();
+            ids.extend(st.reg.terminals.values().filter(|t| t.is_live() && !t.asleep).map(Terminal::id));
+        }
+        Some(asked) => {
+            for terminal in asked {
+                match resolve(core, &terminal) {
+                    Ok(id) => ids.push(id),
+                    Err(e) if e.kind == "machine_unknown" => left.push(LeftAwake {
+                        terminal,
+                        why: "it is on another computer: only terminals on this one can sleep".into(),
+                    }),
+                    Err(e) => left.push(LeftAwake { terminal, why: e.message }),
+                }
+            }
+        }
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    core.sleep(&ids).await;
+    let mut slept = Vec::new();
+    {
+        let st = core.lock();
+        for id in ids {
+            let terminal = crate::terminals::address(id);
+            let why = match st.reg.terminals.get(&id).filter(|t| t.is_live()) {
+                Some(t) if t.asleep && t.holder.is_none() => {
+                    slept.push(terminal);
+                    continue;
+                }
+                Some(t) if t.asleep || t.starting() => "it is still starting",
+                Some(_) => "it did not end in time and keeps running",
+                None => "it has finished",
+            };
+            left.push(LeftAwake { terminal, why: why.into() });
+        }
+    }
+    core.flush_saved().await?;
+    Ok(SleepResult { slept, left })
+}
+
+async fn terminal_wake(core: Ctx<'_>, p: TerminalParams) -> Result<Public, RpcError> {
+    let id = resolve(core, &p.terminal)?;
+    core.core.wake(id).await?;
+    let result = record(core, id).map(Public);
+    core.flush_saved().await?;
+    result
+}
+
 async fn terminal_rm(core: Ctx<'_>, p: TerminalParams) -> Result<RemoveResult, RpcError> {
     let id = resolve(core, &p.terminal)?;
     {
         let mut st = core.lock();
+        // A sleeping one has nothing to end: it closes as killed (its parent hears of it), then goes.
+        if st.reg.terminals.get(&id).is_some_and(|t| t.asleep && t.holder.is_none()) {
+            st.killing.insert(id);
+            core.record_finish(&mut st, id, proto::Exit { code: None, signal: None }, "killed");
+        }
         if st.reg.terminals.get(&id).is_some_and(|t| t.is_live()) {
             return Err(RpcError::new(
                 "live",
@@ -579,16 +650,6 @@ async fn terminal_attach(core: Ctx<'_>, p: AttachParams) -> Result<AttachResult,
         ));
     };
     let id = resolve(core, &p.terminal)?;
-    if p.caller.as_deref().and_then(crate::terminals::parse_id) == Some(id) {
-        return Err(RpcError::new(
-            "refused",
-            format!(
-                "{} is the terminal you are in: attached to itself, it would show its own output forever",
-                crate::terminals::address(id)
-            ),
-            "attach from another terminal",
-        ));
-    }
     let req = crate::viewers::AttachRequest {
         observe: p.observe,
         resize_notifications: p.resize_notifications,
@@ -596,6 +657,7 @@ async fn terminal_attach(core: Ctx<'_>, p: AttachParams) -> Result<AttachResult,
         size: (p.cols, p.rows),
         display: p.display,
         resumed: p.resumed,
+        caller: p.caller,
     };
     let channel = core.attach(conn, id, req)?;
     Ok(AttachResult {
@@ -653,7 +715,7 @@ async fn send(core: Ctx<'_>, p: SendParams, agent_only: bool) -> Result<SendResu
     let turn = child.and_then(|c| core.lock().reg.terminals.get(&c).map(|t| t.turn)).unwrap_or_default();
     let from = if agent_only { Some(crate::input::Asker::Machine) } else { child.map(crate::input::Asker::Child) };
     let sent = core.send_from(from, id, &text, p.force, p.only_if.map(|w| word(&w)).as_deref()).await;
-    // A report refused because the parent's agent has ended is kept all the same.
+    // A report refused because the parent's agent is not in front is kept all the same.
     if let Some(child) = child
         && sent.as_ref().map_or_else(|e| e.kind == "at_shell", |_| true)
     {
@@ -694,7 +756,7 @@ async fn machine_exec(core: Ctx<'_>, p: ExecParams) -> Result<ExecResult, RpcErr
 }
 
 fn from_afar(core: Ctx<'_>) -> bool {
-    core.conn.is_some_and(|conn| crate::remote::is_peer(core, conn))
+    core.conn.is_some_and(|conn| crate::remote::is_peer(conn))
 }
 
 async fn file_read(core: Ctx<'_>, p: FileReadParams) -> Result<FileReadResult, RpcError> {
@@ -795,6 +857,10 @@ async fn terminal_put(core: Ctx<'_>, p: PutParams) -> Result<PutResult, RpcError
             format!("{} has finished", crate::terminals::address(id)),
             "nothing there to read it",
         ));
+    }
+    let t = record(core, id)?;
+    if t.asleep {
+        t.check_program()?;
     }
     let path = crate::put::stage(&core.paths.state, id, &p.name, &bytes)
         .map_err(|e| RpcError::internal(format!("cannot write the file: {e}")))?;
@@ -935,8 +1001,10 @@ async fn machine_add(core: Ctx<'_>, p: MachineAddParams) -> Result<crate::machin
             format!("rename it: h0x-core machine rename {} <name>", m.name),
         ));
     }
-    st.machines.push(machine.clone());
-    crate::machines::save(&core.paths.state, &st.machines);
+    let mut machines = st.machines.clone();
+    machines.push(machine.clone());
+    crate::machines::save(&core.paths.state, &machines)?;
+    st.machines = machines;
     drop(st);
     crate::remote::keep_up(core.core, machine.id.clone());
     Ok(machine)
@@ -944,7 +1012,16 @@ async fn machine_add(core: Ctx<'_>, p: MachineAddParams) -> Result<crate::machin
 
 async fn machine_list(core: Ctx<'_>, _: Empty) -> Result<MachineListResult, RpcError> {
     let st = core.lock();
-    Ok(MachineListResult { machines: st.machines.iter().map(|m| crate::remote::view(&st, m)).collect() })
+    Ok(MachineListResult {
+        machines: st.machines.iter().map(|m| crate::remote::view(&st, m)).collect(),
+        save_error: core.save_error(&st),
+        set_aside: crate::paths::kept_aside(&core.paths.state.join("docs.json")).map(|kept| {
+            format!(
+                "Saved spaces and tabs were damaged, so they start empty. The old file is kept at {}",
+                kept.display()
+            )
+        }),
+    })
 }
 
 async fn machine_connect(core: Ctx<'_>, p: MachineParams) -> Result<crate::remote::MachineView, RpcError> {
@@ -975,11 +1052,13 @@ async fn machine_rename(core: Ctx<'_>, p: MachineRenameParams) -> Result<crate::
         free_name(core, &st, &p.new_name)?;
     }
     let id = st.machines[i].id.clone();
-    st.machines[i].name = p.new_name.clone();
+    let mut machines = st.machines.clone();
+    machines[i].name = p.new_name.clone();
+    crate::machines::save(&core.paths.state, &machines)?;
+    st.machines = machines;
     if p.new_name != p.machine {
         crate::remote::rename_mirror(core, &mut st, &id, &p.machine, &p.new_name);
     }
-    crate::machines::save(&core.paths.state, &st.machines);
     Ok(st.machines[i].clone())
 }
 
@@ -990,9 +1069,11 @@ async fn machine_rm(core: Ctx<'_>, p: MachineParams) -> Result<RemoveResult, Rpc
         .iter()
         .position(|m| m.name == p.machine)
         .ok_or_else(|| crate::machines::unknown(&st.machines, &p.machine))?;
-    let gone = st.machines.remove(i);
-    crate::remote::forget(core, &mut st, &gone.id);
-    crate::machines::save(&core.paths.state, &st.machines);
+    let mut machines = st.machines.clone();
+    let gone = machines.remove(i);
+    crate::machines::save(&core.paths.state, &machines)?;
+    st.machines = machines;
+    crate::remote::forget(core, &mut st, &gone);
     let last_on_target = !st.machines.iter().any(|m| m.target == gone.target);
     drop(st);
     if last_on_target {

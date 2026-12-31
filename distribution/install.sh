@@ -45,9 +45,15 @@ trap 'rm -rf "$tmp" "$bin/h0x-core.staged"' EXIT
 proto='=https'
 [ -n "${H0X_CORE_RELEASES_URL:-}" ] && proto='=https,http'
 
+# get <most bytes> <url> <file>: a minute at almost nothing or a file that is too large fails; slow may take its time.
+get() {
+  curl -fsSL --proto "$proto" --proto-redir "$proto" --speed-limit 1024 --speed-time 60 \
+    --max-filesize "$1" "$2" -o "$3"
+}
+
 manifest="$releases/latest/download/latest.json"
 [ -n "${H0X_CORE_VERSION:-}" ] && manifest="$releases/download/v$H0X_CORE_VERSION/manifest.json"
-curl -fsSL --proto "$proto" --proto-redir "$proto" "$manifest" -o "$tmp/manifest.json" || fail "cannot reach $manifest"
+get 1048576 "$manifest" "$tmp/manifest.json" || fail "cannot reach $manifest"
 # Read without jq: the manifest is flat enough for sed once spaces are gone.
 flat=$(tr -d '\n ' < "$tmp/manifest.json")
 entry=$(printf '%s' "$flat" | sed -n "s/.*\"$target\":{\([^}]*\)}.*/\1/p")
@@ -67,7 +73,7 @@ fi
 asset=${url%%[?#]*}
 asset=${asset##*/}
 archive="$tmp/$asset"
-curl -fsSL --proto "$proto" --proto-redir "$proto" "$url" -o "$archive" || fail "download failed: $url"
+get 536870912 "$url" "$archive" || fail "download failed: $url"
 [ "$(sha256 "$archive")" = "$want" ] || fail "the download is damaged (checksum mismatch); try again"
 # The checksum comes from the same place as the file: the signature is what
 # proves the release key made it. Nothing from the download runs before that
@@ -117,7 +123,7 @@ checks_signatures() {
 signed=
 if [ -z "${H0X_CORE_RELEASES_URL:-}" ]; then
   signed=1
-  curl -fsSL --proto "$proto" --proto-redir "$proto" "${url%%[?#]*}.minisig" -o "$archive.minisig" || fail "no signature for $asset: ${url%%[?#]*}.minisig"
+  get 1048576 "${url%%[?#]*}.minisig" "$archive.minisig" || fail "no signature for $asset: ${url%%[?#]*}.minisig"
   if checks_signatures; then
     bounded "${H0X_CORE_INSTALL_SECS:-120}" "$bin/h0x-core" update --from "$archive" --check >/dev/null || fail "$asset is not signed by the h0x-core release key (see above)"
     signed=installed

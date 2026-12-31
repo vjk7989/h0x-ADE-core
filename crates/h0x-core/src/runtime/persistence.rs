@@ -1,5 +1,5 @@
 //! Ordered registry persistence, without disk IO on the core state lock.
-use crate::paths::write_atomic;
+use crate::paths::{advice, write_atomic};
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex};
@@ -27,6 +27,8 @@ struct Pending {
 struct Completion {
     saved: u64,
     failed: Option<(u64, String)>,
+    /// The failure for a person.
+    advice: Option<String>,
 }
 
 impl RegistryWriter {
@@ -52,11 +54,14 @@ impl RegistryWriter {
                     pending = mutex.lock().unwrap();
                     match result {
                         Ok(()) => {
-                            done.send_replace(Completion { saved: version, failed: None });
+                            done.send_replace(Completion { saved: version, ..Default::default() });
                             retry = FIRST_RETRY;
                         }
                         Err(e) => {
-                            done.send_modify(|done| done.failed = Some((version, e.to_string())));
+                            done.send_modify(|done| {
+                                done.failed = Some((version, e.to_string()));
+                                done.advice = Some(advice(&e));
+                            });
                             if !pending.closed {
                                 // A save submitted during the write already supersedes this one.
                                 pending.latest.get_or_insert((version, bytes));
@@ -82,6 +87,11 @@ impl RegistryWriter {
         pending.submitted += 1;
         pending.latest = Some((pending.submitted, bytes));
         changed.notify_one();
+    }
+
+    /// Why the last save failed and what to do, until a save works.
+    pub fn error(&self) -> Option<String> {
+        self.completed.borrow().advice.clone()
     }
 
     /// Wait for the current snapshot, not for unrelated future saves. Never hold the core lock.

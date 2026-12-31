@@ -1,6 +1,7 @@
 //! Viewer streams relayed to other cores, including reattachment.
 
 use super::*;
+use std::collections::HashSet;
 use std::time::Instant;
 
 /// A viewer here on a terminal there. It outlives a dropped line: when the
@@ -16,6 +17,54 @@ pub struct Relayed {
     pub params: Value,
     pub active_at: Instant,
     pub size_pending: bool,
+}
+
+/// Refuses to show terminal `target` inside terminal `caller` when what `caller` prints already
+/// reaches `target`: they would repeat it for ever. Only the streams this core knows of count.
+pub(crate) fn refuse_ring(core: &Core, st: &State, target: &str, caller: Option<&str>) -> Result<(), RpcError> {
+    // (computer, terminal), one spelling for every address; "" is this core.
+    let node = |address: &str| {
+        let (computer, terminal) = address.rsplit_once('/').unwrap_or(("", address));
+        let id = crate::terminals::parse_id(terminal)?;
+        let computer = if computer == core.info.id || computer == core.info.name {
+            ""
+        } else if let Some(m) = st.machines.iter().find(|m| m.name == computer) {
+            &m.id
+        } else {
+            st.peers.iter().find(|(_, p)| p.name == computer).map_or(computer, |(id, _)| id)
+        };
+        Some((computer.to_string(), id))
+    };
+    let (Some(target), Some(caller)) = (node(target), caller.and_then(node)) else { return Ok(()) };
+    let refused = |why: &str| {
+        let address = crate::terminals::address(caller.1);
+        Err(RpcError::new(
+            "refused",
+            format!("{address} is the terminal you are in: {why}"),
+            "attach from another terminal",
+        ))
+    };
+    if caller == target {
+        return refused("attached to itself, it would show its own output forever");
+    }
+    let (mut next, mut seen) = (vec![caller.clone()], HashSet::new());
+    while let Some(at) = next.pop() {
+        if !seen.insert(at.clone()) {
+            continue;
+        }
+        let here = at.0.is_empty().then(|| st.viewers.get(&at.1)).flatten().into_iter().flatten();
+        let there =
+            st.relayed.values().filter(|r| node(&format!("{}/{}", r.machine, r.terminal)).as_ref() == Some(&at));
+        let shown_in =
+            here.filter_map(|v| v.caller.as_deref()).chain(there.filter_map(|r| r.params["caller"].as_str()));
+        for into in shown_in.filter_map(node) {
+            if into == target {
+                return refused("the one you attach to already shows it, so they would repeat its output forever");
+            }
+            next.push(into);
+        }
+    }
+    Ok(())
 }
 
 /// Why an opted-in stream was refused: a hop on the way lost resize support.
@@ -135,6 +184,9 @@ pub(super) fn negotiate_resize(line: &Line, params: &mut Value) {
 pub async fn attach(core: &Core, conn: &Arc<Conn>, m: &Machine, mut params: Value) -> Result<Value, RpcError> {
     let line = line(core, m).await?;
     negotiate_resize(&line, &mut params);
+    // A terminal named there, not numbered, is checked there.
+    let target = format!("{}/{}", m.id, params["terminal"].as_str().unwrap_or_default());
+    refuse_ring(core, &core.lock(), &target, params["caller"].as_str())?;
     let here = conn.new_channel();
     conn.with(|out| out.open_paused(here));
     let deadline = deadline_for(core, "terminal.attach", &params);

@@ -4,12 +4,12 @@
 //! After the answer is printed it books the saving: a lifetime counter in the state folder and
 //! the calling terminal's `h0x.saved` label, both best effort and bounded.
 
-use crate::paths::Paths;
+use crate::paths::{Paths, put_aside, read_state, write_atomic_unique};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::path::Path;
 use std::time::Duration;
 
@@ -43,34 +43,33 @@ pub struct GateStats {
     pub bytes_shown: u64,
 }
 
-/// The counter: zeros when the file is missing or broken.
-pub fn read_stats(state: &Path) -> GateStats {
-    let read = std::fs::read(state.join(STATS_FILE)).ok();
-    let object = read.and_then(|b| serde_json::from_slice::<Value>(&b).ok()).filter(Value::is_object);
-    object.and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default()
+/// The counter: zeros when the file is missing or broken, an error when it can't be read now.
+pub fn read_stats(state: &Path) -> io::Result<GateStats> {
+    match saved_stats(&state.join(STATS_FILE)) {
+        Err(e) if e.kind() == io::ErrorKind::InvalidData => Ok(GateStats::default()),
+        read => read,
+    }
+}
+
+fn saved_stats(file: &Path) -> io::Result<GateStats> {
+    let object: Map<String, Value> = read_state(file)?; // an array would pass as a GateStats
+    serde_json::from_value(object.into()).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
 /// Adds one replaced output. Two hooks racing may lose an update; that is accepted over a lock.
 fn add_stats(state: &Path, bytes_in: usize, shown: usize) {
-    let mut s = read_stats(state);
+    let file = state.join(STATS_FILE);
+    let mut s = match saved_stats(&file) {
+        Ok(s) => s,
+        Err(e) if e.kind() == io::ErrorKind::InvalidData && put_aside(&file).is_ok() => GateStats::default(),
+        Err(_) => return, // this output goes uncounted: the total is worth more
+    };
     s.tokens_saved = s.tokens_saved.saturating_add((bytes_in.saturating_sub(shown) / 4) as u64);
     s.outputs = s.outputs.saturating_add(1);
     s.bytes_in = s.bytes_in.saturating_add(bytes_in as u64);
     s.bytes_shown = s.bytes_shown.saturating_add(shown as u64);
     let _ = std::fs::create_dir_all(state);
-    let _ = write_unique(&state.join(STATS_FILE), &serde_json::to_vec(&s).unwrap_or_default());
-}
-
-/// Swaps `bytes` in whole through a temp file no other process shares, so racing hooks never
-/// rename each other's half-written file.
-pub(crate) fn write_unique(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-    let tmp = path.with_extension(format!("{}.{nanos}.tmp", std::process::id()));
-    let written = std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, path));
-    if written.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    written
+    let _ = write_atomic_unique(&file, &serde_json::to_vec(&s).unwrap_or_default());
 }
 
 /// Raises the terminal's `h0x.saved` label by `saved`; nothing happens when no core listens.
@@ -1871,5 +1870,21 @@ mod tests {
         for cut in [r#"{"a"#, r#"{"a\"#, r#"{"a": 1, "a"#, "{\"\\é", "{{{{"] {
             let _ = reencode_lossy(cut);
         }
+    }
+
+    #[test]
+    fn a_counter_that_cannot_be_read_is_left_alone_and_a_broken_one_is_kept_aside() {
+        let dir = std::env::temp_dir().join(format!("h0x-core-gate-{}", crate::platform::random_hex()));
+        let file = dir.join(STATS_FILE);
+        std::fs::create_dir_all(&file).unwrap();
+        add_stats(&dir, 400, 0);
+        assert!(file.is_dir() && read_stats(&dir).is_err());
+        std::fs::remove_dir(&file).unwrap();
+        std::fs::write(&file, "{\"tokens_saved\": 9").unwrap();
+        assert_eq!(read_stats(&dir).unwrap(), GateStats::default());
+        add_stats(&dir, 400, 0);
+        assert_eq!(read_stats(&dir).unwrap().tokens_saved, 100);
+        assert_eq!(std::fs::read_to_string(dir.join("token-saver.json.bad")).unwrap(), "{\"tokens_saved\": 9");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

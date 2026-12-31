@@ -536,7 +536,8 @@ fn gate_stats_reads_a_broken_counter_as_zeros_not_an_error() {
     // A folder where the file should be.
     std::fs::remove_file(&file).unwrap();
     std::fs::create_dir(&file).unwrap();
-    assert_eq!(reply()["result"], zeros, "a folder");
+    let r = reply();
+    assert_eq!(r["error"]["data"]["kind"], "unavailable", "a folder can't be read, which is not zero: {r}");
     std::fs::remove_dir(&file).unwrap();
     // Read live, and a missing field is 0.
     std::fs::write(&file, b"{\"outputs\": 3}").unwrap();

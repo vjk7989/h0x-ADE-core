@@ -43,6 +43,8 @@ pub struct Viewer {
     display: Display,
     /// An unfinished sequence exceeded continuation tracking; skip its tail.
     pub(crate) recovering: bool,
+    /// The terminal it is shown in, if it runs in one.
+    pub(crate) caller: Option<String>,
 }
 
 impl Display {
@@ -65,6 +67,7 @@ pub struct AttachRequest {
     pub size: (u16, u16),
     pub display: Display,
     pub resumed: bool,
+    pub caller: Option<String>,
 }
 
 impl Core {
@@ -74,6 +77,7 @@ impl Core {
         if let Some(t) = st.reg.terminals.get(&id) {
             t.check_program()?;
         }
+        crate::remote::refuse_ring(self, &st, &crate::terminals::address(id), req.caller.as_deref())?;
         if !st.screens.contains_key(&id) {
             return Err(RpcError::new(
                 "finished",
@@ -93,6 +97,7 @@ impl Core {
             active_at: (!req.resumed).then(Instant::now),
             display: req.display,
             recovering,
+            caller: req.caller,
         });
         if !req.observe {
             self.apply_size(&mut st, id);
@@ -106,7 +111,8 @@ impl Core {
                 let size = [t.cols.to_le_bytes(), t.rows.to_le_bytes()].concat();
                 out.resize(channel, &size);
             }
-            out.data(channel, &paint);
+            // Queued whatever its size: a refused history would leave the viewer empty.
+            out.data_replacing(channel, &paint);
         });
         Ok(channel)
     }
@@ -397,7 +403,8 @@ impl Core {
         }
         self.apply_display(st, id, display.as_ref());
         let rec = st.reg.terminals.get_mut(&id).expect("live terminal");
-        if (rec.cols, rec.rows) == (cols, rows) || cols == 0 || rows == 0 {
+        // One column can keep a program redrawing for ever (Windows).
+        if (rec.cols, rec.rows) == (cols, rows) || cols < 2 || rows == 0 {
             return;
         }
         st.screens.get_mut(&id).expect("live screen").resize(cols, rows);
@@ -422,6 +429,12 @@ impl Core {
         for id in ids {
             self.queue_resize_paints(&mut st, id, Some(conn));
         }
+    }
+
+    /// Every viewer of terminal `id` gets its screen as it is now.
+    pub(crate) fn repaint(&self, st: &mut State, id: u32) {
+        st.viewers.get_mut(&id).into_iter().flatten().for_each(|v| v.repaint_pending = true);
+        self.queue_resize_paints(st, id, None);
     }
 
     /// On exit there will be no later writer pass over this screen.

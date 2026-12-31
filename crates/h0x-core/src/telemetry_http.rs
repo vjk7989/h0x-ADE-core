@@ -1,7 +1,8 @@
 //! The loopback OTLP/HTTP JSON receiver agents send their telemetry to (ADR-158).
 //!
 //! One request per connection: `POST /v1/logs` is counted and saved, `/v1/metrics` and `/v1/traces`
-//! are read and dropped. No TLS, no auth (loopback only), no keep-alive.
+//! are read and dropped. Loopback only, no TLS, no keep-alive; a request must carry
+//! `x-h0x-token` (`telemetry::token`) and no `Origin`.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -77,11 +78,14 @@ async fn handle(stream: &mut TcpStream, state: &Path) -> u16 {
     let mut request = lines.next().unwrap_or("").split(' ');
     let (method, path) = (request.next().unwrap_or(""), request.next().unwrap_or(""));
     let mut length = None;
+    let (mut token, mut origin) = (false, false);
     for line in lines {
         let Some((name, value)) = line.split_once(':') else { return 400 };
         if name.eq_ignore_ascii_case("transfer-encoding") {
             return 400;
         }
+        origin |= name.eq_ignore_ascii_case("origin");
+        token |= name.eq_ignore_ascii_case("x-h0x-token") && value.trim() == crate::telemetry::token();
         if name.eq_ignore_ascii_case("content-length") {
             let digits = value.trim();
             match digits.bytes().all(|b| b.is_ascii_digit()).then(|| digits.parse::<usize>()).and_then(Result::ok) {
@@ -102,6 +106,9 @@ async fn handle(stream: &mut TcpStream, state: &Path) -> u16 {
     if length > MAX_BODY {
         return 413;
     }
+    if !token || origin {
+        return 403;
+    }
     let mut body = buf.split_off(end + 4);
     body.truncate(length);
     let missing = length - body.len();
@@ -115,19 +122,19 @@ async fn handle(stream: &mut TcpStream, state: &Path) -> u16 {
     if !logs {
         return 200;
     }
-    match crate::telemetry::ingest_logs(&body) {
-        Ok(_) => {
-            crate::telemetry::save(state);
-            200
-        }
-        Err(_) => 400,
-    }
+    // Off the runtime thread: parsing and saving take a while.
+    let state = state.to_path_buf();
+    let counted = tokio::task::spawn_blocking(move || {
+        crate::telemetry::ingest_logs(&body).map(|_| crate::telemetry::save(&state))
+    });
+    if matches!(counted.await, Ok(Ok(()))) { 200 } else { 400 }
 }
 
 async fn reply(stream: &mut TcpStream, status: u16, body: &str) {
     let reason = match status {
         200 => "OK",
         400 => "Bad Request",
+        403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
         408 => "Request Timeout",
@@ -160,7 +167,16 @@ mod tests {
         (addr, dir)
     }
 
+    /// `raw` with the token header added after its request line.
+    fn signed(raw: &str) -> String {
+        raw.replacen("\r\n", &format!("\r\nx-h0x-token: {}\r\n", crate::telemetry::token()), 1)
+    }
+
     async fn send(addr: std::net::SocketAddr, raw: &str) -> String {
+        exchange(addr, &signed(raw)).await
+    }
+
+    async fn exchange(addr: std::net::SocketAddr, raw: &str) -> String {
         let mut s = TcpStream::connect(addr).await.unwrap();
         s.write_all(raw.as_bytes()).await.unwrap();
         let mut out = String::new();
@@ -212,7 +228,7 @@ mod tests {
     async fn telemetry_http_slow_client_times_out() {
         let (addr, _dir) = up("slow").await;
         let mut s = TcpStream::connect(addr).await.unwrap();
-        s.write_all(b"POST /v1/logs HTTP/1.1\r\ncontent-length: 10\r\n\r\n12").await.unwrap();
+        s.write_all(signed("POST /v1/logs HTTP/1.1\r\ncontent-length: 10\r\n\r\n12").as_bytes()).await.unwrap();
         let mut out = String::new();
         s.read_to_string(&mut out).await.unwrap();
         assert!(out.starts_with("HTTP/1.1 408"), "{out}");
@@ -318,7 +334,7 @@ mod tests {
     async fn telemetry_http_a_body_cut_short_by_the_client_is_400() {
         let (addr, dir) = up("short").await;
         let mut s = TcpStream::connect(addr).await.unwrap();
-        s.write_all(b"POST /v1/logs HTTP/1.1\r\ncontent-length: 10\r\n\r\n{}").await.unwrap();
+        s.write_all(signed("POST /v1/logs HTTP/1.1\r\ncontent-length: 10\r\n\r\n{}").as_bytes()).await.unwrap();
         s.shutdown().await.unwrap();
         let mut out = String::new();
         s.read_to_string(&mut out).await.unwrap();
@@ -351,5 +367,65 @@ mod tests {
         for secret in ["example.com", "org-9999", "secret"] {
             assert!(!saved.contains(secret), "{secret} saved");
         }
+    }
+
+    #[tokio::test]
+    async fn telemetry_http_counts_only_with_the_right_token_and_without_an_origin() {
+        let (addr, dir) = up("token").await;
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("agent-usage.json");
+        let token = crate::telemetry::token();
+        assert!(token.len() == 32 && token == crate::telemetry::token(), "made once");
+        let post = |path: &str, headers: &str, body: &str| {
+            format!("POST {path} HTTP/1.1\r\n{headers}content-length: {}\r\n\r\n{body}", body.len())
+        };
+        let right = format!("x-h0x-token: {token}\r\n");
+        let refused_logs = LOGS.replace(r#""stringValue":"m""#, r#""stringValue":"refused-model""#);
+        assert_ne!(refused_logs, LOGS);
+        for headers in [
+            String::new(),
+            "x-h0x-token:\r\n".into(),
+            "x-h0x-token: \r\n".into(),
+            format!("x-h0x-token: {}\r\n", "0".repeat(32)),
+            format!("x-h0x-token: {}\r\n", &token[..31]),
+            format!("x-h0x-token: {token}0\r\n"),
+            format!("x-h0x-token: {}\r\n", token.to_uppercase()),
+            format!("x-h0x-token: \"{token}\"\r\n"),
+            format!("x-h0x-token: {} {}\r\n", &token[..16], &token[16..]),
+            "x-h0x-token: wrong\r\n".repeat(2),
+            format!("x-h0x-tokens: {token}\r\n"),
+            format!("authorization: Bearer {token}\r\n"),
+            format!("{right}origin: https://example.com\r\n"),
+            format!("Origin: http://127.0.0.1\r\n{right}"),
+            format!("{right}ORIGIN: null\r\n"),
+            format!("{right}oRiGiN:\r\n"),
+            format!("{right}origin:   \r\n"),
+            format!("{right}origin: a\r\norigin: b\r\n"),
+        ] {
+            std::fs::write(&file, "as it was").unwrap();
+            for path in ["/v1/logs", "/v1/metrics", "/v1/traces"] {
+                let out = exchange(addr, &post(path, &headers, &refused_logs)).await;
+                assert!(out.starts_with("HTTP/1.1 403 Forbidden\r\n"), "{path} {headers:?}: {out}");
+                assert!(!out.contains(token), "{out}");
+            }
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), "as it was", "{headers:?}");
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "{headers:?}");
+        }
+        for headers in [
+            right.clone(),
+            format!("X-H0X-Token: {token}\r\n"),
+            format!("x-h0x-token:{token}\r\n"),
+            format!("x-h0x-token: \t {token} \t\r\n"),
+            right.repeat(2),
+            format!("{right}original: x\r\nx-origin: y\r\n"),
+        ] {
+            std::fs::write(&file, "as it was").unwrap();
+            let out = exchange(addr, &post("/v1/logs", &headers, LOGS)).await;
+            assert!(out.starts_with("HTTP/1.1 200"), "{headers:?}: {out}");
+            let saved = std::fs::read_to_string(&file).unwrap();
+            assert!(saved.contains("\"m\""), "{headers:?}: {saved}");
+            assert!(!saved.contains("refused-model") && !saved.contains(token), "{saved}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -30,9 +30,10 @@ pub fn check_skill(dir: &Path) -> Vec<Finding> {
         }
     };
     let mut seen = 0usize;
-    let mut stack: Vec<(PathBuf, usize)> = vec![(dir.to_path_buf(), 0)];
+    // The resolved folder is walked: on Windows its `\\?\` form opens device names as the files they are.
+    let mut stack: Vec<(PathBuf, usize)> = vec![(root.clone(), 0)];
     while let Some((folder, depth)) = stack.pop() {
-        let rel_folder = rel(dir, &folder);
+        let rel_folder = rel(&root, &folder);
         let mut entries: Vec<PathBuf> = match std::fs::read_dir(&folder) {
             Ok(it) => it.filter_map(|e| e.ok().map(|e| e.path())).collect(),
             Err(_) => {
@@ -46,13 +47,12 @@ pub fn check_skill(dir: &Path) -> Vec<Finding> {
         for path in entries {
             seen += 1;
             if seen > MAX_FILES {
-                out.push(finding("limit", Severity::Low, "too many files: the rest was not checked", ".", None));
+                out.push(finding("limit", Severity::Medium, "too many files: the rest was not checked", ".", None));
                 return out;
             }
-            let name = rel(dir, &path);
+            let name = rel(&root, &path);
             if cfg!(windows) && is_reserved_name(&path) {
-                out.push(finding("reserved-name", Severity::Low, "reserved device name, not read", &name, None));
-                continue;
+                out.push(finding("reserved-name", Severity::Low, "reserved device name", &name, None));
             }
             let Ok(meta) = std::fs::symlink_metadata(&path) else {
                 out.push(finding("unreadable", Severity::Low, "could not read this file", &name, None));
@@ -72,7 +72,7 @@ pub fn check_skill(dir: &Path) -> Vec<Finding> {
             }
             if meta.is_dir() {
                 if depth + 1 > MAX_DEPTH {
-                    out.push(finding("limit", Severity::Low, "folders nested too deep: not checked", &name, None));
+                    out.push(finding("limit", Severity::Medium, "folders nested too deep: not checked", &name, None));
                 } else {
                     subs.push((path, depth + 1));
                 }
@@ -81,6 +81,12 @@ pub fn check_skill(dir: &Path) -> Vec<Finding> {
             }
         }
         stack.extend(subs.into_iter().rev());
+    }
+    // A device-named entry that stays unread is not a mere note.
+    for f in &mut out {
+        if cfg!(windows) && f.id == "unreadable" && is_reserved_name(Path::new(&f.file)) {
+            f.severity = Severity::Medium;
+        }
     }
     out
 }
@@ -290,10 +296,13 @@ pub(super) fn pipes_remote_script(line: &str) -> bool {
     if has(&iex) && has(&download_ps) {
         return true;
     }
-    for (pos, _) in words.iter().filter(|(_, w)| download_sh.contains(w)) {
-        if pipe_into(&l, *pos, &is_shell) || substitution_into_shell(&l, *pos) {
-            return true;
-        }
+    let mut downloads = words.iter().filter(|(_, w)| download_sh.contains(w)).map(|(pos, _)| *pos).peekable();
+    // A pipe after a later download is also after the first one.
+    if downloads.peek().is_some_and(|pos| pipe_into(&l, *pos, &is_shell)) {
+        return true;
+    }
+    if downloads.any(|pos| substitution_into_shell(&l, pos)) {
+        return true;
     }
     false
 }
@@ -309,11 +318,18 @@ fn base_of(w: &str) -> &str {
 /// The last whitespace-separated word of `s` and what comes before it.
 fn last_word(s: &str) -> (&str, &str) {
     let s = s.trim_end();
-    match s.rfind(char::is_whitespace) {
-        Some(i) => (&s[i + 1..], &s[..i]),
-        None => (s, ""),
+    // Only the end is searched, so a long line is not read again for every download on it.
+    let mut from = s.len().saturating_sub(WORD_SEARCH);
+    while !s.is_char_boundary(from) {
+        from += 1;
+    }
+    match s[from..].char_indices().rfind(|(_, c)| c.is_whitespace()) {
+        Some((i, c)) => (&s[from + i + c.len_utf8()..], &s[..from + i]),
+        None => (&s[from..], ""),
     }
 }
+
+const WORD_SEARCH: usize = 256;
 
 /// The download is run by a shell through command substitution: `sh -c "$(curl ..)"`, `bash <(curl ..)`, `source <(wget ..)`, `eval "$(curl ..)"`.
 fn substitution_into_shell(l: &str, pos: usize) -> bool {
@@ -358,29 +374,28 @@ const VALUE_FLAGS: [&str; 18] = [
 ];
 
 /// After `from`, a `|` followed by (optional `sudo`/`env`, their flags and values, then) a program whose file name `ok` accepts.
+/// One pass from the end of the line.
 fn pipe_into(l: &str, from: usize, ok: &dyn Fn(&str) -> bool) -> bool {
-    for (i, c) in l[from..].char_indices() {
-        if c != '|' {
-            continue;
+    // The answer when reading starts at the next word, and at the one after it.
+    let (mut next, mut after) = (false, false);
+    for token in l[from..].split_whitespace().rev() {
+        let last_equals = token.rfind('=');
+        let read = |at: usize| {
+            let w = &token[at..];
+            if w == "sudo" || w == "env" || last_equals.is_some_and(|e| e >= at) {
+                next
+            } else if w.starts_with('-') {
+                if VALUE_FLAGS.contains(&w) { after } else { next }
+            } else {
+                let prog = w.trim_start_matches(['(', '`', '"', '\'']);
+                let prog = prog.split([';', ')', '"', '\'', '`', '&', '|', '<', '>']).next().unwrap_or("");
+                ok(base_of(prog))
+            }
+        };
+        if token.match_indices('|').any(|(i, _)| if i + 1 == token.len() { next } else { read(i + 1) }) {
+            return true;
         }
-        let mut words = l[from + i + 1..].split_whitespace();
-        while let Some(w) = words.next() {
-            if w == "sudo" || w == "env" || w.contains('=') {
-                continue;
-            }
-            if w.starts_with('-') {
-                if VALUE_FLAGS.contains(&w) {
-                    words.next();
-                }
-                continue;
-            }
-            let prog = w.trim_start_matches(['(', '`', '"', '\'']);
-            let prog = base_of(prog).split([';', ')', '"', '\'', '`', '&', '|', '<', '>']).next().unwrap_or("");
-            if ok(prog) {
-                return true;
-            }
-            break;
-        }
+        (next, after) = (read(0), next);
     }
     false
 }
@@ -644,7 +659,7 @@ mod tests {
         t.put(&format!("{rel}x.pyc"), b"x");
         let f = check_skill(&t.0);
         assert_eq!(f.len(), 1, "{f:?}");
-        assert_eq!((f[0].id, f[0].severity), ("limit", Severity::Low));
+        assert_eq!((f[0].id, f[0].severity), ("limit", Severity::Medium));
     }
 
     #[test]
@@ -693,5 +708,87 @@ mod tests {
         }
         let f = check_skill(&t.0);
         assert_eq!(ids(&f), vec![("link-escape", "out-dir")], "{f:?}");
+    }
+
+    #[test]
+    fn remote_script_pipes_give_the_same_answers_as_reading_every_pipe_by_itself() {
+        // The plain way: from every `|`, read forward to the program.
+        let every_pipe = |l: &str| {
+            l.match_indices('|').any(|(at, _)| {
+                let mut words = l[at + 1..].split_whitespace();
+                while let Some(w) = words.next() {
+                    if w == "sudo" || w == "env" || w.contains('=') {
+                        continue;
+                    }
+                    if w.starts_with('-') {
+                        if VALUE_FLAGS.contains(&w) {
+                            words.next();
+                        }
+                        continue;
+                    }
+                    let prog = base_of(w.trim_start_matches(['(', '`', '"', '\'']));
+                    return is_shell(prog.split([';', ')', '"', '\'', '`', '&', '|', '<', '>']).next().unwrap());
+                }
+                false
+            })
+        };
+        let words = [
+            "|",
+            "||",
+            "|sh",
+            "x|",
+            "x|sudo",
+            "|-u",
+            "|a=b",
+            "sh",
+            "/bin/bash",
+            "\"zsh\"",
+            "sudo",
+            "env",
+            "-u",
+            "-e",
+            "a=b",
+            "bob",
+            "sh;",
+            "curl",
+        ];
+        for n in 0..words.len().pow(4) {
+            let at = |place: u32| words[n / words.len().pow(place) % words.len()];
+            let line = format!("curl x {} {} {} {}", at(0), at(1), at(2), at(3));
+            assert_eq!(pipes_remote_script(&line), every_pipe(&line), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_download_into_a_shell_is_found_among_other_downloads_and_odd_spaces() {
+        let long = "d".repeat(400);
+        for yes in [
+            "curl a | jq . ; curl b | sh".to_string(),
+            "curl a | sh ; curl b | jq .".to_string(),
+            "wget a; echo \"$(curl b)\"; bash <(curl c)".to_string(),
+            "x\u{a0}bash <(curl -s y)".to_string(),
+            "eval\u{3000}\"$(curl -s y)\"".to_string(),
+            format!("/{long}/bash <(curl -s y)"),
+            format!("sh -c{}\"$(curl -s y)\"", " ".repeat(400)),
+            format!("é{long} bash -c \"$(curl -s y)\""),
+        ] {
+            assert!(pipes_remote_script(&yes), "{yes}");
+        }
+        for no in ["curl a | jq . ; curl b | tee sh.txt", "sh a.sh | curl -d @- b", "echo \"$(curl a)\" \"$(curl b)\""]
+        {
+            assert!(!pipes_remote_script(no), "{no}");
+        }
+    }
+
+    #[test]
+    fn a_very_long_line_of_downloads_is_read_in_time() {
+        for part in
+            ["curl x | jq . ", "curl|", "curl a|sudo|-u|", "$(curl ", "x <(curl a) ", "curl \"\"\"\" | a=", "| - "]
+        {
+            let line = format!("curl {}", part.repeat((2 << 20) / part.len()));
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || tx.send(pipes_remote_script(&line)));
+            assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(20)), Ok(false), "{part}");
+        }
     }
 }

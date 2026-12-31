@@ -49,9 +49,13 @@ $tmp = Join-Path ([IO.Path]::GetTempPath()) "h0x-core-install-$PID"
 New-Item -ItemType Directory -Force $tmp | Out-Null
 # Into $tmp, from inside it: a curl.exe may read its arguments in the ANSI code
 # page, so a path fails for a user name with letters outside it.
-function Get-File($url, $name) {
+# A download that stalls, never ends or is over $max bytes fails.
+function Get-File($url, $name, $max = 1048576) {
     Push-Location -LiteralPath $tmp
-    try { curl.exe -fsSL --proto "=https" --proto-redir "=https" $url -o $name } finally { Pop-Location }
+    # A minute at almost nothing ends it; a slow download may take as long as it needs.
+    try {
+        curl.exe -fsSL --proto "=https" --proto-redir "=https" --speed-limit 1024 --speed-time 60 --max-filesize $max $url -o $name
+    } finally { Pop-Location }
 }
 try {
   $archive = "$tmp\h0x-core.zip"
@@ -81,7 +85,7 @@ try {
     # Under the release's own file name: its signature is bound to that name.
     $asset = ($t.url -replace "[?#].*", "") -replace ".*/", ""
     $archive = Join-Path $tmp $asset
-    Get-File $t.url $asset
+    Get-File $t.url $asset 536870912
     if ($LASTEXITCODE) { Fail "download failed: $($t.url)" }
     # .NET, not Get-FileHash: that one fails when PowerShell 7 starts 5.1.
     $stream = [IO.File]::OpenRead($archive)

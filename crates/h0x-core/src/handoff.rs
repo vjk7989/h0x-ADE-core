@@ -211,7 +211,8 @@ fn prompt_text(content: &Value) -> Option<String> {
 /// Files a tool touched and shell commands it ran (first `FILES` / `COMMANDS` kept).
 fn tool_use(input: &Value, files: &mut Vec<String>, commands: &mut Vec<String>) {
     let mut add = |f: &str| {
-        let f = clean(f).replace('\\', "/");
+        // A file name stays on its line.
+        let f = crate::status::plain(&f.replace(['\r', '\n', '\t', '\u{2028}', '\u{2029}'], " ")).replace('\\', "/");
         if !files.contains(&f) {
             files.push(f);
         }
@@ -582,5 +583,20 @@ mod tests {
         assert!(start < SystemTime::now() && start > now - Duration::from_secs(60));
         assert_eq!(previous_transcript(&current, Some("new"), start), Some(dir.join("old.jsonl")));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_file_name_stays_on_its_line_without_hidden_characters() {
+        let t = make(&[
+            user("go"),
+            tool("Read", json!({"file_path": "a\tb\nc.rs"})),
+            tool("Read", json!({"file_path": "a b\u{2028}c.rs"})),
+            tool("Read", json!({"file_path": "C:\\w\\x\u{202e}y\u{200b}.rs"})),
+            tool("Read", json!({"file_path": "\\\\srv\\e\u{301}\u{2067}\\\u{65e5}.rs"})),
+            tool("Read", json!({"file_path": null})),
+        ]);
+        let p = package(&t).unwrap();
+        let files = p.lines().find(|l| l.starts_with("Files referenced: ")).unwrap();
+        assert_eq!(files, "Files referenced: a b c.rs, C:/w/xy.rs, //srv/e\u{301}/\u{65e5}.rs");
     }
 }

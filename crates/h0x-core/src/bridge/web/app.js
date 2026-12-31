@@ -51,6 +51,9 @@ const pending = new Map();
 let agents = [];
 let current = null; // the open agent's address
 let lines = FIRST_LINES;
+// The SHA-256 of the question shown beside Approve ('' hashed while none is).
+const NO_PROMPT = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
+let asked = NO_PROMPT;
 
 // ---- views ----
 
@@ -492,7 +495,12 @@ function connect() {
     if (logging) loginDone();
     if (blocked || sock.keep) return;
     if (!was && logging) return loginFailed(sock.reply, refused);
-    if (!was && pairing) return needPair(refused ? `Pairing failed: ${refused}` : 'Pairing failed.');
+    if (!was && pairing) {
+      const why = refused ? `Pairing failed: ${refused}` : 'Pairing failed.';
+      if (!session) return needPair(why);
+      toast(why, 'bad'); // a bad link does not cost the session this device has
+      return connect();
+    }
     if (!was && refused && /pair/i.test(refused)) return needPair(`This device is no longer paired (${refused}).`);
     if ((pairCode || loginReq) && !sock.dead) return connect(); // a code was typed while this one closed
     if (!session && !pairCode && !loginReq) return needPair('');
@@ -679,7 +687,10 @@ function render(rows) {
     return li;
   }));
   $('empty').hidden = agents.length > 0;
-  if (current) meta();
+  if (current) {
+    meta();
+    readPrompt();
+  }
 }
 
 function refresh() {
@@ -723,15 +734,39 @@ function openAgent(address) {
   if (current !== address) history.pushState({ agent: address }, '');
   current = address;
   lines = FIRST_LINES;
+  showPrompt('', NO_PROMPT);
   $('out').textContent = 'Loading…';
   meta();
   show('agent');
   read();
 }
 
+function showPrompt(text, hash) {
+  asked = hash;
+  $('prompt').textContent = text;
+  $('prompt').hidden = !text;
+}
+
+// What a blocked agent asks: shown, and Approve answers only that.
+function readPrompt() {
+  const address = current;
+  if (!agents.some((a) => a.address === address && a.kind === 'needs')) return showPrompt('', NO_PROMPT);
+  if (!ready) return;
+  command('sessions', {}, (r) => {
+    if (r.kind !== 'done') return;
+    const row = (r.sessions || []).find((s) => s.address === address);
+    const text = (row && row.kind && row.msg) || '';
+    step(ws, async () => {
+      const hash = text ? Array.from(await chan.be.sha256(enc.encode(text)), (b) => b.toString(16).padStart(2, '0')).join('') : NO_PROMPT;
+      if (current === address) showPrompt(text, hash);
+    });
+  });
+}
+
 function read() {
   const address = current;
   $('more').hidden = lines >= MAX_LINES;
+  readPrompt();
   command('read', { terminal: address, lines }, (r) => {
     if (current !== address || r.kind !== 'done') return;
     const out = $('out');
@@ -767,7 +802,12 @@ for (const b of document.querySelectorAll('[data-key]')) {
   b.addEventListener('click', () => command('keys', { terminal: current, keys: [b.dataset.key] }, after));
 }
 for (const b of document.querySelectorAll('[data-cmd]')) {
-  b.addEventListener('click', () => command(b.dataset.cmd, { terminal: current }, after));
+  b.addEventListener('click', () => {
+    const cmd = b.dataset.cmd;
+    if (cmd !== 'approve') return command(cmd, { terminal: current }, after);
+    // A refused yes (the question changed) reads it again.
+    command(cmd, { terminal: current, prompt_sha256: asked }, (r) => { after(r); if (r.kind === 'failed' && current) read(); });
+  });
 }
 
 // ---- list, run, lock, alerts ----

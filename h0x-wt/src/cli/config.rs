@@ -301,7 +301,7 @@ pub enum ConfigPluginsCodexCommand {
         after_long_help = r#"Adds the Worktrunk plugin from the marketplace and installs it. Equivalent to:
 
 ```console
-$ codex plugin marketplace add vjk7989/h0x-ADE-core
+$ codex plugin marketplace add max-sixty/worktrunk
 $ codex plugin add worktrunk@worktrunk
 ```
 
@@ -517,7 +517,7 @@ pub enum ConfigPluginsClaudeCommand {
         after_long_help = r#"Adds the Worktrunk plugin from the marketplace and installs it. Equivalent to:
 
 ```console
-$ claude plugin marketplace add vjk7989/h0x-ADE-core
+$ claude plugin marketplace add max-sixty/worktrunk
 $ claude plugin install worktrunk@worktrunk
 ```
 

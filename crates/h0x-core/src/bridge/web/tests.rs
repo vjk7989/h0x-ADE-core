@@ -211,6 +211,7 @@ fn sessions_authenticate_until_revoked_and_obey_the_lock() {
         folder: String::new(),
         kind: Kind::NeedsYou,
         excerpt: String::new(),
+        prompt: String::new(),
     };
     assert_eq!(f.web.notice_for(&conn, &notice), None, "no notices while locked");
     f.web.bridge.lock().unwrap().set_locked(false).unwrap();
@@ -421,6 +422,7 @@ fn a_phone_pairs_reconnects_commands_and_hears_notices_over_a_websocket() {
         folder: "/w".into(),
         kind: Kind::Done,
         excerpt: "ok".into(),
+        prompt: String::new(),
     };
     // The notice reaches every connected device; resend until this one is subscribed.
     let heard = (0..50).find_map(|_| {
@@ -1004,6 +1006,11 @@ fn on_a_paused_clock(f: &Fixture, listener: std::net::TcpListener, sent: &[u8], 
             for byte in trickle {
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 let _ = wr.write_all(&[*byte]).await;
+                // Time for the byte to arrive: idle, the clock would run on without it.
+                let sent = std::time::Instant::now();
+                while sent.elapsed() < Duration::from_millis(5) {
+                    tokio::task::yield_now().await;
+                }
             }
         };
         let mut heard = Vec::new();
@@ -1813,7 +1820,8 @@ fn web_failures_do_not_touch_telegram_pairing_and_the_other_way_round() {
     for n in 0..5 {
         assert!(bridge.pair_verify("telegram", "666", "", "AAAAAAAA", T + 40 + n).is_err());
     }
-    assert!(bridge.pair("telegram", T + 50).is_err(), "telegram is blocked by its own failures");
+    let err = bridge.pair_verify("telegram", "666", "", "AAAAAAAA", T + 50).unwrap_err();
+    assert!(err.message.contains("disabled"), "telegram is blocked by its own failures: {}", err.message);
     let (web_code, _) = bridge.pair("web", T + 51).unwrap();
     drop(bridge);
     let step = f.say(&mut from("203.0.113.99"), "pair", json!({"token": web_code}), T + 52);
@@ -1948,10 +1956,9 @@ fn web_and_telegram_pairing_blocks_end_independently() {
     let step = f.say(&mut from("203.0.113.5"), "pair", json!({"token": f.code(web_ends)}), web_ends);
     assert_eq!(names(&step), ["paired", "snapshot"], "the web block ended on its own clock");
     let bridge = f.web.bridge.lock().unwrap();
-    assert!(bridge.pair("telegram", web_ends).is_err(), "telegram is still blocked");
-    assert!(bridge.pair("telegram", chat_ends - 1).is_err());
-    let (code, _) = bridge.pair("telegram", chat_ends).unwrap();
-    assert!(bridge.pair_verify("telegram", "42", "me", &code, chat_ends + 1).is_ok(), "and telegram's on its own");
+    let (code, _) = bridge.pair("telegram", web_ends).unwrap();
+    assert!(bridge.pair_verify("telegram", "666", "", &code, chat_ends - 1).is_err(), "that account is still refused");
+    assert!(bridge.pair_verify("telegram", "666", "", &code, chat_ends).is_ok(), "and telegram's on its own");
 }
 
 #[test]
@@ -2456,6 +2463,7 @@ fn a_tunnel_ending_restores_the_fallback_or_removes_the_record() {
 fn pair_running_gives_link_app_link_code_expiry_and_qr_for_the_live_panel() {
     let h = link_home();
     let (_live, origin) = listening();
+    let _panel = hold_panel(&h.bridge(), &origin);
     let base = format!("http://{origin}");
     record_panel(&h.bridge(), &base, &origin, "local");
     let now = crate::runtime::now_ms();
@@ -2494,6 +2502,7 @@ fn pair_running_gives_link_app_link_code_expiry_and_qr_for_the_live_panel() {
 fn the_link_fingerprint_is_the_one_the_panel_itself_pairs_with() {
     let h = link_home();
     let (_live, origin) = listening();
+    let _panel = hold_panel(&h.bridge(), &origin);
     let base = format!("http://{origin}");
     record_panel(&h.bridge(), &base, &origin, "local");
     let panel_key = server_key(&h.bridge()).unwrap();
@@ -2509,6 +2518,7 @@ fn the_link_fingerprint_is_the_one_the_panel_itself_pairs_with() {
 fn a_second_link_makes_a_new_code_and_the_first_no_longer_pairs() {
     let h = link_home();
     let (_live, origin) = listening();
+    let _panel = hold_panel(&h.bridge(), &origin);
     record_panel(&h.bridge(), &format!("http://{origin}"), &origin, "lan");
     let (one, _) = pair_running(&h.paths, T).unwrap();
     let (two, _) = pair_running(&h.paths, T + 1).unwrap();
@@ -2524,6 +2534,7 @@ fn a_second_link_makes_a_new_code_and_the_first_no_longer_pairs() {
 fn a_link_code_expires_after_five_minutes_to_the_millisecond() {
     let h = link_home();
     let (_live, origin) = listening();
+    let _panel = hold_panel(&h.bridge(), &origin);
     record_panel(&h.bridge(), &format!("http://{origin}"), &origin, "lan");
     let (out, _) = pair_running(&h.paths, T).unwrap();
     let code = out["code"].as_str().unwrap().to_string();
@@ -2552,6 +2563,7 @@ fn a_record_whose_port_is_closed_is_no_panel() {
 fn a_damaged_record_is_no_panel_and_never_a_panic() {
     let h = link_home();
     let (_live, origin) = listening();
+    let _panel = hold_panel(&h.bridge(), &origin);
     for body in [
         String::new(),
         "garbage".into(),
@@ -2595,6 +2607,7 @@ fn recorded_ignores_damaged_or_mistyped_records() {
 fn a_base_with_or_without_a_trailing_slash_makes_no_double_slash() {
     let h = link_home();
     let (_live, origin) = listening();
+    let _panel = hold_panel(&h.bridge(), &origin);
     for base in [format!("http://{origin}"), format!("http://{origin}/")] {
         record_panel(&h.bridge(), &base, &origin, "local");
         let (out, _) = pair_running(&h.paths, T).unwrap();
@@ -2630,6 +2643,7 @@ fn percent_encode_leaves_only_unreserved_bytes_and_round_trips_exactly() {
 fn an_ipv6_and_unicode_base_survives_the_app_link() {
     let h = link_home();
     let (_live, origin) = listening();
+    let _panel = hold_panel(&h.bridge(), &origin);
     for base in ["http://[fd7a:115c:a1e0::5]:8377", "https://p\u{e4}nel.example.org"] {
         record_panel(&h.bridge(), base, &origin, "tailscale");
         let (out, _) = pair_running(&h.paths, T).unwrap();
@@ -2644,6 +2658,7 @@ fn an_ipv6_and_unicode_base_survives_the_app_link() {
 fn a_locked_bridge_makes_no_link_code() {
     let h = link_home();
     let (_live, origin) = listening();
+    let _panel = hold_panel(&h.bridge(), &origin);
     record_panel(&h.bridge(), &format!("http://{origin}"), &origin, "lan");
     h.bridge().set_locked(true).unwrap();
     let err = pair_running(&h.paths, T).unwrap_err();
@@ -2656,6 +2671,7 @@ fn a_windows_style_bridge_folder_with_spaces_holds_the_record_and_links() {
     let b = h.bridge();
     assert!(b.dir.display().to_string().contains("Jane Q Public"), "{}", b.dir.display());
     let (_live, origin) = listening();
+    let _panel = hold_panel(&h.bridge(), &origin);
     record_panel(&b, &format!("http://{origin}"), &origin, "lan");
     assert!(b.dir.join("bridge-web.json").is_file());
     let (out, _) = pair_running(&h.paths, T).unwrap();
@@ -3301,4 +3317,299 @@ fn a_locked_bridge_refuses_a_right_login_without_spending_its_code() {
     assert_eq!(step.out[0]["data"]["message"], "remote control is locked");
     assert!(f.web.bridge.lock().unwrap().identities().unwrap().is_empty());
     assert_eq!(recovery_left(&f), 10, "a refused login spends no recovery code");
+}
+
+type Writer = fn(&Bridge) -> Result<(), RpcError>;
+
+/// Everything that changes the bridge state, in an order in which each one gets to its write.
+const WRITERS: [(&str, Writer); 12] = [
+    ("reset", |b| b.reset(T).map(drop)),
+    ("pair", |b| b.pair("web", T).map(drop)),
+    ("pair_verify", |b| b.pair_verify("telegram", "666", "", "AAAAAAAA", T).map(drop)),
+    ("lock", |b| b.set_locked(true)),
+    ("unlock", |b| b.set_locked(false)),
+    ("add_session", |b| b.add_session("u1", "token", &[1; 65], T)),
+    ("session_user", |b| b.session_user("token", &[1; 65], T).map(drop)),
+    ("login_set", |b| b.login_set("ana", Some(PASSWORD), T).map(drop)),
+    ("login_check", |b| b.login_check("ana", PASSWORD, "no code", T).map(drop)),
+    ("add_login_session", |b| b.add_login_session("login:ana".into(), "u2", "t2", &[2; 65], T, b.epoch()?).map(drop)),
+    ("unpair", |b| b.unpair(None).map(drop)),
+    ("login_off", |b| b.login_off(T).map(drop)),
+];
+
+/// A paired web device: only one of these can have a session.
+fn paired(b: &Bridge, users: &[String]) {
+    let mut st = b.load().unwrap();
+    for user in users {
+        st.last_id += 1;
+        let (id, transport, label) = (st.last_id, "web".into(), "Phone".into());
+        st.identities.push(crate::bridge::Identity { id, transport, user_id: user.clone(), label, paired_at_ms: T });
+    }
+    b.save(&st).unwrap();
+}
+
+#[test]
+fn every_writer_takes_the_state_lock_once() {
+    let b = crate::bridge::scratch();
+    for (name, write) in WRITERS {
+        if name == "add_session" {
+            paired(&b, &["u1".into()]);
+        }
+        let began = std::time::Instant::now();
+        let done = write(&b);
+        assert_eq!(done.is_err(), name == "pair_verify", "{name}: {done:?}");
+        // The login ones also hash a password, which is slow on purpose.
+        let limit = if name.starts_with("login") { 5 } else { 1 };
+        assert!(began.elapsed() < Duration::from_secs(limit), "{name}: {:?}", began.elapsed());
+    }
+    std::fs::remove_dir_all(&b.dir).unwrap();
+}
+
+#[test]
+fn a_writer_that_cannot_get_the_lock_says_so_and_changes_nothing() {
+    let b = crate::bridge::scratch();
+    b.login_set("ana", Some(PASSWORD), T).unwrap();
+    paired(&b, &["u1".into()]);
+    b.add_session("u1", "token", &[1; 65], T).unwrap();
+    let kept = || (std::fs::read(b.dir.join("state.json")).unwrap(), b.secret_get("web.login").unwrap());
+    let before = kept();
+    // A folder in the lock file's place: it can never be opened.
+    std::fs::remove_file(b.dir.join("state.lock")).unwrap();
+    std::fs::create_dir(b.dir.join("state.lock")).unwrap();
+    for (name, write) in WRITERS {
+        let err = write(&b).expect_err(name);
+        assert!(!err.message.is_empty(), "{name}");
+        assert!(kept() == before, "{name} changed something");
+    }
+    std::fs::remove_dir(b.dir.join("state.lock")).unwrap();
+    b.login_off(T).unwrap();
+    std::fs::remove_dir_all(&b.dir).unwrap();
+}
+
+#[test]
+fn writers_at_the_same_moment_never_undo_each_other() {
+    let b = crate::bridge::scratch();
+    paired(
+        &b,
+        &(0..8)
+            .flat_map(|n| (0..5).map(move |i| format!("u{n}-{i}")))
+            .filter(|u| u.as_bytes()[1] % 2 == 1)
+            .collect::<Vec<_>>(),
+    );
+    let start = std::sync::Barrier::new(8);
+    std::thread::scope(|s| {
+        for n in 0..8 {
+            let own = Bridge::at(b.dir.clone(), Default::default());
+            let start = &start;
+            s.spawn(move || {
+                start.wait();
+                for i in 0..5 {
+                    let user = format!("u{n}-{i}");
+                    match n % 2 {
+                        0 => drop(
+                            own.add_login_session("login:ana".into(), &user, "token", &[1; 65], T, (0, 0)).unwrap(),
+                        ),
+                        _ => own.add_session(&user, "token", &[1; 65], T).unwrap(),
+                    }
+                }
+            });
+        }
+    });
+    let st = b.load().unwrap();
+    assert_eq!((st.last_id, st.identities.len(), st.sessions.len()), (40, 40, 40));
+    std::fs::remove_dir_all(&b.dir).unwrap();
+}
+
+#[test]
+fn wrong_tries_at_the_same_moment_never_pass_more_than_allowed() {
+    let (f, _) = login_fixture();
+    f.code(T);
+    let login = json!({"user": "ana", "password": "wrong wrong wrong", "code": "000000"});
+    for (name, data) in [("pair", json!({"token": "AAAAAAAA"})), ("auth", json!({"session": "nope"})), ("login", login)]
+    {
+        let start = std::sync::Barrier::new(9);
+        let refused: Vec<bool> = std::thread::scope(|s| {
+            let tries: Vec<_> = (0..9)
+                .map(|_| {
+                    s.spawn(|| {
+                        let mut conn = from("10.0.0.1");
+                        start.wait();
+                        let step = f.say(&mut conn, name, data.clone(), T);
+                        assert!(step.close && conn.device.is_none(), "{name}");
+                        step.out[0]["data"]["message"].as_str().unwrap().contains("too many")
+                    })
+                })
+                .collect();
+            tries.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        assert_eq!(refused.iter().filter(|r| !**r).count(), 5, "{name}: five were looked at");
+    }
+}
+
+#[test]
+fn a_right_session_clears_the_wrong_ones_of_its_address() {
+    let f = fixture(Vec::new());
+    let (_, session) = f.paired();
+    for round in 0..3 {
+        for _ in 0..4 {
+            assert!(f.say(&mut from("10.0.0.1"), "auth", json!({"session": "nope"}), T + round).close);
+        }
+        let step = f.say(&mut from("10.0.0.1"), "auth", json!({"session": session}), T + round);
+        assert_eq!(names(&step), ["hello", "snapshot"], "round {round}");
+    }
+}
+
+#[test]
+fn a_full_table_refuses_new_sources_but_not_a_paired_phone_until_entries_end() {
+    let (f, recovery) = login_fixture();
+    let (_, session) = f.paired();
+    for n in 0..u32::try_from(MAX_SOURCES).unwrap() {
+        f.web.pair_strikes.add(source(n), T, PAIR_BLOCK_MS);
+        f.web.strikes.add(source(n), T, AUTH_BLOCK_MS);
+        f.web.login_ips.add(source(n).unwrap(), T);
+    }
+    let auth = f.say(&mut from("192.168.9.9"), "auth", json!({"session": session}), T + 1);
+    assert_eq!(names(&auth), ["hello", "snapshot"], "a paired phone from a new address");
+    let login = attempt(&f, "192.168.9.9", "ana", PASSWORD, &recovery[0], T + 1);
+    assert_eq!((code_of(&login), recovery_left(&f)), (&json!("login_locked"), 10), "refused, no code spent");
+
+    let last = T + PAIR_BLOCK_MS - 1;
+    let code = f.code(last);
+    let step = f.say(&mut from("192.168.9.9"), "pair", json!({"token": code}), last);
+    assert!(step.out[0]["data"]["message"].as_str().unwrap().contains("too many"), "{step:?}");
+    assert_eq!(f.web.pair_strikes.0.lock().unwrap().len(), MAX_SOURCES);
+    let step = f.say(&mut from("192.168.9.9"), "pair", json!({"token": code}), last + 1);
+    assert_eq!(names(&step), ["paired", "snapshot"], "ended entries made room, and the code was not spent");
+}
+
+#[test]
+fn a_full_lockout_table_takes_a_new_key_only_once_an_entry_has_ended() {
+    fn check<const S: u32, const W: u64>(locks: Lockouts<usize, S, W>, kept_ms: u64) {
+        for n in 0..MAX_SOURCES {
+            assert_eq!(locks.take(n, T), Ok(false));
+        }
+        assert_eq!(locks.take(MAX_SOURCES, T + 1), Err(LOGIN_LOCK_MS));
+        assert_eq!(locks.left(&MAX_SOURCES, T + 1), Some(LOGIN_LOCK_MS));
+        assert_eq!(locks.take(0, T + 1), Ok(false), "a known key still gets its tries");
+        assert!(locks.take(MAX_SOURCES, T + kept_ms - 1).is_err());
+        assert_eq!(locks.0.lock().unwrap().len(), MAX_SOURCES, "never past the cap");
+        assert_eq!(locks.take(MAX_SOURCES, T + kept_ms), Ok(false));
+        assert_eq!(locks.0.lock().unwrap().len(), 2, "the newcomer and the one that tried later");
+    }
+    check(Lockouts::<usize>::default(), LOGIN_LOCK_MAX_MS);
+    check(Lockouts::<usize, LOGIN_NAME_STRIKES, LOGIN_NAME_WINDOW_MS>::default(), LOGIN_NAME_WINDOW_MS);
+}
+
+#[test]
+fn a_login_changed_or_off_since_the_password_was_checked_signs_nobody_in() {
+    let (f, _) = login_fixture();
+    let bridge = f.web.bridge.lock().unwrap();
+    let add = |checked| bridge.add_login_session("login:ana".into(), "u1", "token", &[1; 65], T + 5, checked);
+    let first = bridge.epoch().unwrap();
+    assert!(add(first).is_ok(), "unchanged");
+    bridge.login_set("ana", Some(PASSWORD), T + 1).unwrap();
+    let second = bridge.epoch().unwrap();
+    assert!(add(first).unwrap_err().message.contains("login changed"));
+    bridge.login_off(T + 2).unwrap();
+    assert!(add(second).unwrap_err().message.contains("login changed"));
+    let st = bridge.load().unwrap();
+    assert!(st.identities.is_empty() && st.sessions.is_empty() && st.devices.is_empty());
+}
+
+#[test]
+fn a_panel_approve_after_the_question_changed_presses_nothing_and_says_so() {
+    let asked = Arc::new(Mutex::new("Deploy? token=abcdef0123456789".to_string()));
+    let pressed = Arc::new(Mutex::new(Vec::new()));
+    let (now, keys) = (asked.clone(), pressed.clone());
+    let f = fixture_core(move |method, params| {
+        let t = json!({"address": "t2", "state": "live", "argv": ["claude"], "cwd": r"C:\w", "reported": true,
+            "status": {"state": "blocked", "kind": "permission", "msg": now.lock().unwrap().clone()}});
+        Ok(match method {
+            "terminal.get" => t,
+            "terminal.list" => json!({"terminals": [t]}),
+            _ => {
+                keys.lock().unwrap().push(params["keys"].clone());
+                json!({})
+            }
+        })
+    });
+    let (mut conn, _) = f.paired();
+    let rows = f.say(&mut conn, "command", json!({"cmd": "sessions"}), T);
+    let shown = rows.out[0]["data"]["sessions"][0]["msg"].as_str().unwrap().to_string();
+    assert!(!shown.contains("abcdef0123456789"), "{shown}");
+    let yes = json!({"cmd": "approve", "terminal": "t2", "prompt_sha256": sha::hex(&sha::sha256(shown.as_bytes()))});
+    *asked.lock().unwrap() = "Delete the database?".into();
+    let step = f.say(&mut conn, "command", yes.clone(), T);
+    let reply = &step.out[0]["data"];
+    assert_eq!(reply["kind"], "failed");
+    assert!(reply["message"].as_str().unwrap().contains("nothing was pressed"), "{reply}");
+    assert!(pressed.lock().unwrap().is_empty());
+    *asked.lock().unwrap() = "Deploy? token=abcdef0123456789".into();
+    assert_eq!(f.say(&mut conn, "command", yes, T).out[0]["data"]["kind"], "done", "the question it was shown");
+    assert_eq!(*pressed.lock().unwrap(), [json!(["enter"])]);
+}
+
+#[test]
+fn a_write_the_client_does_not_take_in_time_fails_and_a_slow_one_does_not() {
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().start_paused(true).build().unwrap();
+    runtime.block_on(async {
+        let (mut ours, _theirs) = tokio::io::duplex(16);
+        assert!(write(&mut ours, &[0; 16]).await, "it fits without a reader");
+        let began = tokio::time::Instant::now();
+        assert!(!write(&mut ours, &[0; 1]).await, "nobody reads");
+        assert!(began.elapsed() >= WRITE && began.elapsed() < WRITE + Duration::from_secs(1), "{:?}", began.elapsed());
+
+        let (mut ours, mut theirs) = tokio::io::duplex(16);
+        let slow = tokio::spawn(async move {
+            for _ in 0..3 {
+                tokio::time::sleep(Duration::from_secs(9)).await;
+                theirs.read_exact(&mut [0; 16]).await.unwrap();
+            }
+        });
+        assert!(write(&mut ours, &[0; 48]).await, "all of it taken in time");
+        slow.await.unwrap();
+        assert!(!write(&mut ours, &[0; 1]).await, "the client is gone");
+    });
+}
+
+#[test]
+fn a_client_that_keeps_pinging_but_never_signs_in_is_closed_in_time() {
+    let (f, listener) = unserved();
+    let head = upgrade_head(listener.local_addr().unwrap());
+    // One ping is six bytes, so one every six seconds.
+    let pings = http::client_frame(9, b"").repeat(5);
+    let (heard, _) = on_a_paused_clock(&f, listener, &head, &pings);
+    let frames = server_frames(&heard);
+    assert_eq!(frames.last(), Some(&(8, 1001u16.to_be_bytes().to_vec())), "{frames:?}");
+    let pongs = frames.iter().filter(|(op, _)| *op == 10).count();
+    assert!((1..=5).contains(&pongs), "answered until then, not past 30 s: {frames:?}");
+}
+
+#[test]
+fn a_panel_record_counts_only_while_a_panel_holds_it() {
+    let h = link_home();
+    let (_other_program, origin) = listening();
+    record_panel(&h.bridge(), &format!("http://{origin}"), &origin, "lan");
+    no_panel(&pair_running(&h.paths, T).unwrap_err());
+    let elsewhere = hold_panel(&h.bridge(), "127.0.0.1:1").unwrap();
+    no_panel(&pair_running(&h.paths, T).unwrap_err());
+    drop(elsewhere);
+    let panel = hold_panel(&h.bridge(), &origin).unwrap();
+    for _ in 0..2 {
+        assert!(pair_running(&h.paths, T).is_ok(), "a running one is found, each time");
+    }
+    drop(panel);
+    no_panel(&pair_running(&h.paths, T).unwrap_err());
+}
+
+#[test]
+fn a_panel_that_starts_while_a_link_is_made_still_holds_its_record() {
+    let h = link_home();
+    let looking = panel_lock(&h.bridge(), "127.0.0.1:1").unwrap();
+    assert!(crate::platform::try_lock(&looking));
+    let bridge = h.bridge();
+    let panel = std::thread::spawn(move || hold_panel(&bridge, "127.0.0.1:1").is_some());
+    std::thread::sleep(Duration::from_millis(150));
+    drop(looking);
+    assert!(panel.join().unwrap());
 }

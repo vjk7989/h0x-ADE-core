@@ -54,6 +54,8 @@ pub fn serve() -> io::Result<()> {
     if !platform::try_lock(&lock) {
         return Ok(());
     }
+    platform::leave_taken_name(&paths.state, &paths.socket)?;
+    let paths = Paths::from_env().map_err(|e| io::Error::other(e.message))?;
     // A core of another state on this socket (another HOME or XDG_STATE_HOME):
     // adopting would take its holders and end their programs.
     if crate::client::connect_existing(&paths).is_some() {
@@ -73,7 +75,13 @@ pub fn serve() -> io::Result<()> {
     // env var that is removed here so terminals never inherit it.
     let handed = std::env::var_os(crate::exec::LAUNCH_DIR_VAR).map(std::path::PathBuf::from);
     unsafe { std::env::remove_var(crate::exec::LAUNCH_DIR_VAR) };
-    if let Some(start) = crate::exec::pick_launch_dir(handed, std::env::current_dir().ok()) {
+    let current = std::env::current_dir().ok();
+    let (found, picked) = std::sync::mpsc::channel();
+    let (h, c) = (handed.clone(), current.clone());
+    std::thread::spawn(move || found.send(crate::exec::pick_launch_dir(h, c)));
+    // On a drive that does not answer now: kept unchecked, it may answer when used.
+    let start = picked.recv_timeout(std::time::Duration::from_secs(3)).unwrap_or_else(|_| handed.or(current));
+    if let Some(start) = start {
         let _ = crate::exec::LAUNCH_DIR.set(start);
     }
     if let Err(e) = std::env::set_current_dir(&paths.state) {
@@ -86,7 +94,8 @@ pub fn serve() -> io::Result<()> {
     let core = Core::start(paths, info)?;
     let bound = AsyncListener::bind(&socket)?;
 
-    tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    let served = runtime.block_on(async {
         let mut listener = AsyncListener::serve(bound)?;
         crate::restart::discard(&core.paths);
         let kept = core.clone();
@@ -100,6 +109,7 @@ pub fn serve() -> io::Result<()> {
         if let Some(jobs) = core.jobs_rx.lock().unwrap_or_else(|p| p.into_inner()).take() {
             tokio::spawn(core.clone().run_jobs(jobs));
         }
+        core.resume_notes();
         crate::remote::start_all(&core);
         tokio::spawn(core.clone().watch_foreground());
         tokio::spawn(core.clone().watch_awake());
@@ -129,7 +139,10 @@ pub fn serve() -> io::Result<()> {
         }
         platform::remove_endpoint(&socket);
         finish(&core).await
-    })
+    });
+    // Blocking work on a dead drive would otherwise keep this core, and its lock, for ever.
+    runtime.shutdown_timeout(std::time::Duration::from_secs(5));
+    served
 }
 
 /// Finish queued registry work before the runtime cancels its tasks (which still own Core).
@@ -240,14 +253,14 @@ async fn connection(
         }
         let handling = handle(&core, None, Some(&plain), peer, line.as_bytes());
         // An exec ends when its caller goes away.
-        let method = serde_json::from_str::<Value>(&line).ok().and_then(|r| r["method"].as_str().map(String::from));
-        let handled = match method.as_deref() {
+        let request = serde_json::from_str::<Value>(&line).unwrap_or_default();
+        let handled = match request["method"].as_str() {
             Some("machine.exec") => tokio::select! {
                 handled = handling => handled,
                 () = closed(&mut read, &mut ahead) => return Ok(()),
             },
             // So does a wait: what it took would reach nobody.
-            Some("terminal.send" | "terminal.wait") => {
+            _ if ends_with_caller(&request) => {
                 let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
                 let handling = SEND_CANCELLED.scope(cancelled.clone(), handling);
                 tokio::pin!(handling);
@@ -500,6 +513,15 @@ async fn read_frames(core: &Arc<Core>, conn: &Arc<Conn>, read: &mut Reader) -> i
     Ok(())
 }
 
+/// A send, or a call that waits.
+fn ends_with_caller(request: &Value) -> bool {
+    match request["method"].as_str() {
+        Some("terminal.send" | "terminal.wait") => true,
+        Some("terminal.run") => request["params"]["wait"] == true,
+        _ => false,
+    }
+}
+
 /// Only the draft hold and waits observe cancellation; input already being typed
 /// must finish.
 #[derive(Default)]
@@ -508,7 +530,7 @@ pub(crate) struct Sends(Vec<(String, std::sync::Weak<std::sync::atomic::AtomicBo
 impl Sends {
     pub(crate) fn track(&mut self, request: &Value) -> Arc<std::sync::atomic::AtomicBool> {
         let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        if matches!(request["method"].as_str(), Some("terminal.send" | "terminal.wait")) {
+        if ends_with_caller(request) {
             self.0.retain(|(_, flag)| flag.strong_count() > 0);
             self.0.push((request["id"].to_string(), Arc::downgrade(&cancelled)));
         }
@@ -679,5 +701,19 @@ mod tests {
                 assert_eq!(err.kind, "cancelled");
             })
             .await;
+    }
+
+    #[test]
+    fn a_run_is_cancelled_with_its_caller_only_when_it_waits() {
+        use serde_json::json;
+        let mut sends = Sends::default();
+        let mut run = |wait: Value| {
+            sends.track(&json!({"id": 1, "method": "terminal.run", "params": {"argv": ["x"], "wait": wait}}))
+        };
+        let waits = run(json!(true));
+        let others = [json!(false), Value::Null, json!("true"), json!(1)].map(&mut run);
+        drop(sends);
+        assert!(waits.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(others.iter().all(|c| !c.load(std::sync::atomic::Ordering::Relaxed)));
     }
 }

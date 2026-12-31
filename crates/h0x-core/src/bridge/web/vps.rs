@@ -5,6 +5,7 @@
 
 use super::super::Bridge;
 use super::http::Request;
+use super::tailscale::{end_with_us, held_stdin};
 use crate::machines::{Machine, check_target, unknown};
 use crate::paths::Paths;
 use crate::rpc::RpcError;
@@ -204,7 +205,8 @@ impl Tunnel {
     /// Starts ssh for `plan` toward the listener on `local_port`.
     pub fn ssh(plan: &Vps, local_port: u16, locked: impl Fn() -> bool + Send + 'static) -> Tunnel {
         let (target, remote) = (plan.target.clone(), plan.remote_port);
-        Tunnel::start(move || command(&target, remote, local_port), locked, Duration::from_secs(1))
+        let make = move || end_with_us(command(&target, remote, local_port));
+        Tunnel::start(make, locked, Duration::from_secs(1))
     }
 
     /// Kills ssh and waits for it.
@@ -241,7 +243,7 @@ fn supervise(make: &dyn Fn() -> Command, locked: &dyn Fn() -> bool, tick: Durati
             continue;
         }
         let mut cmd = make();
-        cmd.stdin(Stdio::null()).stdout(Stdio::null());
+        cmd.stdin(held_stdin()).stdout(Stdio::null());
         let mut child = match cmd.spawn() {
             Ok(child) => child,
             Err(e) => {
@@ -251,6 +253,8 @@ fn supervise(make: &dyn Fn() -> Command, locked: &dyn Fn() -> bool, tick: Durati
                 continue;
             }
         };
+        #[cfg(windows)]
+        let _job = super::tailscale::kill_on_close(std::os::windows::io::AsRawHandle::as_raw_handle(&child));
         let started = Instant::now();
         let mut ended = false;
         while !ended {

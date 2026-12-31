@@ -624,3 +624,119 @@ fn a_killed_wait_leaves_the_childs_news_for_the_next_wait_and_its_exit_for_a_not
     touch(&s, "c");
     wait_until("the exit note", || text(&s, &p).contains(&format!("parent-got:<h0x>{kid} exited (exit 5)")));
 }
+
+/// The agent is gone and `cat` runs in its terminal, also over a restart of core.
+#[test]
+fn a_note_waits_for_an_agent_while_another_program_runs_even_over_a_restart() {
+    let mut s = session();
+    s.env.push(("H0X_CORE_FOREGROUND_MS".into(), "50".into()));
+    // While it works, a tool runs in it.
+    let body = "r state=idle; while read -r l; do echo \"parent-got:$l\"; [ \"$l\" = leave ] && exit; \
+                [ \"$l\" = work ] && { r state=working; touch working; (sleep 2); }; done";
+    let agent = executable(&s, &format!("#!/bin/sh\ncd {}\n{}", s.root.display(), script(&s, body)));
+    let p = common::run(&s, &["sh", "-m"]);
+    let in_front = |what: &str| {
+        s.json(&["send", &p, what]);
+        let name = what.rsplit('/').next().unwrap();
+        wait_until("it in front", || {
+            let argv = get(&s, &p)["foreground"]["argv"].to_string();
+            argv.contains(&format!("{name}\""))
+        });
+    };
+    let kid_blocks = |name: &str| {
+        let body = format!("r state=working; w {name}; r state=blocked; sleep 100");
+        let kid = run(&s, &["--parent", &p], &body);
+        touch(&s, name);
+        wait_until("child blocked", || get(&s, &kid)["status"]["state"] == "blocked");
+        format!("parent-got:<h0x>{kid} is blocked")
+    };
+    in_front(&agent);
+    wait_until("its report", || get(&s, &p)["reported"] == true);
+    std::thread::sleep(Duration::from_millis(200)); // seen in front after its report
+    s.json(&["send", &p, "leave"]);
+    wait_until("the shell in front again", || get(&s, &p)["foreground"]["pid"] == get(&s, &p)["pid"]);
+    in_front("/bin/cat");
+
+    let first = kid_blocks("one");
+    let kid = get(&s, &first["parent-got:<h0x>".len()..first.find(" is").unwrap()]);
+    let mut report = s.cmd();
+    let report = report.env("H0X_TERMINAL_ID", kid["address"].as_str().unwrap()).args(["send", &p, "finished"]);
+    let report = report.output().unwrap();
+    assert!(String::from_utf8_lossy(&report.stderr).contains("at_shell"), "{report:?}");
+    std::thread::sleep(Duration::from_millis(1500));
+    s.json(&["server", "restart"]);
+    std::thread::sleep(Duration::from_millis(1500));
+    let shown = text(&s, &p);
+    assert!(!shown.contains("<h0x>") && !shown.contains("finished"), "typed into cat: {shown}");
+
+    s.json(&["keys", &p, "ctrl+d"]);
+    wait_until("the shell in front again", || get(&s, &p)["foreground"]["pid"] == get(&s, &p)["pid"]);
+    in_front(&agent);
+    wait_until("the note", || text(&s, &p).contains(&first));
+    std::thread::sleep(Duration::from_millis(200));
+    s.core(&["send", &p, "work"]);
+    wait_until("a tool runs", || s.root.join("working").exists());
+    let second = kid_blocks("two");
+    wait_until("a note to the working agent", || text(&s, &p).contains(&second));
+    assert_eq!(text(&s, &p).matches(&first).count(), 1, "told once");
+}
+
+#[test]
+fn a_run_whose_caller_leaves_while_it_waits_goes_on_and_its_end_becomes_a_note() {
+    let s = session();
+    let p = run(&s, &[], "stty -echo; r state=idle; while read -r l; do echo \"parent-got:$l\"; done");
+    wait_until("the parent reports", || get(&s, &p)["reported"] == true);
+    let body = script(&s, "touch started; w go; exit 5");
+    let mut waiting = s.cmd();
+    waiting.current_dir(&s.root).env("H0X_TERMINAL_ID", &p).args(["run", "--timeout", "30", "sh", "-c", &body]);
+    let mut waiting = waiting.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().unwrap();
+    wait_until("it started", || s.root.join("started").exists());
+    waiting.kill().unwrap();
+    waiting.wait().unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    let kid =
+        s.json(&["ls"])["terminals"].as_array().unwrap().iter().find(|t| t["parent"] == p.as_str()).unwrap()["address"]
+            .as_str()
+            .unwrap()
+            .to_string();
+    assert_eq!(get(&s, &kid)["state"], "live");
+    touch(&s, "go");
+    wait_until("the exit note", || text(&s, &p).contains(&format!("parent-got:<h0x>{kid} exited (exit 5)")));
+}
+
+#[test]
+fn events_that_came_together_with_the_reply_are_printed() {
+    let s = Session::new();
+    std::fs::create_dir_all(s.root.join("run/h0x-core")).unwrap();
+    let event = json!({"jsonrpc": "2.0", "method": "event", "params": {"type": "turn", "terminal": "t1", "data": {}}});
+    let reply = json!({"jsonrpc": "2.0", "id": 1, "result": {"terminals": []}});
+    let both = format!("{reply}\n{event}\n");
+    fake_core(&s.socket(), move |method| {
+        Some((0, if method == "events.subscribe" { both.clone() } else { "{}\n".into() }))
+    });
+    let out = s.core(&["--json", "events"]);
+    let printed = String::from_utf8(out.stdout).unwrap();
+    let last = printed.lines().last().and_then(|l| serde_json::from_str::<Value>(l).ok());
+    assert_eq!(last, Some(event), "{printed}");
+}
+
+#[test]
+fn a_note_is_not_typed_into_a_pipe_whose_first_program_has_ended() {
+    let mut s = session();
+    s.env.push(("H0X_CORE_FOREGROUND_MS".into(), "50".into()));
+    let agent = executable(&s, &format!("#!/bin/sh\n{}", script(&s, "r state=idle; read -r l")));
+    let p = common::run(&s, &["sh", "-m"]);
+    s.json(&["send", &p, &agent]);
+    wait_until("its report", || get(&s, &p)["reported"] == true);
+    std::thread::sleep(Duration::from_millis(300)); // seen in front after its report
+    s.json(&["send", &p, "leave"]);
+    wait_until("the shell in front again", || get(&s, &p)["foreground"]["pid"] == get(&s, &p)["pid"]);
+    s.json(&["send", &p, "true | sleep 60"]);
+    wait_until("the pipe in front", || get(&s, &p)["foreground"]["pid"] != get(&s, &p)["pid"]);
+    std::thread::sleep(Duration::from_millis(300));
+    let kid = run(&s, &["--parent", &p], "r state=working; w news; r state=blocked; sleep 100");
+    touch(&s, "news");
+    wait_until("child blocked", || get(&s, &kid)["status"]["state"] == "blocked");
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(!text(&s, &p).contains("<h0x>"), "typed into it: {}", text(&s, &p));
+}

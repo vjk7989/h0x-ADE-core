@@ -679,6 +679,10 @@ mod live_edges {
             eprintln!("skipped: {var} is set and h0x-wt would inherit it");
             return None;
         }
+        Some(place(tag))
+    }
+
+    fn place(tag: &str) -> Scratch {
         let root = crate::platform::test_scratch().join(format!("h0x-core-wt-{tag}-{}", crate::platform::random_hex()));
         std::fs::create_dir_all(&root).unwrap();
         // Git reports real paths (macOS /var is /private/var); Windows paths stay without \\?\.
@@ -686,7 +690,7 @@ mod live_edges {
         let empty = root.join("empty.gitconfig");
         std::fs::write(&empty, "").unwrap();
         std::fs::create_dir_all(root.join("no-hooks")).unwrap();
-        Some(Scratch { root, empty })
+        Scratch { root, empty }
     }
 
     fn s(p: &Path) -> String {
@@ -1045,6 +1049,119 @@ mod live_edges {
         assert!(!Path::new(&w.path).exists());
         // The API promises the branch goes with the worktree after a merge.
         assert!(m.removed.branch_deleted && !sc.has_branch(&main, "feat/d"), "{m:?}");
+    }
+
+    /// One folder of every kind git takes for a checkout.
+    fn checkouts(sc: &Scratch) -> Vec<(&'static str, PathBuf)> {
+        let main = sc.repo("proj é");
+        std::fs::create_dir_all(main.join("sub folder")).unwrap();
+        let linked = sc.root.join("linked tree");
+        sc.git(&main, &["worktree", "add", "-q", "-b", "side", &s(&linked)]);
+        let lib = sc.repo("lib");
+        sc.git(&main, &["submodule", "add", "-q", &slashes(&s(&lib)), "libs/lib"]);
+        sc.git(&main, &["commit", "-q", "-m", "lib"]);
+        let mut all = vec![
+            ("a checkout", main.clone()),
+            ("a folder in it", main.join("sub folder")),
+            ("a linked worktree", linked),
+            ("a submodule", main.join("libs").join("lib")),
+        ];
+        // The store in a folder of its own, which a `.git` file names.
+        for (name, project, tree) in [
+            ("a project folder", "project", "a worktree of it"),
+            ("a project folder with settings per worktree", "project 2", "a worktree of that one"),
+        ] {
+            let dir = sc.root.join(project);
+            std::fs::create_dir_all(&dir).unwrap();
+            sc.git(&sc.root, &["clone", "-q", "--bare", &slashes(&s(&main)), &format!("{project}/.bare")]);
+            std::fs::write(dir.join(".git"), "gitdir: ./.bare\n").unwrap();
+            if project == "project 2" {
+                sc.git(&dir, &["config", "extensions.worktreeConfig", "true"]);
+                sc.git(&dir, &["config", "--unset", "core.bare"]);
+                sc.git(&dir, &["config", "--worktree", "core.bare", "true"]);
+            }
+            sc.git(&dir, &["worktree", "add", "-q", "-b", "work", &s(&dir.join("tree"))]);
+            all.extend([(name, dir.clone()), (tree, dir.join("tree"))]);
+        }
+        all
+    }
+
+    /// Folders that git itself would take for a store: a real one, a folder in it, one made by hand.
+    fn stores(sc: &Scratch) -> Vec<PathBuf> {
+        let main = sc.repo("origin");
+        sc.git(&sc.root, &["clone", "-q", "--bare", &slashes(&s(&main)), "store é.git"]);
+        let real = sc.root.join("store é.git");
+        let made = sc.root.join("looks like one");
+        for dir in ["objects", "refs/heads"] {
+            std::fs::create_dir_all(made.join(dir)).unwrap();
+        }
+        std::fs::write(made.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(made.join("config"), "[core]\n\trepositoryformatversion = 0\n\tworktree = .\n").unwrap();
+        let all = vec![real.join("refs"), real, made];
+        for dir in &all {
+            assert!(sc.try_git(dir, &["rev-parse", "--git-dir"]).0, "git alone takes it: {}", dir.display());
+        }
+        all
+    }
+
+    #[test]
+    fn git_reads_every_kind_of_checkout_but_not_a_folder_that_only_looks_like_a_store() {
+        let sc = place("kinds");
+        for (kind, dir) in checkouts(&sc) {
+            assert!(git(&dir, &["rev-parse", "--git-dir"]).is_some(), "{kind}");
+            assert!(git(&dir, &["rev-parse", "--verify", "HEAD"]).is_some(), "{kind}");
+        }
+        for dir in stores(&sc) {
+            assert!(git(&dir, &["rev-parse", "--git-dir"]).is_none(), "{}", dir.display());
+            assert!(git(&dir, &["config", "--local", "--list"]).is_none(), "{}", dir.display());
+        }
+    }
+
+    #[test]
+    fn a_folder_that_only_looks_like_a_store_is_refused_in_plain_words() {
+        let Some(sc) = scratch("store") else { return };
+        let mut wrong = Vec::new();
+        for dir in stores(&sc) {
+            let p = s(&dir);
+            for (verb, e) in [
+                ("list", list(&p).err()),
+                ("create", create(&sc.home(), &p, "x", None).err()),
+                ("remove", remove(&p, true).err()),
+                ("merge", merge(&p, None, true).err()),
+            ] {
+                let said = e.unwrap_or_else(|| panic!("{verb} took {p}")).to_string();
+                let git_words = ["safe.bareRepository", "rev-parse", "fatal:", "exit code"];
+                if said.is_empty() || git_words.iter().any(|w| said.contains(w)) {
+                    wrong.push(format!("{verb} in {p}: {said:?}"));
+                }
+            }
+        }
+        assert!(!sc.home().exists(), "nothing was made");
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// The same call with git's own rule for stores is how it was before.
+    #[test]
+    fn every_kind_of_checkout_lists_as_before_and_takes_a_new_worktree() {
+        let Some(sc) = scratch("before") else { return };
+        let mut wrong = Vec::new();
+        for (n, (kind, dir)) in checkouts(&sc).into_iter().enumerate() {
+            let any = [("GIT_CONFIG_VALUE_1", "all".to_string())];
+            let before = run_tool(&dir, &list_args(), &any).and_then(ok_or_failed).and_then(|out| parse_list(&out));
+            let (before, now) = (before.map(|l| listing(&l)), list(&s(&dir)));
+            if now != before {
+                wrong.push(format!("{kind}: lists {now:?}\n  before {before:?}"));
+            }
+            match create(&sc.home(), &s(&dir), &format!("new/{n}"), None) {
+                Ok(made) if Path::new(&made.path).is_dir() => {
+                    if kind == "a submodule" && !made.path.contains("/worktrees/lib/") {
+                        wrong.push(format!("{kind}: its worktree is at {}", made.path));
+                    }
+                }
+                other => wrong.push(format!("{kind}: {other:?}")),
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     /// A home reached through a symlink (macOS /var -> /private/var): create reports the real path

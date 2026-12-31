@@ -241,3 +241,28 @@ fn viewers_never_see_the_scrolling_and_a_persons_key_wins() {
     v.shows("keys=x");
     assert!(v.text().contains("line 050"), "the view was restored first:\n{}", v.text());
 }
+
+#[test]
+fn keys_held_while_the_view_is_put_back_go_in_once_and_in_order() {
+    let s = session();
+    let t = app(&s, &["--lines", "50", "--slow", "60"]);
+    let mut v = Viewer::attach(&s, &t, 40, 12, json!({}));
+    v.shows("line 050");
+    let reader = {
+        let mut cmd = s.cmd();
+        cmd.args(["--json", "read", &t, "--lines", "200"]);
+        std::thread::spawn(move || cmd.output().unwrap())
+    };
+    wait_until("scrolling", || !screen(&s, &t).contains("line 050"));
+    let started = std::time::Instant::now();
+    for key in [b"a", b"b", b"c", b"d"] {
+        v.typed(key);
+        std::thread::sleep(std::time::Duration::from_millis(40));
+    }
+    reader.join().unwrap();
+    assert!(started.elapsed() < std::time::Duration::from_secs(12), "took {:?}", started.elapsed());
+    wait_until("the keys went in", || screen(&s, &t).contains("keys=abcd"));
+    v.drain(std::time::Duration::from_millis(300));
+    let now = screen(&s, &t);
+    assert!(now.contains("line 050") && now.trim_end().ends_with("keys=abcd"), "{now}");
+}

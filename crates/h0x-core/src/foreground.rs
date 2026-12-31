@@ -172,6 +172,14 @@ pub(crate) fn at_command_line(t: &crate::terminals::Terminal) -> bool {
     t.is_live() && t.reported && t.foreground.as_ref().is_some_and(at_prompt)
 }
 
+/// Whether the agent that reported is not known to be what takes typed text: a shell is at its
+/// prompt, another program is in front since, or what is in front is unknown.
+pub(crate) fn agent_left(t: &crate::terminals::Terminal) -> bool {
+    // An agent never seen in front, as one that can't be read, has no `reporter` and is not held back.
+    let other = t.reporter.is_some_and(|pid| t.foreground.as_ref().is_none_or(|f| f.pid != pid));
+    at_command_line(t) || t.is_live() && t.reported && other
+}
+
 /// A shell that runs no script or command of its own, as the `cmd` of a `.cmd` agent or the `sh`
 /// of a wrapper script does.
 fn at_prompt(f: &Foreground) -> bool {
@@ -210,7 +218,8 @@ impl Core {
         let ms = std::env::var("H0X_CORE_FOREGROUND_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(500);
         loop {
             tokio::time::sleep(Duration::from_millis(ms)).await;
-            let live: Vec<u32> = self.lock().reg.terminals.values().filter(|t| t.is_live()).map(|t| t.id()).collect();
+            let live: Vec<u32> =
+                self.lock().reg.terminals.values().filter(|t| t.is_live() && !t.asleep).map(|t| t.id()).collect();
             for id in live {
                 let pgid = self.foreground(id).await;
                 let now = (pgid > 0).then(|| about(pgid)).flatten();
@@ -224,12 +233,16 @@ impl Core {
     /// terminal back: one that crashed or never turned them off would have
     /// every move of the mouse typed at the shell's prompt.
     pub(crate) fn foreground_is(&self, st: &mut State, id: u32, now: Option<Foreground>) {
+        let stopping = st.stopping;
         let Some(t) = st.reg.terminals.get_mut(&id).filter(|t| t.is_live()) else {
             return;
         };
         // A child that exited back to the shell leaves its status behind: clear it.
-        let at_shell = crate::platform::foreground_tracks_jobs()
-            && now.as_ref().is_some_and(|n| Some(n.pid as u32) == t.pid && shell_root(n));
+        let own = now.as_ref().filter(|n| Some(n.pid as u32) == t.pid);
+        let jobs = crate::platform::foreground_tracks_jobs();
+        let at_shell = jobs && own.is_some_and(shell_root);
+        // Without jobs (Windows) the terminal's own shell at its prompt means the agent ended.
+        let ended = at_shell || !jobs && own.is_some_and(at_prompt);
         let change = (at_shell && (t.status.is_some() || !t.records.is_empty())).then(|| {
             t.first_task_turn = None;
             crate::status::reset(t)
@@ -240,8 +253,18 @@ impl Core {
             t.last_cwd = Some(f.cwd.clone());
         }
         t.foreground = now.clone();
-        let agent_changed = note_agent(t, now.as_ref(), at_shell && !crate::platform::host_shutdown_in_progress());
-        if change.is_some() || foreground_changed || agent_changed {
+        let bound = t.reported && t.reporter.is_none() && now.is_some();
+        if bound {
+            t.reporter = now.as_ref().map(|f| f.pid);
+        }
+        let ending = stopping || crate::platform::host_shutdown_in_progress();
+        let agent_changed = note_agent(t, now.as_ref(), ended && !ending);
+        if t.agent.is_some()
+            && let Some((_, run)) = st.resumed.get_mut(&id)
+        {
+            *run = None;
+        }
+        if change.is_some() || foreground_changed || agent_changed || bound {
             self.save_soon();
         }
         if let Some(change) = change {
@@ -626,6 +649,7 @@ mod tests {
             size: (80, 24),
             display: Default::default(),
             resumed: false,
+            caller: None,
         };
         let channel = core.attach(&conn, id, request).unwrap();
         (core, id, conn, channel, root)

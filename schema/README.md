@@ -129,6 +129,7 @@ Each event's `data`, and how to apply it to a snapshot:
 | `created` | the whole `Terminal` record | add it |
 | `lost` | `{reason, exit_code, signal, finished_ms: null}` | kept terminal remains `live`; set these, clear `pid` and drop `foreground` |
 | `restarted` | the whole `Terminal` record | replace it; reattach to the new shell |
+| `asleep` | `{asleep}` | set `asleep`; true: the program ended and attach streams closed, drop `pid` and `foreground`; false follows `restarted` |
 | `keep` | `{keep}` | set `keep` |
 | `finished` | `{reason, exit_code, signal, finished_ms}` | set `state: "finished"` and these, and drop `foreground`; status is cleared just before (a `status` event) |
 | `removed` | `{}` | drop it |
@@ -170,6 +171,12 @@ return `unavailable`: "lost, waiting for its new shell"; retry after `restarted`
 Server stop parks kept terminals; the next core start gives them fresh shells.
 Waits end on `lost` as on `finished`: they follow the program, not the kept record.
 
+`terminal.sleep {terminals?}` ends programs but keeps their records live, with
+`asleep: true`, no `pid` and `reason: "asleep"`, until `terminal.wake
+{terminal}` gives one a new shell as recovery does. send, keys, interrupt,
+attach, put and restart_agent return `asleep`; read shows the last screen; kill
+and rm close it. A core restart leaves it asleep.
+
 An initial spawn that times out remains claimed with `reason: "spawn_pending"`;
 input/attach are unavailable until the holder answers. It may already be running,
 so core does not clear the claim or start another program on a guess. Explicit
@@ -184,6 +191,20 @@ gets `missed` with a fresh snapshot: drop events whose `seq` is not above
 it. `seq` restarts with each core process; take a fresh snapshot after
 reconnecting.
 
+## When core can't save
+
+`machine.list` answers with `save_error` while core can't save its terminals or
+read its saved documents: a sentence for a person, with the reason, what helps
+and the state folder. Core keeps trying; the field is absent once it works.
+
+`set_aside` is there when the saved documents had broken content (see Documents):
+a sentence for a person that ends with the full path of the file that keeps the
+old content. It stays until this core stops, so show it once.
+
+`machine.add`, `machine.rename` and `machine.rm` answer `unavailable`, and
+change nothing, when the new list can't be saved. `terminal.run` answers with
+the started terminal even when it can't be saved yet.
+
 ## Documents
 
 `doc.get {name, on?}` reads opaque JSON and its version. An unwritten name
@@ -196,9 +217,12 @@ an old writer cannot recreate it unnoticed.
 Names follow the terminal name rules. Each value is limited to 1 MiB of
 serialized JSON. Documents persist atomically in `docs.json` in core state,
 survive restart and handover, and disappear when that state is wiped. Core
-never interprets their contents. A broken document file is warned about and
-renamed to `docs.json.bad`; the core starts with empty documents rather than
-making terminals unavailable. These methods are API-only, with no CLI verb.
+never interprets their contents. A document file with broken content is warned
+about and renamed to `docs.json.bad` (`docs.json.bad-2`, ... when that exists);
+the core starts with empty documents rather than making terminals unavailable.
+A file that can't be read (locked, access denied) is left as it is: `doc.get`
+and `doc.set` answer `unavailable` until it can be read again.
+These methods are API-only, with no CLI verb.
 
 Unfiltered event subscribers receive changes as:
 

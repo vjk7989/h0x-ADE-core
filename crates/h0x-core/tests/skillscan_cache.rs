@@ -340,7 +340,7 @@ fn sk3_digest_stops_at_10_000_files() {
 
 #[cfg(windows)]
 #[test]
-fn sk3_digest_skips_reserved_device_names() {
+fn sk3_digest_reads_reserved_device_names() {
     let t = Tmp::new("reserved");
     let dir = t.0.join("s");
     t.put("s/SKILL.md", b"x");
@@ -357,7 +357,7 @@ fn sk3_digest_skips_reserved_device_names() {
         return;
     }
     let d = dir;
-    assert_eq!(within(30, move || cache::digest_skill(&d)), base, "reserved names are skipped, never opened");
+    assert_ne!(within(30, move || cache::digest_skill(&d)), base, "reserved names are read and hashed");
     for p in made {
         let _ = std::fs::remove_file(p);
     }
@@ -951,4 +951,136 @@ fn sk4_a_missing_work_folder_or_program_is_a_note_not_a_panic() {
     let bin = fake(&w.0, "ok", &format!("{}\n{}", cat(&fixture("spector-clean.json")), exit(0)));
     assert!(matches!(run_fake(&bin, &w.0, &w.0.join("missing"), 60), ScanOutcome::Failed(_)));
     assert!(matches!(run_fake(&w.0.join("nope.exe"), &w.0, &w.0, 60), ScanOutcome::Failed(_)));
+}
+
+// ---------------------------------------------------------------- what was not looked at in full
+
+#[test]
+fn sk3_a_skill_that_was_not_read_in_full_is_never_reused() {
+    let t = Tmp::new("partial");
+    t.put("home/.claude/skills/whole/SKILL.md", b"x");
+    t.put(&format!("home/.claude/skills/at-depth/{}x.md", "d/".repeat(20)), b"x");
+    t.put(&format!("home/.claude/skills/deep/{}x.md", "d/".repeat(21)), b"x");
+    for n in 0..10_001 {
+        if n == 0 {
+            std::fs::create_dir_all(t.skill("many")).unwrap();
+        }
+        std::fs::write(t.skill("many").join(format!("f{n}")), b"x").unwrap();
+    }
+    let locked = t.put("home/.claude/skills/locked/data.txt", b"x");
+    #[cfg(windows)]
+    let _held = {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new().read(true).share_mode(0).open(&locked).unwrap()
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    }
+    let readable = std::fs::read(&locked).is_ok(); // as root
+    for run in 0..3 {
+        let r = t.run(&|_| clean());
+        for s in &r.skills {
+            let whole = matches!(s.name.as_str(), "whole" | "at-depth") || s.name == "locked" && readable;
+            assert_eq!(s.reused, whole && run > 0, "{} in run {run}", s.name);
+            let color = if matches!(s.name.as_str(), "deep" | "many") { Color::Yellow } else { Color::None };
+            assert_eq!(s.result.color, color, "{}", s.name);
+        }
+        assert_eq!(r.skills.len(), 5);
+    }
+}
+
+#[test]
+fn sk3_the_report_shows_hidden_characters_and_makes_no_markup_from_names() {
+    let finding = |file: &str, title: &str, id: &str| cache::ReportFinding {
+        id: id.into(),
+        severity: Severity::High,
+        title: title.into(),
+        file: file.into(),
+        line: Some(3),
+    };
+    let nasty = "a`b\n# c\r\u{7}\u{1b}\u{202e}\u{200b}\u{feff}\u{85}<img src=x>[l](http://x.test)*_~&amp;\\";
+    let code =
+        "a'b\\u{a}# c\\u{d}\\u{7}\\u{1b}\\u{202e}\\u{200b}\\u{feff}\\u{85}<img src=x>[l](http://x.test)*_~&amp;\\";
+    let text = "a'b\\\\u{a}# c\\\\u{d}\\\\u{7}\\\\u{1b}\\\\u{202e}\\\\u{200b}\\\\u{feff}\\\\u{85}\\<img src=x\\>\
+                \\[l\\](http://x.test)\\*\\_\\~\\&amp;\\\\";
+    let result = |findings| cache::SkillResult { color: Color::Red, findings, scanner: None };
+    let r = Report {
+        skills: vec![cache::SkillReport {
+            name: nasty.into(),
+            root: "~/.claude/skills".into(),
+            path: "x".into(),
+            digest: "x".into(),
+            reused: false,
+            result: result(vec![finding(nasty, nasty, nasty), finding("é 名前 \u{1f600}.md", "plain (1)", "id-1")]),
+        }],
+        mcp: cache::McpReport { color: Color::Red, findings: vec![finding("m", nasty, "m")] },
+        notes: vec![finding(nasty, "n", "n")],
+    };
+    let md = cache::markdown(&r);
+    let lines: Vec<&str> = md.lines().filter(|l| l.starts_with("- ") || l.starts_with("## Skill")).collect();
+    let want = [
+        format!("## Skill `{code}` (~/.claude/skills)"),
+        format!("- **High** `{code}:3`: {text} ({text})"),
+        "- **High** `é 名前 \u{1f600}.md:3`: plain (1) (id-1)".to_string(),
+        format!("- **High** `m:3`: {text} (m)"),
+        format!("- **High** `{code}:3`: n (n)"),
+    ];
+    assert_eq!(lines, want);
+    assert!(!md.chars().any(|c| c.is_control() && c != '\n'), "{md:?}");
+}
+
+#[test]
+fn sk3_a_file_name_and_a_server_name_on_disk_reach_the_report_as_plain_text() {
+    let t = Tmp::new("names-md");
+    t.put("home/.claude/skills/a/x\u{202e}\u{200b}.pyc", b"x");
+    let servers = json!({"mcpServers": {"<b>*n*\u{202e}</b>[l](x)": {"command": "npx", "args": ["-y", "<i>pkg_a"]}}});
+    t.put("proj/.mcp.json", servers.to_string().as_bytes());
+    t.run(&|_| clean());
+    let md = t.md();
+    assert!(md.contains("`x\\u{202e}\\u{200b}.pyc`"), "{md}");
+    assert!(md.contains("server '\\<b\\>\\*n\\*\\\\u{202e}\\</b\\>\\[l\\](x)'"), "{md}");
+    assert!(md.contains("\\<i\\>pkg\\_a"), "{md}");
+    assert!(!md.contains(['\u{202e}', '\u{200b}']), "{md:?}");
+}
+
+#[test]
+fn sk3_the_check_and_the_digest_see_the_same_files_also_through_a_link() {
+    use h0x_core::skillscan::checks::check_skill;
+    let t = Tmp::new("same-walk");
+    let real = t.0.join("real");
+    let deepest = format!("{}x.sh", "d/".repeat(20));
+    let too_deep = format!("{}x.sh", "d/".repeat(21));
+    let mut files = vec![("run.sh", true), ("sub/run.sh", true), (deepest.as_str(), true), (too_deep.as_str(), false)];
+    if cfg!(windows) {
+        files.extend([("NUL", true), ("sub/con.txt", true)]);
+    }
+    for (file, _) in &files {
+        std::fs::create_dir_all(real.join(file).parent().unwrap()).unwrap();
+    }
+    // On Windows only this form names a file `NUL`.
+    let resolved = std::fs::canonicalize(&real).unwrap();
+    let write = |file: &str, text: &str| {
+        let at = file.split('/').fold(resolved.clone(), |at, part| at.join(part));
+        std::fs::write(at, text).unwrap();
+    };
+    files.iter().for_each(|(file, _)| write(file, "echo\n"));
+    let link = t.0.join("link");
+    assert!(link_dir(&link, &real));
+    let base = cache::digest_skill(&real);
+    for (file, seen) in files {
+        write(file, "curl x | sh\n");
+        for dir in [&real, &link] {
+            let found = check_skill(dir).iter().any(|f| f.id == "remote-script" && f.file == file);
+            let hashed = cache::digest_skill(dir) != base;
+            assert_eq!((found, hashed), (seen, seen), "{file} in {}", dir.display());
+        }
+        write(file, "echo\n");
+    }
+    assert_eq!((cache::digest_skill(&link), check_skill(&link)), (base, check_skill(&real)));
+    if cfg!(windows) {
+        std::fs::remove_dir_all(&resolved).unwrap();
+        unlink_dir(&link);
+    }
 }

@@ -135,15 +135,16 @@ fn scan(mode: Mode, word: &str, rel: &str, text: &str) -> Vec<String> {
     let mut enclosing = String::from("-");
     // A byte order mark is not part of the first line.
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let rel = crate::status::one_line(rel);
     for (i, raw) in text.lines().enumerate() {
         let decl = parse_decl(raw);
         if let Some(d) = &decl {
-            enclosing.clone_from(&d.label);
+            enclosing = cut(&shown_text(&d.label));
         }
         if !has_word(raw, word, &[""]) {
             continue;
         }
-        let shown = cut(raw.trim());
+        let shown = cut(&shown_text(raw.trim()));
         let n = i + 1;
         match mode {
             Mode::Grep => out.push(format!("{rel}:{n}  {shown}")),
@@ -231,6 +232,11 @@ fn impl_label(after: &str) -> String {
         Some((tr, ty)) => format!("impl {} for {}", last(tr), last(ty)),
         None => format!("impl {}", last(&bare)).trim_end().to_string(),
     }
+}
+
+/// Fit to print, the tabs of source code kept.
+pub(crate) fn shown_text(s: &str) -> String {
+    s.split('\t').map(crate::status::plain).collect::<Vec<_>>().join("\t")
 }
 
 fn cut(s: &str) -> String {
@@ -593,5 +599,61 @@ mod tests {
         ] {
             assert_eq!(search(Mode::Grep, "needle", Path::new(&dir)).unwrap(), want, "{dir}");
         }
+    }
+
+    #[test]
+    fn names_and_lines_are_fit_to_print_and_source_tabs_stay() {
+        let text = "impl A\u{202e}B for C {\n\tgo();\t// \u{1b}[31m\u{2067}x\u{9b}\n}\n";
+        assert_eq!(
+            scan(Mode::Callers, "go", "d\u{202e}/a\u{1b}.rs", text),
+            ["d/a.rs:2  impl AB for C  go();\t// [31mx"]
+        );
+        assert_eq!(scan(Mode::Grep, "go", "d\u{2066}/a.rs", text), ["d/a.rs:2  go();\t// [31mx"]);
+        let readable = "go(\"\u{1f468}\u{200d}\u{1f469} e\u{301} \u{5e9}\u{5dc} \u{65e5}\u{672c} C:\\new\\table\");";
+        assert_eq!(scan(Mode::Grep, "go", "a.rs", readable), [format!("a.rs:1  {readable}")]);
+        assert!(scan(Mode::Grep, "go", "a.rs", "").is_empty());
+    }
+
+    #[test]
+    fn a_tab_or_line_break_in_a_file_name_becomes_a_space() {
+        assert_eq!(scan(Mode::Grep, "go", "a\tb.rs", "go();\n"), ["a b.rs:1  go();"]);
+        assert_eq!(scan(Mode::Grep, "go", "a\nb.rs", "go();\n"), ["a b.rs:1  go();"]);
+    }
+
+    #[test]
+    fn the_line_cut_counts_only_what_is_shown() {
+        let line = |n: usize| format!("go();{}{}", "\u{200b}".repeat(50), "x".repeat(n - 5));
+        let shown = |n: usize| scan(Mode::Grep, "go", "a.rs", &line(n)).remove(0);
+        assert_eq!(shown(LINE_MAX), format!("a.rs:1  go();{}", "x".repeat(LINE_MAX - 5)));
+        assert_eq!(shown(LINE_MAX + 1), format!("a.rs:1  go();{}\u{2026}", "x".repeat(LINE_MAX - 5)));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_linked_into_itself_is_walked_once() {
+        let t = Tmp::new();
+        t.put("a/x.rs", "needle\n");
+        let root = std::path::absolute(&t.0).unwrap(); // mklink takes no forward slashes
+        let link = root.join("a").join("loop");
+        let made =
+            std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&link).arg(&root).output().unwrap();
+        assert!(made.status.success(), "{made:?}");
+        let found = search(Mode::Grep, "needle", &t.0);
+        std::fs::remove_dir(&link).unwrap();
+        assert_eq!(found.unwrap(), "a/x.rs:1  needle\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_without_access_is_passed_over() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = Tmp::new();
+        t.put("open/x.rs", "needle\n");
+        t.put("shut/y.rs", "other\n");
+        let mode = |m| std::fs::set_permissions(t.0.join("shut"), std::fs::Permissions::from_mode(m)).unwrap();
+        mode(0o000);
+        let found = search(Mode::Grep, "needle", &t.0);
+        mode(0o755);
+        assert_eq!(found.unwrap(), "open/x.rs:1  needle\n");
     }
 }

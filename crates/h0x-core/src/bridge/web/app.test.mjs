@@ -232,7 +232,8 @@ test('quick keys and actions go to the open agent; nothing goes before the socke
   const sent = w.commands().filter((c) => c.cmd !== 'read').map(({ id, ...c }) => c);
   assert.deepEqual(sent, [
     ...['enter', 'esc', 'ctrl+c', 'up', 'down', 'y', 'n'].map((k) => ({ cmd: 'keys', terminal: 't2', keys: [k] })),
-    ...['approve', 'deny', 'interrupt', 'kill'].map((cmd) => ({ cmd, terminal: 't2' })),
+    { cmd: 'approve', terminal: 't2', prompt_sha256: createHash('sha256').update('').digest('hex') },
+    ...['deny', 'interrupt', 'kill'].map((cmd) => ({ cmd, terminal: 't2' })),
   ]);
 });
 
@@ -1231,4 +1232,111 @@ test('no password or code is ever written to storage, on success or failure', as
     }
   }
   assert.equal(readFileSync(new URL('./app.js', import.meta.url), 'utf8').includes('sessionStorage'), false);
+});
+
+// ---- the question Approve answers ----
+
+// Answers the newest `sessions` command with what t2 asks.
+async function asks(w, msg, kind = 'permission') {
+  const id = w.commands().filter((c) => c.cmd === 'sessions').at(-1).id;
+  await w.ws().msg('reply', { id, kind: 'done', sessions: [{ address: 't2', kind, msg }] });
+}
+
+// A page with t2 (needs you) open, its question not read yet.
+async function opened(opts) {
+  const w = await connected(opts);
+  await w.ws().msg('snapshot', { lines: ['t2 · claude · C:\\w · blocked', 't3 · claude · ~/b · blocked'] });
+  w.$('agents').children[0].children[0].fire('click');
+  await w.settle();
+  return w;
+}
+
+// Presses Approve: the command it sent.
+async function approve(w) {
+  w.cmds.find((b) => b.dataset.cmd === 'approve').fire('click');
+  await w.settle();
+  const sent = w.commands().at(-1);
+  assert.equal(sent.cmd, 'approve');
+  return sent;
+}
+
+const EMPTY = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
+
+// The same texts and hashes are in ../command.rs.
+const HASHES = [
+  ['', EMPTY],
+  ['Allow Bash: rm -rf build?', '0b88f98713d366818cd83aed29265cd5a9d0aed6a2dc234c29b950d64d45ed58'],
+  ['\u00c4rger \u65e5\u672c \u{1f600} \u2013 ok?', '20c22abdc02bcf101767740432be37ee0fac0a6406137345ff1b41d362b17a49'],
+  ['one\r\ntwo\n\tthree\n', 'd12e6d149aa8e02d786bc53cddaba2d0c336ef8de02151b82f6d410022dbc990'],
+];
+
+test('approve sends the hash of the question shown, the same as the core computes', async () => {
+  for (const subtle of [true, false]) {
+    for (const [msg, hash] of HASHES) {
+      const w = await opened({ subtle });
+      await asks(w, msg);
+      assert.equal(w.$('prompt').textContent, msg);
+      assert.equal(w.$('prompt').hidden, msg === '');
+      const sent = await approve(w);
+      assert.deepEqual([sent.terminal, sent.prompt_sha256], ['t2', hash], JSON.stringify(msg));
+    }
+  }
+  const w = await opened();
+  const long = 'Allow this step? \u00fc\n'.repeat(5000);
+  await asks(w, long);
+  assert.equal(w.$('prompt').textContent, long, 'shown whole');
+  assert.equal((await approve(w)).prompt_sha256, createHash('sha256').update(long).digest('hex'));
+});
+
+test('approve before the question is read, or with none shown, never carries another one', async () => {
+  const w = await opened();
+  assert.equal((await approve(w)).prompt_sha256, EMPTY, 'not read yet');
+  await asks(w, 'Run ls?', null);
+  assert.equal(w.$('prompt').hidden, true, 'a program that is not blocked asks nothing');
+  assert.equal((await approve(w)).prompt_sha256, EMPTY);
+
+  const moved = await opened();
+  const late = moved.commands().find((c) => c.cmd === 'sessions').id;
+  moved.run("openAgent('t3')");
+  await moved.settle();
+  await moved.ws().msg('reply', { id: late, kind: 'done', sessions: [{ address: 't2', kind: 'permission', msg: 'Run ls?' }] });
+  assert.equal(moved.$('prompt').hidden, true, 'a late answer about t2 is not shown at t3');
+  const sent = await approve(moved);
+  assert.deepEqual([sent.terminal, sent.prompt_sha256], ['t3', EMPTY]);
+});
+
+test('a refused approve says so and reads the new question; the next one answers that', async () => {
+  const w = await opened();
+  await asks(w, 'Run ls?');
+  const sent = await approve(w);
+  const message = 'prompt_changed: the prompt in t2 is not the one you saw; nothing was pressed';
+  await w.ws().msg('reply', { id: sent.id, kind: 'failed', message });
+  assert.deepEqual(w.toasts(), [message]);
+  assert.deepEqual(w.commands().slice(-2).map((c) => c.cmd), ['sessions', 'read']);
+  await asks(w, 'Delete the database?');
+  assert.equal(w.$('prompt').textContent, 'Delete the database?');
+  const again = await approve(w);
+  assert.equal(again.prompt_sha256, createHash('sha256').update('Delete the database?').digest('hex'));
+
+  // Answered at the machine: no question is left beside the button.
+  await w.ws().msg('snapshot', { lines: ['t2 · claude · C:\\w · working'] });
+  assert.equal(w.$('prompt').hidden, true);
+  assert.equal((await approve(w)).prompt_sha256, EMPTY);
+});
+
+test('a failed pairing link keeps the session this device has', async () => {
+  for (const reason of ['wrong or expired code', null]) {
+    const w = load({ href: 'http://192.168.1.20:8377/#pair=BAD', stored: 'S1' });
+    await w.ws().open();
+    assert.equal(w.ws().sent[0].name, 'pair');
+    if (reason) await w.ws().msg('error', { message: reason });
+    await w.ws().close();
+    assert.equal(w.saved.get('h0x-session'), 'S1');
+    assert.deepEqual(w.toasts(), [reason ? `Pairing failed: ${reason}` : 'Pairing failed.']);
+    assert.equal(w.sockets.length, 2, 'it comes back at once');
+    await w.ws().open();
+    assert.deepEqual(w.ws().sent, [{ name: 'auth', data: { session: 'S1' } }]);
+    await w.ws().msg('hello', null);
+    assert.equal(w.$('list').hidden, false);
+  }
 });

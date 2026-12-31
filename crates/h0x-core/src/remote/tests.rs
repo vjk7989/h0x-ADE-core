@@ -1478,3 +1478,674 @@ async fn acting_on_the_address_a_machine_answered_stays_on_that_machine() {
     drop(core);
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[cfg(unix)]
+use std::os::fd::OwnedFd as Owned;
+#[cfg(windows)]
+use std::os::windows::io::OwnedHandle as Owned;
+
+/// The other end of an open line to `machine`, which `hold` serves here.
+struct There {
+    say: tokio::process::ChildStdin,
+    heard: tokio::process::ChildStdout,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl There {
+    /// Connected, its events subscription answered with channel 5 and no terminals.
+    async fn new(core: &Arc<Core>, machine: &Machine) -> There {
+        let reading = |r: io::PipeReader| {
+            tokio::process::ChildStdout::from_std(std::process::ChildStdout::from(Owned::from(r))).unwrap()
+        };
+        let writing = |w: io::PipeWriter| {
+            tokio::process::ChildStdin::from_std(std::process::ChildStdin::from(Owned::from(w))).unwrap()
+        };
+        let (out, say) = io::pipe().unwrap();
+        let (heard, stdin) = io::pipe().unwrap();
+        let (err, _) = io::pipe().unwrap();
+        let null = std::process::Stdio::null;
+        let child = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--help")
+            .stdin(null())
+            .stdout(null())
+            .stderr(null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let dialed = crate::machines::Dialed {
+            child,
+            stdin: writing(stdin),
+            stdout: tokio::io::BufReader::new(reading(out)),
+            stderr: tokio::process::ChildStderr::from_std(std::process::ChildStderr::from(Owned::from(err))).unwrap(),
+            hello: json!({}),
+        };
+        let (c, m) = (core.clone(), machine.clone());
+        let task = tokio::spawn(async move { hold(&c, &m, dialed).await });
+        core.lock().line_tasks.insert(machine.id.clone(), task.abort_handle());
+        let mut there = There { say: writing(say), heard: reading(heard), task };
+        let subscribe = there.message().await;
+        assert_eq!(subscribe["method"], "events.subscribe");
+        there.tell(json!({"id": subscribe["id"], "result": {"channel": 5, "terminals": []}})).await;
+        there
+    }
+
+    async fn frame(&mut self) -> (u32, u8, Vec<u8>) {
+        let read = tokio::time::timeout(Duration::from_secs(10), wire::read_frame(&mut self.heard));
+        read.await.expect("a frame in time").unwrap().expect("an open line")
+    }
+
+    async fn message(&mut self) -> Value {
+        let (channel, kind, payload) = self.frame().await;
+        assert_eq!((channel, kind), (0, wire::DATA));
+        serde_json::from_slice(&payload).unwrap()
+    }
+
+    async fn tell(&mut self, message: Value) {
+        self.say.write_all(&wire::encode(0, wire::DATA, message.to_string().as_bytes())).await.unwrap();
+    }
+
+    /// Asks `terminal.get` and returns the reply: everything told before it has been read here.
+    async fn get(&mut self, id: u64, terminal: &str) -> Value {
+        self.tell(json!({"id": id, "method": "terminal.get", "params": {"terminal": terminal}})).await;
+        let reply = self.message().await;
+        assert_eq!(reply["id"], id, "{reply}");
+        reply
+    }
+}
+
+/// `method` asked here, as a client does.
+async fn asked(core: &Arc<Core>, method: &str, params: Value) -> Result<Value, RpcError> {
+    crate::api::dispatch(&crate::api::Call { core, conn: None, plain: None, peer: None }, method, params).await
+}
+
+fn event_line(kind: &str, terminal: &str, data: Value) -> Vec<u8> {
+    let event = json!({"method": "event", "params": {"type": kind, "terminal": terminal, "data": data}});
+    format!("{event}\n").into_bytes()
+}
+
+fn note_from(id: u32, sender: &str, text: &str) -> Value {
+    let note = format!("<h0x from=\"{sender}\">{text}</h0x>");
+    json!({"method": "notes", "params": {"parent": crate::terminals::address(id), "text": note}})
+}
+
+fn waiting_notes(core: &Core, id: u32) -> Vec<String> {
+    core.lock().reg.afar_notes.get(&id).cloned().unwrap_or_default()
+}
+
+#[tokio::test]
+async fn a_line_closes_when_an_unfinished_event_passes_the_limit_and_not_before() {
+    let (core, root, machine) = here_with_rohan("endless-event");
+    let mut there = There::new(&core, &machine).await;
+    let mut first = event_line("created", "t1", json!({"address": "t1", "state": "live"}));
+    first.push(b'x');
+    // The whole line and its first byte, then the rest: exactly at the limit.
+    for part in [first, vec![b'x'; wire::MAX_PAYLOAD - 1]] {
+        there.say.write_all(&wire::encode(5, wire::DATA, &part)).await.unwrap();
+        let credit = (part.len() as u32).to_le_bytes().to_vec();
+        assert_eq!(there.frame().await, (5, wire::CREDIT, credit), "still taken");
+    }
+    assert!(!there.task.is_finished());
+    assert!(core.lock().mirrors[&machine.id].contains_key("rohan/t1"), "the whole line was applied");
+    there.say.write_all(&wire::encode(5, wire::DATA, b"x")).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), &mut there.task).await.expect("the line closes").unwrap();
+    assert!(!matches!(core.lock().lines[&machine.id], LineState::Connected(_)));
+    drop((core, there));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_big_snapshot_cut_into_parts_arrives_whole() {
+    let (core, root, machine) = here_with_rohan("big-snapshot");
+    let (frames, _rx) = mpsc::unbounded_channel();
+    let line = Line::new(frames, &json!({}));
+    let title = "x".repeat(5 << 20);
+    let terminals: Vec<Value> = (1..=3).map(|n| json!({"address": format!("t{n}"), "title": title})).collect();
+    let missed = format!("{}\n", json!({"method": "missed", "params": {"terminals": terminals}}));
+    assert!(missed.len() > 3 * wire::MAX_PENDING && missed.len() < wire::MAX_PAYLOAD);
+    for part in missed.as_bytes().chunks(4 << 20) {
+        assert!(mirror_events(&core, &machine, &line, part));
+    }
+    let st = core.lock();
+    let kept = &st.mirrors[&machine.id];
+    assert_eq!(kept.keys().collect::<Vec<_>>(), ["rohan/t1", "rohan/t2", "rohan/t3"]);
+    assert!(kept.values().all(|t| t["title"] == title.as_str()));
+    assert!(lock(&line.mirror).2.is_empty());
+    drop(st);
+    drop(core);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_mirror_keeps_ten_thousand_terminals_and_changes_only_those() {
+    let (core, root, machine) = here_with_rohan("mirror-full");
+    let listed = |n: usize| json!({"address": format!("t{n}"), "state": "live"});
+    // One of another machine's in front takes no place.
+    let list = std::iter::once(json!({"address": "third/t1"})).chain((1..=MAX_MIRRORED_TERMINALS + 1).map(listed));
+    mirror_replace(&core, &machine, list.collect());
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    core.subscribe(&mut core.lock(), Filter::default(), Sink::Waiter(tx));
+    let event = |kind: &str, terminal: &str, data: Value| {
+        mirror_event(&core, &machine, json!({"type": kind, "terminal": terminal, "data": data}));
+    };
+    let has = |address: &str| core.lock().mirrors[&machine.id].contains_key(address);
+    let count = || core.lock().mirrors[&machine.id].len();
+    assert_eq!(count(), MAX_MIRRORED_TERMINALS);
+    assert!(has("rohan/t1") && has("rohan/t10000") && !has("rohan/t10001"));
+    for kind in ["created", "restarted", "status", "removed"] {
+        event(kind, "t10001", listed(10_001));
+        assert!(rx.try_recv().is_err(), "{kind} of one that is not kept");
+    }
+    // Known ones go on as before.
+    event("restarted", "t10000", json!({"address": "t10000", "state": "live", "title": "again"}));
+    event("status", "t1", json!({"status": {"state": "blocked"}}));
+    for terminal in ["rohan/t10000", "rohan/t1"] {
+        assert_eq!(rx.try_recv().unwrap()["terminal"], terminal);
+    }
+    assert_eq!(count(), MAX_MIRRORED_TERMINALS);
+    {
+        let mut st = core.lock();
+        st.machines[0].name = "renamed".into();
+        rename_mirror(&core, &mut st, &machine.id, "rohan", "renamed");
+        let kept = &st.mirrors[&machine.id];
+        assert_eq!(kept.len(), MAX_MIRRORED_TERMINALS);
+        assert!(kept.iter().all(|(address, t)| address.starts_with("renamed/") && t["address"] == address.as_str()));
+        assert_eq!(kept["renamed/t10000"]["title"], "again");
+        assert_eq!(kept["renamed/t1"]["status"]["state"], "blocked");
+    }
+    event("created", "t10001", listed(10_001));
+    assert!(!has("renamed/t10001"));
+    event("removed", "t7", json!({}));
+    event("created", "t10001", listed(10_001));
+    assert!(has("renamed/t10001") && !has("renamed/t7"));
+    assert_eq!(count(), MAX_MIRRORED_TERMINALS);
+    drop(core);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_line_closes_when_its_terminal_records_are_too_big_together() {
+    let (core, root, machine) = here_with_rohan("mirror-bytes");
+    let (frames, _rx) = mpsc::unbounded_channel();
+    let line = Line::new(frames, &json!({}));
+    let hold_records = |numbers: std::ops::RangeInclusive<usize>| {
+        let mut st = core.lock();
+        let kept = st.mirrors.entry(machine.id.clone()).or_default();
+        for n in numbers {
+            kept.insert(format!("rohan/t{n}"), json!({"address": format!("rohan/t{n}"), "title": "x".repeat(4 << 20)}));
+        }
+    };
+    let title = || mirror_events(&core, &machine, &line, &event_line("title", "t1", json!({"title": "new"})));
+    let most = MAX_MIRROR_BYTES / (4 << 20);
+    hold_records(1..=most);
+    assert!(title(), "measured only once this much has come in");
+    line.mirrored.store(MAX_MIRROR_BYTES, Ordering::Relaxed);
+    assert!(title(), "t1 is small now: they fit");
+    assert!(line.mirrored.load(Ordering::Relaxed) < MAX_MIRROR_BYTES, "measured");
+    hold_records(most + 1..=most + 1);
+    line.mirrored.store(MAX_MIRROR_BYTES, Ordering::Relaxed);
+    assert!(!title(), "one more is too much");
+    drop(core);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn a_machine_has_256_calls_open_at_most_and_its_line_goes_on() {
+    let (core, root, machine) = here_with_rohan("open-calls");
+    let (id, _typed) = reachable_from_rohan(&core, Some("working"), &["claude"]);
+    let address = crate::terminals::address(id);
+    let mut there = There::new(&core, &machine).await;
+    let wait =
+        |call: u64| json!({"id": call, "method": "terminal.wait", "params": {"terminal": address, "timeout": 60}});
+    for call in 1..MAX_CALLS_PER_MACHINE as u64 {
+        there.tell(wait(call)).await;
+    }
+    // One place left: each finished call gives it back.
+    for call in 1000..1010 {
+        assert_eq!(there.get(call, &address).await["result"]["address"], address.as_str());
+    }
+    there.tell(wait(256)).await;
+    for call in 2000..2003 {
+        assert_eq!(there.get(call, &address).await["error"]["data"]["kind"], "unavailable");
+    }
+    // Without an id there is nothing to answer; notes are no calls.
+    there.tell(json!({"method": "terminal.get", "params": {"terminal": address}})).await;
+    for n in 0..150 {
+        there.tell(note_from(id, "t7", &format!("n{n}"))).await;
+    }
+    assert_eq!(there.get(2003, &address).await["error"]["data"]["kind"], "unavailable");
+    let notes: Vec<String> = (0..150).map(|n| format!("<h0x from=\"rohan/t7\">n{n}</h0x>")).collect();
+    assert_eq!(waiting_notes(&core, id), notes);
+    // A cancelled call gives its place back too.
+    there.tell(json!({"method": "$/cancelRequest", "params": {"id": 256}})).await;
+    let cancelled = there.message().await;
+    assert_eq!((&cancelled["id"], &cancelled["error"]["data"]["kind"]), (&json!(256), &json!("cancelled")));
+    assert_eq!(there.get(3000, &address).await["result"]["address"], address.as_str());
+    // All of them end at once: every place is free again.
+    core.report_status(&mut core.lock(), id, &[state_report("idle")]);
+    let mut ended: Vec<u64> = Vec::new();
+    while ended.len() < 255 {
+        let reply = there.message().await;
+        assert_eq!(reply["result"]["reason"], "status", "{reply}");
+        ended.push(reply["id"].as_u64().unwrap());
+    }
+    ended.sort_unstable();
+    assert_eq!(ended, (1..=255).collect::<Vec<_>>());
+    assert_eq!(there.get(3001, &address).await["result"]["address"], address.as_str());
+    there.task.abort();
+    drop((core, there));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn notes_of_two_machines_share_one_limit_and_none_wait_with_notes_off() {
+    let (core, root, machine) = here_with_rohan("notes-limit");
+    let second = Machine { name: "rohan2".into(), id: "remote2".into(), ..machine.clone() };
+    let (id, _typed) = reachable_from_rohan(&core, Some("working"), &["claude"]);
+    {
+        let mut st = core.lock();
+        st.machines.push(second.clone());
+        st.reg.terminals.get_mut(&id).unwrap().afar.insert(second.id.clone());
+    }
+    let (frames, _rx) = mpsc::unbounded_channel();
+    let line = Line::new(frames, &json!({}));
+    let note =
+        |m: &Machine, text: String| from_machine(core.clone(), m.clone(), line.clone(), note_from(id, "t7", &text));
+    for n in 0..100 {
+        note(&machine, format!("a{n}")).await;
+    }
+    for n in 0..150 {
+        note(&second, format!("b{n}")).await;
+    }
+    // The oldest go, whoever sent them.
+    let first = (50..100).map(|n| format!("<h0x from=\"rohan/t7\">a{n}</h0x>"));
+    let then = (0..150).map(|n| format!("<h0x from=\"rohan2/t7\">b{n}</h0x>"));
+    assert_eq!(waiting_notes(&core, id), first.chain(then).collect::<Vec<_>>());
+    core.lock().reg.afar_notes.clear();
+    std::fs::write(&core.paths.config, "notes = false\n").unwrap();
+    note(&machine, "off".into()).await;
+    assert!(core.lock().reg.afar_notes.is_empty());
+    std::fs::write(&core.paths.config, "notes = true\n").unwrap();
+    note(&machine, "on".into()).await;
+    assert_eq!(waiting_notes(&core, id), ["<h0x from=\"rohan/t7\">on</h0x>"]);
+    drop(core);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn removing_a_machine_ends_what_it_may_do_here_and_leaves_the_others() {
+    let (core, root, machine) = here_with_rohan("removed");
+    let second = Machine { name: "rohan2".into(), id: "remote2".into(), ..machine.clone() };
+    let (id, _typed) = reachable_from_rohan(&core, Some("working"), &["claude"]);
+    let address = crate::terminals::address(id);
+    {
+        let mut st = core.lock();
+        st.machines.push(second.clone());
+        st.reg.terminals.get_mut(&id).unwrap().afar.insert(second.id.clone());
+        orphaned_afar(&core, &mut st, id); // neither is connected: it waits for both
+        assert_eq!(st.machine_outbox.len(), 2);
+    }
+    let (frames, _rx) = mpsc::unbounded_channel();
+    let line = Line::new(frames, &json!({}));
+    let note =
+        |m: &Machine, sender: &str| from_machine(core.clone(), m.clone(), line.clone(), note_from(id, sender, "hi"));
+    note(&machine, "t7").await;
+    note(&second, "rohan").await; // its own terminal, whatever it is called
+    note(&second, "t7").await;
+    let own = json!({"method": "notes", "params": {"parent": address, "text": "<h0x>plain</h0x>"}});
+    from_machine(core.clone(), machine.clone(), line.clone(), own).await;
+    assert_eq!(waiting_notes(&core, id).len(), 4);
+
+    asked(&core, "machine.rm", json!({"machine": "rohan"})).await.unwrap();
+    let theirs = ["<h0x from=\"rohan2/rohan\">hi</h0x>", "<h0x from=\"rohan2/t7\">hi</h0x>"];
+    assert_eq!(waiting_notes(&core, id), theirs);
+    assert_eq!(core.lock().machine_outbox.keys().collect::<Vec<_>>(), ["remote2"]);
+    for method in CALLS_BACK {
+        let reply = call_back(&core, &machine, method, json!({"terminal": address, "text": "x"})).await;
+        assert_eq!(reply["error"]["data"]["kind"], "denied", "{method}: {reply}");
+    }
+    note(&machine, "t7").await;
+    assert_eq!(waiting_notes(&core, id), theirs, "no new note either");
+    assert!(call_back(&core, &second, "terminal.get", json!({"terminal": address})).await["result"].is_object());
+
+    // The same after a restart, and when it is added again.
+    core.flush_saved().await.unwrap();
+    let again = Core::start(
+        Paths {
+            socket: root.join("core.sock"),
+            holder_socket: root.join("holder.sock"),
+            state: root.clone(),
+            config: root.join("config.toml"),
+        },
+        crate::api::CoreInfo { id: "here".into(), name: "here".into() },
+    )
+    .unwrap();
+    {
+        let mut st = again.lock();
+        assert_eq!(st.machines.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["rohan2"]);
+        assert_eq!(st.reg.terminals[&id].afar.iter().collect::<Vec<_>>(), ["remote2"]);
+        st.machines.push(machine.clone());
+    }
+    let get = json!({"terminal": address});
+    assert_eq!(call_back(&again, &machine, "terminal.get", get.clone()).await["error"]["data"]["kind"], "denied");
+    let caller = json!({"caller": format!("here/{address}")});
+    RunGrant::start(&again, &machine, "terminal.run", &caller).unwrap().answered(&Ok(json!({})));
+    assert!(call_back(&again, &machine, "terminal.get", get).await["result"].is_object(), "a new run, a new say");
+    again.flush_saved().await.unwrap();
+    drop((core, again));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn removing_a_renamed_machine_takes_its_waiting_notes_and_calls_along() {
+    let (core, root, machine) = here_with_rohan("renamed-removed");
+    core.lock().machines[0].via = true; // no shared login to end
+    let (id, typed) = reachable_from_rohan(&core, Some("working"), &["claude"]);
+    let address = crate::terminals::address(id);
+    let mut there = There::new(&core, &machine).await;
+    there.tell(note_from(id, "t7", "before")).await;
+    there.get(1, &address).await;
+    asked(&core, "machine.rename", json!({"machine": "rohan", "new_name": "renamed"})).await.unwrap();
+    assert_eq!(waiting_notes(&core, id), ["<h0x from=\"renamed/t7\">before</h0x>"]);
+    // The line stayed up through the rename.
+    there.tell(note_from(id, "t7", "after")).await;
+    core.lock().gates.entry(id).or_default().viewer(b"half a line", true);
+    there.tell(json!({"id": 2, "method": "terminal.send", "params": {"terminal": address, "text": "late"}})).await;
+    there.get(3, &address).await;
+    assert_eq!(waiting_notes(&core, id).len(), 2);
+
+    asked(&core, "machine.rm", json!({"machine": "renamed"})).await.unwrap();
+    let left = waiting_notes(&core, id);
+    // The person's draft ends: the send that waited for it is over, one from here goes in.
+    core.lock().gates.get_mut(&id).unwrap().viewer(b"\r", true);
+    asked(&core, "terminal.send", json!({"terminal": address, "text": "ours"})).await.unwrap();
+    assert_eq!(typed.try_iter().collect::<Vec<_>>(), typed_and_sent(id, "ours"));
+    assert_eq!(left, Vec::<String>::new(), "waiting notes of a removed machine");
+    drop((core, there));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// A note from rohan that is on its way to be typed, but waits for a person's draft.
+async fn note_held_by_a_draft(core: &Arc<Core>, id: u32) {
+    core.lock().gates.entry(id).or_default().viewer(b"half a line", true);
+    core.lock().reg.afar_notes.insert(id, vec!["<h0x from=\"rohan/t7\">0</h0x>".into()]);
+    let jobs = core.jobs_rx.lock().unwrap().take().unwrap();
+    tokio::spawn(core.clone().run_jobs(jobs));
+    core.jobs.send(crate::notes::Job::Notes(id)).ok().unwrap();
+    let start = std::time::Instant::now();
+    // It stays in the queue until it is typed; the attempt holds the turn to send.
+    while core.lock().sends.get(&id).is_none_or(|turn| turn.try_lock().is_ok()) {
+        assert!(start.elapsed() < Duration::from_secs(10), "the note is taken up");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+#[tokio::test]
+async fn a_note_held_by_a_draft_is_not_typed_once_its_machine_is_removed() {
+    let (core, root, _) = here_with_rohan("removed-draft");
+    core.lock().machines[0].via = true;
+    let (id, typed) = reachable_from_rohan(&core, Some("working"), &["claude"]);
+    note_held_by_a_draft(&core, id).await;
+    asked(&core, "machine.rm", json!({"machine": "rohan"})).await.unwrap();
+    core.lock().gates.get_mut(&id).unwrap().viewer(b"\r", true);
+    let ours = json!({"terminal": crate::terminals::address(id), "text": "ours"});
+    asked(&core, "terminal.send", ours).await.unwrap();
+    assert_eq!(typed.try_iter().collect::<Vec<_>>(), typed_and_sent(id, "ours"));
+    drop(core);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn a_note_put_back_after_a_draft_stays_within_the_limit() {
+    let (core, root, machine) = here_with_rohan("put-back");
+    let (id, typed) = reachable_from_rohan(&core, Some("working"), &["claude"]);
+    note_held_by_a_draft(&core, id).await;
+    let (frames, _rx) = mpsc::unbounded_channel();
+    let line = Line::new(frames, &json!({}));
+    for n in 1..=200 {
+        from_machine(core.clone(), machine.clone(), line.clone(), note_from(id, "t7", &n.to_string())).await;
+    }
+    assert_eq!(waiting_notes(&core, id).len(), 200);
+    // The parent blocks before the draft ends: the note goes back in front.
+    core.report_status(&mut core.lock(), id, &[state_report("blocked")]);
+    core.lock().gates.get_mut(&id).unwrap().viewer(b"\r", true);
+    let turn = core.lock().sends[&id].clone();
+    drop(tokio::time::timeout(Duration::from_secs(10), turn.lock()).await.expect("the attempt ends"));
+    let notes = waiting_notes(&core, id);
+    assert!(typed.try_recv().is_err(), "nothing was typed");
+    assert_eq!(notes.last().unwrap(), "<h0x from=\"rohan/t7\">200</h0x>");
+    assert_eq!(notes.len(), 200);
+    drop(core);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_subscriber_that_falls_behind_gets_a_whole_snapshot_whatever_its_size() {
+    let (core, root, machine) = here_with_rohan("big-missed");
+    let title = "x".repeat(1 << 20);
+    let list = (1..=5).map(|n| json!({"address": format!("t{n}"), "state": "live", "title": title}));
+    mirror_replace(&core, &machine, list.collect());
+    let conn = Arc::new(Conn::default());
+    conn.with(|out| {
+        out.open(1);
+        out.credit(1, usize::MAX / 2);
+    });
+    core.subscribe(&mut core.lock(), Filter::default(), Sink::Framed { conn: conn.clone(), channel: 1 });
+    let event = || mirror_event(&core, &machine, json!({"type": "turn", "terminal": "t1", "data": {"turn": 1}}));
+    // What the subscriber reads: `at_least` bytes, or all there is.
+    let read = |at_least: usize| {
+        let mut bytes = Vec::new();
+        conn.with(|out| {
+            while bytes.len() < at_least
+                && let Some(frame) = out.next_frame()
+            {
+                bytes.extend_from_slice(&frame[wire::HEADER..]);
+            }
+        });
+        bytes
+    };
+    let messages = |bytes: &[u8]| -> Vec<Value> {
+        let lines = bytes.split(|b| *b == b'\n').filter(|l| !l.is_empty());
+        lines.map(|l| serde_json::from_slice(l).expect("a whole line")).collect()
+    };
+    let seq = || core.lock().events.seq;
+    let fall_behind = || conn.with(|out| assert!(out.data_lines(1, &vec![b'\n'; wire::MAX_PENDING])));
+    for documents in [false, true] {
+        fall_behind();
+        if documents {
+            core.documents_missed(&mut core.lock());
+        } else {
+            (0..3).for_each(|_| event());
+        }
+        let got = messages(&read(usize::MAX));
+        assert_eq!(got.len(), 1, "one snapshot, with what happened meanwhile in it");
+        assert_eq!((&got[0]["method"], &got[0]["params"]["seq"]), (&json!("missed"), &json!(seq())));
+        let titles = got[0]["params"]["terminals"].as_array().unwrap().iter().filter(|t| t["title"] == title.as_str());
+        assert_eq!(titles.count(), 5);
+        event();
+        let next = messages(&read(usize::MAX));
+        assert_eq!((next.len(), &next[0]["method"]), (1, &json!("event")));
+        assert_eq!(next[0]["params"]["seq"], seq());
+    }
+    // More happens while the snapshot is half read: it still ends whole, and the last one is current.
+    fall_behind();
+    event();
+    let mut bytes = read(1 << 19);
+    (0..3).for_each(|_| event());
+    bytes.extend(read(usize::MAX));
+    let got = messages(&bytes);
+    assert!(got.len() == 2 && got.iter().all(|m| m["method"] == "missed"), "{} messages", got.len());
+    assert_eq!(got[1]["params"]["seq"], seq());
+    drop(core);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn a_dialed_machine_waits_only_on_the_terminal_never_on_its_children() {
+    let (core, root, machine) = here_with_rohan("wait-children");
+    let (id, _typed) = reachable_from_rohan(&core, Some("working"), &["claude"]);
+    let address = crate::terminals::address(id);
+    {
+        let mut st = core.lock();
+        st.reg.terminals.get_mut(&1).unwrap().parent = Some(address.clone());
+        st.reg.finish(1, Some(7), None, "exited", 1);
+    }
+    for children in [json!("all"), json!("any"), json!("bogus"), json!(["all"]), Value::Null] {
+        let params = json!({"terminal": address, "children": children, "timeout": 0.05});
+        let result = call_back(&core, &machine, "terminal.wait", params).await["result"].take();
+        assert_eq!((&result["terminal"], &result["reason"]), (&json!(address), &json!("timeout")), "{children}");
+        assert_eq!(result["children"], json!([]), "{children}");
+    }
+    core.lock().reg.terminals.get_mut(&id).unwrap().afar.clear();
+    let params = json!({"terminal": address, "children": "all", "timeout": 5});
+    let result = asked(&core, "terminal.wait", params).await.unwrap();
+    assert_eq!(result["reason"], "children", "{result}");
+    assert_eq!((&result["children"][0]["terminal"], &result["children"][0]["exit_code"]), (&json!("t1"), &json!(7)));
+    drop(core);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// Only one direction of a line may break: what can't be sent any more ends it.
+/// (A test on Windows cannot close only the reading end: a read under way keeps it open.)
+#[cfg(unix)]
+#[tokio::test]
+async fn a_line_that_can_only_be_heard_is_given_up_with_the_calls_on_it() {
+    let (core, root, machine) = here_with_rohan("half-line");
+    let mut there = There::new(&core, &machine).await;
+    let line = match &core.lock().lines[&machine.id] {
+        LineState::Connected(line) => line.clone(),
+        _ => panic!("connected"),
+    };
+    // Nobody reads there any more, but its end still talks.
+    let (gone, _) = io::pipe().unwrap();
+    there.heard = tokio::process::ChildStdout::from_std(std::process::ChildStdout::from(Owned::from(gone))).unwrap();
+    let call = line.call("rohan", "terminal.get", json!({"terminal": "t1"}), Duration::from_secs(60));
+    let failed = tokio::time::timeout(Duration::from_secs(10), call).await.expect("not at its deadline").unwrap_err();
+    assert!(line_lost(&failed), "{}", failed.message);
+    tokio::time::timeout(Duration::from_secs(10), &mut there.task).await.expect("the line closes").unwrap();
+    assert!(!matches!(core.lock().lines[&machine.id], LineState::Connected(_)), "it is dialed again");
+    drop((core, there));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn a_machine_that_dialed_in_twice_is_known_on_both_lines() {
+    let (core, root, _) = here_with_rohan("two-lines");
+    let hello = json!({"core": {"id": "their-id", "name": "desk"}});
+    let [old, new, plain] = [(); 3].map(|()| Arc::new(Conn::default()));
+    peer_joined(&core, &old, &hello);
+    peer_joined(&core, &new, &hello);
+    let caller = |conn| from_peer(&core, Some(conn), json!({"caller": "their-id/t3"}))["caller"].take();
+    let known = || [&old, &new, &plain].map(|conn| (is_peer(conn), caller(conn)));
+    let both = [(true, json!("desk/t3")), (true, json!("desk/t3")), (false, json!("their-id/t3"))];
+    assert_eq!(known(), both);
+    peer_left(&core, &new);
+    assert_eq!(known(), both, "what is still on its way over the old one is no person's here");
+    drop(core);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn a_run_there_is_given_up_with_its_caller_only_when_it_waits() {
+    let (frames, mut rx) = mpsc::unbounded_channel();
+    let line = Line::new(frames, &json!({}));
+    for wait in [true, false] {
+        let left = Arc::new(AtomicBool::new(true));
+        let params = json!({"argv": ["x"], "wait": wait});
+        let call = line.call("away", "terminal.run", params, Duration::from_millis(500));
+        let failed = crate::server::SEND_CANCELLED.scope(left, call).await.unwrap_err();
+        assert_eq!(failed.kind, if wait { "cancelled" } else { "unavailable" });
+        let told = std::iter::from_fn(|| rx.try_recv().ok()).collect::<Vec<_>>();
+        assert_eq!(told.len(), 2, "the call, and that nobody waits for it");
+    }
+}
+
+/// 200 notes are being typed when more arrive: those push typed ones out of the queue.
+#[tokio::test]
+async fn notes_that_arrive_while_a_full_queue_is_typed_follow_once() {
+    let (core, root, machine) = here_with_rohan("full-queue");
+    let (id, typed) = reachable_from_rohan(&core, Some("working"), &["claude"]);
+    let (frames, _rx) = mpsc::unbounded_channel();
+    let line = Line::new(frames, &json!({}));
+    let note = |text: String| from_machine(core.clone(), machine.clone(), line.clone(), note_from(id, "t7", &text));
+    let block = |text: String| format!("<h0x from=\"rohan/t7\">{text}</h0x>");
+    for n in 0..200 {
+        note(n.to_string()).await;
+    }
+    let jobs = core.jobs_rx.lock().unwrap().take().unwrap();
+    tokio::spawn(core.clone().run_jobs(jobs));
+    let mut got = Vec::new();
+    let start = std::time::Instant::now();
+    let mut added = false;
+    while got.len() < 4 {
+        assert!(start.elapsed() < Duration::from_secs(10), "{} writes", got.len());
+        got.extend(typed.try_recv());
+        if got.len() == 1 && !added {
+            added = true;
+            // Between the paste and its Enter. One says what a typed one said.
+            for text in ["199", "a", "b"] {
+                note(text.into()).await;
+            }
+            assert_eq!(waiting_notes(&core, id).len(), 200);
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let text = |notes: Vec<String>| notes.into_iter().map(block).collect::<Vec<_>>().join("\n");
+    let all = [text((0..200).map(|n| n.to_string()).collect()), text(vec!["199".into(), "a".into(), "b".into()])];
+    assert_eq!(got, all.iter().flat_map(|text| typed_and_sent(id, text)).collect::<Vec<_>>());
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(waiting_notes(&core, id).is_empty() && typed.try_recv().is_err());
+    drop(core);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn only_the_machine_that_does_not_answer_loses_its_working_statuses() {
+    let (core, root, machine) = here_with_rohan("silent-one");
+    let other = Machine { name: "other".into(), id: "third".into(), ..machine.clone() };
+    core.lock().machines.push(other.clone());
+    let terminal = |address: &str, state: &str, word: &str| {
+        let status = json!({"state": word, "app": "", "title": "", "msg": ""});
+        json!({"address": address, "state": state, "status": status, "records": {"a": status}, "reported": true})
+    };
+    let list = || {
+        vec![
+            terminal("t1", "live", "working"),
+            terminal("t2", "live", "blocked"),
+            terminal("t3", "finished", "working"),
+        ]
+    };
+    mirror_replace(&core, &machine, list());
+    mirror_replace(&core, &other, list());
+    let words = |id: &str| -> Vec<Value> {
+        core.lock().mirrors[id]
+            .values()
+            .map(|t| json!([t["status"]["state"], t["records"].as_object().unwrap().len()]))
+            .collect()
+    };
+    let before = json!([["working", 1], ["blocked", 1], ["working", 1]]);
+    let conn = Arc::new(Conn::default());
+    conn.with(|out| out.open(1));
+    core.subscribe(&mut core.lock(), Filter::default(), Sink::Framed { conn: conn.clone(), channel: 1 });
+    let told = || {
+        let mut bytes = Vec::new();
+        while let Some(frame) = conn.outbox().next_frame() {
+            bytes.extend_from_slice(&frame[wire::HEADER..]);
+        }
+        let lines = String::from_utf8(bytes).unwrap();
+        lines
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap()["params"]["terminal"].take())
+            .collect::<Vec<_>>()
+    };
+    for (round, events) in [(0, vec![json!("rohan/t1")]), (1, vec![])] {
+        forget_working(&core, &mut core.lock(), &machine.id);
+        assert_eq!(json!(words(&machine.id)), json!([[null, 0], ["blocked", 1], ["working", 1]]));
+        assert_eq!(json!(words(&other.id)), before, "it still answers");
+        assert_eq!(told(), events, "dialed in vain {round} times before");
+    }
+    forget_working(&core, &mut core.lock(), "nobody");
+    mirror_replace(&core, &machine, list());
+    assert_eq!(json!(words(&machine.id)), before, "back as it says");
+    drop(core);
+    let _ = std::fs::remove_dir_all(root);
+}

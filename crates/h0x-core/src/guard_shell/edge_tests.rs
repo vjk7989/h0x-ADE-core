@@ -1645,3 +1645,88 @@ fn data_in_url_tells_data_from_names() {
     assert!(data_in_url(&format!("http://a.test/{}", "a1B2".repeat(250_000))));
     report(&failures);
 }
+
+#[test]
+fn the_bridge_folder_is_a_secret_place_on_every_system() {
+    let mut failures = Vec::new();
+    let rows = [
+        ("~/.config/h0x-core/bridge", true),
+        ("~/.config/h0x-core/bridge/", true),
+        ("~/.CONFIG/h0x-core/Bridge/state.json", true),
+        ("~/Library/Application Support/h0x-core/bridge/web/key", true),
+        (r"%APPDATA%\h0x-core\bridge\state.json", true),
+        (r"C:\Users\u\AppData\Roaming\h0x-core\bridge", true),
+        ("~/.config/h0x-core/config.toml", false),
+        ("~/.config/h0x-core/bridge.md", false),
+        ("~/.config/h0x-core/bridges/x", false),
+        ("src/h0x-core/bridge/mod.rs", false),
+    ];
+    for (path, want) in rows {
+        for place in [unix(), windows()] {
+            if path.contains('\\') && place.home.starts_with('/') {
+                continue; // only Windows writes paths this way
+            }
+            if secret_file(path, &place) != want {
+                failures.push(format!("secret_file {path:?} from {}: want {want}", place.home));
+            }
+        }
+    }
+    let commands = [
+        (Shell::Posix, unix(), "cat ~/.config/h0x-core/bridge/state.json"),
+        (Shell::Posix, unix(), "cd ~/.config/h0x-core && cat bridge/state.json"),
+        (Shell::Posix, unix(), "tar cz \"$HOME/Library/Application Support/h0x-core/bridge\""),
+        (Shell::PowerShell, windows(), r"Get-Content $env:APPDATA\h0x-core\bridge\state.json"),
+        (Shell::Cmd, windows(), r"type %APPDATA%\h0x-core\bridge\state.json"),
+    ];
+    for (shell, place, command) in commands {
+        let got = actions(command, shell, &place);
+        if !got.iter().any(|a| a.traits.contains(&Secret)) {
+            failures.push(format!("MISSED {command:?}: {}", short(&got)));
+        }
+    }
+    report(&failures);
+}
+
+#[test]
+fn a_file_that_matters_is_noticed_wherever_the_command_names_it() {
+    let unknown_edit = |command: &str| {
+        actions(command, Shell::Posix, &unix()).iter().any(|a| a.kind == FileWrite && a.traits.contains(&Unreadable))
+    };
+    for count in [0, 498, 499, 500, 501, 5000] {
+        let filler: String = (0..count).map(|n| format!("w{n} ")).collect();
+        let command = |last: &str| format!("echo x > \"$(pick)\"; ls {filler}{last}");
+        assert!(unknown_edit(&command("~/.bashrc")), "after {count} words");
+        assert!(!unknown_edit(&command("notes.txt")), "nothing that matters after {count} words");
+    }
+}
+
+#[test]
+fn a_command_of_many_different_words_is_read_in_time() {
+    let fill = |word: &dyn Fn(usize) -> String| {
+        let mut text = "echo x > \"$(pick)\"; ls".to_owned();
+        for n in 0.. {
+            let next = word(n);
+            if text.len() + next.len() >= MAX_INPUT {
+                return text;
+            }
+            text.push(' ');
+            text.push_str(&next);
+        }
+        text
+    };
+    let rows = [
+        ("short words", fill(&|n| format!("{n:x}"))),
+        ("globs", fill(&|n| format!("*{n:x}?"))),
+        ("paths that go up", fill(&|n| format!("~/a/../{n:x}/../b"))),
+        ("long paths", fill(&|n| format!("{}{n}", "a/".repeat(500)))),
+    ];
+    for (name, command) in rows {
+        for (shell, place) in [(Shell::Posix, unix()), (Shell::PowerShell, windows())] {
+            let start = Instant::now();
+            actions(&command, shell, &place);
+            let took = start.elapsed();
+            eprintln!("{shell:?}, {name}: {took:?}");
+            assert!(took < Duration::from_secs(20), "{shell:?}, {name}: {took:?}");
+        }
+    }
+}

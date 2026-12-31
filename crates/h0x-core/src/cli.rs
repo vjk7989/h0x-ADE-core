@@ -372,6 +372,15 @@ struct Out {
     human: String,
 }
 
+impl Out {
+    /// A record and the line made of it. Its text may come from a terminal, a transcript or another
+    /// computer, so the line is made from a copy fit to print; the JSON stays exact.
+    fn of(json: Value, human: impl FnOnce(&Value) -> String) -> Out {
+        let human = human(&cleaned(&json));
+        Out { json, human }
+    }
+}
+
 /// The report as JSON, plus `report_path`: the absolute path of the Markdown report (where it will be written
 /// when there is none yet), for "Open report".
 fn skills_json(r: &crate::skillscan::cache::Report, state: &std::path::Path) -> Value {
@@ -407,6 +416,12 @@ fn print(out: &Out, json: bool) {
     }
 }
 
+/// An error may quote another computer: fit to print and not endless, its lines and tabs kept.
+fn error_text(s: &str) -> String {
+    let s: String = s.chars().take(8192).collect();
+    s.split('\n').map(crate::map::shown_text).collect::<Vec<_>>().join("\n")
+}
+
 fn fail(err: &RpcError, json: bool) -> i32 {
     if err.kind == "cancelled" {
         // Esc in the picker: nothing to report.
@@ -416,9 +431,9 @@ fn fail(err: &RpcError, json: bool) -> i32 {
         let body = json!({"error": {"kind": err.kind, "message": err.message, "hint": err.hint}});
         eprintln!("{body}");
     } else {
-        eprintln!("error: {}", err.message);
+        eprintln!("error: {}", error_text(&err.message));
         if !err.hint.is_empty() {
-            eprintln!("hint: {}", err.hint);
+            eprintln!("hint: {}", error_text(&err.hint));
         }
     }
     err.exit_code()
@@ -554,7 +569,10 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
             // Never starts a core: without one the counter file says the same.
             let json = match client::connect_existing(&paths) {
                 Some(stream) => client::call(&stream, "gate.stats", json!({}))?,
-                None => serde_json::to_value(crate::gate::read_stats(&paths.state)).unwrap_or_default(),
+                None => {
+                    let stats = crate::gate::read_stats(&paths.state).map_err(|e| RpcError::internal(e.to_string()))?;
+                    serde_json::to_value(stats).unwrap_or_default()
+                }
             };
             let n = |k: &str| json[k].as_u64().unwrap_or(0);
             let human = format!(
@@ -590,35 +608,37 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
                     .ok_or_else(|| RpcError::internal("no home folder".to_string()))?;
                 let mut json = crate::safeagents::calls_json(&journal, limit);
                 crate::safe_who::fill(&mut json, &paths.state);
-                let rows: Vec<String> = json["calls"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .map(|c| {
-                        format!(
-                            "{:<6} {}  {}",
-                            c["verdict"].as_str().unwrap_or("?"),
-                            c["command"].as_str().unwrap_or(""),
-                            c["finding"].as_str().unwrap_or("")
-                        )
-                    })
-                    .collect();
-                let human = if rows.is_empty() { "no flagged or blocked calls".to_string() } else { rows.join("\n") };
-                Out { json, human }
+                Out::of(json, |json| {
+                    let rows: Vec<String> = json["calls"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(|c| {
+                            format!(
+                                "{:<6} {}  {}",
+                                c["verdict"].as_str().unwrap_or("?"),
+                                c["command"].as_str().unwrap_or(""),
+                                c["finding"].as_str().unwrap_or("")
+                            )
+                        })
+                        .collect();
+                    if rows.is_empty() { "no flagged or blocked calls".to_string() } else { rows.join("\n") }
+                })
             }
             SafeAction::Review { session, cwd } => {
                 let json = crate::safe_review::review(&paths.state, &session, &cwd)?;
-                Out { human: crate::safe_review::summary(&json), json }
+                Out::of(json, crate::safe_review::summary)
             }
             SafeAction::Scrub { session, cwd } => {
                 let json = crate::safe_review::scrub(&paths.state, &session, &cwd)?;
-                let found = json["found"].as_u64().unwrap_or(0);
-                let human = format!(
-                    "{found} string{} redacted, copy saved at {}",
-                    if found == 1 { "" } else { "s" },
-                    json["path"].as_str().unwrap_or_default()
-                );
-                Out { json, human }
+                Out::of(json, |json| {
+                    let found = json["found"].as_u64().unwrap_or(0);
+                    format!(
+                        "{found} string{} redacted, copy saved at {}",
+                        if found == 1 { "" } else { "s" },
+                        json["path"].as_str().unwrap_or_default()
+                    )
+                })
             }
         },
         Cmd::Skills { action } => match action {
@@ -681,19 +701,24 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
             Out { json: r, human }
         }
         Cmd::Send(mut p) => {
+            if p.text == "-" {
+                p.text = piped_text()?;
+            }
             p.caller = Some(caller());
             let r = call("terminal.send", to(&p))?;
-            let started = match r["started"].as_bool() {
-                Some(true) => "it started working",
-                Some(false) => "it did not start working",
-                None => "it doesn't report status",
-            };
-            let mut human =
-                format!("sent at turn {} ({}); {started}", r["turn"], r["status"].as_str().unwrap_or("no status"));
-            if !r["wait"].is_null() {
-                human = format!("{human}\n{}", describe_wait(&r["wait"]));
-            }
-            Out { json: r, human }
+            Out::of(r, |r| {
+                let started = match r["started"].as_bool() {
+                    Some(true) => "it started working",
+                    Some(false) => "it did not start working",
+                    None => "it doesn't report status",
+                };
+                let mut human =
+                    format!("sent at turn {} ({}); {started}", r["turn"], r["status"].as_str().unwrap_or("no status"));
+                if !r["wait"].is_null() {
+                    human = format!("{human}\n{}", describe_wait(&r["wait"]));
+                }
+                human
+            })
         }
         Cmd::Keys(mut p) => {
             p.caller = Some(caller());
@@ -703,8 +728,8 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
         Cmd::Interrupt(mut p) => {
             p.terminal = pick(p.terminal)?;
             let r = call("terminal.interrupt", to(&p))?;
-            let human = format!("sent {}: {}", r["key"].as_str().unwrap_or("?"), r["outcome"].as_str().unwrap_or("?"));
-            Out { json: r, human }
+            let text = |r: &Value, k: &str| r[k].as_str().unwrap_or("?").to_string();
+            Out::of(r, |r| format!("sent {}: {}", text(r, "key"), text(r, "outcome")))
         }
         Cmd::Run(mut p) => {
             if p.on.is_none() {
@@ -715,14 +740,18 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
                 (p.line, p.argv) = (Some(line), Vec::new());
             }
             p.wait = !p.bg;
+            // Not without a program: that is a shell for a person to attach to.
+            if p.bg && (p.line.is_some() || !p.argv.is_empty()) {
+                crate::api::no_pagers(&mut p.env);
+            }
             p.die_with_parent = !p.outlive_parent; // what an older core reads
             let r = call("terminal.run", to(&p))?;
             if p.wait && !asked {
                 return ran(&r);
             }
-            let address = r["address"].as_str().unwrap_or("?");
-            let mut human = format!("{address} started");
-            if let Some(first) = r.get("first_message") {
+            let shown = cleaned(&r);
+            let mut human = format!("{} started", shown["address"].as_str().unwrap_or("?"));
+            if let Some(first) = shown.get("first_message") {
                 match first["sent"].as_bool() {
                     Some(true) => human.push_str("; first message sent"),
                     _ => human
@@ -769,8 +798,7 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
         Cmd::Rm(mut p) => {
             p.terminal = pick_finished(p.terminal)?;
             let r = call("terminal.rm", to(&p))?;
-            let human = format!("removed {}", r["removed"].as_str().unwrap_or("?"));
-            Out { json: r, human }
+            Out::of(r, |r| format!("removed {}", r["removed"].as_str().unwrap_or("?")))
         }
         Cmd::Keep(p) => {
             let r = call("terminal.keep", to(&p))?;
@@ -815,8 +843,7 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
             }
             p.data = crate::put::encode(&bytes);
             let r = call("terminal.put", to(&p))?;
-            let human = r["path"].as_str().unwrap_or_default().to_string();
-            Out { json: r, human }
+            Out::of(r, |r| r["path"].as_str().unwrap_or_default().to_string())
         }
         Cmd::Exec(mut p) => {
             if p.on.is_none() {
@@ -852,23 +879,28 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
         }
         Cmd::Templates => {
             let r = call("templates.list", json!({}))?;
-            let rows: Vec<String> = r["templates"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .map(|t| match t["error"].as_str() {
-                    Some(e) => format!("{:<16} (broken: {e})", t["name"].as_str().unwrap_or("?")),
-                    None => {
-                        format!("{:<16} {}", t["name"].as_str().unwrap_or("?"), t["description"].as_str().unwrap_or(""))
-                    }
-                })
-                .collect();
-            let human = if rows.is_empty() {
-                format!("no templates yet: add markdown files to {}", crate::templates::dir(&paths).display())
-            } else {
-                rows.join("\n")
-            };
-            Out { json: r, human }
+            Out::of(r, |r| {
+                let rows: Vec<String> = r["templates"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|t| match t["error"].as_str() {
+                        Some(e) => format!("{:<16} (broken: {e})", t["name"].as_str().unwrap_or("?")),
+                        None => {
+                            format!(
+                                "{:<16} {}",
+                                t["name"].as_str().unwrap_or("?"),
+                                t["description"].as_str().unwrap_or("")
+                            )
+                        }
+                    })
+                    .collect();
+                if rows.is_empty() {
+                    format!("no templates yet: add markdown files to {}", crate::templates::dir(&paths).display())
+                } else {
+                    rows.join("\n")
+                }
+            })
         }
         Cmd::Schema => {
             let r = call("rpc.discover", json!({}))?;
@@ -926,6 +958,14 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
                         crate::api::GENERATION
                     ),
                     "update the apps that use h0x-core first, then h0x-core update --force",
+                ));
+            }
+            // --force never takes an older "latest": the list may be an old one served again.
+            if version.is_none() && force && older(&format!("h0x-core {}", m.version), &this) {
+                return Err(RpcError::new(
+                    "refused",
+                    format!("the latest release list says {}, older than this {this}", m.version),
+                    "h0x-core update --version <version> goes back on purpose",
                 ));
             }
             if version.is_none() && !force && !older(&this, &format!("h0x-core {}", m.version)) {
@@ -1046,6 +1086,18 @@ fn here() -> Option<String> {
     Some(logical.unwrap_or_else(|| real.display().to_string()))
 }
 
+/// What `send <terminal> -` types: the piped text, without the BOM Windows PowerShell 5.1 puts
+/// first or the line end a shell adds (send presses Enter itself).
+fn piped_text() -> Result<String, RpcError> {
+    let text =
+        String::from_utf8(piped(1 << 20)?).map_err(|_| RpcError::invalid_params("what is piped in is not text"))?;
+    let text = text.trim_start_matches('\u{feff}').trim_end_matches(['\r', '\n']);
+    if text.is_empty() {
+        return Err(RpcError::new("usage", "nothing piped in", "pipe it in: h0x-core send <terminal> - < file"));
+    }
+    Ok(text.to_string())
+}
+
 /// A folder here as the caller means it: relative ones start where h0x-core runs,
 /// not where the core does.
 fn from_here(cwd: Option<String>) -> Option<String> {
@@ -1064,19 +1116,20 @@ fn caller() -> String {
 fn follow_events(paths: &Paths, params: Value, json: bool) -> Result<(), RpcError> {
     use std::io::BufRead;
     let stream = client::connect_or_start(paths)?;
-    let snapshot = client::call(&stream, "events.subscribe", params)?;
+    let mut reader = std::io::BufReader::new(&stream);
+    let snapshot = client::call_buffered(&mut reader, "events.subscribe", params)?;
     if json {
         println!("{snapshot}");
     } else {
         println!("{}", table(&json!({"terminals": snapshot["terminals"]})));
     }
-    for line in std::io::BufReader::new(&stream).lines() {
+    for line in reader.lines() {
         let Ok(line) = line else { break };
         if json {
             println!("{line}");
             continue;
         }
-        let msg: Value = serde_json::from_str(&line).unwrap_or_default();
+        let msg = cleaned(&serde_json::from_str(&line).unwrap_or_default());
         let p = &msg["params"];
         match msg["method"].as_str() {
             Some("event") if p["type"] == "doc" => {
@@ -1114,14 +1167,16 @@ fn stop(paths: &Paths) -> Result<Out, RpcError> {
 /// is more to say, and the program's exit code as h0x-core's (124: still running).
 fn ran(r: &Value) -> Result<Option<Out>, RpcError> {
     use std::io::Write;
-    let t = r["address"].as_str().unwrap_or("?");
+    // The program's output stays as it is; everything said about it is made fit to print.
+    let shown = cleaned(r);
+    let t = shown["address"].as_str().unwrap_or("?");
     // An older h0x-core (on another machine) ignores the wait: it only started it.
     if r.get("wait").is_none() {
         let fix = t.split_once('/').map(|(m, _)| format!(": h0x-core machine update {m}")).unwrap_or_default();
         println!("[h0x-core] started as {t}, not waited on: that h0x-core is older{fix}");
         std::process::exit(0);
     }
-    let w = &r["wait"];
+    let w = &shown["wait"];
     let status = w["status"].as_str().unwrap_or("no status");
     let (note, code) = match w["reason"].as_str() {
         Some("timeout") => (Some(format!("still running as {t}: h0x-core wait {t}, h0x-core read {t}")), 124),
@@ -1137,7 +1192,7 @@ fn ran(r: &Value) -> Result<Option<Out>, RpcError> {
         _ => (Some(format!("{t} is {status}: h0x-core send {t} <text>")), 0),
     };
     let mut text = r["output"].as_str().unwrap_or_default().trim_end().to_string();
-    if let Some(first) = r.get("first_message").filter(|f| f["sent"] != true) {
+    if let Some(first) = shown.get("first_message").filter(|f| f["sent"] != true) {
         text.push_str(&format!("\n[h0x-core] first message NOT sent: {}", first["reason"].as_str().unwrap_or("?")));
     }
     if let Some(note) = note {
@@ -1294,7 +1349,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("machine rename", "machine.rename"),
     ("machine rm", "machine.rm"),
 ];
-/// Methods with no command: handshake, `terminal.restart_agent` (the app calls it), opaque document storage, the rules-only `route` (its hidden command reads stdin, not a request), `text.redact` and the hooks' `terminal.vouch`.
+/// Methods with no command: handshake, `terminal.restart_agent`, `terminal.sleep` and `terminal.wake` (the app calls them), opaque document storage, the rules-only `route` (its hidden command reads stdin, not a request), `text.redact` and the hooks' `terminal.vouch`.
 pub const API_ONLY: &[&str] = &[
     "hello",
     "doc.get",
@@ -1306,6 +1361,8 @@ pub const API_ONLY: &[&str] = &[
     "skills.scan",
     "telemetry.stats",
     "terminal.restart_agent",
+    "terminal.sleep",
+    "terminal.wake",
 ];
 
 #[cfg(test)]
@@ -1919,5 +1976,108 @@ mod tests {
             assert!(part.contains(&format!("`{option}`")), "{option}");
             documented(line);
         }
+    }
+
+    #[test]
+    fn an_error_is_cut_at_8192_characters_and_never_inside_one() {
+        for c in ["x", "\u{e9}", "\u{65e5}", "\u{1f980}"] {
+            let full = c.repeat(8192);
+            assert_eq!(error_text(&c.repeat(8191)), c.repeat(8191), "{c}");
+            assert_eq!(error_text(&full), full, "{c}");
+            assert_eq!(error_text(&format!("{full}y")), full, "{c}");
+        }
+        let mut list = String::from("several terminals match:");
+        for n in 1.. {
+            let line = format!("\n  t{n}\tname-{n}\t/w/{n}");
+            if list.chars().count() + line.chars().count() > 8192 {
+                break;
+            }
+            list.push_str(&line);
+        }
+        assert_eq!(error_text(&list), list, "a long list is complete");
+    }
+
+    #[test]
+    fn an_error_keeps_its_lines_and_tabs_and_nothing_else_a_terminal_acts_on() {
+        assert_eq!(error_text(""), "");
+        assert_eq!(error_text("one\r\n\n\ttwo\n"), "one\n\n\ttwo\n");
+        assert_eq!(error_text("a\u{1b}[2Jb\u{7}\u{9b}c\u{202e}d\u{2028}e\0"), "a[2Jbcde");
+        let path = r"cannot read \\srv\share\new\table: C:\Users\me";
+        assert_eq!(error_text(path), path);
+    }
+
+    /// What the four worktree commands print when each text in the answer is `s`.
+    fn worktree_prints(s: &str) -> Vec<String> {
+        let answer = json!({"path": s, "target": s, "worktrees": [{"branch": s, "path": s, "dirty": true}]});
+        [&["list"][..], &["create", "b"], &["remove", "/w/b"], &["merge", "/w/b"]]
+            .into_iter()
+            .map(|args| {
+                let Cmd::Worktree { action } = parsed(&[&["worktree"], args, &["--on", "m"]].concat()) else {
+                    panic!()
+                };
+                let Ok(out) = worktree(action, |_, _| Ok(answer.clone())) else { panic!() };
+                assert_eq!(out.json, answer, "JSON keeps the exact values");
+                out.human
+            })
+            .collect()
+    }
+
+    #[test]
+    fn worktree_commands_print_no_control_or_direction_characters() {
+        let shown = |s: &str| {
+            [format!("{s:<24} {s} *"), s.to_string(), format!("removed {s}"), format!("merged into {s}")].to_vec()
+        };
+        assert_eq!(worktree_prints("a\u{202e}b\u{1b}[31m\u{9b}\u{2067}"), shown("ab[31m"));
+        for same in ["", r"C:\w\new\table", r"\\srv\share\w", "\u{65e5}\u{672c} e\u{301}"] {
+            assert_eq!(worktree_prints(same), shown(same));
+        }
+        let detached = json!({"worktrees": [{"branch": null, "path": null}]});
+        let Cmd::Worktree { action } = parsed(&["worktree", "list", "--on", "m"]) else { panic!() };
+        let Ok(out) = worktree(action, |_, _| Ok(detached.clone())) else { panic!() };
+        assert_eq!(out.human.trim_end(), "(detached)");
+    }
+
+    #[test]
+    fn a_tab_or_line_break_in_a_worktree_folder_becomes_a_space() {
+        for s in ["a\tb", "a\nb"] {
+            assert_eq!(worktree_prints(s), worktree_prints("a b"), "{s:?}");
+        }
+    }
+
+    #[test]
+    fn a_record_is_printed_from_a_clean_copy_and_its_json_stays_exact() {
+        // The commands that need a running core are in tests/printed.rs.
+        let printed = |s: &str| {
+            let r = json!({
+                "path": s, "argv": [s, s], "trashed": [s, s], "sessions": [{"agent": s, "id": s, "title": s}],
+            });
+            let mut lines = Vec::new();
+            for args in [
+                &["session", "list", "--on", "m"][..],
+                &["session", "resume", "claude", "id"],
+                &["session", "trash", "claude", "id"],
+                &["file", "edit", "f", "--old", "a", "--new", "b", "--on", "m"],
+            ] {
+                let out = match parsed(args) {
+                    Cmd::Session { action } => session(action, |_, _| Ok(r.clone())),
+                    Cmd::File { action } => file(action, false, |_, _| Ok(r.clone())).map(Option::unwrap),
+                    _ => panic!(),
+                };
+                let Ok(out) = out else { panic!("{args:?}") };
+                assert_eq!(out.json, r, "{args:?}");
+                lines.push(out.human);
+            }
+            lines
+        };
+        let fit = |s: &str| {
+            let trashed = format!("moved to the trash:\n{s}\n{s}");
+            [format!("{s:<9} {s:<36} {s}"), format!("{s} {s}"), trashed, format!("edited {s}")].to_vec()
+        };
+        assert_eq!(printed("a\u{202e}b\tc\nd\r\u{1b}[31me\u{9b}\u{2067}f"), fit("ab c d [31mef"));
+        for same in ["", r"C:\w\new\table", r"\\srv\share\w", "\u{65e5}\u{672c} e\u{301}"] {
+            assert_eq!(printed(same), fit(same));
+        }
+        let none = Out::of(Value::Null, |r| r["path"].as_str().unwrap_or("?").to_string());
+        assert_eq!((none.json, none.human.as_str()), (Value::Null, "?"));
     }
 }

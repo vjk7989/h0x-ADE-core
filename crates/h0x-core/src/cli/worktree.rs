@@ -24,6 +24,7 @@ pub(super) fn worktree(
     let here = |on: &Option<String>, path: String| {
         if on.is_none() { from_here(Some(path)).unwrap_or_default() } else { path }
     };
+    let text = |v: &Value| crate::status::one_line(v.as_str().unwrap_or_default());
     Ok(match action {
         WorktreeCmd::List(mut p) => {
             p.folder = here(&p.on, p.folder);
@@ -33,9 +34,9 @@ pub(super) fn worktree(
                 .into_iter()
                 .flatten()
                 .map(|w| {
-                    let branch = w["branch"].as_str().unwrap_or("(detached)");
+                    let branch = crate::status::one_line(w["branch"].as_str().unwrap_or("(detached)"));
                     let flag = if w["dirty"] == true { " *" } else { "" };
-                    format!("{branch:<24} {}{flag}", w["path"].as_str().unwrap_or_default())
+                    format!("{branch:<24} {}{flag}", text(&w["path"]))
                 })
                 .collect();
             Out { json: r, human: rows.join("\n") }
@@ -43,19 +44,19 @@ pub(super) fn worktree(
         WorktreeCmd::Create(mut p) => {
             p.folder = here(&p.on, p.folder);
             let r = call("worktree.create", to(&p))?;
-            let human = r["path"].as_str().unwrap_or_default().to_string();
+            let human = text(&r["path"]);
             Out { json: r, human }
         }
         WorktreeCmd::Remove(mut p) => {
             p.path = here(&p.on, p.path);
             let r = call("worktree.remove", to(&p))?;
-            let human = format!("removed {}", r["path"].as_str().unwrap_or_default());
+            let human = format!("removed {}", text(&r["path"]));
             Out { json: r, human }
         }
         WorktreeCmd::Merge(mut p) => {
             p.path = here(&p.on, p.path);
             let r = call("worktree.merge", to(&p))?;
-            let human = format!("merged into {}", r["target"].as_str().unwrap_or_default());
+            let human = format!("merged into {}", text(&r["target"]));
             Out { json: r, human }
         }
     })

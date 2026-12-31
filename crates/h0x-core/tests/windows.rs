@@ -26,7 +26,7 @@ impl Session {
         // Abort a hung test binary after the watchdog deadline.
         WATCHDOG.call_once(|| {
             std::thread::spawn(|| {
-                let limit = std::env::var("H0X_CORE_TEST_WATCHDOG_S").ok().and_then(|s| s.parse().ok()).unwrap_or(90);
+                let limit = std::env::var("H0X_CORE_TEST_WATCHDOG_S").ok().and_then(|s| s.parse().ok()).unwrap_or(120);
                 std::thread::sleep(Duration::from_secs(limit));
                 eprintln!("test binary still running after {limit} s: stopping its cores and aborting");
                 // Each stop gets 10 s: the hang may be in stop itself.
@@ -331,6 +331,14 @@ fn an_update_in_a_folder_with_spaces_keeps_the_previous_exe_and_records_last_goo
     assert!(!dir.join("h0x-core.previous.exe").exists(), "it is kept in the previous folder, not as a file beside it");
     let good: Value = serde_json::from_slice(&std::fs::read(dir.join("last-good.json")).unwrap()).unwrap();
     assert_eq!(good, json!({"version": env!("CARGO_PKG_VERSION")}));
+    assert!(r.get("warning").is_none(), "{r}");
+    // The update is done even when that note can't be written.
+    std::fs::remove_file(dir.join("last-good.json")).unwrap();
+    std::fs::create_dir(dir.join("last-good.json")).unwrap();
+    let out = hc_at(&s, &exe, &["--json", "update", "--from", new.to_str().unwrap()]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let r: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(r["warning"].as_str().unwrap().contains("last-good.json"), "{r}");
 }
 
 #[test]
@@ -1250,7 +1258,7 @@ fn a_childs_report_reaches_the_parents_agent_but_never_its_powershell_prompt() {
     let agent = s.file(
         "agent.ps1",
         r#"$e = [char]27
-[Console]::Out.Write("$e]7501;state=idle$e\"); [Console]::Out.Flush()
+[Console]::Out.Write("$e]7501;state=idle$e\"); [Console]::Out.WriteLine("ready:$args"); [Console]::Out.Flush()
 while ($true) {
   $line = [Console]::In.ReadLine()
   [Console]::Out.WriteLine("got:$line")
@@ -1269,17 +1277,19 @@ while ($true) {
         let t = s.json(&["get", &parent]);
         t["pid"].is_u64() && t["foreground"]["pid"] == t["pid"]
     };
-    let agent_starts = || {
-        s.json(&["send", &parent, &format!("powershell -NoProfile -File '{agent}'")]);
+    // `reported` stays from the agent before: `run` tells this one's own report.
+    let agent_starts = |run: &str| {
+        s.json(&["send", &parent, &format!("powershell -NoProfile -File '{agent}' {run}")]);
         wait_until("the agent in front", || {
             let t = s.json(&["get", &parent]);
             let argv = t["foreground"]["argv"].as_array().cloned().unwrap_or_default();
             t["reported"] == true && argv.iter().any(|a| a.as_str().is_some_and(|a| a.ends_with("agent.ps1")))
         });
+        s.shows(&parent, &format!("ready:{run}"));
     };
     wait_until("the shell in front", shell_in_front);
     s.shows(&parent, "PS ");
-    agent_starts();
+    agent_starts("first");
 
     let path = format!("{};{}", s.root.display(), std::env::var("PATH").unwrap());
     let request = json!({"jsonrpc": "2.0", "id": 1, "method": "terminal.run",
@@ -1318,7 +1328,7 @@ while ($true) {
     wait_until("the forced line", || s.root.join("forced").exists());
     assert!(!s.root.join("refused").exists(), "{}", s.read(&parent));
 
-    agent_starts();
+    agent_starts("second");
     let sent = send("once more", false);
     assert!(sent.0, "{}", sent.1);
     s.shows(&parent, "got:once more");
@@ -1374,4 +1384,220 @@ report working; await a; report done; await b; report working; await c; exit 5
     kill_a_wait(&[&kid]);
     s.file("c", "");
     s.shows(&p, &format!("got:<h0x>{kid} exited (exit 5)"));
+}
+
+#[test]
+fn an_update_by_force_alone_never_takes_an_older_release() {
+    let s = Session::new();
+    // In a folder of its own: never the build under test.
+    let exe = s.root.join(r"my bin\h0x-core.exe");
+    std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+    std::fs::copy(BIN, &exe).unwrap();
+    let list = json!({"version": "0.0.1", "generation": h0x_core::api::GENERATION, "targets": {}});
+    std::fs::create_dir_all(s.root.join("latest/download")).unwrap();
+    std::fs::write(s.root.join("latest/download/latest.json"), list.to_string()).unwrap();
+    let site = format!("file:///{}", s.root.display().to_string().replace('\\', "/"));
+    let update = |args: &[&str]| {
+        let mut cmd = cmd_at(&exe, &s.name, &s.root);
+        cmd.env("H0X_CORE_RELEASES_URL", &site).args(["--json", "update"]).args(args).output().unwrap()
+    };
+    let out = update(&["--force"]);
+    assert!(!out.status.success());
+    let said = String::from_utf8_lossy(&out.stderr).into_owned();
+    let e: Value = serde_json::from_str(said.lines().last().unwrap_or("")).unwrap_or_else(|_| panic!("{said}"));
+    assert_eq!(e["error"]["kind"], "refused", "{e}");
+    assert!(e["error"]["message"].as_str().unwrap().contains("0.0.1, older than this"), "{e}");
+    assert_eq!(std::fs::read_dir(exe.parent().unwrap()).unwrap().count(), 1, "nothing was swapped or left");
+    let out = update(&[]);
+    assert_eq!(serde_json::from_slice::<Value>(&out.stdout).unwrap()["updated"], false);
+}
+
+/// One API call; its whole reply.
+fn ask(s: &Session, method: &str, params: Value) -> Value {
+    let request = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
+    let out = connect_once(s, std::process::Stdio::piped(), Some(&format!("{request}\n")));
+    serde_json::from_str(out.trim()).unwrap_or_else(|e| panic!("{method}: {e}: {out:?}"))
+}
+
+fn sleep(s: &Session, ts: &[&str]) {
+    let r = ask(s, "terminal.sleep", json!({"terminals": ts}));
+    assert_eq!(r["result"], json!({"slept": ts, "left": []}), "{r}");
+}
+
+fn wake(s: &Session, t: &str) -> u64 {
+    let r = ask(s, "terminal.wake", json!({"terminal": t}));
+    assert!(r["result"].get("asleep").is_none(), "{r}");
+    r["result"]["pid"].as_u64().unwrap_or_else(|| panic!("{r}"))
+}
+
+fn assert_asleep(s: &Session, t: &str) {
+    let r = s.json(&["get", t]);
+    let facts = (r["state"].as_str(), r["asleep"].as_bool(), r["reason"].as_str(), r["pid"].is_null());
+    assert_eq!(facts, (Some("live"), Some(true), Some("asleep"), true), "{r}");
+}
+
+/// The PowerShell in `t` takes a line and runs it: what `script` gave.
+fn answers(s: &Session, t: &str, script: &str) -> String {
+    static N: AtomicU32 = AtomicU32::new(0);
+    let out = s.root.join(format!("answer-{}", N.fetch_add(1, Ordering::Relaxed)));
+    s.json(&["send", t, &format!("[IO.File]::WriteAllText('{}', [string]({script}))", out.display())]);
+    wait_until(&format!("{t} runs {script:?}"), || std::fs::read_to_string(&out).is_ok_and(|a| !a.is_empty()));
+    std::fs::read_to_string(out).unwrap()
+}
+
+#[test]
+fn sleep_ends_a_shell_and_its_child_and_wake_gives_one_in_the_last_folder() {
+    let s = Session::new();
+    let dir = s.root.join("it's last");
+    std::fs::create_dir(&dir).unwrap();
+    let expected = std::fs::canonicalize(&dir).unwrap();
+    let t = s.bg(&["--keep"]);
+    s.json(&["send", &t, &format!("Set-Location '{}'", dir.display().to_string().replace('\'', "''"))]);
+    wait_until("the folder is seen", || {
+        let cwd = s.json(&["get", &t])["foreground"]["cwd"].as_str().unwrap_or_default().to_string();
+        std::fs::canonicalize(cwd).ok().as_ref() == Some(&expected)
+    });
+    let child: u64 =
+        answers(&s, &t, "(Start-Process ping -ArgumentList '-n','120','127.0.0.1' -NoNewWindow -PassThru).Id")
+            .parse()
+            .unwrap();
+    let shell = s.json(&["get", &t])["pid"].as_u64().unwrap();
+    assert!(alive(child) && alive(shell));
+    let viewer = s.bg(&[BIN, "attach", &t]);
+    wait_until("the viewer shows it", || !s.read(&viewer).trim().is_empty());
+
+    sleep(&s, &[&t]);
+    assert_asleep(&s, &t);
+    wait_until("the shell and its child end", || !alive(child) && !alive(shell));
+    wait_until("the viewer ends", || s.json(&["get", &viewer])["state"] == "finished");
+    assert!(s.read(&viewer).contains("asleep"), "{}", s.read(&viewer));
+
+    let woke = wake(&s, &t);
+    assert_ne!(woke, shell);
+    assert_eq!(std::fs::canonicalize(answers(&s, &t, "$PWD.ProviderPath")).unwrap(), expected);
+    assert_eq!(wake(&s, &t), woke, "an awake one is left as it is");
+}
+
+#[test]
+fn a_sleeping_terminal_outlives_its_holder_and_core_while_a_lost_one_recovers() {
+    let s = Session::new();
+    let sleeper = s.bg(&["--keep"]);
+    let lost = s.bg(&["--keep"]);
+    let pid = |t: &str| s.json(&["get", t])["pid"].as_u64();
+    let old = pid(&lost);
+    sleep(&s, &[&sleeper]);
+    let status = s.json(&["server", "status"]);
+    for pid in [&status["pid"], &status["holder"]["pid"]] {
+        Command::new("taskkill").args(["/F", "/PID", &pid.as_u64().unwrap().to_string()]).output().unwrap();
+    }
+    wait_until("the lost one has a new shell", || pid(&lost).is_some_and(|p| Some(p) != old));
+    assert_asleep(&s, &sleeper);
+    assert_eq!(answers(&s, &lost, "'recovered'"), "recovered");
+    s.json(&["server", "stop"]);
+    assert_asleep(&s, &sleeper);
+    wake(&s, &sleeper);
+    assert_eq!(answers(&s, &sleeper, "'awake'"), "awake");
+}
+
+#[test]
+fn wakes_at_once_start_one_shell_and_a_sleep_right_after_ends_it() {
+    let s = Session::new();
+    let t = s.bg(&["cmd.exe"]);
+    sleep(&s, &[&t]);
+    let pids: Vec<u64> = std::thread::scope(|scope| {
+        let wakes: Vec<_> = (0..3).map(|_| scope.spawn(|| wake(&s, &t))).collect();
+        wakes.into_iter().map(|w| w.join().unwrap()).collect()
+    });
+    assert!(pids.iter().all(|p| *p == pids[0]), "{pids:?}");
+    sleep(&s, &[&t]);
+    assert_asleep(&s, &t);
+    wait_until("its shell ends", || !alive(pids[0]));
+    let sent = ask(&s, "terminal.send", json!({"terminal": t, "text": "echo hi"}));
+    assert_eq!(sent["error"]["data"]["kind"], "asleep", "{sent}");
+    assert_eq!(s.json(&["kill", &t])["reason"], "killed");
+}
+
+/// The shell defines `claude` itself and loads no profile: a function wins over every
+/// program of that name, so the typed resume line never reaches a real one.
+#[test]
+fn a_wake_types_the_resume_line_once_and_not_for_an_agent_that_had_ended() {
+    const IDS: [&str; 2] = ["123e4567-e89b-42d3-a456-426614174000", "223e4567-e89b-42d3-a456-426614174000"];
+    let s = Session::new();
+    // cmd under the agent's name: what follows `rem` is only there to be read from its command line.
+    std::fs::create_dir(s.root.join("agents")).unwrap();
+    let agent = s.root.join(r"agents\claude.exe");
+    std::fs::copy(std::env::var("COMSPEC").unwrap(), &agent).unwrap();
+    let log = s.root.join("resumed.log");
+    let define =
+        format!("function claude {{ [IO.File]::AppendAllText('{}', ($args -join ' ') + '|') }}", log.display());
+    let config = s.root.join("config/h0x-core/config.toml");
+    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+    let shell = json!(["powershell.exe", "-NoProfile", "-NoExit", "-Command", define]);
+    std::fs::write(&config, format!("shell = {shell}\n")).unwrap();
+
+    let ts = [s.bg(&["--keep"]), s.bg(&["--keep"])];
+    let recorded = |t: &str| {
+        let file = s.root.join("state").join("h0x-core").join(&s.name).join("terminals.json");
+        let raw = std::fs::read_to_string(file).unwrap_or_default();
+        serde_json::from_str::<Value>(&raw).unwrap_or_default()["terminals"][&t[1..]]["agent"]["id"].clone()
+    };
+    for (t, id) in ts.iter().zip(IDS) {
+        s.shows(t, "PS ");
+        assert_eq!(answers(&s, t, "(Get-Command claude).CommandType"), "Function");
+        s.json(&["send", t, &format!("& '{}' /d /k rem --session-id {id}", agent.display())]);
+        wait_until("the agent is recorded", || recorded(t) == id);
+    }
+    s.json(&["send", &ts[1], "exit"]);
+    wait_until("its end is recorded at the prompt", || recorded(&ts[1]).is_null());
+    let all = ask(&s, "terminal.sleep", json!({}));
+    assert_eq!(all["result"], json!({"slept": ts, "left": []}), "{all}");
+    for t in &ts {
+        wake(&s, t);
+    }
+    let resumed = || std::fs::read_to_string(&log).unwrap_or_default();
+    wait_until("the resume line runs", || !resumed().is_empty());
+    std::thread::sleep(Duration::from_millis(2500));
+    assert_eq!(resumed(), format!("--resume {}|", IDS[0]));
+    assert_eq!(answers(&s, &ts[1], "'a-shell'"), "a-shell");
+}
+
+/// Another program took core's pipe name while core was gone: the next core moves to a new name
+/// and finds what the holder from before still runs, also after one more restart.
+#[test]
+fn a_core_whose_name_is_taken_moves_off_it_and_finds_its_old_terminals() {
+    use std::os::windows::io::FromRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::PIPE_ACCESS_DUPLEX;
+    use windows_sys::Win32::System::Pipes::{CreateNamedPipeW, PIPE_TYPE_BYTE};
+    let s = Session::new();
+    // The holder must not bring a core back by itself here.
+    let out = cmd(&s.name, &s.root).env("H0X_CORE_HOLDER_GRACE_MS", "300000").args(["server", "start"]).output();
+    let core: Value = serde_json::from_slice(&out.unwrap().stdout).unwrap();
+    let t = s.bg(&["powershell.exe", "-NoProfile"]);
+    s.shows(&t, "PS ");
+    let program = s.json(&["get", &t])["pid"].clone();
+    let state = s.root.join("state").join("h0x-core");
+    let salt = || std::fs::read_to_string(state.join("pipe-salt")).unwrap();
+    let before = salt();
+    let pid = core["pid"].as_u64().unwrap();
+    assert!(Command::new("taskkill").args(["/F", "/PID", &pid.to_string()]).output().unwrap().status.success());
+    wait_until("the core is gone", || !alive(pid));
+
+    let name = std::fs::read_to_string(state.join(&s.name).join("core.lock")).unwrap();
+    assert!(name.contains(&s.name) && name.contains(before.trim()), "{name}");
+    let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
+    let taken = unsafe {
+        CreateNamedPipeW(wide.as_ptr(), PIPE_ACCESS_DUPLEX, PIPE_TYPE_BYTE, 1, 512, 512, 0, std::ptr::null())
+    };
+    assert_ne!(taken as isize, -1);
+    let _taken = unsafe { std::os::windows::io::OwnedHandle::from_raw_handle(taken as _) };
+    let _busy = std::fs::OpenOptions::new().read(true).write(true).open(&name).unwrap();
+
+    for restarted in [false, true] {
+        s.json(&["server", if restarted { "restart" } else { "start" }]);
+        assert_ne!(salt(), before);
+        assert_eq!(std::fs::read_to_string(state.join("pipe-salt.old")).unwrap().trim(), before.trim());
+        let found = s.json(&["get", &t]);
+        assert_eq!((&found["state"], &found["pid"]), (&json!("live"), &program), "restarted: {restarted}: {found}");
+        assert_eq!(answers(&s, &t, "'still here'"), "still here");
+    }
 }

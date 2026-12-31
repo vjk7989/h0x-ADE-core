@@ -89,7 +89,11 @@ fn connect_starting(paths: &Paths, explicit: bool) -> Result<Stream, RpcError> {
     match platform::connect(&paths.socket) {
         Ok(stream) => return Ok(stream),
         Err(e) => {
-            if let Some(error) = platform::connect_error(&e, false) {
+            // Another account holding the name looks like this too: with no core
+            // of ours running, one is started and moves off it.
+            if let Some(error) = platform::connect_error(&e, false)
+                && core_runs(paths)
+            {
                 return Err(error);
             }
         }
@@ -186,6 +190,11 @@ fn a_start_timeout_names_the_reason_in_words() {
 pub fn require_existing(paths: &Paths) -> Result<Stream, RpcError> {
     platform::connect(&paths.socket)
         .map_err(|e| platform::connect_error(&e, true).unwrap_or_else(|| unavailable(e.to_string())))
+}
+
+fn core_runs(paths: &Paths) -> bool {
+    let lock = std::fs::OpenOptions::new().write(true).open(paths.state.join("core.lock"));
+    lock.is_ok_and(|f| !platform::try_lock(&f))
 }
 
 /// This session's core runs, but on a socket this env doesn't point at.
@@ -355,11 +364,18 @@ pub fn explain_closed(paths: &Paths, err: RpcError) -> RpcError {
 
 /// One plain-mode call. Returns the result, the core's error, or `unavailable`.
 pub fn call(stream: &Stream, method: &str, params: Value) -> Result<Value, RpcError> {
+    call_buffered(&mut BufReader::new(stream), method, params)
+}
+
+/// `call` for a connection that is read on afterwards (events): what came with
+/// the reply stays in `reader`.
+pub fn call_buffered(reader: &mut BufReader<&Stream>, method: &str, params: Value) -> Result<Value, RpcError> {
+    let mut stream: &Stream = reader.get_ref();
     let lost = |e: std::io::Error| unavailable(format!("lost the core: {e}"));
     let req = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
-    (&*stream).write_all(format!("{req}\n").as_bytes()).map_err(lost)?;
+    stream.write_all(format!("{req}\n").as_bytes()).map_err(lost)?;
     let mut line = String::new();
-    BufReader::new(stream).read_line(&mut line).map_err(lost)?;
+    reader.read_line(&mut line).map_err(lost)?;
     if line.is_empty() {
         return Err(unavailable(CLOSED.into()));
     }

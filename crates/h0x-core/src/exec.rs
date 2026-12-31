@@ -130,12 +130,43 @@ pub fn pick_launch_dir(
     handed.filter(|d| d.is_dir()).or(current)
 }
 
+/// A sleeping disk or a slow share needs seconds to answer; a dead one never does.
+const FOLDER_WAIT: Duration = Duration::from_secs(8);
+
+/// What `look` finds in the file system, or `None` when that takes longer than `FOLDER_WAIT`.
+/// On its own thread, so a dead network drive holds up neither the core nor its exit.
+pub async fn look<T: Send + 'static>(look: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || tx.send(look()));
+    tokio::time::timeout(FOLDER_WAIT, rx).await.ok()?.ok()
+}
+
+/// `folder`, once the folder answers (that it is missing is an answer too).
+pub async fn answering_folder(cwd: Option<String>, from_afar: bool) -> Result<String, RpcError> {
+    let named = cwd.clone().unwrap_or_else(|| "core was started in".into());
+    let found = look(move || {
+        let cwd = folder(cwd.as_deref(), from_afar);
+        let _ = std::fs::metadata(&cwd);
+        cwd
+    });
+    found.await.ok_or_else(|| {
+        RpcError::new(
+            "spawn_failed",
+            format!("the folder {named} did not answer within {} s", FOLDER_WAIT.as_secs()),
+            "check that its drive or network share is connected, then try again",
+        )
+    })
+}
+
 pub static LAUNCH_DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 
 /// The folder `cwd` names: from this machine's home for a caller from afar,
 /// else from the core's folder; that start when none is given.
 /// Use HOME, not the core's cwd: the underlying home directory may have been replaced.
 pub fn folder(cwd: Option<&str>, from_afar: bool) -> String {
+    if let Some(cwd) = cwd.filter(|c| Path::new(c).is_absolute()) {
+        return cwd.into();
+    }
     let start = match (from_afar, std::env::var("HOME")) {
         (true, Ok(home)) => home,
         // A launch folder that is gone ends at "/", never at the core's own (state) cwd.
@@ -165,7 +196,7 @@ pub async fn run(core: &Arc<Core>, p: ExecParams, from_afar: bool) -> Result<Exe
     };
     crate::api::not_stopping(&core.lock())?;
     let slot = Slot::take()?;
-    let cwd = folder(p.cwd.as_deref(), from_afar);
+    let cwd = answering_folder(p.cwd.clone(), from_afar).await?;
     let token = crate::sweep::token();
     let dir = tokens_dir(&core.paths.state);
     let file = dir.join(&token);

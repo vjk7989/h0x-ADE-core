@@ -98,6 +98,8 @@ jobs:
         with:
           path: .zig-cache
           key: zig-pkg-v1-${{ runner.os }}-${{ runner.arch }}-0.17.0-${{ hashFiles('vendor/ghostty/**/build.zig.zon') }}
+          # The packages are the same on every CPU: arm64 Linux, which CI never builds, takes x64's.
+          restore-keys: zig-pkg-v1-${{ runner.os }}-
       - name: Fetch Zig packages
         shell: bash
         timeout-minutes: 20

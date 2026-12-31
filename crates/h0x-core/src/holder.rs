@@ -14,6 +14,8 @@ use std::time::{Duration, Instant};
 
 const TAIL_BYTES: usize = 1 << 20;
 const EXIT_DRAIN: Duration = Duration::from_millis(200);
+/// How long a new core, or a stop, waits for programs that are just being started.
+const START_GRACE: Duration = Duration::from_secs(2);
 /// Output queued for a core that reads slowly before programs have to wait for it.
 const BACKLOG_BYTES: usize = 8 << 20;
 
@@ -71,8 +73,18 @@ impl Backlog {
     }
 }
 
+/// A program being started, and what came for it meanwhile (kind, payload).
+struct Starting {
+    start: u64,
+    queued: Vec<(u8, Vec<u8>)>,
+}
+
+type Started = (std::fs::File, std::fs::File, Pty, Process);
+
 struct State {
     terms: HashMap<u32, Term>,
+    starting: HashMap<u32, Starting>,
+    starts: u64,
     core: Option<Core>,
     generation: u64,
     previous: &'static str,
@@ -107,6 +119,8 @@ pub fn run(socket: std::path::PathBuf) -> io::Result<()> {
     let holder = Arc::new(Holder {
         state: Mutex::new(State {
             terms: HashMap::new(),
+            starting: HashMap::new(),
+            starts: 0,
             core: None,
             generation: 0,
             previous: "none",
@@ -123,11 +137,12 @@ pub fn run(socket: std::path::PathBuf) -> io::Result<()> {
     });
     let supervisor = holder.clone();
     std::thread::spawn(move || supervisor.supervise());
-    for stream in listener.incoming() {
+    // Numbered as they come: a busy holder can read their hellos in another order.
+    for (stream, generation) in listener.incoming().zip(1..) {
         let holder = holder.clone();
         let stream = stream?;
         std::thread::spawn(move || {
-            if let Err(e) = holder.serve(stream) {
+            if let Err(e) = holder.serve(stream, generation) {
                 let _ = writeln!(io::stderr(), "holder: core connection: {e}");
             }
         });
@@ -162,9 +177,15 @@ impl Holder {
     }
 
     fn exit_if_drained(&self) {
-        if self.draining.load(std::sync::atomic::Ordering::SeqCst) && self.lock().terms.is_empty() {
+        let idle = |st: MutexGuard<'_, State>| st.terms.is_empty() && st.starting.is_empty();
+        if self.draining.load(std::sync::atomic::Ordering::SeqCst) && idle(self.lock()) {
             self.exit();
         }
+    }
+
+    fn settle_starts<'a>(&self, st: MutexGuard<'a, State>) -> MutexGuard<'a, State> {
+        let starting = |st: &mut State| !st.starting.is_empty();
+        self.changed.wait_timeout_while(st, START_GRACE, starting).unwrap_or_else(|p| p.into_inner()).0
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -231,21 +252,29 @@ impl Holder {
         backlog.update(|b| *b = None);
         let mut st = self.lock();
         if st.core.as_ref().is_some_and(|c| c.generation == generation) {
+            // Not shut down: what it sent before it left, a goodbye too, is still to be read.
+            st.core = None;
             self.core_gone(&mut st, "crash");
         }
     }
 
-    fn serve(self: &Arc<Self>, mut stream: Stream) -> io::Result<()> {
+    fn serve(self: &Arc<Self>, mut stream: Stream, generation: u64) -> io::Result<()> {
         let hello = match proto::read(&mut stream)? {
             Some((proto::HELLO, _, payload)) => proto::parse::<proto::Hello>(&payload)?,
             _ => return Ok(()),
         };
-        let generation = {
-            let mut st = self.lock();
+        {
+            let mut st = self.settle_starts(self.lock());
+            // A later connection said hello first: core gave this one up.
+            if generation < st.generation {
+                return Ok(());
+            }
+            // Its core can't take these up: they are not in the welcome.
+            let given_up: Vec<u32> = st.starting.drain().map(|(id, _)| id).collect();
             if st.core.is_some() {
                 self.core_gone(&mut st, "crash");
             }
-            st.generation += 1;
+            st.generation = generation;
             let mut ids: Vec<u32> = st.terms.keys().copied().collect();
             ids.sort();
             // An older core replays all it gets onto the saved screen after a handover.
@@ -288,12 +317,15 @@ impl Holder {
             let (frames, queued) = std::sync::mpsc::channel();
             let backlog = Arc::new(Backlog { bytes: Mutex::new(Some(0)), changed: Condvar::new() });
             let (writer, kept) = (stream.try_clone()?, stream.try_clone()?);
-            let (holder, written, generation) = (self.clone(), backlog.clone(), st.generation);
+            let (holder, written) = (self.clone(), backlog.clone());
             std::thread::spawn(move || holder.write_to_core(generation, writer, queued, written));
             st.core = Some(Core { generation, frames, backlog, stream: kept });
             self.to_core(&mut st, out);
-            generation
-        };
+            for id in given_up {
+                let error = "it was still starting when the core came back".to_string();
+                self.to_core(&mut st, proto::json_frame(proto::SPAWN_FAILED, id, &proto::SpawnFailed { error }));
+            }
+        }
 
         let result = self.commands(&mut stream, generation);
         let mut st = self.lock();
@@ -307,26 +339,11 @@ impl Holder {
         while let Some((kind, id, payload)) = proto::read(stream)? {
             match kind {
                 proto::SPAWN => self.spawn(id, proto::parse(&payload)?),
-                proto::INPUT => {
-                    if let Some(t) = self.lock().terms.get(&id) {
-                        let _ = t.input.send(payload);
-                    }
-                }
-                proto::RESIZE => {
-                    let size: proto::Size = proto::parse(&payload)?;
+                proto::INPUT | proto::RESIZE | proto::SIGNAL => {
                     let mut st = self.lock();
-                    if let Some(t) = st.terms.get_mut(&id) {
-                        t.cols = size.cols;
-                        t.rows = size.rows;
-                        t.pty.resize(size.cols, size.rows);
-                    }
-                }
-                proto::SIGNAL => {
-                    let sig: proto::Signal = proto::parse(&payload)?;
-                    let st = self.lock();
-                    // Never signal after reaping: the pid may belong to someone else now.
-                    if let Some(t) = st.terms.get(&id).filter(|t| t.exit.is_none()) {
-                        t.pty.signal(t.pid, sig.signal);
+                    match st.starting.get_mut(&id) {
+                        Some(s) => s.queued.push((kind, payload)),
+                        None => act(&mut st, kind, id, payload)?,
                     }
                 }
                 proto::FOREGROUND => {
@@ -335,6 +352,7 @@ impl Holder {
                     self.to_core(&mut st, proto::json_frame(proto::FOREGROUND_IS, id, &proto::Foreground { pgid }));
                 }
                 proto::RELEASE => {
+                    self.lock().starting.remove(&id); // ended as soon as it has started
                     if let Some(t) = self.lock().terms.remove(&id)
                         && !t.reader_done
                     {
@@ -350,8 +368,13 @@ impl Holder {
                 proto::GOODBYE => {
                     let mode: Goodbye = proto::parse(&payload)?;
                     let mut st = self.lock();
-                    // Read late, after a newer core said hello: that one stays.
-                    if st.core.as_ref().is_none_or(|c| c.generation != generation) {
+                    if mode == Goodbye::Shutdown {
+                        st = self.settle_starts(st);
+                    }
+                    // Read late, after a newer core said hello: that one stays. A stop holds
+                    // even when this core has left since.
+                    let left = st.core.is_none() && mode != Goodbye::Shutdown;
+                    if left || st.generation != generation {
                         return Ok(());
                     }
                     if mode == Goodbye::Handover {
@@ -391,8 +414,40 @@ impl Holder {
             let frame = proto::json_frame(proto::SPAWNED, id, &proto::Spawned { pid: t.pid });
             return self.to_core(&mut st, frame);
         }
-        let started = platform::spawn_pty(&spec.argv, &spec.env, &spec.cwd, spec.cols, spec.rows)
-            .and_then(|(pty, child)| Ok((pty.reader()?, pty.writer()?, pty, child)));
+        st.starts += 1;
+        let start = st.starts;
+        st.starting.insert(id, Starting { start, queued: Vec::new() });
+        drop(st);
+        // Without the lock: a folder on a dead drive holds up only this program.
+        let holder = self.clone();
+        std::thread::spawn(move || {
+            static FORK: Mutex<()> = Mutex::new(());
+            let _ = std::fs::metadata(&spec.cwd);
+            let _ = spec.argv.first().map(std::fs::metadata);
+            // One at a time: a program forked meanwhile would inherit this one's new PTY.
+            let fork = FORK.lock().unwrap_or_else(|p| p.into_inner());
+            let started = platform::spawn_pty(&spec.argv, &spec.env, &spec.cwd, spec.cols, spec.rows)
+                .and_then(|(pty, child)| Ok((pty.reader()?, pty.writer()?, pty, child)));
+            drop(fork);
+            holder.started(id, start, spec, started);
+            holder.exit_if_drained();
+        });
+    }
+
+    fn started(self: &Arc<Self>, id: u32, start: u64, spec: proto::Spawn, started: io::Result<Started>) {
+        let mut st = self.lock();
+        if st.starting.get(&id).is_none_or(|s| s.start != start) {
+            drop(st);
+            // Nobody waits for it any more.
+            if let Ok((reader, writer, pty, mut child)) = started {
+                pty.signal(child.id(), crate::platform::signal::KILL);
+                drop((reader, writer, pty));
+                let _ = platform::wait(&mut child);
+                self.sweep(spec.env.get(crate::sweep::VAR).cloned());
+            }
+            return;
+        }
+        let queued = st.starting.remove(&id).expect("checked").queued;
         let frame = match started {
             Err(e) => {
                 let error = format!("cannot start {:?}: {e}", spec.argv.first().map_or("", |s| s.as_str()));
@@ -434,6 +489,10 @@ impl Holder {
             }
         };
         self.to_core(&mut st, frame);
+        for (kind, payload) in queued {
+            let _ = act(&mut st, kind, id, payload);
+        }
+        self.changed.notify_all();
     }
 
     /// Always reads, core or not, so programs never stall on a full PTY.
@@ -519,7 +578,7 @@ impl Holder {
             if st.core.is_some() || st.core_left.elapsed() < self.grace {
                 continue;
             }
-            if st.terms.is_empty() {
+            if st.terms.is_empty() && st.starting.is_empty() {
                 self.exit();
             }
             let now = Instant::now();
@@ -536,6 +595,33 @@ impl Holder {
             }
         }
     }
+}
+
+/// Input, a size or a signal for a program that runs.
+fn act(st: &mut State, kind: u8, id: u32, payload: Vec<u8>) -> io::Result<()> {
+    match kind {
+        proto::INPUT => {
+            if let Some(t) = st.terms.get(&id) {
+                let _ = t.input.send(payload);
+            }
+        }
+        proto::RESIZE => {
+            let size: proto::Size = proto::parse(&payload)?;
+            if let Some(t) = st.terms.get_mut(&id) {
+                t.cols = size.cols;
+                t.rows = size.rows;
+                t.pty.resize(size.cols, size.rows);
+            }
+        }
+        _ => {
+            let sig: proto::Signal = proto::parse(&payload)?;
+            // Never signal after reaping: the pid may belong to someone else now.
+            if let Some(t) = st.terms.get(&id).filter(|t| t.exit.is_none()) {
+                t.pty.signal(t.pid, sig.signal);
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -584,6 +670,8 @@ mod tests {
         let holder = Holder {
             state: Mutex::new(State {
                 terms: HashMap::new(),
+                starting: HashMap::new(),
+                starts: 0,
                 core: Some(core),
                 generation: 1,
                 previous: "",
@@ -679,6 +767,8 @@ mod tests {
         Arc::new(Holder {
             state: Mutex::new(State {
                 terms: HashMap::new(),
+                starting: HashMap::new(),
+                starts: 0,
                 core,
                 generation,
                 previous: "",
@@ -937,8 +1027,9 @@ mod tests {
     fn join(holder: &Arc<Holder>, hello: &str, printed: &[u8], told: (&str, usize, usize)) -> Stream {
         let (mut core, theirs) = linked();
         let serving = holder.clone();
+        let generation = holder.lock().generation + 1;
         std::thread::spawn(move || {
-            let _ = serving.serve(theirs);
+            let _ = serving.serve(theirs, generation);
         });
         core.write_all(&proto::frame(proto::HELLO, 0, hello.as_bytes())).unwrap();
         let (kind, _, payload) = proto::read(&mut core).unwrap().unwrap();
@@ -966,6 +1057,19 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_hello_read_after_that_of_a_later_connection_changes_nothing() {
+        let holder = holder_with_a_terminal();
+        holder.lock().generation = 1; // the first connection is only read below
+        let _core = join(&holder, NEW_CORE, &[], ("", 0, 0));
+        let (mut given_up, theirs) = linked();
+        given_up.write_all(&proto::frame(proto::HELLO, 0, NEW_CORE.as_bytes())).unwrap();
+        holder.serve(theirs, 1).unwrap();
+        let st = holder.lock();
+        assert_eq!((st.generation, st.core.as_ref().map(|c| c.generation), st.previous), (2, Some(2), ""));
     }
 
     #[cfg(unix)]

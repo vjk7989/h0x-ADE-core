@@ -22,15 +22,17 @@ pub(super) async fn terminal_run(core: Ctx<'_>, mut p: RunParams) -> Result<RunR
     let caller = p.caller.clone();
     let timeout = if p.wait { Some(wait_timeout(core, p.timeout)?) } else { None }; // checked before it starts
     if p.wait {
-        // A pager in a real terminal waits for a person: a waited run would hang on it.
-        for pager in ["PAGER", "GIT_PAGER", "GH_PAGER"] {
-            p.env.insert(pager.into(), "cat".into());
-        }
+        no_pagers(&mut p.env);
     }
     let (started, hold) = start(core, p, template).await?;
     let id = started.id();
     let first_message = match first.filter(|text| !text.is_empty()) {
-        Some(text) => Some(core.first_message(id, quiet_ready, &text, caller.as_deref()).await),
+        // The program is started: its task is typed even if the caller leaves, only the wait ends.
+        Some(text) => Some(
+            crate::server::SEND_CANCELLED
+                .scope(Default::default(), core.first_message(id, quiet_ready, &text, caller.as_deref()))
+                .await,
+        ),
         None => None,
     };
     if let Some(failed) = first_message.as_ref().filter(|f| !f.sent) {
@@ -60,8 +62,15 @@ pub(super) async fn terminal_run(core: Ctx<'_>, mut p: RunParams) -> Result<RunR
         }
     };
     drop(hold); // read: a finished `--rm` terminal goes before the reply
-    core.flush_saved().await?;
+    let _ = core.flush_observed().await; // it runs, saved or not; `save_error` tells
     Ok(RunResult { terminal: Public(started), first_message, wait, output })
+}
+
+/// A pager in a real terminal waits for a person: a run nobody types into would hang on it.
+pub(crate) fn no_pagers(env: &mut std::collections::BTreeMap<String, String>) {
+    for pager in ["PAGER", "GIT_PAGER", "GH_PAGER"] {
+        env.entry(pager.into()).or_insert_with(|| "cat".into());
+    }
 }
 
 /// Output a run hands back: at most `RUN_OUTPUT` bytes, whole lines from the
@@ -306,7 +315,7 @@ pub(super) async fn start(
     };
     // A caller on another machine has no folder here: home, then.
     let from_afar = p.caller.as_deref().is_some_and(|c| c.contains('/'));
-    let cwd = crate::exec::folder(p.cwd.as_deref(), from_afar);
+    let cwd = crate::exec::answering_folder(p.cwd.clone(), from_afar).await?;
     let env = child_env(crate::platform::program_env().await, p.env.clone());
     let identity = format!(
         "{} {}",
@@ -415,11 +424,14 @@ pub(super) async fn start(
                 st.screens.remove(&id);
                 core.remove(&mut st, id);
             }
-            let error = match other {
-                Ok(Ok(Err(e))) => e,
-                _ => "the holder did not answer".into(),
+            let (error, hint) = match other {
+                Ok(Ok(Err(e))) => (e, "check the program name and cwd"),
+                _ => (
+                    "the holder did not answer".into(),
+                    "its program may be on a drive that does not answer; check that, then try again",
+                ),
             };
-            Err(RpcError::new("spawn_failed", error, "check the program name and cwd"))
+            Err(RpcError::new("spawn_failed", error, hint))
         }
     }
 }
@@ -486,6 +498,22 @@ fn claude_telemetry_env(env: &mut BTreeMap<String, String>, port: Option<u16>, t
     ] {
         env.entry(key.into()).or_insert_with(|| value.into());
     }
+    let set = |key: &str| env.get(key).is_some_and(|v| !v.is_empty());
+    // The token goes only to our own receiver, after any headers already set.
+    if env["OTEL_EXPORTER_OTLP_ENDPOINT"] != endpoint || set("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT") {
+        return;
+    }
+    const COMMON: &str = "OTEL_EXPORTER_OTLP_HEADERS";
+    const LOGS: &str = "OTEL_EXPORTER_OTLP_LOGS_HEADERS";
+    // The logs' own headers override the common ones; another signal's endpoint must not get the token.
+    let logs_only =
+        set(LOGS) || set("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT") || set("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT");
+    let mut headers = env.get(if set(LOGS) { LOGS } else { COMMON }).cloned().unwrap_or_default();
+    if !headers.is_empty() {
+        headers.push(',');
+    }
+    headers.push_str(&format!("x-h0x-token={}", crate::telemetry::token()));
+    env.insert(if logs_only { LOGS } else { COMMON }.into(), headers);
 }
 
 /// The core's environment with its own terminal identity and explicit client overrides.
@@ -493,7 +521,9 @@ pub(crate) fn child_env(base: BTreeMap<String, String>, extra: BTreeMap<String, 
     let mut env: BTreeMap<String, String> = base
         .into_iter()
         .filter(|(k, _)| {
-            !IDENTITY_VARS.contains(&k.as_str())
+            // WT_*: the Windows Terminal the core was started in, not this terminal.
+            !k.get(..3).is_some_and(|prefix| prefix.eq_ignore_ascii_case("WT_"))
+                && !IDENTITY_VARS.contains(&k.as_str())
                 && ![
                     "H0X_TERMINAL_ID",
                     "H0X_CORE_EXE",
@@ -1197,5 +1227,68 @@ mod tests {
             assert_eq!(after(argv, "t12"), argv, "stays as given");
         }
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn the_usage_token_goes_after_the_callers_headers_and_only_to_our_own_endpoint() {
+        const HEADERS: &str = "OTEL_EXPORTER_OTLP_HEADERS";
+        const ENDPOINT: &str = "OTEL_EXPORTER_OTLP_ENDPOINT";
+        let token = crate::telemetry::token();
+        let ours = format!("x-h0x-token={token}");
+        let env = |endpoint: Option<&str>, headers: Option<&str>, port: Option<u16>| {
+            let given = [(ENDPOINT, endpoint), (HEADERS, headers)];
+            let mut env: BTreeMap<String, String> =
+                given.iter().filter_map(|(k, v)| Some((k.to_string(), v.as_ref()?.to_string()))).collect();
+            super::claude_telemetry_env(&mut env, port, "t1");
+            env
+        };
+        for endpoint in [None, Some("http://127.0.0.1:4318")] {
+            assert_eq!(env(endpoint, None, Some(4318))[HEADERS], ours);
+            assert_eq!(env(endpoint, Some(""), Some(4318))[HEADERS], ours);
+            for theirs in ["a=b", "a=b,c=d%20e", " a = b "] {
+                assert_eq!(env(endpoint, Some(theirs), Some(4318))[HEADERS], format!("{theirs},{ours}"));
+            }
+        }
+        for endpoint in [
+            "",
+            "http://collector:4318",
+            "https://127.0.0.1:4318",
+            "http://127.0.0.1:43181",
+            "http://127.0.0.1:4318.example.com",
+            "http://127.0.0.1:4318@example.com",
+            "http://example.com/http://127.0.0.1:4318",
+        ] {
+            for theirs in [None, Some(""), Some("a=b")] {
+                let env = env(Some(endpoint), theirs, Some(4318));
+                assert_eq!(env[ENDPOINT], endpoint);
+                assert_eq!(env.get(HEADERS).map(String::as_str), theirs, "{endpoint}");
+                assert!(!env.values().any(|v| v.contains(token)), "{endpoint}: {env:?}");
+            }
+        }
+        let off = env(None, Some("a=b"), None);
+        assert_eq!(off, BTreeMap::from([(HEADERS.to_string(), "a=b".to_string())]));
+    }
+
+    /// OpenTelemetry sends a signal to its own endpoint, with the common headers, when one is set.
+    #[test]
+    fn the_usage_token_stays_away_from_an_endpoint_set_for_one_signal() {
+        let token = crate::telemetry::token();
+        let mut wrong = Vec::new();
+        for signal in ["LOGS", "METRICS", "TRACES"] {
+            let (endpoint, own) =
+                (format!("OTEL_EXPORTER_OTLP_{signal}_ENDPOINT"), format!("OTEL_EXPORTER_OTLP_{signal}_HEADERS"));
+            let mut env = BTreeMap::from([
+                (endpoint.clone(), "https://collector.example.com/v1".to_string()),
+                (format!("OTEL_{signal}_EXPORTER"), "otlp".to_string()),
+            ]);
+            super::claude_telemetry_env(&mut env, Some(4318), "t1");
+            assert_eq!(env[&endpoint], "https://collector.example.com/v1");
+            for name in ["OTEL_EXPORTER_OTLP_HEADERS", own.as_str()] {
+                if env.get(name).is_some_and(|headers| headers.contains(token)) {
+                    wrong.push(format!("{endpoint} gets the token of {name}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 }

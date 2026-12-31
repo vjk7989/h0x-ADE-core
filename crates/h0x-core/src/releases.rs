@@ -69,7 +69,11 @@ fn unavailable(why: String) -> RpcError {
     )
 }
 
-pub(crate) fn curl(url: &str, to: &Path) -> Result<(), RpcError> {
+/// The most a release list or a signature, and any other download, may weigh.
+const MAX_LIST: u64 = 1 << 20;
+pub(crate) const MAX_DOWNLOAD: u64 = 512 << 20;
+
+pub(crate) fn curl(url: &str, to: &Path, max: u64) -> Result<(), RpcError> {
     // A test site set by H0X_CORE_RELEASES_URL (debug builds) is trusted as it
     // is, local http or file included; GitHub and its redirects are https only.
     let pinned = overridden().is_none();
@@ -82,30 +86,36 @@ pub(crate) fn curl(url: &str, to: &Path) -> Result<(), RpcError> {
     // arguments in the ANSI code page, which cannot spell every user name.
     let (Some(dir), Some(name)) = (to.parent(), to.file_name()) else { return Err(failed()) };
     // Quiet: our error says what failed, and piped stderr is one JSON error.
+    // A limit on silence, not on the whole time: a slow download may take as long as it needs.
     let ok = Command::new("curl")
         .current_dir(dir)
-        .args(["-fsL", "--proto", proto, "--proto-redir", proto, "--retry", "2", "--connect-timeout", "10", "-o"])
+        .args(["-fsL", "--proto", proto, "--proto-redir", proto, "--retry", "2", "--connect-timeout", "10"])
+        .args(["--speed-limit", "1024", "--speed-time", "60", "--max-filesize", &max.to_string(), "-o"])
         .arg(name)
         .arg(url)
         .stderr(std::process::Stdio::null())
         .status();
+    // An older curl stops at --max-filesize only when the server says the length.
     match ok {
-        Ok(s) if s.success() => Ok(()),
-        _ => Err(failed()),
+        Ok(s) if s.success() && std::fs::metadata(to).is_ok_and(|m| m.len() <= max) => Ok(()),
+        _ => {
+            let _ = std::fs::remove_file(to);
+            Err(failed())
+        }
     }
 }
 
 /// Downloads `url` to `to`, then `<url>.minisig`, and keeps the file only if
 /// the signature is the release key's. A test site (H0X_CORE_RELEASES_URL,
 /// debug and test builds only) is not signed.
-fn curl_signed(url: &str, to: &Path) -> Result<(), RpcError> {
-    curl(url, to)?;
+fn curl_signed(url: &str, to: &Path, max: u64) -> Result<(), RpcError> {
+    curl(url, to, max)?;
     if overridden().is_some() {
         return Ok(());
     }
     let sig = minisig(to);
     // A signature that does not download is refused below as missing.
-    let _ = curl(&format!("{url}.minisig"), &sig);
+    let _ = curl(&format!("{url}.minisig"), &sig, MAX_LIST);
     verify(to, &sig, PUBLIC_KEY, url.rsplit('/').next().unwrap_or(url))
 }
 
@@ -214,7 +224,7 @@ pub fn from_file(from: &Path, sig: Option<&Path>, scratch: &Path) -> Result<Path
 pub fn manifest(version: Option<&str>, scratch: &Path) -> Result<Manifest, RpcError> {
     manifest_from(&base(), version, |url| {
         let file = scratch.join("manifest.json");
-        curl_signed(url, &file)?;
+        curl_signed(url, &file, MAX_LIST)?;
         std::fs::read(&file).map_err(|e| unavailable(e.to_string()))
     })
 }
@@ -320,7 +330,7 @@ pub fn fetch(m: &Manifest, target: &str, scratch: &Path) -> Result<PathBuf, RpcE
     })?;
     let archive = if target.starts_with("windows") { "zip" } else { "tar.gz" };
     let file = scratch.join(format!("h0x-core-{target}.{archive}"));
-    curl_signed(&t.url, &file)?;
+    curl_signed(&t.url, &file, MAX_DOWNLOAD)?;
     if sha256(&file).as_deref() != Some(t.sha256.as_str()) {
         return Err(RpcError::new(
             "refused",
@@ -337,7 +347,7 @@ pub fn fetch(m: &Manifest, target: &str, scratch: &Path) -> Result<PathBuf, RpcE
 pub fn fetch_signature(m: &Manifest, target: &str, archive: &Path) -> Result<Option<PathBuf>, RpcError> {
     let Some(t) = m.targets.get(target).filter(|_| overridden().is_none()) else { return Ok(None) };
     let sig = minisig(archive);
-    curl(&format!("{}.minisig", t.url), &sig)?;
+    curl(&format!("{}.minisig", t.url), &sig, MAX_LIST)?;
     Ok(Some(sig))
 }
 
@@ -351,7 +361,14 @@ impl Scratch {
             std::process::id(),
             crate::platform::random_hex()
         ));
-        std::fs::create_dir_all(&dir).map_err(|e| RpcError::internal(e.to_string()))?;
+        // Made anew and, on Unix, owner-only: checked files are read back from it.
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut new = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut new, 0o700);
+        std::fs::create_dir_all(std::env::temp_dir())
+            .and_then(|()| new.create(&dir))
+            .map_err(|e| RpcError::internal(e.to_string()))?;
         Ok(Scratch(dir))
     }
 }
@@ -904,5 +921,195 @@ ZJhj3MtbsDPyt278bwB0BcVRB5ZoKqA6VCCZ5s51lq49BobYTBUuzlJqofyqGhaBwWB6iLyCd1cVXXQh
         assert_eq!(err.kind, "refused");
         assert_eq!(err.message, "h0x-core 1.2.3 has no build for plan9-mips");
         assert_eq!(err.hint, "install h0x-core there yourself");
+    }
+
+    /// Runs `test` again in a process of its own, for what it sets there (variables, the umask):
+    /// there, a folder of its own; here, None.
+    fn apart(test: &str) -> Option<std::path::PathBuf> {
+        if let Some(dir) = std::env::var_os("H0X_TEST_APART") {
+            return Some(dir.into());
+        }
+        let dir = std::env::temp_dir().join(format!("h0x core é {}", crate::platform::random_hex()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ran = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("releases::tests::{test}")])
+            .env("H0X_TEST_APART", &dir)
+            .env("H0X_CORE_RELEASES_URL", "http://127.0.0.1")
+            .env("RUST_TEST_NOCAPTURE", "1")
+            .env("no_proxy", "*")
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let (out, err) = (String::from_utf8_lossy(&ran.stdout), String::from_utf8_lossy(&ran.stderr));
+        assert!(ran.status.success() && out.contains("1 passed"), "{out}{err}");
+        None
+    }
+
+    /// A download site in this process: `/<how>/<bytes>`.
+    fn site() -> String {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut busy, mut held) = (true, Vec::new());
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let lines = BufReader::new(&stream).lines().map_while(Result::ok);
+                let head: Vec<String> = lines.take_while(|line| !line.is_empty()).collect();
+                let path = head.first().and_then(|line| line.split(' ').nth(1)).unwrap_or("/");
+                let mut parts = path.split('/').skip(1);
+                let how = parts.next().unwrap_or("");
+                let size: usize = parts.next().and_then(|n| n.parse().ok()).unwrap_or(1000);
+                let length = |n: usize| format!("content-length: {n}\r\n");
+                let chunked = || "transfer-encoding: chunked\r\n".to_string();
+                let (status, headers, body) = match how {
+                    "open" => ("200 OK", String::new(), "x".repeat(size)),
+                    "chunked" => ("200 OK", chunked(), format!("{size:x}\r\n{}\r\n0\r\n\r\n", "x".repeat(size))),
+                    "short" | "stalled" => ("200 OK", length(1000), "x".repeat(500)),
+                    "short-chunk" => ("200 OK", chunked(), format!("3e8\r\n{}", "x".repeat(500))),
+                    "busy" if std::mem::take(&mut busy) => ("503 Service Unavailable", length(0), String::new()),
+                    "list" => {
+                        let list = r#"{"version":"9.9.9","generation":1,"targets":{}}"#;
+                        ("200 OK", length(size), format!("{list}{}", " ".repeat(size - list.len())))
+                    }
+                    _ => ("200 OK", length(size), "x".repeat(size)),
+                };
+                let _ = write!(stream, "HTTP/1.1 {status}\r\nconnection: close\r\n{headers}\r\n{body}");
+                if how == "stalled" {
+                    held.push(stream);
+                }
+            }
+        });
+        url
+    }
+
+    fn files_in(dir: &std::path::Path) -> Vec<std::ffi::OsString> {
+        std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name()).collect()
+    }
+
+    #[test]
+    fn a_download_is_kept_up_to_its_limit_and_leaves_nothing_above_it() {
+        let Some(dir) = apart("a_download_is_kept_up_to_its_limit_and_leaves_nothing_above_it") else { return };
+        let (site, to) = (site(), dir.join("h0x-core.tar.gz"));
+        for how in ["sized", "open", "chunked"] {
+            for (size, fits) in [(1, true), (999, true), (1000, true), (1001, false), (3_000_000, false)] {
+                std::fs::write(&to, "an earlier file").unwrap();
+                let url = format!("{site}/{how}/{size}");
+                let got = super::curl(&url, &to, 1000);
+                if fits {
+                    got.unwrap();
+                    assert_eq!(std::fs::metadata(&to).unwrap().len(), size, "{how} {size}");
+                    continue;
+                }
+                let e = got.unwrap_err();
+                assert_eq!((e.kind.as_str(), e.message), ("unavailable", format!("cannot download {url}")));
+                assert!(files_in(&dir).is_empty(), "{how} {size}: {:?}", files_in(&dir));
+            }
+        }
+    }
+
+    #[test]
+    fn a_download_that_ends_early_leaves_nothing_and_the_next_one_works() {
+        let Some(dir) = apart("a_download_that_ends_early_leaves_nothing_and_the_next_one_works") else { return };
+        let (site, to) = (site(), dir.join("h0x-core.tar.gz"));
+        for how in ["short", "short-chunk"] {
+            let e = super::curl(&format!("{site}/{how}"), &to, 5000).unwrap_err();
+            assert_eq!((e.kind.as_str(), e.message), ("unavailable", format!("cannot download {site}/{how}")));
+            assert!(files_in(&dir).is_empty(), "{how}: {:?}", files_in(&dir));
+            super::curl(&format!("{site}/sized/1000"), &to, 5000).unwrap();
+            assert_eq!(std::fs::read(&to).unwrap(), [b'x'; 1000], "after {how}");
+        }
+    }
+
+    #[test]
+    fn a_site_that_is_busy_once_is_asked_again() {
+        let Some(dir) = apart("a_site_that_is_busy_once_is_asked_again") else { return };
+        let to = dir.join("h0x-core.tar.gz");
+        super::curl(&format!("{}/busy/1000", site()), &to, 1000).unwrap();
+        assert_eq!(std::fs::read(&to).unwrap(), [b'x'; 1000]);
+    }
+
+    #[test]
+    fn a_release_list_of_a_mebibyte_is_read_and_a_larger_one_is_not() {
+        let Some(dir) = apart("a_release_list_of_a_mebibyte_is_read_and_a_larger_one_is_not") else { return };
+        let site = site();
+        for version in [None, Some("9.9.9")] {
+            for (size, fits) in [(1 << 20, true), ((1 << 20) + 1, false)] {
+                unsafe { std::env::set_var("H0X_CORE_RELEASES_URL", format!("{site}/list/{size}")) };
+                let kind = super::manifest(version, &dir).err().map(|e| e.kind);
+                assert_eq!(kind.as_deref(), (!fits).then_some("unavailable"), "{size} {version:?}");
+                assert_eq!(files_in(&dir).is_empty(), !fits, "{size} {version:?}");
+            }
+        }
+    }
+
+    /// The real curl through a stand-in that notes its arguments, then waits 1 s instead of 60 and
+    /// asks once: the wait itself is what the arguments say.
+    #[cfg(unix)]
+    #[test]
+    fn a_stalled_download_ends_and_leaves_nothing() {
+        let Some(dir) = apart("a_stalled_download_ends_and_leaves_nothing") else { return };
+        let (bin, into) = (dir.join("bin"), dir.join("into"));
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&into).unwrap();
+        let path = std::env::var("PATH").unwrap();
+        let script = r#"#!/bin/sh
+PATH=$H0X_TEST_PATH
+printf '%s\n' "$@" > "$H0X_TEST_APART/seen"
+last=
+for a do
+  shift
+  case $last in --speed-time) a=1 ;; --retry) a=0 ;; esac
+  last=$a
+  set -- "$@" "$a"
+done
+exec curl "$@"
+"#;
+        std::fs::write(bin.join("curl"), script).unwrap();
+        std::fs::set_permissions(bin.join("curl"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        unsafe { std::env::set_var("PATH", format!("{}:{path}", bin.display())) };
+        unsafe { std::env::set_var("H0X_TEST_PATH", path) };
+
+        let url = format!("{}/stalled", site());
+        let started = std::time::Instant::now();
+        let e = super::curl(&url, &into.join("h0x-core.tar.gz"), 1000).unwrap_err();
+        assert!(started.elapsed() < std::time::Duration::from_secs(20), "{:?}", started.elapsed());
+        assert_eq!((e.kind.as_str(), e.message), ("unavailable", format!("cannot download {url}")));
+        assert!(files_in(&into).is_empty(), "{:?}", files_in(&into));
+
+        let seen = std::fs::read_to_string(dir.join("seen")).unwrap();
+        let args: Vec<&str> = seen.lines().collect();
+        for pair in [
+            ["--speed-limit", "1024"],
+            ["--speed-time", "60"],
+            ["--max-filesize", "1000"],
+            ["--connect-timeout", "10"],
+            ["--retry", "2"],
+        ] {
+            assert!(args.windows(2).any(|two| two == pair), "{pair:?} in {args:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_download_folder_is_new_and_its_owners_only_whatever_the_umask() {
+        let Some(dir) = apart("a_download_folder_is_new_and_its_owners_only_whatever_the_umask") else { return };
+        // A temporary folder that is not there yet is made.
+        unsafe { std::env::set_var("TMPDIR", dir.join("not/there yet")) };
+        for mask in [0, 0o022, 0o077] {
+            unsafe { libc::umask(mask) };
+            let made = [super::Scratch::new().unwrap(), super::Scratch::new().unwrap()];
+            assert_ne!(made[0].0, made[1].0);
+            for one in &made {
+                let meta = std::fs::symlink_metadata(&one.0).unwrap();
+                let mode = std::os::unix::fs::PermissionsExt::mode(&meta.permissions());
+                assert!(meta.is_dir() && files_in(&one.0).is_empty(), "{mask:o}");
+                assert_eq!(mode & 0o7777, 0o700, "{mask:o}");
+            }
+            let [first, _second] = made;
+            let gone = first.0.clone();
+            drop(first);
+            assert!(!gone.exists());
+        }
     }
 }

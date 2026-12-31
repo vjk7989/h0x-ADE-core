@@ -4,7 +4,7 @@
 use crate::api::CoreInfo;
 use crate::holder_proto::{self as proto, Exit, Goodbye};
 use crate::paths::Paths;
-use crate::paths::{read_state, write_atomic};
+use crate::paths::{advice, read_or_put_aside, read_state, write_atomic};
 use crate::platform::{self, Stream as UnixStream, signal};
 use crate::relay::Relay;
 use crate::terminals::Registry;
@@ -53,6 +53,8 @@ pub struct Core {
 pub struct State {
     pub reg: Registry,
     pub docs: std::collections::BTreeMap<String, crate::api::DocGetResult>,
+    /// Why `docs` could not be read; until it is, documents are neither given nor written.
+    pub docs_unread: Option<String>,
     pub screens: HashMap<u32, Screen>,
     pub relays: HashMap<u32, Relay>,
     pub viewers: HashMap<u32, Vec<Viewer>>,
@@ -87,6 +89,13 @@ pub struct State {
     pub holders: Vec<Link>,
     pub pending: HashMap<u32, oneshot::Sender<Result<crate::terminals::Terminal, String>>>,
     pub killing: HashSet<u32>,
+    /// Being put to sleep, with the agent run and folder to keep, taken before the program ends.
+    pub sleeping: HashMap<u32, (Option<crate::terminals::AgentRun>, Option<String>)>,
+    /// The session last typed into a new shell of each terminal, so no other one resumes it;
+    /// with its agent run until that agent is seen.
+    pub resumed: HashMap<u32, (String, Option<crate::terminals::AgentRun>)>,
+    /// Wakes not yet at their spawn; a sleep cancels them.
+    pub waking: HashSet<u32>,
     pub stopping: bool,
     pub machines: Vec<crate::machines::Machine>,
     /// The line to each machine, by its core id, and the task keeping it up.
@@ -97,15 +106,16 @@ pub struct State {
     /// Cores that dialed in, by id (kept), and the line to each while connected.
     pub peers: std::collections::BTreeMap<String, crate::remote::Peer>,
     pub peer_lines: HashMap<String, (usize, Arc<crate::remote::Line>)>,
-    /// Notes from other machines for parents here, until typed.
-    pub afar_notes: HashMap<u32, Vec<String>>,
     /// Provisional callback grants: (parent, machine) -> (runs pending, keep after failure).
     pub afar_runs: HashMap<(u32, String), (usize, bool)>,
     /// What a machine must hear once its line is back (a parent here finished).
     pub machine_outbox: HashMap<String, Vec<serde_json::Value>>,
     /// When each holder was last reconnected to after our reading of it failed.
     pub relinked: HashMap<String, Instant>,
-    /// Failed relinks still own programs; explicit stop must tell them to exit.
+    /// When a holder was last tried again, and the next pause: one that keeps breaking waits longer.
+    pub relink_pauses: HashMap<String, (Instant, Duration)>,
+    /// Holders that don't answer still own programs: tried again (`keep_trying`), and told to exit by a
+    /// stop. By instance, or by socket path while it is not known.
     pub disconnected: HashMap<String, PathBuf>,
     /// Each connected machine's terminals as seen from here, kept current by
     /// its events: machine id -> address (`rohan/t7`) -> record.
@@ -150,6 +160,20 @@ impl State {
         self.holders.iter().find(|l| l.instance == instance)
     }
 
+    /// Refuses while the holder of terminal `id` does not answer: nothing would reach the program.
+    pub fn reachable(&self, id: u32) -> Result<(), crate::rpc::RpcError> {
+        let t = self.reg.terminals.get(&id).filter(|t| t.is_live());
+        let Some(holder) = t.and_then(|t| t.holder.as_deref()) else { return Ok(()) };
+        if self.holders.iter().any(|l| l.instance == holder) {
+            return Ok(());
+        }
+        Err(crate::rpc::RpcError::new(
+            "unavailable",
+            format!("{} does not answer right now; its program keeps running", crate::terminals::address(id)),
+            "core keeps trying to reach it: try again in a minute, or run h0x-core server restart",
+        ))
+    }
+
     /// The holder new terminals go to.
     pub fn current(&self) -> Option<&Link> {
         self.holders.iter().find(|l| l.current)
@@ -174,10 +198,22 @@ const SAVE_SOON: Duration = Duration::from_secs(2);
 /// loses at most that much of a flood of words. Isolated changes lose nothing.
 const SAVE_PACE: Duration = Duration::from_millis(250);
 const SAVE_BURST: u32 = 4;
-/// At most one reconnect per holder in this long: a failure that comes back is not retried.
+/// At most one reconnect per holder in this long: a failure that comes back waits, longer each time.
 const RELINK_GAP: Duration = Duration::from_secs(5);
-/// How long a reconnect waits for the holder's welcome.
-const RELINK_WAIT: Duration = Duration::from_millis(if cfg!(test) { 200 } else { 5000 });
+const RELINK_GAP_MAX: Duration = Duration::from_secs(60);
+/// How long a holder may take to welcome us.
+const HOLDER_WAIT: Duration = Duration::from_secs(5);
+/// The same for a reconnect.
+const RELINK_WAIT: Duration = if cfg!(test) { Duration::from_millis(200) } else { HOLDER_WAIT };
+
+/// How long a start waits for busy holder pipes, all together; the rest are tried again later.
+const HOLDER_BUSY_WAIT: Duration = Duration::from_secs(2);
+
+/// Whether a failed connect means that no holder is there. Windows: one that is there but accepts
+/// nobody times out.
+fn gone(e: &io::Error) -> bool {
+    e.kind() != io::ErrorKind::TimedOut
+}
 
 pub fn now_ms() -> u64 {
     SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
@@ -198,14 +234,13 @@ fn finish_reason(killed: bool, stopping: bool, host_shutdown: bool) -> &'static 
 impl Core {
     pub fn start(paths: Paths, info: CoreInfo) -> io::Result<Arc<Core>> {
         let reg: Registry = read_state(&paths.state.join("terminals.json"))?;
-        let docs_path = paths.state.join("docs.json");
-        let docs = read_state(&docs_path).unwrap_or_else(|e| {
-            let _ = writeln!(io::stderr(), "core: cannot load documents, starting empty: {e}");
-            if let Err(e) = std::fs::rename(&docs_path, paths.state.join("docs.json.bad")) {
-                let _ = writeln!(io::stderr(), "core: cannot quarantine documents: {e}");
+        let (docs, docs_unread) = match read_or_put_aside(&paths.state.join("docs.json")) {
+            Ok(docs) => (docs, None),
+            Err(e) => {
+                let _ = writeln!(io::stderr(), "core: cannot read documents: {e}");
+                (Default::default(), Some(advice(&e)))
             }
-            Default::default()
-        });
+        };
         std::fs::create_dir_all(paths.state.join("screens"))?;
         let machines = read_state(&paths.state.join("machines.json"))?;
         let peers = read_state(&paths.state.join("peers.json"))?;
@@ -217,7 +252,7 @@ impl Core {
             restart: Default::default(),
             registry_writer: RegistryWriter::new(paths.state.join("terminals.json"))?,
             paths,
-            state: Mutex::new(State { reg, docs, machines, peers, ..Default::default() }),
+            state: Mutex::new(State { reg, docs, docs_unread, machines, peers, ..Default::default() }),
             changed: Notify::new(),
             jobs,
             jobs_rx: Mutex::new(Some(jobs_rx)),
@@ -291,6 +326,13 @@ impl Core {
         })
     }
 
+    /// What can't be saved now and what a person can do about it; None while saving works.
+    pub fn save_error(&self, st: &State) -> Option<String> {
+        let terminals = self.registry_writer.error().map(|why| format!("Terminals can't be saved: {why}"));
+        let docs = || st.docs_unread.as_ref().map(|why| format!("Saved spaces and tabs can't be read: {why}"));
+        Some(format!("{} Folder: {}", terminals.or_else(docs)?, self.paths.state.display()))
+    }
+
     /// Return the action's observed result even when a registry write failed.
     pub async fn flush_observed(&self) -> Result<(), crate::rpc::RpcError> {
         self.wait_for_save().await.map(drop)
@@ -342,11 +384,18 @@ impl Core {
     }
 
     fn start_holder(self: &Arc<Self>) -> io::Result<()> {
-        let _starting = self.holder_start.lock().unwrap_or_else(|p| p.into_inner());
-        if self.lock().stopping || self.restart.load(std::sync::atomic::Ordering::SeqCst) {
-            return Err(io::Error::other("the core is stopping or restarting"));
+        let ready = || {
+            if self.lock().stopping || self.restart.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(io::Error::other("the core is stopping or restarting"));
+            }
+            Ok(self.lock().current().is_some())
+        };
+        // First without `holder_start`: another holder that doesn't answer may hold that for a while.
+        if ready()? {
+            return Ok(());
         }
-        if self.lock().current().is_some() {
+        let _starting = self.holder_start.lock().unwrap_or_else(|p| p.into_inner());
+        if ready()? {
             return Ok(());
         }
         // 8 hex: unique enough among one session's holders, and socket paths are short (macOS: 104 bytes).
@@ -354,7 +403,7 @@ impl Core {
             format!("{}{}.sock", self.holder_prefix(), &crate::platform::random_hex()[..crate::paths::HOLDER_ID]);
         crate::client::spawn_detached(&self.paths, &["hold", "--socket", &socket], "holder.log")?;
         let stream = crate::client::wait_for_socket(socket.as_ref(), "holder").map_err(io::Error::other)?;
-        self.take_over(stream, true, socket.as_ref(), None).map(drop)
+        self.take_over(stream, true, socket.as_ref(), HOLDER_WAIT).map(drop)
     }
 
     /// Holder sockets are `<session>.holder.<id>.sock`, next to `<session>.holder.sock`
@@ -365,33 +414,72 @@ impl Core {
     }
 
     /// At startup: adopt from every holder still running. Live records no holder
-    /// runs any more ended with it (a reboot, a killed holder).
+    /// runs any more ended with it (a reboot, a killed holder). A holder that doesn't answer is
+    /// tried again later; what it may run stays live until then.
     fn attach_all(self: &Arc<Self>) -> io::Result<()> {
         let prefix = self.holder_prefix();
         let dir = self.paths.holder_socket.parent().expect("socket has a dir");
-        let mut sockets: Vec<PathBuf> = std::fs::read_dir(dir)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| {
-                let p = p.display().to_string();
-                p == self.paths.holder_socket.display().to_string() || (p.starts_with(&prefix) && p.ends_with(".sock"))
-            })
-            .collect();
+        // A listing that fails must not pass for "no holders": every terminal would be ended.
+        let failed = |e: io::Error| io::Error::new(e.kind(), format!("cannot look for holders: {e}"));
+        let older = platform::older_names(&self.paths.state, &prefix);
+        let mut sockets = Vec::new();
+        for entry in std::fs::read_dir(dir).map_err(failed)? {
+            let path = entry.map_err(failed)?.path();
+            let p = path.display().to_string();
+            if p == self.paths.holder_socket.display().to_string()
+                || (std::iter::once(&prefix).chain(&older).any(|x| p.starts_with(x)) && p.ends_with(".sock"))
+            {
+                sockets.push(path);
+            }
+        }
         sockets.sort();
         let mut adopted = HashSet::new();
+        let mut silent = Vec::new();
+        // Anyone can keep pipes by these names busy: one wait for all of them.
+        let until = Instant::now() + HOLDER_BUSY_WAIT;
         for socket in sockets {
-            match platform::connect(&socket) {
-                Ok(stream) => adopted.extend(self.take_over(stream, false, &socket, None)?),
-                Err(_) => {
+            let taken = match platform::connect_by(&socket, until) {
+                Ok(stream) => self.take_over(stream, false, &socket, HOLDER_WAIT),
+                Err(e) if gone(&e) => {
                     platform::remove_endpoint(&socket); // its holder is gone
+                    continue;
+                }
+                Err(e) => Err(e),
+            };
+            match taken {
+                Ok(ids) => adopted.extend(ids),
+                Err(e) => {
+                    let _ = writeln!(
+                        io::stderr(),
+                        "core: holder {} does not answer, trying again later: {e}",
+                        socket.display()
+                    );
+                    silent.push(socket);
                 }
             }
         }
         let mut st = self.lock();
-        let lost: Vec<u32> =
-            st.reg.terminals.values().filter(|t| t.is_live() && !adopted.contains(&t.id())).map(|t| t.id()).collect();
+        let unowned = st.reg.terminals.values().filter(|t| t.is_live() && !adopted.contains(&t.id()));
+        // A silent holder may run whatever no other one answers for.
+        let (waiting, lost): (Vec<_>, Vec<_>) = unowned.partition(|t| {
+            let known = |h: &String| st.holders.iter().any(|l| l.instance == *h);
+            !silent.is_empty() && t.holder.as_ref().is_some_and(|h| !known(h))
+        });
+        let ids = |ts: Vec<&crate::terminals::Terminal>| ts.iter().map(|t| t.id()).collect::<Vec<u32>>();
+        let (waiting, lost) = (ids(waiting), ids(lost));
+        for id in waiting {
+            let t = &st.reg.terminals[&id];
+            let saved = std::fs::read(self.snapshot_path(id)).ok();
+            let screen = saved
+                .and_then(|bytes| Screen::restore(&bytes, self.history_bytes()))
+                .unwrap_or_else(|| Screen::new(t.cols, t.rows, self.history_bytes()));
+            st.screens.insert(id, screen);
+        }
+        for socket in silent {
+            let key = socket.display().to_string();
+            st.disconnected.insert(key.clone(), socket.clone());
+            self.keep_trying(key, socket);
+        }
         for id in lost {
             self.record_finish(&mut st, id, Exit { code: None, signal: None }, "stopped_by_restart");
         }
@@ -412,14 +500,23 @@ impl Core {
     }
 
     /// Takes over one holder and adopts what it runs; returns the adopted ids.
-    /// `answered` is dropped once the holder's welcome and tails are in.
+    /// A holder that has not sent its welcome and tails after `wait` is given up.
     fn take_over(
         self: &Arc<Self>,
         mut stream: UnixStream,
         require_current: bool,
         path: &std::path::Path,
-        answered: Option<mpsc::Sender<()>>,
+        wait: Duration,
     ) -> io::Result<Vec<u32>> {
+        // Past the deadline its link is cut, which ends the reads (no read timeouts on Windows).
+        // Only the handshake is timed: what follows it is ours, however slow.
+        let (answered, waiting) = mpsc::channel::<()>();
+        let watch = stream.try_clone()?;
+        std::thread::spawn(move || {
+            if waiting.recv_timeout(wait) == Err(mpsc::RecvTimeoutError::Timeout) {
+                let _ = watch.shutdown(std::net::Shutdown::Both);
+            }
+        });
         std::io::Write::write_all(
             &mut stream,
             &proto::json_frame(proto::HELLO, 0, &proto::Hello { version: proto::VERSION, tail_offsets: true }),
@@ -463,9 +560,12 @@ impl Core {
             st.disconnected.remove(&welcome.instance);
             st.holders.push(link);
             let adopted = self.adopt(&mut st, &welcome, tails);
+            // Viewers saw nothing of what was printed while the link was down.
+            adopted.0.iter().for_each(|&id| self.repaint(&mut st, id));
             self.save(&st);
             adopted
         };
+        self.changed.notify_waiters();
         let core = self.clone();
         let (instance, path) = (welcome.instance, path.to_path_buf());
         std::thread::spawn(move || core.read_holder(stream, instance, path));
@@ -551,9 +651,11 @@ impl Core {
                 let (turn, was, since) = (rec.turn, rec.status.as_ref().map(|s| s.state.clone()), rec.status_ms);
                 let facts = |t: &crate::terminals::Terminal| (t.status.clone(), t.records.clone(), t.reported);
                 let heard = facts(rec);
+                let reporter = rec.reporter;
                 for r in &reports {
                     crate::status::apply(rec, r);
                 }
+                rec.reporter = reporter; // old reports again, not news of who is in front
                 let now = rec.status.as_ref().map(|s| s.state.clone());
                 rec.turn = turn + (was.as_deref() == Some("working") && now.as_deref() != Some("working")) as u64;
                 if now == was {
@@ -626,17 +728,25 @@ impl Core {
             // writing to us only lets go when our end is gone, not just shut down.
             drop(link);
             drop(stream);
-            if let Ok(stream) = platform::connect(&socket) {
+            let there = match platform::connect(&socket) {
                 // A holder on its way out can still take a connection as its link closes:
                 // one that then refuses the next is gone.
-                if self.relink(stream, &instance, &socket) || !closed || platform::connect(&socket).is_ok() {
-                    return;
+                Ok(stream) => {
+                    self.relink(stream, &instance, &socket)
+                        || !closed
+                        || platform::connect(&socket).err().is_none_or(|e| !gone(&e))
                 }
-                st = self.lock();
-                st.disconnected.remove(&instance);
-            } else {
-                st = self.lock();
+                Err(e) if gone(&e) => false,
+                Err(_) => {
+                    self.leave(&instance, &socket);
+                    true
+                }
+            };
+            if there {
+                return;
             }
+            st = self.lock();
+            st.disconnected.remove(&instance);
         }
         // The holder is gone (drained, or died), and with it every program it ran.
         let theirs: Vec<u32> = st.reg.terminals.values().filter(|t| owns_live(t)).map(|t| t.id()).collect();
@@ -655,48 +765,113 @@ impl Core {
     }
 
     /// Takes over a holder that still answers after its link ended; true if it did. If
-    /// that fails (a panic replaying its tails), or keeps happening, it is left alone:
-    /// its programs run on, for the next core start to adopt.
+    /// that fails (a panic replaying its tails), or keeps happening, it is left alone for
+    /// a while: its programs run on.
     fn relink(self: &Arc<Self>, stream: UnixStream, instance: &str, socket: &std::path::Path) -> bool {
         let last = self.lock().relinked.insert(instance.into(), Instant::now());
-        let ours = stream.try_clone();
-        // A holder that doesn't answer must not keep `holder_start` (runs, stops) waiting:
-        // past the deadline its link is cut, which ends the wait (no read timeouts on Windows).
-        // Only the handshake is timed: what follows it is ours, however slow.
-        let (answered, waiting) = mpsc::channel::<()>();
-        if let Ok(watch) = stream.try_clone() {
-            std::thread::spawn(move || {
-                if waiting.recv_timeout(RELINK_WAIT) == Err(mpsc::RecvTimeoutError::Timeout) {
-                    let _ = watch.shutdown(std::net::Shutdown::Both);
-                }
-            });
-        }
-        let taken = last.is_none_or(|at| at.elapsed() >= RELINK_GAP)
-            && matches!(
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.take_over(
-                    stream,
-                    false,
-                    socket,
-                    Some(answered)
-                ))),
-                Ok(Ok(_))
-            );
-        if taken {
+        if last.is_none_or(|at| at.elapsed() >= RELINK_GAP) && self.taken_back(stream, socket) {
             let _ = writeln!(io::stderr(), "core: lost the link to holder {instance}, reconnected");
             return true;
         }
-        let _ = writeln!(
-            io::stderr(),
-            "core: lost the link to holder {instance} for good; its terminals wait for the next core start"
-        );
+        self.leave(instance, socket);
+        false
+    }
+
+    /// `take_over` for a holder we had before; false if it fails or panics.
+    fn taken_back(self: &Arc<Self>, stream: UnixStream, socket: &std::path::Path) -> bool {
+        let ours = stream.try_clone();
+        let take = || self.take_over(stream, false, socket, RELINK_WAIT);
+        if matches!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(take)), Ok(Ok(_))) {
+            return true;
+        }
         // Closed, so the holder sees us leave instead of waiting on a link nobody reads.
         if let Ok(ours) = ours {
             let _ = ours.shutdown(std::net::Shutdown::Both);
         }
+        false
+    }
+
+    /// Leaves a holder that does not take us back for now; its terminals stay live, out of reach.
+    fn leave(self: &Arc<Self>, instance: &str, socket: &std::path::Path) {
+        let _ = writeln!(io::stderr(), "core: lost the link to holder {instance}; trying again later");
         let mut st = self.lock();
         st.holders.retain(|l| l.instance != instance);
         st.disconnected.insert(instance.into(), socket.to_path_buf());
-        false
+        let theirs = st.reg.terminals.values().filter(|t| t.is_live() && t.holder.as_deref() == Some(instance));
+        for v in theirs.filter_map(|t| st.viewers.get(&t.id())).flatten() {
+            // CAN first: the link may have broken mid-sequence, which would swallow this.
+            let notice = b"\x18\r\n[this terminal does not answer; reconnecting, keys are not received until then]\r\n";
+            v.conn.with(|out| {
+                out.data(v.channel, notice);
+            });
+        }
+        drop(st);
+        self.keep_trying(instance.into(), socket.to_path_buf());
+    }
+
+    /// Tries a holder in `disconnected` again, with growing pauses, until it answers or is gone.
+    fn keep_trying(self: &Arc<Self>, key: String, socket: PathBuf) {
+        let core = Arc::downgrade(self);
+        std::thread::spawn(move || {
+            let mut pause = {
+                let Some(core) = core.upgrade() else { return };
+                let st = core.lock();
+                let last = st.relink_pauses.get(&key).filter(|(at, _)| at.elapsed() < RELINK_GAP_MAX * 5);
+                last.map_or(RELINK_GAP, |(_, pause)| *pause)
+            };
+            loop {
+                std::thread::sleep(pause);
+                pause = (pause * 2).min(RELINK_GAP_MAX);
+                // Not during a stop: a connection of ours must not get in its goodbye's way.
+                if core
+                    .upgrade()
+                    .is_none_or(|c| c.lock().stopping || c.restart.load(std::sync::atomic::Ordering::SeqCst))
+                {
+                    return;
+                }
+                // Before `holder_start`: a holder that accepts nobody can hold this up.
+                let found = platform::connect(&socket);
+                let Some(core) = core.upgrade() else { return };
+                let _starting = core.holder_start.lock().unwrap_or_else(|p| p.into_inner());
+                {
+                    let mut st = core.lock();
+                    let stops = st.stopping || core.restart.load(std::sync::atomic::Ordering::SeqCst);
+                    if stops || !st.disconnected.contains_key(&key) {
+                        return;
+                    }
+                    st.relink_pauses.insert(key.clone(), (Instant::now(), pause));
+                }
+                let (settled, how) = match found {
+                    Ok(stream) => (core.taken_back(stream, &socket), "reconnected"),
+                    Err(e) => (gone(&e), "it is gone"),
+                };
+                if settled {
+                    let _ = writeln!(io::stderr(), "core: holder {key}: {how}");
+                    core.lock().disconnected.remove(&key);
+                    core.end_unowned();
+                    return;
+                }
+            }
+        });
+    }
+
+    /// Ends live records whose holder is neither linked nor tried again. Call with `holder_start`
+    /// held: no link is between the two then.
+    fn end_unowned(&self) {
+        let mut st = self.lock();
+        // One that never said its name may own any of them.
+        if st.disconnected.iter().any(|(key, socket)| *key == socket.display().to_string()) {
+            return;
+        }
+        let owned = |h: &String| st.holders.iter().any(|l| l.instance == *h) || st.disconnected.contains_key(h);
+        let unowned = |t: &&crate::terminals::Terminal| t.is_live() && t.holder.as_ref().is_some_and(|h| !owned(h));
+        let lost: Vec<u32> = st.reg.terminals.values().filter(unowned).map(|t| t.id()).collect();
+        self.sweep_in_background(lost.iter().filter_map(|id| st.reg.terminals[id].scope.clone()).collect());
+        for id in lost {
+            self.record_finish(&mut st, id, Exit { code: None, signal: None }, "holder_lost");
+        }
+        self.save(&st);
+        self.changed.notify_waiters();
     }
 
     /// Handles the holder's frames until it says goodbye (true) or the link ends (false).
@@ -744,8 +919,10 @@ impl Core {
         // always comes before `finished`.
         let waiting = st.pending.get(&id).is_some_and(|tx| !tx.is_closed());
         let result = match (result, st.reg.terminals.get_mut(&id)) {
-            (Ok(pid), Some(t)) if t.is_live() => {
+            // A sleeping one without a holder was ended while its wake was starting it.
+            (Ok(pid), Some(t)) if t.is_live() && !(t.asleep && t.holder.is_none()) => {
                 let restarted = t.reason.is_some();
+                let woke = std::mem::take(&mut t.asleep);
                 t.pid = Some(pid);
                 t.program_started_ms = Some(now_ms());
                 t.reason = None;
@@ -754,6 +931,9 @@ impl Core {
                 let created = t.clone();
                 let public = serde_json::to_value(crate::terminals::Public(created.clone())).unwrap_or_default();
                 self.emit(st, if restarted { "restarted" } else { "created" }, id, public);
+                if woke {
+                    self.emit(st, "asleep", id, serde_json::json!({"asleep": false}));
+                }
                 self.save(st);
                 Ok(created)
             }
@@ -788,7 +968,10 @@ impl Core {
     }
 
     pub(crate) fn record_finish(&self, st: &mut State, id: u32, exit: Exit, reason: &str) {
-        if !st.reg.terminals.get(&id).is_some_and(|t| t.is_live()) {
+        let Some(t) = st.reg.terminals.get_mut(&id).filter(|t| t.is_live()) else { return };
+        if t.asleep && !st.killing.contains(&id) {
+            // A wake's shell went with its holder, or the core is stopping: still asleep.
+            (t.holder, t.pid) = (None, None);
             return;
         }
         let reason = if st.killing.remove(&id) {
@@ -800,8 +983,14 @@ impl Core {
         };
         if let Some(t) = st.reg.terminals.get_mut(&id) {
             t.first_task_turn = None;
+            t.asleep = false;
             let change = crate::status::reset(t);
             self.status_changed(st, id, change);
+        }
+        if let Some(kept) = st.sleeping.remove(&id)
+            && reason != "killed"
+        {
+            return self.put_to_sleep(st, id, kept);
         }
         st.reg.finish(id, exit.code, exit.signal, reason, now_ms());
         let finished_ms = st.reg.terminals.get(&id).and_then(|t| t.finished_ms);
@@ -817,6 +1006,17 @@ impl Core {
             let _ = self.jobs.send(crate::notes::Job::Orphaned(id));
             crate::remote::orphaned_afar(self, st, id); // before `--rm` forgets where it reached
         }
+        self.close_screen(st, id, &end);
+        // `--rm`: gone now, unless someone is waiting to read how it ended.
+        let rm = !st.waited(id) && st.reg.terminals.get(&id).is_some_and(|t| !t.is_live() && t.rm);
+        if rm {
+            self.remove(st, id);
+        }
+        self.prune(st);
+    }
+
+    /// Ends the viewers of a terminal whose program is gone, and keeps its last screen on disk.
+    pub(crate) fn close_screen(&self, st: &mut State, id: u32, end: &serde_json::Value) {
         if let (Some(relay), Some(screen)) = (st.relays.get_mut(&id), st.screens.get_mut(&id)) {
             relay.flush(screen);
         }
@@ -830,12 +1030,6 @@ impl Core {
         {
             let _ = writeln!(io::stderr(), "core: cannot save screen of {}: {e}", crate::terminals::address(id));
         }
-        // `--rm`: gone now, unless someone is waiting to read how it ended.
-        let rm = !st.waited(id) && st.reg.terminals.get(&id).is_some_and(|t| !t.is_live() && t.rm);
-        if rm {
-            self.remove(st, id);
-        }
-        self.prune(st);
     }
 
     /// Forgets finished terminals past their retention. Runs when one finishes,
@@ -861,6 +1055,7 @@ impl Core {
         // Gone before it is announced: a fresh snapshot for a subscriber that
         // fell behind must not bring it back.
         let Some(was) = st.reg.terminals.remove(&id) else { return };
+        st.reg.afar_notes.remove(&id);
         self.emit_from(st, "removed", id, serde_json::json!({}), Some(&was));
         let _ = std::fs::remove_file(self.snapshot_path(id));
         let _ = std::fs::remove_dir_all(crate::put::dir(&self.paths.state, id));
@@ -891,10 +1086,11 @@ impl Core {
 
     /// Hang up, then escalate. Returns once the program ended or KILL timed out.
     pub async fn kill(&self, ids: &[u32]) {
-        let all_done = |st: &State| {
-            ids.iter().all(|id| !st.reg.terminals.get(id).is_some_and(|t| t.is_live() && t.holder.is_some()))
+        // `scope` names the program: a wake may start another one before this looks again.
+        let running = |st: &State, (id, scope): &(u32, Option<String>)| {
+            st.reg.terminals.get(id).is_some_and(|t| t.is_live() && t.holder.is_some() && t.scope == *scope)
         };
-        {
+        let asked: Vec<(u32, Option<String>)> = {
             let mut st = self.lock();
             for &id in ids {
                 if st
@@ -912,15 +1108,16 @@ impl Core {
                 }
             }
             self.save(&st);
-        }
+            ids.iter().filter_map(|id| Some((*id, st.reg.terminals.get(id)?.scope.clone()))).collect()
+        };
         for (signal, wait) in [(signal::HUP, 500), (signal::TERM, 500), (signal::KILL, 2000)] {
             {
                 let st = self.lock();
-                for &id in ids {
-                    self.signal(&st, id, signal);
+                for program in asked.iter().filter(|p| running(&st, p)) {
+                    self.signal(&st, program.0, signal);
                 }
             }
-            if self.wait_for(Duration::from_millis(wait), all_done).await {
+            if self.wait_for(Duration::from_millis(wait), |st| !asked.iter().any(|p| running(st, p))).await {
                 return;
             }
         }

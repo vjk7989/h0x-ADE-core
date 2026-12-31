@@ -176,6 +176,22 @@ const SECRETS: &[&str] = &[
     ".claude/.credentials.json",
 ];
 
+/// Login files, by the end of their path.
+pub const KEY_FILES: &[&str] = &[
+    ".netrc",
+    "_netrc",
+    ".git-credentials",
+    ".pypirc",
+    ".docker/config.json",
+    ".config/gh/hosts.yml",
+    ".config/git/credentials",
+    ".cargo/credentials",
+    ".cargo/credentials.toml",
+    ".gem/credentials",
+    ".claude/.credentials.json",
+    ".claude/credentials.json",
+];
+
 /// Is this path one of the secret files (ssh keys, cloud logins, .env, .netrc ...)?
 pub fn secret_file(path: &str, place: &Place) -> bool {
     let mut full = resolve(path, &place.project, place).to_lowercase();
@@ -210,25 +226,19 @@ fn secret_path(full: &str, place: &Place) -> bool {
         let public = name.ends_with(".pub") || name.starts_with("known_hosts");
         return !public && !matches!(name, "config" | "authorized_keys");
     }
+    // The remote-control bridge's keys and pairing state.
+    let bridge = [".config", "appdata/roaming", "application support"];
+    if bridge.iter().any(|config| has(&format!("{config}/h0x-core/bridge"))) {
+        return true;
+    }
     if has(".aws") || has(".azure") || has(".config/gcloud") || has(".kube") || has("appdata/roaming/gcloud") {
         return true;
     }
-    if matches!(name, ".netrc" | "_netrc" | ".git-credentials" | ".pypirc" | "key4.db" | "logins.json" | "login data") {
+    if matches!(name, "key4.db" | "logins.json" | "login data") || full.ends_with("/github cli/hosts.yml") {
         return true;
     }
-    let endings = [
-        "/.docker/config.json",
-        "/.config/gh/hosts.yml",
-        "/github cli/hosts.yml",
-        "/.config/git/credentials",
-        "/.cargo/credentials",
-        "/.cargo/credentials.toml",
-        "/.gem/credentials",
-        "/.claude/.credentials.json",
-        "/.claude/credentials.json",
-    ];
     full.starts_with("/proc/") && name == "environ"
-        || endings.iter().any(|e| full.ends_with(e))
+        || KEY_FILES.iter().any(|file| full.strip_suffix(file).is_some_and(|folder| folder.ends_with('/')))
         || full == format!("{}/.npmrc", place.home.to_lowercase())
 }
 

@@ -153,6 +153,7 @@ impl Gate {
     /// Viewer bytes: straight through, or held while an agent types.
     /// Only human input resets the quiet period.
     pub fn viewer(&mut self, bytes: &[u8], human: bool) -> Vec<u8> {
+        let human = human && !(self.sequence.is_empty() && !self.pasting && only_moves_and_focus(bytes));
         if human {
             self.last_human = Some(Instant::now());
             self.track(bytes);
@@ -165,6 +166,30 @@ impl Gate {
             bytes.to_vec()
         }
     }
+}
+
+/// Whether `bytes` are only mouse moves with no button held and focus changes.
+fn only_moves_and_focus(mut bytes: &[u8]) -> bool {
+    // Motion (32) with no button (3), not the wheel or extra buttons (64, 128).
+    let moved = |code: u8| code & (32 | 3 | 64 | 128) == 32 | 3;
+    if bytes.is_empty() {
+        return false;
+    }
+    while !bytes.is_empty() {
+        let Some(rest) = bytes.strip_prefix(b"\x1b[") else { return false };
+        let len = match rest {
+            [b'I' | b'O', ..] => Some(1),
+            [b'M', code, _, _, ..] => code.checked_sub(32).filter(|c| moved(*c)).map(|_| 4),
+            [b'<', report @ ..] => report.iter().position(|b| matches!(b, b'M' | b'm')).and_then(|end| {
+                let code = std::str::from_utf8(&report[..end]).ok()?.split(';').next()?.parse().ok()?;
+                moved(code).then_some(end + 2)
+            }),
+            _ => None,
+        };
+        let Some(len) = len else { return false };
+        bytes = &rest[len..];
+    }
+    true
 }
 
 pub enum Step {
@@ -280,6 +305,7 @@ impl Core {
                         )
                     })?;
                     t.check_program()?;
+                    st.reachable(id)?;
                     let left = st.gates.get(&id).map_or(Duration::ZERO, |g| g.wait(quiet, submits));
                     if left.is_zero() {
                         let prepared = prepare(&st, t)?;
@@ -357,8 +383,8 @@ impl Core {
     }
 
     /// `send` asked by `from`, if a terminal or a machine. From a child: unless `force`, it is
-    /// refused when `id` started it and is at its command line, where the text would run as a
-    /// command. From a machine: it is refused unless a reporting agent is in front.
+    /// refused when `id` started it and its agent is not known to be in front: at a command line
+    /// the text would run as a command. From a machine: it is refused unless a reporting agent is in front.
     pub(crate) async fn send_from(
         &self,
         from: Option<Asker>,
@@ -396,15 +422,15 @@ impl Core {
                 };
                 if !force
                     && child.is_some_and(|c| c.parent.as_deref() == Some(t.address.as_str()))
-                    && crate::foreground::at_command_line(t)
+                    && crate::foreground::agent_left(t)
                 {
                     return Err(RpcError::new(
                         "at_shell",
-                        format!("{} is at its command line, its agent has ended", crate::terminals::address(id)),
+                        format!("{} is not known to have its agent in front", crate::terminals::address(id)),
                         "the report is kept; nothing was typed",
                     ));
                 }
-                if matches!(from, Some(Asker::Machine)) && (!t.reported || crate::foreground::at_command_line(t)) {
+                if matches!(from, Some(Asker::Machine)) && (!t.reported || crate::foreground::agent_left(t)) {
                     return Err(RpcError::new(
                         "at_shell",
                         format!("{} has no reporting agent in front to take this", crate::terminals::address(id)),
@@ -450,7 +476,9 @@ impl Core {
                 let paste = if first_task { Step::FirstTask(bytes) } else { Step::Write(bytes) };
                 let submit = if force { Step::Write(submit) } else { Step::Submit(submit) };
                 let steps = vec![paste, Step::Pause(gap), submit];
-                Ok(((word, t.turn, t.reported), steps))
+                // A shell its agent left behind reports nothing.
+                let reported = t.reported && !crate::foreground::at_command_line(t);
+                Ok(((word, t.turn, reported), steps))
             })
             .await?;
         let started = if reported {
@@ -520,7 +548,8 @@ impl Core {
             let st = self.lock();
             let t = st.reg.terminals.get(&id).ok_or_else(|| RpcError::new("not_found", "terminal removed", ""))?;
             t.check_program()?;
-            (t.reported, t.pid.unwrap_or(0) as i32)
+            // Once its agent has ended it is a shell again: ctrl+c, and watch the foreground.
+            (t.reported && !crate::foreground::at_command_line(t), t.pid.unwrap_or(0) as i32)
         };
         let before = if reported { -1 } else { self.foreground(id).await };
         let key = self
@@ -565,9 +594,11 @@ impl Core {
         let (tx, rx) = tokio::sync::oneshot::channel();
         {
             let mut st = self.lock();
-            st.foreground.entry(id).or_default().push(tx);
             let Some(link) = st.link(id) else { return -1 };
             link.send(&proto::frame(proto::FOREGROUND, id, &[]));
+            let asked = st.foreground.entry(id).or_default();
+            asked.retain(|tx| !tx.is_closed()); // a holder that never answers
+            asked.push(tx);
         }
         tokio::time::timeout(Duration::from_secs(1), rx).await.ok().and_then(Result::ok).unwrap_or(-1)
     }
@@ -936,6 +967,131 @@ mod tests {
             let gate = st.gates.get_mut(&id).unwrap();
             assert!(!gate.busy && gate.held.is_empty(), "{how}, {word}: still held");
             assert_eq!(gate.viewer(b"r", true), b"r", "{how}, {word}: typing works");
+        }
+        drop(core);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn mouse_moves_and_focus_reports_are_not_typing() {
+        let typed_first = |bytes: &[&[u8]]| {
+            let mut g = Gate::default();
+            for part in bytes {
+                assert_eq!(g.viewer(part, true), *part, "it still reaches the program");
+            }
+            g.last_human.is_some()
+        };
+        for passive in [
+            &b"\x1b[I"[..],
+            b"\x1b[O",
+            b"\x1b[<35;1;1M",
+            b"\x1b[<35;300;120m",
+            b"\x1b[<63;5;5M",   // with shift, alt and ctrl
+            b"\x1b[MC!!",       // 32 + 35, at 1;1
+            b"\x1b[M_\xff\xff", // with every modifier, at the far corner
+            b"\x1b[<35;1;1M\x1b[<35;2;1M\x1b[I\x1b[MC!!",
+        ] {
+            assert!(!typed_first(&[passive]), "{passive:?}");
+        }
+        for active in [
+            &[&b"\x1b[<0;1;1M"[..]][..], // a press, its release, a drag, the wheel, an extra button
+            &[b"\x1b[<0;1;1m"],
+            &[b"\x1b[<32;1;1M"],
+            &[b"\x1b[<64;1;1M"],
+            &[b"\x1b[<99;1;1M"],
+            &[b"\x1b[<163;1;1M"],
+            &[b"\x1b[M !!"],
+            &[b"\x1b[M@!!"],
+            &[b"\x1b[I", b"a"],
+            &[b"\x1b[Ia"],
+            &[b"\x1b[<35;1;1M\r"],
+            &[b"\x1b[A"],
+            &[b"\x1b"],
+            &[b"\x1b[<35;1"], // not whole: it may become anything
+            &[b"\x1b[MC!"],
+            &[b"\x1b[<;1;1M"],
+            &[b"\x1b[<M"],
+            &[b"\x1b[200~", b"\x1b[I"], // pasted text
+        ] {
+            assert!(typed_first(active), "{active:?}");
+        }
+
+        // Neither a note nor a draft waits longer for them, and none counts as a person's key while an agent types.
+        let mut g = Gate::default();
+        g.viewer(b"hey", true);
+        let (at, draft) = (g.last_human, g.draft);
+        g.viewer(b"\x1b[<35;1;1M\x1b[O", true);
+        assert_eq!((g.last_human, g.draft, g.draft_ended), (at, draft, false));
+        g.viewer(b"\r", true);
+        g.viewer(b"\x1b[<35;2;1M", true);
+        assert!(g.draft_ended && g.wait(Duration::from_secs(3), true) <= PASTE_GAP);
+        g.set_busy(true);
+        assert!(g.viewer(b"\x1b[I", true).is_empty());
+        assert!(!g.has_held());
+        assert_eq!(g.set_busy(false), b"\x1b[I", "held, not dropped");
+    }
+
+    /// A shell whose agent ended, or the agent itself, in front: what a send and an interrupt make of it.
+    #[tokio::test(start_paused = true)]
+    async fn a_send_and_an_interrupt_treat_the_prompt_an_agent_left_as_a_shell() {
+        use proto::{FOREGROUND, INPUT, frame};
+        let root = crate::platform::test_scratch().join(format!("h0x-core-input-{}", crate::platform::random_hex()));
+        let paths = crate::paths::Paths {
+            socket: root.join("core.sock"),
+            holder_socket: root.join("holder.sock"),
+            state: root.clone(),
+            config: root.join("config.toml"),
+        };
+        paths.create_dirs().unwrap();
+        let info = crate::api::CoreInfo { id: "here".into(), name: "here".into() };
+        let core = Core::start(paths, info).unwrap();
+        for (name, shell) in [("zsh", true), ("pwsh.exe", true), ("claude", false)] {
+            let (link, frames) = crate::runtime::Link::fake(name);
+            let id = {
+                let mut st = core.lock();
+                let new = crate::terminals::NewTerminal { argv: vec![name.into()], ..Default::default() };
+                let id = st.reg.create(new, 0).unwrap();
+                st.screens.insert(id, ghostty_vt::Terminal::new(80, 24, 1 << 16));
+                st.holders.push(link);
+                let t = st.reg.terminals.get_mut(&id).unwrap();
+                (t.holder, t.pid, t.reported, t.reporter) = (Some(name.into()), Some(7), true, Some(7));
+                let argv = vec![name.to_string()];
+                t.foreground = Some(crate::foreground::Foreground { pid: 7, name: name.into(), argv, cwd: "/".into() });
+                id
+            };
+            let start = tokio::time::Instant::now();
+            let sent = core.send(id, "ls", false, None).await.map_err(|e| e.message).unwrap();
+            assert_eq!(sent.started, (!shell).then_some(false), "{name}: a shell reports no start");
+            assert_eq!(start.elapsed() < started_window(), shell, "{name}: nor is one waited for");
+            assert_eq!(
+                frames.try_iter().collect::<Vec<_>>(),
+                [&b"ls"[..], b"\r"].map(|b| frame(INPUT, id, b)),
+                "{name}"
+            );
+
+            // The shell runs a job until ctrl+c arrives.
+            let mut typed = Vec::new();
+            let answering = async {
+                loop {
+                    for f in frames.try_iter() {
+                        if f[0] == FOREGROUND {
+                            let front = if typed.is_empty() { 99 } else { 7 };
+                            for asked in core.lock().foreground.remove(&id).unwrap_or_default() {
+                                let _ = asked.send(front);
+                            }
+                        } else {
+                            typed.push(f);
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            };
+            let (outcome, key) = tokio::select! {
+                done = core.interrupt(id, Duration::from_secs(2)) => done.map_err(|e| e.message).unwrap(),
+                () = answering => unreachable!(),
+            };
+            assert!(matches!(outcome, Interrupted::Stopped), "{name}");
+            assert_eq!(key, if shell { "ctrl+c" } else { "esc" }, "{name}");
         }
         drop(core);
         let _ = std::fs::remove_dir_all(root);

@@ -384,6 +384,7 @@ pub fn run(paths: &Paths, terminal: &str, observe: bool, history: usize) -> Resu
     }
     let ending = ending.lock().unwrap_or_else(|p| p.into_inner()).take();
     Ok(match ending {
+        Some(end) if end["reason"] == "asleep" => format!("[{address} is asleep]"),
         Some(end) => format!("[{address} finished: {}]", end["reason"].as_str().unwrap_or("ended")),
         None if detached => format!("[detached from {address}]"),
         None => format!("[lost the core; it keeps {address} running: h0x-core attach {address}]"),

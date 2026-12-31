@@ -2,6 +2,85 @@
 
 ## [Unreleased]
 
+## [0.1.36] - 2026-12-31
+
+Closing the app can free the memory its terminals use.
+
+### Added
+
+- `machine.list` has `save_error` while core can't save its state: the reason and what helps.
+- `terminal.sleep` ends the programs of terminals on this computer and keeps the terminals, and `terminal.wake` gives one back a shell in its folder, with its agent's session resumed. Sleeping terminals stay asleep across restarts of core.
+
+### Changed
+
+- `cwd` of a sleeping terminal is the folder it wakes in, not the one it started in.
+- Five wrong Telegram pairing codes now refuse only the account that sent them for 10 minutes; 50 wrong codes from all accounts together end the code.
+- Approve in Telegram and in the web panel answers only the question that was shown. If it changed, nothing is pressed and you are told. The panel shows the question beside Approve.
+- A long reply in Telegram arrives as its last 4 messages and says that it was cut.
+
+### Fixed
+
+- When the saved spaces and tabs are damaged, `machine.list` now says that they start empty and where the old file is kept (`set_aside`).
+- Text that leaves this machine: a `Bearer` token or a private key after a name such as `auth_token :=` or `"ssh_key":` is blanked whole.
+- Messages from a connected computer that wait for your unfinished input are dropped when you remove that computer, and carry its new name after a rename.
+- The checker for Claude Code also asks when a search starts in a linked folder that leads to keys, when a very long path exists that it cannot follow, and for a settings folder moved with `XDG_CONFIG_HOME`.
+- `bridge lock`, `unpair`, `login off` and pairing from two processes at once no longer undo each other.
+- A Telegram button from before a bridge restart does nothing and says so.
+- Many `/pair` messages from unknown accounts no longer slow down your own commands; only a few are answered each minute.
+- A bad pairing link no longer signs a paired browser out.
+- Wrong-login limits keep working with many addresses and with tries at the same moment, and `login set` or `login off` also stops a sign-in that is under way.
+- `bridge pair --link` no longer offers the address of a panel that has stopped.
+- The panel closes a connection that stops taking data.
+- `tailscale serve`, cloudflared and ssh end with the panel, even when the panel is killed.
+- Release downloads now stop when they stall for a minute or are far larger than expected, and a slow one still finishes, also in the install scripts.
+- On Linux and macOS the temporary download folder is readable by its owner only.
+- `update --force` without `--version` no longer installs a "latest" release older than the running one.
+- Worktree commands no longer treat a folder as a bare git repository on their own; open a project through a checkout or its `.git` file.
+- A secret saved to the fallback file is no longer replaced by the older one in the keyring.
+- Deleting a secret now fails when the keyring or keychain refuses.
+- On macOS a secret counts as saved in the keychain only after it reads back the same; otherwise it is kept in the owner-only file.
+- The usage receiver accepts records only from agents started by h0x-core.
+- Saved spaces and tabs are kept when their file is locked or can't be opened as core starts. Only a file with broken content is put aside, and an earlier copy is never overwritten.
+- Adding, renaming or removing a machine fails, and changes nothing, when it can't be saved.
+- A terminal that started is reported as started when the disk is full.
+- A finished update is no longer reported as failed when `last-good.json` can't be written; the answer has a `warning`.
+- The Token Saver total and the agent usage totals no longer restart from zero when their file can't be read for a moment. A file with broken content is kept beside the new one.
+- A terminal whose folder or program is on a drive that does not answer holds up only itself. Starting one there says after 8 seconds that the folder does not answer.
+- `server stop` also ends a background process that was too busy to answer at that moment; before, it could stay and start core again.
+- Core starts even when the background process of earlier terminals does not answer. Those terminals stay listed, and core reaches them again by itself when it answers.
+- A terminal that lost its connection twice in a row is reconnected by itself. Until then it says that it does not answer, instead of taking keys that go nowhere.
+- Kept terminals in a folder on a missing network drive start in the home folder instead of holding up core.
+- Agents on a connected computer that is off or out of reach no longer count as working.
+- Locking, unpairing or resetting remote control always wins over a sign-in that is being checked, also from another h0x-core.
+- A parent agent is told about a child that finished before core restarted, once.
+- `h0x-core run --bg` gives its program `cat` as its pager, like a run that waits, so a command such as `git log` can no longer stop at a pager nobody sees. A pager set in the request is kept.
+- Attaching terminals to each other in a ring, which repeated their output without end, is refused.
+- `h0x-core send <terminal> -` types the text piped into it, and says so when nothing is piped in.
+- Adding a computer works when its shell start-up files end with an error.
+- Mac: if watching for a shutdown cannot start, core keeps trying.
+- A template file that cannot be read is reported.
+- Windows: `.cmd` and `.bat` programs are run by the system's own `cmd.exe`.
+- Windows: an environment variable holding a zero character, or a name holding `=`, is refused. Terminals no longer get the `WT_` variables of the Windows Terminal core was started from.
+- Connections to other computers through a jump host never ask for a password there.
+- A terminal with a long coloured history no longer opens empty, and output printed while it loads no longer drops that history.
+- A view one column wide no longer resizes the terminal, which could keep a processor core busy.
+- A line to another computer that can no longer send counts as lost, and calls on it fail at once.
+- Moving the mouse or changing focus no longer holds back text waiting to be sent.
+- After an agent has ended, `send` and `interrupt` treat its terminal as a shell again.
+- A `run` that waits stops waiting when its caller is gone, and the news of the end is not used up.
+- If core cannot list its holders at start, it stops with an error instead of marking running terminals as stopped.
+- A connected computer keeps the same limits on every connection it opens.
+- `events` and notices lose no event that arrives together with the first answer.
+- After `/clear` in Claude Code, a restart brings back the new conversation, not the old one.
+- On Windows, an agent you quit no longer starts again after a restart.
+- Restart agent works for agents started by the app and with the default Windows shell.
+- `file.write` and `file.edit` keep a file's access rights on Windows, and its owner and group on Linux and macOS where your account may set them.
+- A note or a report is no longer typed into another program that took the agent's place in its terminal, and it waits while core cannot tell what is in front.
+- On Windows, the guard's tools are installed beside h0x-core in a folder only your account can change. An older install there that other accounts can change is no longer used: delete the folder the message names and install again.
+- On Windows, busy pipes of other programs no longer hold up the start of core.
+- On Windows, core is recognised by who owns its pipe, not by a process number.
+- On Windows, core moves to a new pipe name when another account holds its own.
+
 ## [0.1.35] - 2026-12-31
 
 Text appears at once after a cancelled control sequence, and a failed start says why.

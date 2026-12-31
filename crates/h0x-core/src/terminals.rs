@@ -43,7 +43,8 @@ pub struct Terminal {
     /// exited, killed, server_stop, host_shutdown (Windows
     /// is ending the session, including logout), signaled (a kept program
     /// died by signal without an exit code), holder_lost (its holder
-    /// died), stopped_by_restart (nothing ran it any more after a restart).
+    /// died), stopped_by_restart (nothing ran it any more after a restart),
+    /// asleep.
     pub reason: Option<String>,
     pub created_ms: u64,
     pub finished_ms: Option<u64>,
@@ -96,6 +97,9 @@ pub struct Terminal {
     /// Removed right after it exits (once a waiting parent has the exit code).
     #[serde(default)]
     pub rm: bool,
+    /// Put to sleep: live with no program until `terminal.wake`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub asleep: bool,
     /// Notable events so far: turns that ended, blocks, the exit.
     #[serde(default)]
     pub news: u64,
@@ -154,6 +158,9 @@ pub struct Terminal {
     /// The agent in front now, for auto-resume after a loss (private).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<AgentRun>,
+    /// What was in front just after the last status report (private).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reporter: Option<i32>,
 }
 
 /// What a child sent to its parent, to show: known secret shapes redacted (a
@@ -231,11 +238,23 @@ impl Terminal {
             && self.reason.as_deref().is_none_or(|r| r == "spawn_pending")
     }
 
+    /// Its first program has not started yet.
+    pub(crate) fn starting(&self) -> bool {
+        self.holder.is_some() && self.pid.is_none() && self.reason.as_deref().is_none_or(|r| r == "spawn_pending")
+    }
+
     pub(crate) fn program_lost(&self) -> bool {
         self.is_live() && self.pid.is_none() && self.reason.as_deref().is_some_and(|r| r != "spawn_pending")
     }
 
     pub fn check_program(&self) -> Result<(), RpcError> {
+        if self.asleep {
+            return Err(RpcError::new(
+                "asleep",
+                format!("{} is asleep", self.address),
+                format!("wake it first (terminal.wake); h0x-core read {} shows its last screen", self.address),
+            ));
+        }
         if self.is_live() && self.pid.is_none() && self.reason.is_some() {
             return Err(RpcError::new(
                 "unavailable",
@@ -294,6 +313,9 @@ pub struct Registry {
     /// The holder these terminals run under.
     pub holder: Option<String>,
     pub terminals: BTreeMap<u32, Terminal>,
+    /// Notes from other machines for parents here, until typed.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub afar_notes: BTreeMap<u32, Vec<String>>,
 }
 
 #[derive(Default)]
@@ -375,6 +397,7 @@ impl Registry {
                 notify: new.notify,
                 die_with_parent: new.die_with_parent,
                 rm: new.rm,
+                asleep: false,
                 news: 0,
                 seen: 0,
                 noted: 0,
@@ -391,6 +414,7 @@ impl Registry {
                 foreground: None,
                 afar: Default::default(),
                 agent: None,
+                reporter: None,
                 template: new.template.map(|t| t.name),
                 first_message: None,
                 holder: None,
@@ -513,6 +537,7 @@ const PRIVATE: &[&str] = &[
     "restart_delay_ms",
     "program_started_ms",
     "agent",
+    "reporter",
 ];
 
 /// A terminal as clients see it (API results, events): its facts, without
@@ -524,6 +549,10 @@ impl Serialize for Public {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         let mut value = serde_json::to_value(&self.0).map_err(serde::ser::Error::custom)?;
         if let Some(fields) = value.as_object_mut() {
+            // The folder it wakes in.
+            if let Some(cwd) = self.0.last_cwd.as_ref().filter(|_| self.0.asleep) {
+                fields.insert("cwd".into(), cwd.as_str().into());
+            }
             PRIVATE.iter().for_each(|k| drop(fields.remove(*k)));
         }
         value.serialize(s)
@@ -579,6 +608,22 @@ mod tests {
 
     fn new(name: Option<&str>) -> NewTerminal {
         NewTerminal { name: name.map(Into::into), argv: vec!["true".into()], cwd: "/".into(), ..Default::default() }
+    }
+
+    #[test]
+    fn a_sleeping_terminal_is_shown_in_the_folder_it_wakes_in() {
+        let mut r = Registry::default();
+        let new = NewTerminal { argv: vec!["x".into()], cwd: "/start".into(), ..Default::default() };
+        let id = r.create(new, 0).unwrap();
+        let t = r.terminals.get_mut(&id).unwrap();
+        let shown = |t: &Terminal| serde_json::to_value(Public(t.clone())).unwrap();
+        t.last_cwd = Some("/later".into());
+        assert_eq!(shown(t)["cwd"], "/start");
+        t.asleep = true;
+        assert_eq!(shown(t)["cwd"], "/later");
+        assert!(shown(t).get("last_cwd").is_none());
+        t.last_cwd = None;
+        assert_eq!(shown(t)["cwd"], "/start");
     }
 
     #[test]
