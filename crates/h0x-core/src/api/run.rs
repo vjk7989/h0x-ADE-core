@@ -486,6 +486,15 @@ fn claude_telemetry_env(env: &mut BTreeMap<String, String>, port: Option<u16>, t
     ] {
         env.entry(key.into()).or_insert_with(|| value.into());
     }
+    // The token goes only with our own endpoint, after any headers already set.
+    if env["OTEL_EXPORTER_OTLP_ENDPOINT"] == endpoint {
+        let ours = format!("x-h0x-token={}", crate::telemetry::token());
+        let headers = env.entry("OTEL_EXPORTER_OTLP_HEADERS".into()).or_default();
+        if !headers.is_empty() {
+            headers.push(',');
+        }
+        headers.push_str(&ours);
+    }
 }
 
 /// The core's environment with its own terminal identity and explicit client overrides.

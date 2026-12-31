@@ -1,7 +1,8 @@
 //! The loopback OTLP/HTTP JSON receiver agents send their telemetry to (ADR-158).
 //!
 //! One request per connection: `POST /v1/logs` is counted and saved, `/v1/metrics` and `/v1/traces`
-//! are read and dropped. No TLS, no auth (loopback only), no keep-alive.
+//! are read and dropped. Loopback only, no TLS, no keep-alive; a request must carry
+//! `x-h0x-token` (`telemetry::token`) and no `Origin`.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -77,11 +78,14 @@ async fn handle(stream: &mut TcpStream, state: &Path) -> u16 {
     let mut request = lines.next().unwrap_or("").split(' ');
     let (method, path) = (request.next().unwrap_or(""), request.next().unwrap_or(""));
     let mut length = None;
+    let (mut token, mut origin) = (false, false);
     for line in lines {
         let Some((name, value)) = line.split_once(':') else { return 400 };
         if name.eq_ignore_ascii_case("transfer-encoding") {
             return 400;
         }
+        origin |= name.eq_ignore_ascii_case("origin");
+        token |= name.eq_ignore_ascii_case("x-h0x-token") && value.trim() == crate::telemetry::token();
         if name.eq_ignore_ascii_case("content-length") {
             let digits = value.trim();
             match digits.bytes().all(|b| b.is_ascii_digit()).then(|| digits.parse::<usize>()).and_then(Result::ok) {
@@ -102,6 +106,9 @@ async fn handle(stream: &mut TcpStream, state: &Path) -> u16 {
     if length > MAX_BODY {
         return 413;
     }
+    if !token || origin {
+        return 403;
+    }
     let mut body = buf.split_off(end + 4);
     body.truncate(length);
     let missing = length - body.len();
@@ -115,19 +122,19 @@ async fn handle(stream: &mut TcpStream, state: &Path) -> u16 {
     if !logs {
         return 200;
     }
-    match crate::telemetry::ingest_logs(&body) {
-        Ok(_) => {
-            crate::telemetry::save(state);
-            200
-        }
-        Err(_) => 400,
-    }
+    // Off the runtime thread: parsing and saving take a while.
+    let state = state.to_path_buf();
+    let counted = tokio::task::spawn_blocking(move || {
+        crate::telemetry::ingest_logs(&body).map(|_| crate::telemetry::save(&state))
+    });
+    if matches!(counted.await, Ok(Ok(()))) { 200 } else { 400 }
 }
 
 async fn reply(stream: &mut TcpStream, status: u16, body: &str) {
     let reason = match status {
         200 => "OK",
         400 => "Bad Request",
+        403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
         408 => "Request Timeout",
@@ -160,7 +167,13 @@ mod tests {
         (addr, dir)
     }
 
+    /// `raw` with the token header added after its request line.
+    fn signed(raw: &str) -> String {
+        raw.replacen("\r\n", &format!("\r\nx-h0x-token: {}\r\n", crate::telemetry::token()), 1)
+    }
+
     async fn send(addr: std::net::SocketAddr, raw: &str) -> String {
+        let raw = signed(raw);
         let mut s = TcpStream::connect(addr).await.unwrap();
         s.write_all(raw.as_bytes()).await.unwrap();
         let mut out = String::new();
@@ -212,7 +225,7 @@ mod tests {
     async fn telemetry_http_slow_client_times_out() {
         let (addr, _dir) = up("slow").await;
         let mut s = TcpStream::connect(addr).await.unwrap();
-        s.write_all(b"POST /v1/logs HTTP/1.1\r\ncontent-length: 10\r\n\r\n12").await.unwrap();
+        s.write_all(signed("POST /v1/logs HTTP/1.1\r\ncontent-length: 10\r\n\r\n12").as_bytes()).await.unwrap();
         let mut out = String::new();
         s.read_to_string(&mut out).await.unwrap();
         assert!(out.starts_with("HTTP/1.1 408"), "{out}");
@@ -318,7 +331,7 @@ mod tests {
     async fn telemetry_http_a_body_cut_short_by_the_client_is_400() {
         let (addr, dir) = up("short").await;
         let mut s = TcpStream::connect(addr).await.unwrap();
-        s.write_all(b"POST /v1/logs HTTP/1.1\r\ncontent-length: 10\r\n\r\n{}").await.unwrap();
+        s.write_all(signed("POST /v1/logs HTTP/1.1\r\ncontent-length: 10\r\n\r\n{}").as_bytes()).await.unwrap();
         s.shutdown().await.unwrap();
         let mut out = String::new();
         s.read_to_string(&mut out).await.unwrap();

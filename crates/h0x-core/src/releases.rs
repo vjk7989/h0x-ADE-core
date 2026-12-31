@@ -69,7 +69,11 @@ fn unavailable(why: String) -> RpcError {
     )
 }
 
-pub(crate) fn curl(url: &str, to: &Path) -> Result<(), RpcError> {
+/// The most a release list or a signature, and any other download, may weigh.
+const MAX_LIST: u64 = 1 << 20;
+pub(crate) const MAX_DOWNLOAD: u64 = 512 << 20;
+
+pub(crate) fn curl(url: &str, to: &Path, max: u64) -> Result<(), RpcError> {
     // A test site set by H0X_CORE_RELEASES_URL (debug builds) is trusted as it
     // is, local http or file included; GitHub and its redirects are https only.
     let pinned = overridden().is_none();
@@ -84,28 +88,34 @@ pub(crate) fn curl(url: &str, to: &Path) -> Result<(), RpcError> {
     // Quiet: our error says what failed, and piped stderr is one JSON error.
     let ok = Command::new("curl")
         .current_dir(dir)
-        .args(["-fsL", "--proto", proto, "--proto-redir", proto, "--retry", "2", "--connect-timeout", "10", "-o"])
+        .args(["-fsL", "--proto", proto, "--proto-redir", proto, "--retry", "2", "--connect-timeout", "10"])
+        .args(["--speed-limit", "1024", "--speed-time", "60", "--max-time", "3600"])
+        .args(["--max-filesize", &max.to_string(), "-o"])
         .arg(name)
         .arg(url)
         .stderr(std::process::Stdio::null())
         .status();
+    // An older curl stops at --max-filesize only when the server says the length.
     match ok {
-        Ok(s) if s.success() => Ok(()),
-        _ => Err(failed()),
+        Ok(s) if s.success() && std::fs::metadata(to).is_ok_and(|m| m.len() <= max) => Ok(()),
+        _ => {
+            let _ = std::fs::remove_file(to);
+            Err(failed())
+        }
     }
 }
 
 /// Downloads `url` to `to`, then `<url>.minisig`, and keeps the file only if
 /// the signature is the release key's. A test site (H0X_CORE_RELEASES_URL,
 /// debug and test builds only) is not signed.
-fn curl_signed(url: &str, to: &Path) -> Result<(), RpcError> {
-    curl(url, to)?;
+fn curl_signed(url: &str, to: &Path, max: u64) -> Result<(), RpcError> {
+    curl(url, to, max)?;
     if overridden().is_some() {
         return Ok(());
     }
     let sig = minisig(to);
     // A signature that does not download is refused below as missing.
-    let _ = curl(&format!("{url}.minisig"), &sig);
+    let _ = curl(&format!("{url}.minisig"), &sig, MAX_LIST);
     verify(to, &sig, PUBLIC_KEY, url.rsplit('/').next().unwrap_or(url))
 }
 
@@ -214,7 +224,7 @@ pub fn from_file(from: &Path, sig: Option<&Path>, scratch: &Path) -> Result<Path
 pub fn manifest(version: Option<&str>, scratch: &Path) -> Result<Manifest, RpcError> {
     manifest_from(&base(), version, |url| {
         let file = scratch.join("manifest.json");
-        curl_signed(url, &file)?;
+        curl_signed(url, &file, MAX_LIST)?;
         std::fs::read(&file).map_err(|e| unavailable(e.to_string()))
     })
 }
@@ -320,7 +330,7 @@ pub fn fetch(m: &Manifest, target: &str, scratch: &Path) -> Result<PathBuf, RpcE
     })?;
     let archive = if target.starts_with("windows") { "zip" } else { "tar.gz" };
     let file = scratch.join(format!("h0x-core-{target}.{archive}"));
-    curl_signed(&t.url, &file)?;
+    curl_signed(&t.url, &file, MAX_DOWNLOAD)?;
     if sha256(&file).as_deref() != Some(t.sha256.as_str()) {
         return Err(RpcError::new(
             "refused",
@@ -337,7 +347,7 @@ pub fn fetch(m: &Manifest, target: &str, scratch: &Path) -> Result<PathBuf, RpcE
 pub fn fetch_signature(m: &Manifest, target: &str, archive: &Path) -> Result<Option<PathBuf>, RpcError> {
     let Some(t) = m.targets.get(target).filter(|_| overridden().is_none()) else { return Ok(None) };
     let sig = minisig(archive);
-    curl(&format!("{}.minisig", t.url), &sig)?;
+    curl(&format!("{}.minisig", t.url), &sig, MAX_LIST)?;
     Ok(Some(sig))
 }
 
@@ -351,7 +361,14 @@ impl Scratch {
             std::process::id(),
             crate::platform::random_hex()
         ));
-        std::fs::create_dir_all(&dir).map_err(|e| RpcError::internal(e.to_string()))?;
+        // Made anew and, on Unix, owner-only: checked files are read back from it.
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut new = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut new, 0o700);
+        std::fs::create_dir_all(std::env::temp_dir())
+            .and_then(|()| new.create(&dir))
+            .map_err(|e| RpcError::internal(e.to_string()))?;
         Ok(Scratch(dir))
     }
 }

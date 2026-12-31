@@ -180,7 +180,9 @@ fn spawn(program: &Path, dir: &Path, args: &[String], env: &[(&str, String)]) ->
         cmd.env_remove(var);
     }
     cmd.env("NO_COLOR", "1").env("LC_ALL", "C").env("LANGUAGE", "C");
-    cmd.env("GIT_CONFIG_COUNT", "1").env("GIT_CONFIG_KEY_0", "core.quotePath").env("GIT_CONFIG_VALUE_0", "false");
+    cmd.env("GIT_CONFIG_COUNT", "2").env("GIT_CONFIG_KEY_0", "core.quotePath").env("GIT_CONFIG_VALUE_0", "false");
+    // A folder that only looks like a git store is not taken for one (its config could run programs).
+    cmd.env("GIT_CONFIG_KEY_1", "safe.bareRepository").env("GIT_CONFIG_VALUE_1", "explicit");
     for (k, v) in env {
         cmd.env(k, v);
     }

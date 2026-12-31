@@ -928,6 +928,14 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
                     "update the apps that use h0x-core first, then h0x-core update --force",
                 ));
             }
+            // --force never takes an older "latest": the list may be an old one served again.
+            if version.is_none() && force && older(&format!("h0x-core {}", m.version), &this) {
+                return Err(RpcError::new(
+                    "refused",
+                    format!("the latest release list says {}, older than this {this}", m.version),
+                    "h0x-core update --version <version> goes back on purpose",
+                ));
+            }
             if version.is_none() && !force && !older(&this, &format!("h0x-core {}", m.version)) {
                 let human = format!("{this} is up to date (latest release: {})", m.version);
                 up_to_date(&paths, &m.version, human)?

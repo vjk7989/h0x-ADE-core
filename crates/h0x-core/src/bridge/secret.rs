@@ -6,7 +6,8 @@
 //! secret is in the keyring an empty `<name>.keyring` says so, and a missing
 //! `secret-tool`, or one that finds nothing, is then an error.
 //! An entry is tied to the bridge folder, so scratch homes never meet real ones.
-//! A legacy plaintext `<name>` is moved into the store on first read.
+//! A legacy plaintext `<name>` is moved into the store on first read. A value
+//! that only reached the file is marked `<name>.newer` and outranks the store.
 
 use super::Bridge;
 use std::io;
@@ -36,6 +37,16 @@ fn check(name: &str) -> io::Result<()> {
 pub(super) fn get(b: &Bridge, name: &str) -> io::Result<Option<Vec<u8>>> {
     check(name)?;
     let path = b.dir.join(name);
+    let newer = b.dir.join(newer(name));
+    if newer.exists()
+        && let Some(value) = read_file(&path)?
+    {
+        if imp::put(b, name, &value).unwrap_or(false) {
+            remove_file(&path)?;
+            remove_file(&newer)?;
+        }
+        return Ok(Some(value));
+    }
     match imp::get(b, name) {
         Ok(Some(value)) => {
             remove_file(&path)?; // the store wins; no plaintext may linger
@@ -61,8 +72,14 @@ pub(super) fn put(b: &Bridge, name: &str, value: &[u8]) -> io::Result<()> {
     crate::platform::private_dir(&b.dir)?;
     if imp::put(b, name, value)? {
         remove_file(&b.dir.join(name))?;
+        remove_file(&b.dir.join(newer(name)))?;
     }
     Ok(())
+}
+
+/// The empty file that says the file `<name>` holds a later value than the store.
+fn newer(name: &str) -> String {
+    format!("{name}.newer")
 }
 
 /// True once this process had to keep a secret in the owner-only file because
@@ -73,11 +90,19 @@ pub(super) fn fell_back() -> bool {
 
 static FELL_BACK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Whether the keychain read-back proves the write: exactly what was written.
+#[cfg(any(target_os = "macos", test))]
+fn verified(written: &str, read_back: Option<String>) -> bool {
+    read_back.as_deref() == Some(written)
+}
+
 /// The owner-only file used when the OS store is unusable (no `secret-tool`,
 /// no keyring, a locked or absent keychain, a tool that hangs).
 #[cfg(unix)]
 fn file_instead(b: &Bridge, name: &str, value: &[u8]) -> io::Result<bool> {
     FELL_BACK.store(true, std::sync::atomic::Ordering::Relaxed);
+    // The note first: a crash in between must not let the store win over the new value.
+    b.write_private(&newer(name), b"").map_err(|e| io::Error::other(e.message))?;
     b.write_private(name, value).map_err(|e| io::Error::other(e.message))?;
     Ok(false)
 }
@@ -90,6 +115,7 @@ pub(super) fn del(b: &Bridge, name: &str) -> io::Result<bool> {
     let existed = imp::del(b, name)?;
     let file = path.exists();
     remove_file(&path)?;
+    remove_file(&b.dir.join(newer(name)))?;
     Ok(existed || file)
 }
 
@@ -334,6 +360,10 @@ mod imp {
                 );
                 run(SECURITY, &["-i"], cmd.as_bytes(), NOT_FOUND)?;
             }
+            // `security -i` exits 0 even when a command in it failed.
+            if !verified(&text, read_all(&acct)?) {
+                return Err(io::Error::other("the keychain did not keep the secret"));
+            }
             for i in pieces.len()..old {
                 delete_piece(&acct, i)?;
             }
@@ -347,11 +377,18 @@ mod imp {
 
     pub fn del(b: &Bridge, name: &str) -> io::Result<bool> {
         let acct = account(b, name)?;
-        let mut existed = false;
-        for i in 0..count(&acct).max(1) {
-            existed |= delete_piece(&acct, i).unwrap_or(false); // no keychain: nothing there to delete
+        let delete = || -> io::Result<bool> {
+            // The first piece last: until then it still says how many there are.
+            let mut existed = false;
+            for i in (0..count(&acct).max(1)).rev() {
+                existed |= delete_piece(&acct, i)?;
+            }
+            Ok(existed)
+        };
+        match delete() {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false), // no keychain: nothing there to delete
+            done => done,
         }
-        Ok(existed)
     }
 }
 
@@ -416,17 +453,40 @@ mod imp {
 
     pub fn del(b: &Bridge, name: &str) -> io::Result<bool> {
         let acct = account(b, name)?;
-        // Missing tool or keyring: the file removal that follows is what counts.
-        let existed = matches!(lookup(&acct), Ok(Some(_)));
-        let _ = run("secret-tool", &["clear", "service", "h0x-core bridge", "account", &acct], b"", NOT_FOUND);
+        let marked = b.dir.join(marker(name)).exists();
+        let refused = || {
+            io::Error::other("the keyring did not delete this secret: unlock it (or install secret-tool) and try again")
+        };
+        let deleted = match lookup(&acct) {
+            Ok(Some(_)) => {
+                let args = ["clear", "service", "h0x-core bridge", "account", &acct];
+                run("secret-tool", &args, b"", NOT_FOUND)?.ok_or_else(refused)?;
+                true
+            }
+            // Noted as in the keyring but not found there: locked, or removed by hand (see `get`).
+            Ok(None) if marked => return Err(refused()),
+            Ok(None) => false,
+            // Never noted as in the keyring: a missing tool, or only the file, is all there is.
+            Err(e) if !marked && (e.kind() == io::ErrorKind::NotFound || b.dir.join(name).exists()) => false,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(refused()),
+            Err(e) => return Err(e),
+        };
         remove_file(&b.dir.join(marker(name)))?;
-        Ok(existed)
+        Ok(deleted)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::super::scratch;
+
+    #[test]
+    fn only_an_exact_read_back_counts_as_stored() {
+        assert!(super::verified("b64:YQ==", Some("b64:YQ==".into())));
+        for other in [None, Some(String::new()), Some("b64:YQ=".into()), Some("b64:Yg==".into())] {
+            assert!(!super::verified("b64:YQ==", other.clone()), "{other:?}");
+        }
+    }
 
     #[test]
     fn a_secret_round_trips_and_goes() {

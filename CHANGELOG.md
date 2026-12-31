@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+- Release downloads now stop when they stall, run too long or are far larger than expected, also in the install scripts.
+- On Linux and macOS the temporary download folder is readable by its owner only.
+- `update --force` without `--version` no longer installs a "latest" release older than the running one.
+- Worktree commands no longer treat a folder as a bare git repository on their own; open a project through a checkout or its `.git` file.
+- A secret saved to the fallback file is no longer replaced by the older one in the keyring.
+- Deleting a secret now fails when the keyring or keychain refuses.
+- On macOS a secret counts as saved in the keychain only after it reads back the same; otherwise it is kept in the owner-only file.
+- The usage receiver accepts records only from agents started by h0x-core.
+
 ## [0.1.35] - 2026-12-31
 
 Text appears at once after a cancelled control sequence, and a failed start says why.

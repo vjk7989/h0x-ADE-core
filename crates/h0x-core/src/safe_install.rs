@@ -4,7 +4,7 @@
 //! spelled out); `install` is the thin runner. uv and everything it installs go
 //! under one root on the drive HyperOx lives on, never uv's own defaults (C:).
 
-use crate::releases::{curl, sha256, untar};
+use crate::releases::{MAX_DOWNLOAD, curl, sha256, untar};
 use crate::rpc::RpcError;
 use serde::Serialize;
 use std::io::Write;
@@ -323,7 +323,7 @@ fn run_step(step: &Step, say: &mut dyn FnMut(&str)) -> Result<(), String> {
         Step::Mkdir(dirs) => {
             dirs.iter().try_for_each(|d| std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display())))
         }
-        Step::Download { url, to } => curl(url, to).map_err(|e| e.message),
+        Step::Download { url, to } => curl(url, to, MAX_DOWNLOAD).map_err(|e| e.message),
         Step::Verify { file, sha256: want } => {
             if sha256(file).as_deref() == Some(*want) {
                 Ok(())

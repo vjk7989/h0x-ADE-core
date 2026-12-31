@@ -912,7 +912,7 @@ mod tests {
         let input = if case == "input" { vec![b'i'; 3 << 20] } else { Vec::new() };
         let ran = run_raw(&no_paths(), STAND_IN, "a command", &input);
         if ends.contains(&case.as_str()) {
-            let e = ran.err().expect("too much output");
+            let e = ran.expect_err("too much output");
             assert_eq!(e.kind, "unreachable");
             assert!(e.message.ends_with(": it printed too much"), "{}", e.message);
             return;
