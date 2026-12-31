@@ -1,7 +1,7 @@
 //! Finding the skills, scanning each one (HyperOx's own checks plus the outside scanner), remembering
 //! the result by content digest, and writing the report. Never says a skill is "safe".
 
-use super::checks::{MAX_DEPTH, MAX_FILES, check_skill, is_link, is_reserved_name};
+use super::checks::{MAX_DEPTH, MAX_FILES, check_skill, is_link};
 use super::mcp::check_mcp;
 use super::scanners::ScanOutcome;
 use super::{Finding, Severity};
@@ -18,7 +18,7 @@ const REPORT_JSON: &str = "skillscan-report.json";
 const HASH_CAP: u64 = 64 << 20;
 const NONE_TEXT: &str = "No known issues found.";
 /// Bumped when the own checks or the scanner parsing change: a cache from another version is not trusted.
-pub const RULES_VERSION: u32 = 1;
+pub const RULES_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -104,7 +104,7 @@ pub struct Report {
 #[derive(Serialize, Deserialize)]
 struct Entry {
     digest: String,
-    /// The outside scanner ran: only then is the entry worth reusing.
+    /// Everything was looked at and the outside scanner ran: only then is the entry worth reusing.
     scanned: bool,
     result: SkillResult,
 }
@@ -187,7 +187,9 @@ fn merge(own: &[Finding], outcome: &ScanOutcome) -> SkillResult {
 pub fn digest_skill(dir: &Path) -> String {
     let mut entries: Vec<(String, PathBuf, bool)> = Vec::new();
     let mut truncated = false;
-    let mut stack = vec![(dir.to_path_buf(), 0usize)];
+    // Walked as `check_skill` does; a folder that cannot be resolved is not walked.
+    let resolved = std::fs::canonicalize(dir).ok();
+    let mut stack: Vec<(PathBuf, usize)> = resolved.iter().map(|d| (d.clone(), 0)).collect();
     'walk: while let Some((folder, depth)) = stack.pop() {
         let Ok(read) = std::fs::read_dir(&folder) else { continue };
         let mut paths: Vec<PathBuf> = read.filter_map(|e| e.ok().map(|e| e.path())).collect();
@@ -197,11 +199,12 @@ pub fn digest_skill(dir: &Path) -> String {
                 truncated = true;
                 break 'walk;
             }
-            if cfg!(windows) && is_reserved_name(&path) {
-                continue;
-            }
             let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
-            let rel = path.strip_prefix(dir).unwrap_or(&path).to_string_lossy().replace('\\', "/");
+            let rel = path
+                .strip_prefix(resolved.as_deref().unwrap_or(dir))
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
             if is_link(&meta) {
                 entries.push((rel, path, true));
             } else if meta.is_dir() {
@@ -323,7 +326,9 @@ pub fn run(state: &Path, home: &Path, cwd: &Path, scanner: &dyn Fn(&Path) -> Sca
                     stopped = true;
                     break;
                 }
-                (merge(&check_skill(&dir), &outcome), false, matches!(outcome, ScanOutcome::Done(_)))
+                let own = check_skill(&dir);
+                let whole = !own.iter().any(|f| matches!(f.id, "limit" | "unreadable"));
+                (merge(&own, &outcome), false, whole && matches!(outcome, ScanOutcome::Done(_)))
             }
         };
         fresh.skills.insert(path.clone(), Entry { digest: digest.clone(), scanned, result: result.clone() });
@@ -373,19 +378,38 @@ fn status(color: Color) -> &'static str {
     }
 }
 
+/// Names come from files: what cannot be seen is written as `\u{..}`, and a backtick cannot end a code span.
+fn visible(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '`' => out.push('\''),
+            c if c.is_control() || crate::guard_hook::invisible(c) => out.extend(c.escape_unicode()),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// `visible`, and nothing that Markdown or HTML reads as markup.
+fn plain(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in visible(s).chars() {
+        if matches!(c, '\\' | '[' | ']' | '<' | '>' | '*' | '_' | '&' | '~') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
 fn lines(findings: &[ReportFinding], out: &mut String) {
     for f in findings {
         let at = match f.line {
             Some(l) => format!("{}:{l}", f.file),
             None => f.file.clone(),
         };
-        out.push_str(&format!(
-            "- **{:?}** `{}`: {} ({})\n",
-            f.severity,
-            at.replace('`', "'"),
-            f.title.replace('`', "'"),
-            f.id
-        ));
+        out.push_str(&format!("- **{:?}** `{}`: {} ({})\n", f.severity, visible(&at), plain(&f.title), plain(&f.id)));
     }
 }
 
@@ -406,12 +430,7 @@ pub fn markdown(r: &Report) -> String {
         "# Skills and MCP check\n\nThis is a static check. It lists what it found; it proves nothing about what it did not find.\n\n",
     );
     for k in &r.skills {
-        s.push_str(&format!(
-            "## Skill `{}` ({})\n\nResult: {}\n\n",
-            k.name.replace('`', "'"),
-            k.root,
-            status(k.result.color)
-        ));
+        s.push_str(&format!("## Skill `{}` ({})\n\nResult: {}\n\n", visible(&k.name), k.root, status(k.result.color)));
         if let Some(sc) = &k.result.scanner {
             let verdict = match sc.recommendation.as_deref() {
                 Some("DO_NOT_INSTALL") => ", verdict: do not install",

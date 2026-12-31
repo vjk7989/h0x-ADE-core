@@ -210,6 +210,11 @@ fn secret_path(full: &str, place: &Place) -> bool {
         let public = name.ends_with(".pub") || name.starts_with("known_hosts");
         return !public && !matches!(name, "config" | "authorized_keys");
     }
+    // The remote-control bridge's keys and pairing state.
+    let bridge = [".config", "appdata/roaming", "application support"];
+    if bridge.iter().any(|config| has(&format!("{config}/h0x-core/bridge"))) {
+        return true;
+    }
     if has(".aws") || has(".azure") || has(".config/gcloud") || has(".kube") || has("appdata/roaming/gcloud") {
         return true;
     }

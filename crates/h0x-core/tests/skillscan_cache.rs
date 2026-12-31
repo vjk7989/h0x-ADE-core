@@ -340,7 +340,7 @@ fn sk3_digest_stops_at_10_000_files() {
 
 #[cfg(windows)]
 #[test]
-fn sk3_digest_skips_reserved_device_names() {
+fn sk3_digest_reads_reserved_device_names() {
     let t = Tmp::new("reserved");
     let dir = t.0.join("s");
     t.put("s/SKILL.md", b"x");
@@ -357,7 +357,7 @@ fn sk3_digest_skips_reserved_device_names() {
         return;
     }
     let d = dir;
-    assert_eq!(within(30, move || cache::digest_skill(&d)), base, "reserved names are skipped, never opened");
+    assert_ne!(within(30, move || cache::digest_skill(&d)), base, "reserved names are read and hashed");
     for p in made {
         let _ = std::fs::remove_file(p);
     }

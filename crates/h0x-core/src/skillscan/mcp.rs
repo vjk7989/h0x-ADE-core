@@ -4,6 +4,7 @@
 use super::checks::pipes_remote_script;
 use super::{Finding, Severity};
 use serde_json::Value as Json;
+use std::collections::VecDeque;
 use std::io::Read;
 use std::path::Path;
 
@@ -143,7 +144,7 @@ fn parse_toml(text: &str) -> Option<Vec<Server>> {
 
 fn check_server(s: &Server, file: &str, out: &mut Vec<Finding>) {
     let name = format!("server `{}`", one_line(&s.name));
-    let mut tokens: Vec<String> = s.command.iter().cloned().chain(s.args.iter().cloned()).collect();
+    let mut tokens: VecDeque<String> = s.command.iter().cloned().chain(s.args.iter().cloned()).collect();
     if let Some(msg) = unpinned(&mut tokens) {
         out.push(finding("mcp-unpinned", Severity::Medium, format!("{name}: {msg}"), file));
     }
@@ -196,33 +197,33 @@ fn base_name(cmd: &str) -> String {
 }
 
 /// A command given as one string (`"npx -y pkg"`) becomes its words.
-fn split_single(tokens: &mut Vec<String>) {
+fn split_single(tokens: &mut VecDeque<String>) {
     if tokens.len() == 1 {
-        let words: Vec<String> = tokens[0].trim_matches(['"', '\'']).split_whitespace().map(String::from).collect();
+        let words = tokens[0].trim_matches(['"', '\'']).split_whitespace().map(String::from).collect();
         *tokens = words;
     }
 }
 
 /// A message when the server runs a package without a pinned version (`npx`, `bunx`, `uvx`, `pnpm dlx`).
-fn unpinned(tokens: &mut Vec<String>) -> Option<String> {
+fn unpinned(tokens: &mut VecDeque<String>) -> Option<String> {
     // Look through `env ...`, `cmd /c ...` and `powershell -Command ...` wrappers.
-    while let Some(first) = tokens.first().map(|t| base_name(t)) {
+    while let Some(first) = tokens.front().map(|t| base_name(t)) {
         match first.as_str() {
             "env" => {
-                tokens.remove(0);
-                while tokens.first().is_some_and(|t| t.starts_with('-') || t.contains('=')) {
-                    tokens.remove(0);
+                tokens.pop_front();
+                while tokens.front().is_some_and(|t| t.starts_with('-') || t.contains('=')) {
+                    tokens.pop_front();
                 }
             }
             "cmd" => {
-                tokens.remove(0);
-                while tokens.first().is_some_and(|t| t.len() == 2 && t.starts_with('/')) {
-                    tokens.remove(0);
+                tokens.pop_front();
+                while tokens.front().is_some_and(|t| t.len() == 2 && t.starts_with('/')) {
+                    tokens.pop_front();
                 }
                 split_single(tokens);
             }
             "powershell" | "pwsh" => {
-                tokens.remove(0);
+                tokens.pop_front();
                 let at =
                     tokens.iter().position(|t| t.eq_ignore_ascii_case("-c") || t.eq_ignore_ascii_case("-command"))?;
                 tokens.drain(..=at);
@@ -231,6 +232,7 @@ fn unpinned(tokens: &mut Vec<String>) -> Option<String> {
             _ => break,
         }
     }
+    let tokens = tokens.make_contiguous();
     let runner = base_name(tokens.first()?);
     let rest = &tokens[1..];
     let (rest, python) = match runner.as_str() {
@@ -614,7 +616,7 @@ mod tests {
     #[test]
     fn wrappers_path_specs_hosts_and_references() {
         let unp = |cmd: &str, args: &[&str]| {
-            let mut v: Vec<String> = std::iter::once(cmd).chain(args.iter().copied()).map(String::from).collect();
+            let mut v: VecDeque<String> = std::iter::once(cmd).chain(args.iter().copied()).map(String::from).collect();
             unpinned(&mut v).is_some()
         };
         assert!(unp("cmd.exe", &["/s", "/c", "npx -y pkg"]));
