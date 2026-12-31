@@ -24,7 +24,7 @@ pub(super) fn worktree(
     let here = |on: &Option<String>, path: String| {
         if on.is_none() { from_here(Some(path)).unwrap_or_default() } else { path }
     };
-    let text = |v: &Value| crate::status::plain(v.as_str().unwrap_or_default());
+    let text = |v: &Value| crate::status::one_line(v.as_str().unwrap_or_default());
     Ok(match action {
         WorktreeCmd::List(mut p) => {
             p.folder = here(&p.on, p.folder);
@@ -34,7 +34,7 @@ pub(super) fn worktree(
                 .into_iter()
                 .flatten()
                 .map(|w| {
-                    let branch = crate::status::plain(w["branch"].as_str().unwrap_or("(detached)"));
+                    let branch = crate::status::one_line(w["branch"].as_str().unwrap_or("(detached)"));
                     let flag = if w["dirty"] == true { " *" } else { "" };
                     format!("{branch:<24} {}{flag}", text(&w["path"]))
                 })

@@ -1,7 +1,7 @@
 //! A small fuzzy picker for commands run in a terminal without a target, and
 //! the row layout `h0x-core ls` shares with it.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::attach::{RawMode, out, read_stdin, window_size};
 
@@ -41,13 +41,13 @@ enum Row {
 /// under its parent, and a child whose parent isn't shown is a root. With
 /// `fold`, parents not in it fold their children.
 fn layout(items: &[Item], shown: &[usize], fold: Option<&HashSet<usize>>) -> Vec<(Row, String)> {
-    let kids = |i: usize| -> Vec<usize> {
-        // Of rows with one value only the first has children, so no walk can come round again.
-        if shown.iter().find(|&&s| items[s].value == items[i].value) != Some(&i) {
-            return Vec::new();
-        }
-        shown.iter().copied().filter(|&k| items[k].parent.as_deref() == Some(items[i].value.as_str())).collect()
-    };
+    // Each row's parent row: the first shown with that value. A row in a circle of parents has none.
+    let row = |value: &str| shown.iter().copied().find(|&s| items[s].value == value);
+    let named: HashMap<usize, usize> =
+        shown.iter().filter_map(|&i| Some((i, row(items[i].parent.as_deref()?)?))).collect();
+    let circles = |i: usize| std::iter::successors(named.get(&i), |p| named.get(*p)).take(shown.len()).any(|&p| p == i);
+    let up: HashMap<usize, usize> = named.iter().filter(|(i, _)| !circles(**i)).map(|(&i, &p)| (i, p)).collect();
+    let kids = |i: usize| -> Vec<usize> { shown.iter().copied().filter(|k| up.get(k) == Some(&i)).collect() };
     fn count(k: usize, kids: &dyn Fn(usize) -> Vec<usize>) -> usize {
         1 + kids(k).into_iter().map(|c| count(c, kids)).sum::<usize>()
     }
@@ -77,8 +77,7 @@ fn layout(items: &[Item], shown: &[usize], fold: Option<&HashSet<usize>>) -> Vec
     }
     let mut out = Vec::new();
     for &i in shown {
-        let root = items[i].parent.as_deref().is_none_or(|p| !shown.iter().any(|&s| items[s].value == p));
-        if root {
+        if !up.contains_key(&i) {
             walk(i, String::new(), String::new(), &kids, fold, &mut out);
         }
     }
@@ -445,5 +444,49 @@ mod tests {
         assert!(matches("t3  Reviewer", "REV"));
         assert!(!matches("t3  reviewer", "rt"));
         assert!(matches("anything", ""));
+    }
+
+    #[test]
+    fn parents_in_a_circle_end_and_the_other_rows_are_drawn() {
+        let items = [
+            item("t1", "own", Some("t1")),
+            item("t2", "left", Some("t3")),
+            item("t3", "right", Some("t2")),
+            item("t4", "below", Some("t2")),
+            item("t5", "alone", None),
+        ];
+        assert_eq!(visible(&items, "below"), [1, 2, 3]);
+        assert_eq!(visible(&items, "own"), [0]);
+        assert_eq!(visible(&items, ""), [0, 1, 2, 3, 4]);
+        let rows = table(&items, usize::MAX);
+        assert!(rows.len() <= items.len() && rows.contains(&"o t5  alone".to_string()), "{rows:?}");
+    }
+
+    #[test]
+    fn rows_with_one_value_are_each_drawn_once() {
+        // The second t1 names t1 as its parent: itself or the first.
+        let items =
+            [item("t1", "a", None), item("t1", "b", Some("t1")), item("t2", "c", Some("t1")), item("", "", None)];
+        let all: Vec<usize> = (0..items.len()).collect();
+        let mut drawn: Vec<usize> = layout(&items, &all, None)
+            .into_iter()
+            .map(|(row, _)| match row {
+                Row::Item(i) => i,
+                Row::More { .. } => panic!("nothing is folded"),
+            })
+            .collect();
+        drawn.sort_unstable();
+        assert_eq!(drawn, all);
+        assert_eq!(layout(&items, &all, Some(&HashSet::new())).len(), all.len());
+    }
+
+    #[test]
+    fn a_long_chain_of_parents_is_kept_and_drawn_whole() {
+        let mut items = vec![item("t0", "", None)];
+        items.extend((1..300).map(|n| item(&format!("t{n}"), "", Some(&format!("t{}", n - 1)))));
+        items[299].rest = "deepest".into();
+        assert_eq!(visible(&items, "deepest").len(), 300);
+        assert_eq!(table(&items, usize::MAX).len(), 300);
+        assert!(table(&[], usize::MAX).is_empty() && visible(&[], "x").is_empty());
     }
 }

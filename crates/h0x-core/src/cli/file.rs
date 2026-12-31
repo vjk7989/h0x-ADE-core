@@ -65,8 +65,7 @@ pub(super) fn file(
             }
             p.data = crate::put::encode(&bytes);
             let r = call("file.write", to(&p))?;
-            let human = format!("wrote {} ({} bytes)", r["path"].as_str().unwrap_or_default(), r["bytes"]);
-            Out { json: r, human }
+            Out::of(r, |r| format!("wrote {} ({} bytes)", r["path"].as_str().unwrap_or_default(), r["bytes"]))
         }
         FileCmd::Edit(mut p) => {
             here_unless_on(&mut p.at);
@@ -75,8 +74,7 @@ pub(super) fn file(
             }
             p.edits = p.old.drain(..).zip(p.new.drain(..)).map(|(old, new)| Edit { old, new }).collect();
             let r = call("file.edit", to(&p))?;
-            let human = format!("edited {}", r["path"].as_str().unwrap_or_default());
-            Out { json: r, human }
+            Out::of(r, |r| format!("edited {}", r["path"].as_str().unwrap_or_default()))
         }
     }))
 }

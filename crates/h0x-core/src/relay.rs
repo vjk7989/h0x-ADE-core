@@ -75,6 +75,9 @@ impl Relay {
             // A long OSC sheds the bytes terminals ignore in it, so they cannot pad a question past the limit.
             if self.held.len() > MAX_STRING && self.held[1] == b']' {
                 self.held.retain(|&b| b >= 0x20 || matches!(b, BEL | ESC | CAN | SUB));
+                if b >= 0x20 {
+                    shorten_clipboard(&mut self.held);
+                }
             }
             loop {
                 match self.judge() {
@@ -214,8 +217,32 @@ fn is_query(kind: u8, body: &[u8]) -> bool {
 /// OSC 52 asking for the clipboard: a viewer would answer with what its person copied.
 fn clipboard_query(seq: &[u8]) -> bool {
     let Some(body) = seq.strip_prefix(b"\x1b]") else { return false };
-    let mut text = body.iter().copied().filter(|b| *b >= 0x20);
-    text.by_ref().take(3).eq(*b"52;") && text.skip_while(|b| *b != b';').nth(1) == Some(b'?')
+    let text: Vec<u8> = body.iter().copied().filter(|b| *b >= 0x20).collect();
+    clipboard(&text).is_some_and(|(_, data)| data.is_some_and(|d| d.starts_with(b"?")))
+}
+
+/// An OSC 52's selection letters and, once begun, its data; its number may have leading zeros.
+fn clipboard(body: &[u8]) -> Option<(&[u8], Option<&[u8]>)> {
+    let zeros = body.iter().take_while(|&&b| b == b'0').count();
+    let mut parts = body[zeros..].strip_prefix(b"52;")?.splitn(2, |&b| b == b';');
+    Some((parts.next()?, parts.next()))
+}
+
+/// Cuts what can pad an OSC past MAX_STRING ahead of a clipboard question: zeros before its number
+/// and selection letters.
+fn shorten_clipboard(held: &mut Vec<u8>) {
+    let zeros = held[2..].iter().take_while(|&&b| b == b'0').count();
+    held.drain(2..2 + zeros.saturating_sub(1));
+    if let Some((selection, data)) = clipboard(&held[2..])
+        && data.is_none_or(|d| d.is_empty() || d.starts_with(b"?"))
+    {
+        let mut short = [b"\x1b]52;", &selection[..selection.len().min(16)]].concat();
+        if let Some(data) = data {
+            short.push(b';');
+            short.extend_from_slice(data);
+        }
+        *held = short;
+    }
 }
 
 /// `CSI ? … 9001 … h` or `l`: whether it turns win32-input-mode on.
@@ -586,6 +613,39 @@ mod tests {
             assert_eq!(screen.take_status_reports().len(), bare.take_status_reports().len(), "{input:?}");
             if answers.is_empty() {
                 assert_eq!(String::from_utf8_lossy(&out), input);
+            }
+        }
+    }
+
+    #[test]
+    fn a_question_for_the_clipboard_never_reaches_viewers() {
+        let pad = "\u{1}".repeat(600);
+        for ask in [
+            "\x1b]52;c;?\x07".to_string(),
+            "\x1b]52;c;?\x1b\\".into(),
+            "\x1b]52;;?\x07".into(),
+            "\x1b]5\u{1}2;\nc;\r?\x07".into(),
+            format!("\x1b]52;{pad}c;?\x07"),
+            format!("\x1b]{pad}52;c;{pad}?\x1b\\"),
+        ] {
+            let input = format!("a{ask}b");
+            let whole: Vec<&[u8]> = vec![input.as_bytes()];
+            for reads in [whole, input.as_bytes().chunks(1).collect()] {
+                assert_eq!(String::from_utf8_lossy(&relayed(&reads).0), "ab", "{:?}", &ask[..8]);
+            }
+        }
+        // Another sequence cuts it off.
+        for reads in every_split(b"a\x1b]52;c;?\x1b[31mb") {
+            assert_eq!(String::from_utf8_lossy(&relayed(&reads).0), "a\x1b[31mb");
+        }
+    }
+
+    #[test]
+    fn setting_the_clipboard_and_other_strings_with_a_question_mark_pass() {
+        for text in ["\x1b]52;c;aGk=\x07", "\x1b]52;c;\x07", "\x1b]52\x07", "\x1b]52;c;aGk?\x07", "\x1b]2;52;c;?\x07"] {
+            let input = format!("a{text}b");
+            for reads in every_split(input.as_bytes()) {
+                assert_eq!(String::from_utf8_lossy(&relayed(&reads).0), input);
             }
         }
     }
