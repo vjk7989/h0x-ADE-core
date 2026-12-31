@@ -40,9 +40,10 @@ use p256::{PublicKey, SecretKey};
 use serde::{Deserialize, Deserializer};
 use sha2::{Digest, Sha256};
 use std::fmt;
-use x_wing::{Ciphertext, Encapsulate, EncapsulationKey, SharedKey};
-#[cfg(test)]
-use x_wing::{DecapsulationKeyRejectNonContrib, Decapsulator, KeyExport, TryDecapsulate};
+use x_wing::{
+    Ciphertext, DecapsulationKeyRejectNonContrib, Decapsulator, Encapsulate, EncapsulationKey, KeyExport, SharedKey,
+    TryDecapsulate,
+};
 
 const LABEL: &[u8] = b"h0x-bridge v1";
 const LABEL_V2: &[u8] = b"h0x-bridge v2";
@@ -65,6 +66,9 @@ impl std::error::Error for Error {}
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// The one refusal a client tells apart: the server's key is not the pinned one.
+pub const OTHER_KEY: Error = Error("server fingerprint mismatch");
+
 /// base64url, no padding.
 pub fn b64(bytes: &[u8]) -> String {
     const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
@@ -79,7 +83,7 @@ pub fn b64(bytes: &[u8]) -> String {
 }
 
 /// Strict inverse of [`b64`]: only the URL alphabet, no padding, canonical.
-fn unb64(text: &str) -> Result<Vec<u8>> {
+pub(crate) fn unb64(text: &str) -> Result<Vec<u8>> {
     let bad = Error("bad base64");
     if text.len() % 4 == 1 {
         return Err(bad);
@@ -190,7 +194,6 @@ fn not_null<'de, D: Deserializer<'de>>(value: D) -> std::result::Result<Option<S
     String::deserialize(value).map(Some)
 }
 
-#[cfg(test)]
 #[derive(Deserialize)]
 struct ServerHello {
     v: u64,
@@ -235,7 +238,10 @@ fn channel(
     let key = |half: &[u8]| Aes256Gcm::new_from_slice(half).expect("32-byte key");
     let (c2s, s2c) = (key(&okm[..32]), key(&okm[32..]));
     let (send, send_dir, recv, recv_dir) = if server { (s2c, S2C, c2s, C2S) } else { (c2s, C2S, s2c, S2C) };
-    Channel { label, send, recv, send_dir, recv_dir, send_ctr: 0, recv_ctr: 0 }
+    Channel {
+        send: Sealer { label, key: send, dir: send_dir, ctr: 0 },
+        recv: Opener { label, key: recv, dir: recv_dir, ctr: 0 },
+    }
 }
 
 /// What the server gets from a good client hello.
@@ -296,7 +302,6 @@ fn accept_with(
     Ok(Accepted { server_hello, channel, device, quantum_safe })
 }
 
-#[cfg(test)]
 /// Client side, after sending the hello and before the server's answer.
 pub struct ClientPending {
     d: SecretKey,
@@ -307,13 +312,17 @@ pub struct ClientPending {
 }
 
 #[cfg(test)]
-/// Client side: build the hello from the long-term device key `D` (32-byte secret).
+/// A version 1 hello from the long-term device key `D` (32-byte secret).
 pub fn client_start(device_secret: &[u8]) -> Result<ClientPending> {
     let d = secret_key(device_secret)?;
     Ok(start(d, SecretKey::generate(), random_nonce()))
 }
 
-#[cfg(test)]
+/// A version 2 client hello with keys made for this one connection.
+pub fn client_dial() -> ClientPending {
+    start_v2(SecretKey::generate(), SecretKey::generate(), random_nonce(), <[u8; 32]>::generate())
+}
+
 fn start(d: SecretKey, ec: SecretKey, c_nonce: [u8; NONCE_LEN]) -> ClientPending {
     let hello = format!(
         r#"{{"v":1,"d":"{}","e":"{}","n":"{}"}}"#,
@@ -325,7 +334,6 @@ fn start(d: SecretKey, ec: SecretKey, c_nonce: [u8; NONCE_LEN]) -> ClientPending
     ClientPending { d, ec, c_nonce, hello, kem: None }
 }
 
-#[cfg(test)]
 pub(super) fn start_v2(d: SecretKey, ec: SecretKey, c_nonce: [u8; NONCE_LEN], kem_seed: [u8; 32]) -> ClientPending {
     let mut pending = start(d, ec, c_nonce);
     let kem = DecapsulationKeyRejectNonContrib::from(kem_seed);
@@ -336,15 +344,20 @@ pub(super) fn start_v2(d: SecretKey, ec: SecretKey, c_nonce: [u8; NONCE_LEN], ke
     pending
 }
 
-#[cfg(test)]
 impl ClientPending {
     /// The text to send first.
     pub fn hello(&self) -> &[u8] {
         &self.hello
     }
 
-    /// Check the server hello against the pinned fingerprint and derive the channel.
+    #[cfg(test)]
     pub fn finish(self, server_hello: &[u8], pinned_fp: &str) -> Result<Channel> {
+        self.agree(server_hello, Some(pinned_fp)).map(|(_, channel)| channel)
+    }
+
+    /// Check the server hello and derive the channel; also gives the server's
+    /// fingerprint. Without `pinned_fp` any server key is taken.
+    pub fn agree(self, server_hello: &[u8], pinned_fp: Option<&str>) -> Result<(String, Channel)> {
         let text = std::str::from_utf8(server_hello).map_err(|_| Error("hello is not utf-8"))?;
         let hello: ServerHello = serde_json::from_str(text).map_err(|_| Error("bad hello"))?;
         if hello.v != 1 {
@@ -355,8 +368,8 @@ impl ClientPending {
         let es = parse_public(&field(&hello.e, PUB_LEN)?)?;
         let s_nonce = field(&hello.n, NONCE_LEN)?;
         let got = fp(&s_bytes);
-        if !constant_time_eq(got.as_bytes(), pinned_fp.as_bytes()) {
-            return Err(Error("server fingerprint mismatch"));
+        if pinned_fp.is_some_and(|pinned| !constant_time_eq(got.as_bytes(), pinned.as_bytes())) {
+            return Err(OTHER_KEY);
         }
         let shared = match &self.kem {
             Some(kem) => {
@@ -364,27 +377,39 @@ impl ClientPending {
                 let c: Ciphertext = unb64(&c)?.as_slice().try_into().map_err(|_| Error("bad length"))?;
                 Some(kem.try_decapsulate(&c).map_err(|_| Error("bad ciphertext"))?)
             }
-            None => None,
+            // Only a test can make a hello without `k`.
+            None if cfg!(test) => None,
+            None => return Err(Error("bad hello")),
         };
         let ikm = [ecdh(&self.ec, &es), ecdh(&self.ec, &s), ecdh(&self.d, &es)];
-        Ok(channel(ikm, shared, &self.c_nonce, &s_nonce, &self.hello, server_hello, false))
+        Ok((got, channel(ikm, shared, &self.c_nonce, &s_nonce, &self.hello, server_hello, false)))
     }
 }
 
-#[cfg(test)]
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
-/// One established connection: a key and an implicit counter per direction.
+/// One established connection; the halves may live on different threads.
 pub struct Channel {
+    pub send: Sealer,
+    pub recv: Opener,
+}
+
+/// The sending half: its key and implicit counter.
+pub struct Sealer {
     label: &'static [u8],
-    send: Aes256Gcm,
-    recv: Aes256Gcm,
-    send_dir: u32,
-    recv_dir: u32,
-    send_ctr: u64,
-    recv_ctr: u64,
+    key: Aes256Gcm,
+    dir: u32,
+    ctr: u64,
+}
+
+/// The receiving half: its key and implicit counter.
+pub struct Opener {
+    label: &'static [u8],
+    key: Aes256Gcm,
+    dir: u32,
+    ctr: u64,
 }
 
 fn frame_nonce(dir: u32, ctr: u64) -> [u8; 12] {
@@ -399,29 +424,41 @@ fn frame_aad(label: &[u8], dir: u32) -> Vec<u8> {
 }
 
 impl Channel {
-    /// Encrypt the next frame; the result is ciphertext then tag.
     pub fn seal(&mut self, plaintext: &[u8]) -> Result<Vec<u8>> {
-        let ctr = self.send_ctr;
-        let next = ctr.checked_add(1).ok_or(Error("counter exhausted"))?;
-        let nonce = frame_nonce(self.send_dir, ctr);
-        let aad = frame_aad(self.label, self.send_dir);
-        let sealed = self
-            .send
-            .encrypt((&nonce).into(), Payload { msg: plaintext, aad: &aad })
-            .map_err(|_| Error("seal failed"))?;
-        self.send_ctr = next;
-        Ok(sealed)
+        self.send.seal(plaintext)
     }
 
+    pub fn open(&mut self, wire: &[u8]) -> Result<Vec<u8>> {
+        self.recv.open(wire)
+    }
+}
+
+impl Sealer {
+    /// Encrypt the next frame; the result is ciphertext then tag.
+    pub fn seal(&mut self, plaintext: &[u8]) -> Result<Vec<u8>> {
+        let ctr = self.ctr;
+        let next = ctr.checked_add(1).ok_or(Error("counter exhausted"))?;
+        let nonce = frame_nonce(self.dir, ctr);
+        let aad = frame_aad(self.label, self.dir);
+        let sealed = self
+            .key
+            .encrypt((&nonce).into(), Payload { msg: plaintext, aad: &aad })
+            .map_err(|_| Error("seal failed"))?;
+        self.ctr = next;
+        Ok(sealed)
+    }
+}
+
+impl Opener {
     /// Decrypt the next frame. Any error means: close the connection.
     pub fn open(&mut self, wire: &[u8]) -> Result<Vec<u8>> {
-        let ctr = self.recv_ctr;
+        let ctr = self.ctr;
         let next = ctr.checked_add(1).ok_or(Error("counter exhausted"))?;
-        let nonce = frame_nonce(self.recv_dir, ctr);
-        let aad = frame_aad(self.label, self.recv_dir);
+        let nonce = frame_nonce(self.dir, ctr);
+        let aad = frame_aad(self.label, self.dir);
         let plain =
-            self.recv.decrypt((&nonce).into(), Payload { msg: wire, aad: &aad }).map_err(|_| Error("open failed"))?;
-        self.recv_ctr = next;
+            self.key.decrypt((&nonce).into(), Payload { msg: wire, aad: &aad }).map_err(|_| Error("open failed"))?;
+        self.ctr = next;
         Ok(plain)
     }
 }
@@ -529,9 +566,9 @@ mod tests {
     #[test]
     fn counter_exhaustion_is_an_error() {
         let (_, _, mut client) = pair();
-        client.send_ctr = u64::MAX;
+        client.send.ctr = u64::MAX;
         assert!(client.seal(b"x").is_err());
-        client.recv_ctr = u64::MAX;
+        client.recv.ctr = u64::MAX;
         assert!(client.open(&[0; 16]).is_err());
     }
 
@@ -1006,11 +1043,11 @@ mod tests {
             let Ok(mut client) = copy(&pending).finish(&bad, &server.fp()) else { continue };
             finished += 1;
             // The server's counter must match the new client's.
-            accepted.channel.send_ctr = 0;
+            accepted.channel.send.ctr = 0;
             assert!(!any_frame_opens(&mut accepted.channel, &mut client), "byte {i}");
         }
         assert!(finished >= 10, "only {finished} changes got past parsing");
-        accepted.channel.send_ctr = 0;
+        accepted.channel.send.ctr = 0;
         let mut client = pending.finish(&accepted.server_hello, &server.fp()).unwrap();
         assert!(any_frame_opens(&mut accepted.channel, &mut client), "the unchanged hello works");
     }

@@ -10,7 +10,7 @@
 //! the clear: the first frame is the client hello, the answer is the server
 //! hello, and every later frame is one sealed message (ADR-064, `e2e`).
 
-mod e2e;
+pub mod e2e;
 mod http;
 mod sha;
 mod tailscale;
