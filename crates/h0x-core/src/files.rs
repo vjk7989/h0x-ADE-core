@@ -152,7 +152,7 @@ fn through_links(path: &Path) -> PathBuf {
 }
 
 /// Writes beside the file and renames it in: a reader sees old or new, never
-/// half. Through a symlink to its target; an existing file keeps its mode.
+/// half. Through a symlink to its target; an existing file keeps its mode, owner and access list.
 fn swap_in(path: &Path, bytes: &[u8]) -> Result<FileResult, RpcError> {
     let path = through_links(path);
     let dir = path.parent().ok_or_else(|| RpcError::invalid_params("a file, not a folder"))?;
@@ -167,9 +167,19 @@ fn swap_in(path: &Path, bytes: &[u8]) -> Result<FileResult, RpcError> {
     if mode.is_some() {
         std::os::unix::fs::OpenOptionsExt::mode(&mut new, 0o600);
     }
+    #[cfg(windows)]
+    if mode.is_some() {
+        use windows_sys::Win32::{Foundation::GENERIC_WRITE, Storage::FileSystem::WRITE_DAC};
+        std::os::windows::fs::OpenOptionsExt::access_mode(&mut new, GENERIC_WRITE | WRITE_DAC);
+    }
     let written = new
         .open(&tmp)
-        .and_then(|mut f| std::io::Write::write_all(&mut f, bytes))
+        .and_then(|mut f| {
+            if mode.is_some() {
+                crate::platform::keep_access(&path, &f)?;
+            }
+            std::io::Write::write_all(&mut f, bytes)
+        })
         .and_then(|()| mode.map_or(Ok(()), |m| std::fs::set_permissions(&tmp, m)))
         .and_then(|()| std::fs::rename(&tmp, &path));
     if let Err(e) = written {
@@ -201,6 +211,30 @@ mod tests {
         assert_eq!(kind(&[("a", "A"), (" b ", "")]), ("edit_failed".into(), "edit 2 is in the file 2 times".into()));
         assert_eq!(kind(&[("a b", ""), ("b c", "")]), ("edit_failed".into(), "edits 1 and 2 overlap".into()));
         assert_eq!(kind(&[("", "x")]).0, "invalid_params");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_replaced_file_keeps_its_access_list() {
+        let dir = std::env::temp_dir().join(format!("h0x-core-files-{}", crate::platform::random_hex()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("own.txt");
+        std::fs::write(&path, "old").unwrap();
+        let icacls = |args: &[&str]| {
+            let out = std::process::Command::new("icacls").arg(&path).args(args).output().unwrap();
+            assert!(out.status.success(), "{out:?}");
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        let inherited = icacls(&[]);
+        swap_in(&path, b"new").unwrap();
+        assert_eq!(icacls(&[]), inherited);
+        // Full control for the owner alone, nothing inherited.
+        icacls(&["/inheritance:r", "/grant:r", "*S-1-3-4:F"]);
+        let own = icacls(&[]);
+        swap_in(&path, b"newer").unwrap();
+        assert_eq!(icacls(&[]), own);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "newer");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

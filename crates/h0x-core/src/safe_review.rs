@@ -215,7 +215,7 @@ fn temp_files(state: &Path) -> (Temp, [PathBuf; 3]) {
 /// Review session `id` of `cwd`: the JSON `h0x-core safe review` prints.
 pub fn review(state: &Path, id: &str, cwd: &Path) -> Result<Value, RpcError> {
     let path = session_file(id, cwd)?;
-    let python = crate::safe_install::tool_python(&crate::safe_install::dirs(&crate::safeagents::install_root(state)));
+    let python = crate::safe_install::tool_python(&crate::safeagents::own_tools(state)?);
     review_file(state, &python, &path, id, LIMIT)
 }
 
@@ -240,8 +240,7 @@ pub fn scrub(state: &Path, id: &str, cwd: &Path) -> Result<Value, RpcError> {
     if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
         return Err(RpcError::new("not_found", format!("no Claude Code session {id}"), "check --session and --cwd"));
     }
-    let bin =
-        crate::safe_install::safeagents_binary(&crate::safe_install::dirs(&crate::safeagents::install_root(state)));
+    let bin = crate::safe_install::safeagents_binary(&crate::safeagents::own_tools(state)?);
     scrub_file(state, &bin, &path, id, LIMIT)
 }
 

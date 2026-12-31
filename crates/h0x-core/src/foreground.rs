@@ -172,6 +172,13 @@ pub(crate) fn at_command_line(t: &crate::terminals::Terminal) -> bool {
     t.is_live() && t.reported && t.foreground.as_ref().is_some_and(at_prompt)
 }
 
+/// Whether the agent that reported is no longer what takes typed text: a shell is at its prompt,
+/// or another program is in front since.
+pub(crate) fn agent_left(t: &crate::terminals::Terminal) -> bool {
+    let other = t.foreground.as_ref().zip(t.reporter).is_some_and(|(f, pid)| f.pid != pid);
+    at_command_line(t) || t.is_live() && t.reported && other
+}
+
 /// A shell that runs no script or command of its own, as the `cmd` of a `.cmd` agent or the `sh`
 /// of a wrapper script does.
 fn at_prompt(f: &Foreground) -> bool {
@@ -245,6 +252,10 @@ impl Core {
             t.last_cwd = Some(f.cwd.clone());
         }
         t.foreground = now.clone();
+        let bound = t.reported && t.reporter.is_none() && now.is_some();
+        if bound {
+            t.reporter = now.as_ref().map(|f| f.pid);
+        }
         let ending = stopping || crate::platform::host_shutdown_in_progress();
         let agent_changed = note_agent(t, now.as_ref(), ended && !ending);
         if t.agent.is_some()
@@ -252,7 +263,7 @@ impl Core {
         {
             *run = None;
         }
-        if change.is_some() || foreground_changed || agent_changed {
+        if change.is_some() || foreground_changed || agent_changed || bound {
             self.save_soon();
         }
         if let Some(change) = change {

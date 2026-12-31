@@ -110,6 +110,16 @@ pub fn root(state: &Path, exe: &Path) -> PathBuf {
     }
 }
 
+/// Before an install into `root`: makes one beside the program this account's alone.
+fn claim(root: &Path) -> Result<(), RpcError> {
+    if !crate::safeagents::beside_program(root) {
+        return Ok(());
+    }
+    crate::platform::make_own_dir(root).map_err(|e| {
+        RpcError::new("refused", format!("{}: {e}", root.display()), "delete that folder, then install again")
+    })
+}
+
 pub fn uv_binary(d: &Dirs) -> PathBuf {
     d.uv.join(if cfg!(windows) { "uv.exe" } else { "uv" })
 }
@@ -261,7 +271,9 @@ pub fn plan_skillspector(root: &Path, os: &str, arch: &str) -> Result<Vec<Step>,
 /// `<state>/logs/safeagents-install.log`; a failure carries the last line.
 pub fn install(state: &Path, log: &mut dyn FnMut(&str)) -> Result<(), RpcError> {
     // The same folder `safe status` and the core's lookup use.
-    let steps = plan(&crate::safeagents::install_root(state), std::env::consts::OS, std::env::consts::ARCH)?;
+    let root = crate::safeagents::install_root(state);
+    let steps = plan(&root, std::env::consts::OS, std::env::consts::ARCH)?;
+    claim(&root)?;
     run_plan(state, &steps, "safeagents", log)
 }
 
@@ -269,6 +281,7 @@ pub fn install(state: &Path, log: &mut dyn FnMut(&str)) -> Result<(), RpcError> 
 pub fn install_skillspector(state: &Path, log: &mut dyn FnMut(&str)) -> Result<(), RpcError> {
     let root = crate::safeagents::install_root(state);
     let steps = plan_skillspector(&root, std::env::consts::OS, std::env::consts::ARCH)?;
+    claim(&root)?;
     let done = run_plan(state, &steps, "skillspector", log);
     // The cache goes whether the install worked or not.
     let _ = std::fs::remove_dir_all(dirs(&root).cache);

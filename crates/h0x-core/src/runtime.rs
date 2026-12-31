@@ -206,6 +206,9 @@ const HOLDER_WAIT: Duration = Duration::from_secs(5);
 /// The same for a reconnect.
 const RELINK_WAIT: Duration = if cfg!(test) { Duration::from_millis(200) } else { HOLDER_WAIT };
 
+/// How long a start waits for busy holder pipes, all together; the rest are tried again later.
+const HOLDER_BUSY_WAIT: Duration = Duration::from_secs(2);
+
 /// Whether a failed connect means that no holder is there. Windows: one that is there but accepts
 /// nobody times out.
 fn gone(e: &io::Error) -> bool {
@@ -418,19 +421,24 @@ impl Core {
         let dir = self.paths.holder_socket.parent().expect("socket has a dir");
         // A listing that fails must not pass for "no holders": every terminal would be ended.
         let failed = |e: io::Error| io::Error::new(e.kind(), format!("cannot look for holders: {e}"));
+        let older = platform::older_names(&self.paths.state, &prefix);
         let mut sockets = Vec::new();
         for entry in std::fs::read_dir(dir).map_err(failed)? {
             let path = entry.map_err(failed)?.path();
             let p = path.display().to_string();
-            if p == self.paths.holder_socket.display().to_string() || (p.starts_with(&prefix) && p.ends_with(".sock")) {
+            if p == self.paths.holder_socket.display().to_string()
+                || (std::iter::once(&prefix).chain(&older).any(|x| p.starts_with(x)) && p.ends_with(".sock"))
+            {
                 sockets.push(path);
             }
         }
         sockets.sort();
         let mut adopted = HashSet::new();
         let mut silent = Vec::new();
+        // Anyone can keep pipes by these names busy: one wait for all of them.
+        let until = Instant::now() + HOLDER_BUSY_WAIT;
         for socket in sockets {
-            let taken = match platform::connect(&socket) {
+            let taken = match platform::connect_by(&socket, until) {
                 Ok(stream) => self.take_over(stream, false, &socket, HOLDER_WAIT),
                 Err(e) if gone(&e) => {
                     platform::remove_endpoint(&socket); // its holder is gone
@@ -643,9 +651,11 @@ impl Core {
                 let (turn, was, since) = (rec.turn, rec.status.as_ref().map(|s| s.state.clone()), rec.status_ms);
                 let facts = |t: &crate::terminals::Terminal| (t.status.clone(), t.records.clone(), t.reported);
                 let heard = facts(rec);
+                let reporter = rec.reporter;
                 for r in &reports {
                     crate::status::apply(rec, r);
                 }
+                rec.reporter = reporter; // old reports again, not news of who is in front
                 let now = rec.status.as_ref().map(|s| s.state.clone());
                 rec.turn = turn + (was.as_deref() == Some("working") && now.as_deref() != Some("working")) as u64;
                 if now == was {

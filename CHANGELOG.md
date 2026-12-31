@@ -72,6 +72,12 @@ Closing the app can free the memory its terminals use.
 - After `/clear` in Claude Code, a restart brings back the new conversation, not the old one.
 - On Windows, an agent you quit no longer starts again after a restart.
 - Restart agent works for agents started by the app and with the default Windows shell.
+- `file.write` and `file.edit` keep a file's access rights on Windows, and its owner and group on Linux and macOS where your account may set them.
+- A note or a report is no longer typed into another program that took the agent's place in its terminal.
+- On Windows, the guard's tools are installed beside h0x-core in a folder only your account can change. An older install there that other accounts can change is no longer used: delete the folder the message names and install again.
+- On Windows, busy pipes of other programs no longer hold up the start of core.
+- On Windows, core is recognised by who owns its pipe, not by a process number.
+- On Windows, core moves to a new pipe name when another account holds its own.
 
 ## [0.1.35] - 2026-12-31
 

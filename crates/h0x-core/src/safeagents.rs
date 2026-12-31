@@ -429,8 +429,35 @@ struct Tools {
 
 /// Where HyperOx installs safeagents (`safe install`): beside the state, or beside the program on another drive.
 pub(crate) fn install_root(state: &Path) -> PathBuf {
-    let exe = crate::client::own_exe().or_else(|| std::env::current_exe().ok()).unwrap_or_default();
-    crate::safe_install::root(state, &exe)
+    crate::safe_install::root(state, &program())
+}
+
+fn program() -> PathBuf {
+    crate::client::own_exe().or_else(|| std::env::current_exe().ok()).unwrap_or_default()
+}
+
+/// Whether `root` is the install folder beside the program, as used from a state on another drive.
+pub(crate) fn beside_program(root: &Path) -> bool {
+    root == crate::safe_install::root(Path::new(""), &program())
+}
+
+/// Whether programs under `root` may be run: one beside the program is on a
+/// drive other accounts may write, so it must be this account's alone.
+fn usable(root: &Path) -> bool {
+    !beside_program(root) || crate::platform::only_ours(root)
+}
+
+/// Our install's folders, for running a program from them.
+pub(crate) fn own_tools(state: &Path) -> Result<crate::safe_install::Dirs, crate::rpc::RpcError> {
+    let root = install_root(state);
+    if root.exists() && !usable(&root) {
+        return Err(crate::rpc::RpcError::new(
+            "refused",
+            format!("{}: other accounts can change it", root.display()),
+            "delete that folder, then install again",
+        ));
+    }
+    Ok(crate::safe_install::dirs(&root))
 }
 
 /// The search environment: the process's, with HyperOx's own install folder added after `PATH`
@@ -441,12 +468,15 @@ fn search_env(root: &Path) -> HashMap<String, String> {
     let key = env.keys().find(|k| if cfg!(windows) { k.eq_ignore_ascii_case("PATH") } else { *k == "PATH" }).cloned();
     let key = key.unwrap_or_else(|| "PATH".into());
     let mut dirs: Vec<PathBuf> = env.get(&key).map(|p| std::env::split_paths(p).collect()).unwrap_or_default();
-    dirs.push(ours.clone());
+    let usable = usable(root);
+    dirs.extend(usable.then(|| ours.clone()));
     if let Ok(joined) = std::env::join_paths(dirs) {
         env.insert(key, joined.to_string_lossy().into_owned());
     }
     env.retain(|k, _| !k.eq_ignore_ascii_case(TOOLBIN_VAR));
-    env.insert(TOOLBIN_VAR.into(), ours.display().to_string());
+    if usable {
+        env.insert(TOOLBIN_VAR.into(), ours.display().to_string());
+    }
     env
 }
 
