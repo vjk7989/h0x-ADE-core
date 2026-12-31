@@ -20,6 +20,15 @@
 //!   (never sent), +1 per frame. AAD = `"h0x-bridge v1"` then the 4 direction
 //!   bytes. Wire payload = ciphertext then tag. Any open failure is an error and
 //!   the caller must close the connection. The counter never wraps or repeats.
+//!
+//! Version 2 (`v` stays 1) is version 1 plus:
+//! - Client hello has `"k":b64(1216-byte MLKEM768-X25519 public key)`. A `k` that
+//!   does not parse is an error, never version 1. A weak X25519 part is not
+//!   checked here: it only weakens the link of the client that sent it.
+//! - Server hello ends with `"c":b64(1120-byte ciphertext)`.
+//! - `ikm` ends with the 32-byte MLKEM768-X25519 shared secret.
+//! - `"h0x-bridge v2"` replaces `"h0x-bridge v1"` in `info` and in every AAD.
+//! - The client rejects a `c` whose X25519 part gives a non-contributory secret.
 
 use aes_gcm::aead::{Aead, Payload};
 use aes_gcm::{Aes256Gcm, KeyInit};
@@ -28,11 +37,15 @@ use p256::ecdh::diffie_hellman;
 use p256::elliptic_curve::Generate;
 use p256::elliptic_curve::sec1::ToSec1Point;
 use p256::{PublicKey, SecretKey};
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use sha2::{Digest, Sha256};
 use std::fmt;
+use x_wing::{Ciphertext, Encapsulate, EncapsulationKey, SharedKey};
+#[cfg(test)]
+use x_wing::{DecapsulationKeyRejectNonContrib, Decapsulator, KeyExport, TryDecapsulate};
 
 const LABEL: &[u8] = b"h0x-bridge v1";
+const LABEL_V2: &[u8] = b"h0x-bridge v2";
 const C2S: u32 = 1;
 const S2C: u32 = 2;
 const PUB_LEN: usize = 65;
@@ -168,6 +181,13 @@ struct ClientHello {
     d: String,
     e: String,
     n: String,
+    #[serde(default, deserialize_with = "not_null")]
+    k: Option<String>,
+}
+
+/// Plain `Option` would read `"k":null` as absent, which means version 1.
+fn not_null<'de, D: Deserializer<'de>>(value: D) -> std::result::Result<Option<String>, D::Error> {
+    String::deserialize(value).map(Some)
 }
 
 #[cfg(test)]
@@ -177,6 +197,7 @@ struct ServerHello {
     s: String,
     e: String,
     n: String,
+    c: Option<String>,
 }
 
 fn field(text: &str, len: usize) -> Result<Vec<u8>> {
@@ -184,9 +205,11 @@ fn field(text: &str, len: usize) -> Result<Vec<u8>> {
     if bytes.len() == len { Ok(bytes) } else { Err(Error("bad length")) }
 }
 
-/// Both sides' derivation. `ikm` is the three ECDH outputs in protocol order.
+/// Both sides' derivation. `ikm` is the three ECDH outputs in protocol order;
+/// `kem` is the version 2 shared secret.
 fn channel(
     ikm: [[u8; 32]; 3],
+    kem: Option<SharedKey>,
     c_nonce: &[u8],
     s_nonce: &[u8],
     client_hello: &[u8],
@@ -195,16 +218,24 @@ fn channel(
 ) -> Channel {
     let mut transcript = client_hello.to_vec();
     transcript.extend_from_slice(server_hello);
-    let mut info = LABEL.to_vec();
+    let mut secrets = ikm.concat();
+    let label = match kem {
+        Some(shared) => {
+            secrets.extend_from_slice(&shared);
+            LABEL_V2
+        }
+        None => LABEL,
+    };
+    let mut info = label.to_vec();
     info.extend_from_slice(&sha256(&transcript));
     let salt = [c_nonce, s_nonce].concat();
-    let hk = Hkdf::<Sha256>::new(Some(&salt), &ikm.concat());
+    let hk = Hkdf::<Sha256>::new(Some(&salt), &secrets);
     let mut okm = [0u8; 64];
     hk.expand(&info, &mut okm).expect("64 bytes is a valid HKDF-SHA256 length");
     let key = |half: &[u8]| Aes256Gcm::new_from_slice(half).expect("32-byte key");
     let (c2s, s2c) = (key(&okm[..32]), key(&okm[32..]));
     let (send, send_dir, recv, recv_dir) = if server { (s2c, S2C, c2s, C2S) } else { (c2s, C2S, s2c, S2C) };
-    Channel { send, recv, send_dir, recv_dir, send_ctr: 0, recv_ctr: 0 }
+    Channel { label, send, recv, send_dir, recv_dir, send_ctr: 0, recv_ctr: 0 }
 }
 
 /// What the server gets from a good client hello.
@@ -222,6 +253,16 @@ pub fn server_accept(client_hello: &[u8], key: &ServerKey) -> Result<Accepted> {
 }
 
 fn accept(client_hello: &[u8], key: &ServerKey, es: SecretKey, s_nonce: [u8; NONCE_LEN]) -> Result<Accepted> {
+    accept_with(client_hello, key, es, s_nonce, |k| k.encapsulate())
+}
+
+fn accept_with(
+    client_hello: &[u8],
+    key: &ServerKey,
+    es: SecretKey,
+    s_nonce: [u8; NONCE_LEN],
+    encapsulate: impl FnOnce(&EncapsulationKey) -> (Ciphertext, SharedKey),
+) -> Result<Accepted> {
     let text = std::str::from_utf8(client_hello).map_err(|_| Error("hello is not utf-8"))?;
     let hello: ClientHello = serde_json::from_str(text).map_err(|_| Error("bad hello"))?;
     if hello.v != 1 {
@@ -231,11 +272,23 @@ fn accept(client_hello: &[u8], key: &ServerKey, es: SecretKey, s_nonce: [u8; NON
     let device = parse_public(&d_bytes)?;
     let ec = parse_public(&field(&hello.e, PUB_LEN)?)?;
     let c_nonce = field(&hello.n, NONCE_LEN)?;
-    let server_hello =
-        format!(r#"{{"v":1,"s":"{}","e":"{}","n":"{}"}}"#, b64(&key.public()), b64(&public_bytes(&es)), b64(&s_nonce))
-            .into_bytes();
+    let (c, shared) = match hello.k {
+        Some(k) => {
+            let k = EncapsulationKey::try_from(unb64(&k)?.as_slice()).map_err(|_| Error("bad public key"))?;
+            let (c, shared) = encapsulate(&k);
+            (format!(r#","c":"{}""#, b64(&c)), Some(shared))
+        }
+        None => (String::new(), None),
+    };
+    let server_hello = format!(
+        r#"{{"v":1,"s":"{}","e":"{}","n":"{}"{c}}}"#,
+        b64(&key.public()),
+        b64(&public_bytes(&es)),
+        b64(&s_nonce)
+    )
+    .into_bytes();
     let ikm = [ecdh(&es, &ec), ecdh(&key.0, &ec), ecdh(&es, &device)];
-    let channel = channel(ikm, &c_nonce, &s_nonce, client_hello, &server_hello, true);
+    let channel = channel(ikm, shared, &c_nonce, &s_nonce, client_hello, &server_hello, true);
     let device = d_bytes.try_into().expect("length checked");
     Ok(Accepted { server_hello, channel, device })
 }
@@ -246,7 +299,8 @@ pub struct ClientPending {
     d: SecretKey,
     ec: SecretKey,
     c_nonce: [u8; NONCE_LEN],
-    hello: Vec<u8>,
+    pub(super) hello: Vec<u8>,
+    kem: Option<DecapsulationKeyRejectNonContrib>,
 }
 
 #[cfg(test)]
@@ -265,7 +319,18 @@ fn start(d: SecretKey, ec: SecretKey, c_nonce: [u8; NONCE_LEN]) -> ClientPending
         b64(&c_nonce)
     )
     .into_bytes();
-    ClientPending { d, ec, c_nonce, hello }
+    ClientPending { d, ec, c_nonce, hello, kem: None }
+}
+
+#[cfg(test)]
+pub(super) fn start_v2(d: SecretKey, ec: SecretKey, c_nonce: [u8; NONCE_LEN], kem_seed: [u8; 32]) -> ClientPending {
+    let mut pending = start(d, ec, c_nonce);
+    let kem = DecapsulationKeyRejectNonContrib::from(kem_seed);
+    let k = b64(&kem.encapsulation_key().to_bytes());
+    pending.hello.pop();
+    pending.hello.extend_from_slice(format!(r#","k":"{k}"}}"#).as_bytes());
+    pending.kem = Some(kem);
+    pending
 }
 
 #[cfg(test)]
@@ -290,8 +355,16 @@ impl ClientPending {
         if !constant_time_eq(got.as_bytes(), pinned_fp.as_bytes()) {
             return Err(Error("server fingerprint mismatch"));
         }
+        let shared = match &self.kem {
+            Some(kem) => {
+                let c = hello.c.ok_or(Error("bad hello"))?;
+                let c: Ciphertext = unb64(&c)?.as_slice().try_into().map_err(|_| Error("bad length"))?;
+                Some(kem.try_decapsulate(&c).map_err(|_| Error("bad ciphertext"))?)
+            }
+            None => None,
+        };
         let ikm = [ecdh(&self.ec, &es), ecdh(&self.ec, &s), ecdh(&self.d, &es)];
-        Ok(channel(ikm, &self.c_nonce, &s_nonce, &self.hello, server_hello, false))
+        Ok(channel(ikm, shared, &self.c_nonce, &s_nonce, &self.hello, server_hello, false))
     }
 }
 
@@ -302,6 +375,7 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 
 /// One established connection: a key and an implicit counter per direction.
 pub struct Channel {
+    label: &'static [u8],
     send: Aes256Gcm,
     recv: Aes256Gcm,
     send_dir: u32,
@@ -317,8 +391,8 @@ fn frame_nonce(dir: u32, ctr: u64) -> [u8; 12] {
     nonce
 }
 
-fn frame_aad(dir: u32) -> Vec<u8> {
-    [LABEL, &dir.to_be_bytes()].concat()
+fn frame_aad(label: &[u8], dir: u32) -> Vec<u8> {
+    [label, &dir.to_be_bytes()].concat()
 }
 
 impl Channel {
@@ -327,7 +401,7 @@ impl Channel {
         let ctr = self.send_ctr;
         let next = ctr.checked_add(1).ok_or(Error("counter exhausted"))?;
         let nonce = frame_nonce(self.send_dir, ctr);
-        let aad = frame_aad(self.send_dir);
+        let aad = frame_aad(self.label, self.send_dir);
         let sealed = self
             .send
             .encrypt((&nonce).into(), Payload { msg: plaintext, aad: &aad })
@@ -341,7 +415,7 @@ impl Channel {
         let ctr = self.recv_ctr;
         let next = ctr.checked_add(1).ok_or(Error("counter exhausted"))?;
         let nonce = frame_nonce(self.recv_dir, ctr);
-        let aad = frame_aad(self.recv_dir);
+        let aad = frame_aad(self.label, self.recv_dir);
         let plain =
             self.recv.decrypt((&nonce).into(), Payload { msg: wire, aad: &aad }).map_err(|_| Error("open failed"))?;
         self.recv_ctr = next;
@@ -697,5 +771,423 @@ mod tests {
         assert_eq!(accepted.channel.open(&wire).unwrap(), big);
         let down = accepted.channel.seal(&big).unwrap();
         assert_eq!(client.open(&down).unwrap(), big);
+    }
+
+    fn random_v2() -> (ServerKey, ClientPending) {
+        let pending = start_v2(SecretKey::generate(), SecretKey::generate(), random_nonce(), random_nonce());
+        (ServerKey::generate(), pending)
+    }
+
+    fn pair_v2() -> (ServerKey, Accepted, Channel) {
+        let (server, pending) = random_v2();
+        let accepted = server_accept(pending.hello(), &server).unwrap();
+        let client = pending.finish(&accepted.server_hello, &server.fp()).unwrap();
+        (server, accepted, client)
+    }
+
+    /// `finish` consumes the pending side; key generation is slow in a debug build.
+    fn copy(p: &ClientPending) -> ClientPending {
+        ClientPending {
+            d: p.d.clone(),
+            ec: p.ec.clone(),
+            c_nonce: p.c_nonce,
+            hello: p.hello.clone(),
+            kem: p.kem.clone(),
+        }
+    }
+
+    fn any_frame_opens(a: &mut Channel, b: &mut Channel) -> bool {
+        let (from_a, from_b) = (a.seal(b"a").unwrap(), b.seal(b"b").unwrap());
+        b.open(&from_a).is_ok() || a.open(&from_b).is_ok()
+    }
+
+    fn text_field(hello: &[u8], name: &str) -> String {
+        let hello: Value = serde_json::from_slice(hello).unwrap();
+        hello[name].as_str().unwrap().to_string()
+    }
+
+    /// Copies of `hello` with one byte changed each: all JSON punctuation and
+    /// names, both ends of every value, both sides of each border inside `name`
+    /// (`borders`, in decoded bytes), and every 97th byte.
+    fn changed_once(hello: &[u8], name: &str, borders: [usize; 2]) -> Vec<(usize, Vec<u8>)> {
+        let start = std::str::from_utf8(hello).unwrap().find(&format!("\"{name}\":\"")).unwrap() + 5;
+        let sampled = |i: usize| {
+            let near = &hello[i.saturating_sub(2)..(i + 3).min(hello.len())];
+            near.iter().any(|b| b"{}\":,".contains(b))
+                || borders.iter().any(|at| i.abs_diff(start + at * 4 / 3) <= 1)
+                || i.is_multiple_of(97)
+        };
+        (0..hello.len())
+            .filter(|&i| sampled(i))
+            .map(|i| {
+                let mut bad = hello.to_vec();
+                bad[i] = match bad[i] {
+                    b'A' => b'B',
+                    b if b.is_ascii_alphanumeric() => b'A',
+                    b => b ^ 1,
+                };
+                (i, bad)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn x_wing_official_vectors_are_reproduced() {
+        let file: Value = serde_json::from_str(include_str!("xwing_vectors.json")).unwrap();
+        let vectors = file["vectors"].as_array().unwrap();
+        assert_eq!(vectors.len(), 3);
+        for (i, v) in vectors.iter().enumerate() {
+            let get = |name: &str| v[name].as_str().unwrap();
+            let sk: [u8; 32] = unhex(get("sk")).try_into().unwrap();
+            let eseed: [u8; 64] = unhex(get("eseed")).try_into().unwrap();
+            let key = DecapsulationKeyRejectNonContrib::from(sk);
+            assert_eq!(hex(&key.encapsulation_key().to_bytes()), get("pk"), "pk {i}");
+            let pk = EncapsulationKey::try_from(unhex(get("pk")).as_slice()).unwrap();
+            let (ct, ss) = pk.encapsulate_deterministic(&eseed.into());
+            assert_eq!(hex(&ct), get("ct"), "ct {i}");
+            assert_eq!(hex(&ss), get("ss"), "ss {i}");
+            let ct: Ciphertext = unhex(get("ct")).as_slice().try_into().unwrap();
+            assert_eq!(hex(&key.try_decapsulate(&ct).unwrap()), get("ss"), "decapsulated {i}");
+        }
+    }
+
+    /// The frozen contract for version 2 (e2e_v2_vectors.test.mjs checks the same
+    /// file): every value is recomputed from the fixed inputs.
+    #[test]
+    fn version_2_vectors_are_reproduced() {
+        let v: Value = serde_json::from_str(include_str!("e2e_v2_vectors.json")).unwrap();
+        let get = |k: &str| v[k].as_str().unwrap_or_else(|| panic!("missing {k}")).to_string();
+        let key = |k: &str| SecretKey::from_slice(&unhex(&get(k))).unwrap();
+        let bytes32 = |k: &str| <[u8; 32]>::try_from(unhex(&get(k))).unwrap();
+        let rand: [u8; 64] = unhex(&get("kem_rand")).try_into().unwrap();
+        let server = ServerKey(key("s_priv"));
+        assert_eq!(server.fp(), get("fp"));
+        let pending = start_v2(key("d_priv"), key("ec_priv"), bytes32("c_nonce"), bytes32("kem_seed"));
+        assert_eq!(String::from_utf8(pending.hello().to_vec()).unwrap(), get("client_hello"));
+        let accepted = accept_with(pending.hello(), &server, key("es_priv"), bytes32("s_nonce"), |k| {
+            let (c, shared) = k.encapsulate_deterministic(&rand.into());
+            assert_eq!(hex(&shared), get("kem_shared"), "server");
+            (c, shared)
+        })
+        .unwrap();
+        assert_eq!(String::from_utf8(accepted.server_hello.clone()).unwrap(), get("server_hello"));
+        let c: Ciphertext = unb64(&text_field(&accepted.server_hello, "c")).unwrap().as_slice().try_into().unwrap();
+        let shared = pending.kem.as_ref().unwrap().try_decapsulate(&c).unwrap();
+        assert_eq!(hex(&shared), get("kem_shared"), "client");
+        let mut server_side = accepted.channel;
+        let mut client_side = pending.finish(&accepted.server_hello, &get("fp")).unwrap();
+
+        // Keys and ikm, recomputed independently of `channel`.
+        let (d, ec, es) = (key("d_priv"), key("ec_priv"), key("es_priv"));
+        let mut ikm =
+            [ecdh(&ec, &es.public_key()), ecdh(&ec, &server.0.public_key()), ecdh(&d, &es.public_key())].concat();
+        ikm.extend_from_slice(&shared);
+        assert_eq!(hex(&ikm), get("ikm"));
+        let transcript = [get("client_hello"), get("server_hello")].concat();
+        let mut info = LABEL_V2.to_vec();
+        info.extend_from_slice(&sha256(transcript.as_bytes()));
+        let salt = [unhex(&get("c_nonce")), unhex(&get("s_nonce"))].concat();
+        let mut okm = [0u8; 64];
+        Hkdf::<Sha256>::new(Some(&salt), &ikm).expand(&info, &mut okm).unwrap();
+        assert_eq!(hex(&okm[..32]), get("k_c2s"));
+        assert_eq!(hex(&okm[32..]), get("k_s2c"));
+
+        for dir in ["c2s", "s2c"] {
+            let frames = v["frames"][dir].as_array().unwrap();
+            assert_eq!(frames.len(), 2);
+            for frame in frames {
+                let plain = frame["plain"].as_str().unwrap();
+                let (sender, receiver) = if dir == "c2s" {
+                    (&mut client_side, &mut server_side)
+                } else {
+                    (&mut server_side, &mut client_side)
+                };
+                let wire = sender.seal(plain.as_bytes()).unwrap();
+                assert_eq!(hex(&wire), frame["wire"].as_str().unwrap(), "{dir} {plain}");
+                assert_eq!(receiver.open(&wire).unwrap(), plain.as_bytes());
+            }
+        }
+    }
+
+    #[test]
+    fn version_2_round_trips_beside_version_1() {
+        let (_, mut accepted, mut client) = pair_v2();
+        let (_, mut accepted_v1, mut client_v1) = pair();
+        for i in 0..3u8 {
+            for (server, client) in [(&mut accepted.channel, &mut client), (&mut accepted_v1.channel, &mut client_v1)] {
+                let up = client.seal(&[i, 1, 2]).unwrap();
+                assert_eq!(server.open(&up).unwrap(), vec![i, 1, 2]);
+                let down = server.seal(&[]).unwrap();
+                assert_eq!(client.open(&down).unwrap(), b"");
+            }
+        }
+        let reply = |a: &Accepted| serde_json::from_slice::<Value>(&a.server_hello).unwrap();
+        assert!(reply(&accepted).get("c").is_some());
+        assert!(reply(&accepted_v1).get("c").is_none());
+    }
+
+    #[test]
+    fn version_2_hellos_fit_the_hello_limit() {
+        let (server, pending) = random_v2();
+        let accepted = server_accept(pending.hello(), &server).unwrap();
+        assert_eq!(unb64(&text_field(pending.hello(), "k")).unwrap().len(), 1216);
+        assert_eq!(unb64(&text_field(&accepted.server_hello, "c")).unwrap().len(), 1120);
+        assert!(pending.hello().len() <= 2560, "client hello: {}", pending.hello().len());
+        assert!(accepted.server_hello.len() <= 2560, "server hello: {}", accepted.server_hello.len());
+    }
+
+    /// Recomputes hello, keys and frames from the protocol text, not from `channel`.
+    #[test]
+    fn version_2_key_schedule_and_label_follow_the_protocol() {
+        let fixed = |b: u8| SecretKey::from_slice(&[b; 32]).unwrap();
+        let server = ServerKey(fixed(0x11));
+        let (d, ec, es) = (fixed(0x22), fixed(0x33), fixed(0x44));
+        let rand = [8u8; 64];
+        let pending = start_v2(d.clone(), ec.clone(), [5; NONCE_LEN], [9; 32]);
+        let client_hello = pending.hello().to_vec();
+        let Accepted { server_hello, channel: mut server_side, .. } =
+            accept_with(&client_hello, &server, es.clone(), [6; NONCE_LEN], |k| {
+                k.encapsulate_deterministic(&rand.into())
+            })
+            .unwrap();
+        let mut client_side = pending.finish(&server_hello, &server.fp()).unwrap();
+
+        let k = EncapsulationKey::try_from(unb64(&text_field(&client_hello, "k")).unwrap().as_slice()).unwrap();
+        let (c, shared) = k.encapsulate_deterministic(&rand.into());
+        assert!(server_hello.ends_with(format!(",\"c\":\"{}\"}}", b64(&c)).as_bytes()));
+        let mut ikm =
+            [ecdh(&ec, &es.public_key()), ecdh(&ec, &server.0.public_key()), ecdh(&d, &es.public_key())].concat();
+        ikm.extend_from_slice(&shared);
+        let mut info = b"h0x-bridge v2".to_vec();
+        info.extend_from_slice(&sha256(&[client_hello, server_hello].concat()));
+        let salt = [[5u8; NONCE_LEN], [6; NONCE_LEN]].concat();
+        let mut okm = [0u8; 64];
+        Hkdf::<Sha256>::new(Some(&salt), &ikm).expand(&info, &mut okm).unwrap();
+        let first_frame = |key: &[u8], dir: u8| {
+            let nonce = [0, 0, 0, dir, 0, 0, 0, 0, 0, 0, 0, 0];
+            let aad = [b"h0x-bridge v2".as_slice(), &[0, 0, 0, dir]].concat();
+            let key = Aes256Gcm::new_from_slice(key).unwrap();
+            key.encrypt((&nonce).into(), Payload { msg: b"same", aad: &aad }).unwrap()
+        };
+        let up = client_side.seal(b"same").unwrap();
+        assert_eq!(up, first_frame(&okm[..32], 1));
+        assert_eq!(server_side.seal(b"same").unwrap(), first_frame(&okm[32..], 2));
+
+        let pending = start(d, ec, [5; NONCE_LEN]);
+        let accepted = accept(pending.hello(), &server, es, [6; NONCE_LEN]).unwrap();
+        let mut version_1 = pending.finish(&accepted.server_hello, &server.fp()).unwrap();
+        assert_ne!(up, version_1.seal(b"same").unwrap(), "same inputs without k");
+    }
+
+    #[test]
+    fn changing_a_byte_of_the_version_2_client_hello_breaks_the_link() {
+        let (server, pending) = random_v2();
+        let mut finished = 0;
+        // Inside k: ML-KEM vector, ML-KEM seed, X25519 key.
+        for (i, bad) in changed_once(pending.hello(), "k", [1152, 1184]) {
+            let Ok(mut accepted) = server_accept(&bad, &server) else { continue };
+            let Ok(mut client) = copy(&pending).finish(&accepted.server_hello, &server.fp()) else { continue };
+            finished += 1;
+            assert!(!any_frame_opens(&mut accepted.channel, &mut client), "byte {i}");
+        }
+        assert!(finished >= 10, "only {finished} changes got past parsing");
+    }
+
+    #[test]
+    fn changing_a_byte_of_the_version_2_server_hello_breaks_the_link() {
+        let (server, pending) = random_v2();
+        let mut accepted = server_accept(pending.hello(), &server).unwrap();
+        let mut finished = 0;
+        // Inside c: ML-KEM u, ML-KEM v, X25519 key.
+        for (i, bad) in changed_once(&accepted.server_hello, "c", [960, 1088]) {
+            let Ok(mut client) = copy(&pending).finish(&bad, &server.fp()) else { continue };
+            finished += 1;
+            // The server's counter must match the new client's.
+            accepted.channel.send_ctr = 0;
+            assert!(!any_frame_opens(&mut accepted.channel, &mut client), "byte {i}");
+        }
+        assert!(finished >= 10, "only {finished} changes got past parsing");
+        accepted.channel.send_ctr = 0;
+        let mut client = pending.finish(&accepted.server_hello, &server.fp()).unwrap();
+        assert!(any_frame_opens(&mut accepted.channel, &mut client), "the unchanged hello works");
+    }
+
+    #[test]
+    fn bad_k_is_an_error_and_never_version_1() {
+        let (server, pending) = random_v2();
+        let text = std::str::from_utf8(pending.hello()).unwrap();
+        let k = text_field(pending.hello(), "k");
+        let raw = unb64(&k).unwrap();
+        let long = [&raw[..], &[0]].concat();
+        let cases = [
+            ("null", "null".to_string()),
+            ("number", "1".to_string()),
+            ("list", "[]".to_string()),
+            ("empty", "\"\"".to_string()),
+            ("one byte short", format!("\"{}\"", b64(&raw[..1215]))),
+            ("one byte long", format!("\"{}\"", b64(&long))),
+            ("ml-kem part only", format!("\"{}\"", b64(&raw[..1184]))),
+            ("not base64", "\"***\"".to_string()),
+            ("standard alphabet", format!("\"+{}\"", &k[1..])),
+            ("padded", format!("\"{k}==\"")),
+            ("trailing space", format!("\"{k} \"")),
+            ("non-canonical end", format!("\"{}B\"", &k[..k.len() - 1])),
+            ("twice", format!("\"{k}\",\"k\":\"{k}\"")),
+            ("then null", format!("\"{k}\",\"k\":null")),
+            ("after null", format!("null,\"k\":\"{k}\"")),
+        ];
+        for (name, value) in cases {
+            let bad = text.replace(&format!("\"{k}\""), &value);
+            assert_ne!(bad, text);
+            assert!(server_accept(bad.as_bytes(), &server).is_err(), "{name}");
+        }
+    }
+
+    #[test]
+    fn k_with_a_coefficient_out_of_range_is_refused_at_parsing() {
+        let (server, pending) = random_v2();
+        let text = std::str::from_utf8(pending.hello()).unwrap();
+        let k = text_field(pending.hello(), "k");
+        let raw = unb64(&k).unwrap();
+        let accept_changed = |change: &dyn Fn(&mut [u8])| {
+            let mut raw = raw.clone();
+            change(&mut raw);
+            server_accept(text.replace(&k, &b64(&raw)).as_bytes(), &server).err()
+        };
+        // Two 12-bit little-endian coefficients in three bytes; q = 3329 = 0xd01.
+        let first = |value: u16| {
+            accept_changed(&|raw| {
+                raw[0] = value as u8;
+                raw[1] = (raw[1] & 0xf0) | (value >> 8) as u8;
+            })
+        };
+        let last = |value: u16| {
+            accept_changed(&|raw| {
+                raw[1150] = (raw[1150] & 0x0f) | (value << 4) as u8;
+                raw[1151] = (value >> 4) as u8;
+            })
+        };
+        for value in [3329, 4095] {
+            assert_eq!(first(value), Some(Error("bad public key")), "first {value}");
+            assert_eq!(last(value), Some(Error("bad public key")), "last {value}");
+        }
+        assert_eq!(first(3328), None, "largest valid value");
+        assert_eq!(last(3328), None, "largest valid value");
+    }
+
+    /// Zeros are a well-formed `k`: the server answers, the transcript stops it.
+    #[test]
+    fn k_zeroed_on_the_way_never_opens() {
+        let (server, pending) = random_v2();
+        let text = std::str::from_utf8(pending.hello()).unwrap();
+        let k = text_field(pending.hello(), "k");
+        for keep in [0, 1184] {
+            let mut raw = unb64(&k).unwrap();
+            raw[keep..].fill(0);
+            let bad = text.replace(&k, &b64(&raw));
+            let mut accepted = server_accept(bad.as_bytes(), &server).unwrap();
+            assert!(text_field(&accepted.server_hello, "c").len() > 1, "still version 2");
+            let mut client = copy(&pending).finish(&accepted.server_hello, &server.fp()).unwrap();
+            assert!(!any_frame_opens(&mut accepted.channel, &mut client), "kept {keep}");
+        }
+    }
+
+    #[test]
+    fn k_removed_on_the_way_is_refused_by_the_client() {
+        let (server, pending) = random_v2();
+        let text = std::str::from_utf8(pending.hello()).unwrap();
+        let k = text_field(pending.hello(), "k");
+        let without = text.replace(&format!(",\"k\":\"{k}\""), "");
+        let accepted = server_accept(without.as_bytes(), &server).unwrap();
+        assert!(!accepted.server_hello.windows(4).any(|w| w == b"\"c\":"));
+        assert_eq!(pending.finish(&accepted.server_hello, &server.fp()).err(), Some(Error("bad hello")));
+    }
+
+    #[test]
+    fn k_or_c_added_to_version_1_on_the_way_never_opens() {
+        let (server, v2) = random_v2();
+        let pending = client_start(&SecretKey::generate().to_bytes()).unwrap();
+        let add = |hello: &[u8], name: &str, value: &str| {
+            let text = std::str::from_utf8(hello).unwrap();
+            format!("{},\"{name}\":\"{value}\"}}", text.trim_end_matches('}')).into_bytes()
+        };
+        let with_k = add(pending.hello(), "k", &text_field(v2.hello(), "k"));
+        let mut accepted = server_accept(&with_k, &server).unwrap();
+        let c = text_field(&accepted.server_hello, "c");
+        let mut client = copy(&pending).finish(&accepted.server_hello, &server.fp()).unwrap();
+        assert!(!any_frame_opens(&mut accepted.channel, &mut client), "k added");
+
+        let mut accepted = server_accept(pending.hello(), &server).unwrap();
+        let with_c = add(&accepted.server_hello, "c", &c);
+        let mut client = pending.finish(&with_c, &server.fp()).unwrap();
+        assert!(!any_frame_opens(&mut accepted.channel, &mut client), "c added");
+    }
+
+    #[test]
+    fn bad_c_is_an_error_for_a_version_2_client() {
+        let (server, pending) = random_v2();
+        let accepted = server_accept(pending.hello(), &server).unwrap();
+        let text = std::str::from_utf8(&accepted.server_hello).unwrap();
+        let c = text_field(&accepted.server_hello, "c");
+        let raw = unb64(&c).unwrap();
+        let long = [&raw[..], &[0]].concat();
+        let quoted = |value: &str| format!(",\"c\":\"{value}\"");
+        let cases = [
+            ("missing", String::new(), "bad hello"),
+            ("null", ",\"c\":null".to_string(), "bad hello"),
+            ("number", ",\"c\":1".to_string(), "bad hello"),
+            ("empty", quoted(""), "bad length"),
+            ("one byte short", quoted(&b64(&raw[..1119])), "bad length"),
+            ("one byte long", quoted(&b64(&long)), "bad length"),
+            ("not base64", quoted("***"), "bad base64"),
+            ("padded", quoted(&format!("{c}==")), "bad base64"),
+            ("twice", [quoted(&c), quoted(&c)].concat(), "bad hello"),
+            ("all zeros", quoted(&b64(&[0; 1120])), "bad ciphertext"),
+        ];
+        for (name, value, error) in cases {
+            let bad = text.replace(&quoted(&c), &value);
+            assert_ne!(bad, text);
+            let got = copy(&pending).finish(bad.as_bytes(), &server.fp()).err();
+            assert_eq!(got, Some(Error(error)), "{name}");
+        }
+    }
+
+    #[test]
+    fn c_with_a_weak_x25519_part_is_refused_by_the_client() {
+        let (server, pending) = random_v2();
+        let accepted = server_accept(pending.hello(), &server).unwrap();
+        let text = std::str::from_utf8(&accepted.server_hello).unwrap();
+        let c = text_field(&accepted.server_hello, "c");
+        let mut one = [0u8; 32];
+        one[0] = 1;
+        // p = 2^255 - 19, little-endian: p - 1, p (a second zero), p + 1 (a second one).
+        let near_p = |low: u8| {
+            let mut point = [0xff; 32];
+            point[0] = low;
+            point[31] = 0x7f;
+            point
+        };
+        for point in [[0; 32], one, near_p(0xec), near_p(0xed), near_p(0xee)] {
+            let mut raw = unb64(&c).unwrap();
+            raw[1088..].copy_from_slice(&point);
+            let bad = text.replace(&c, &b64(&raw));
+            let got = copy(&pending).finish(bad.as_bytes(), &server.fp()).err();
+            assert_eq!(got, Some(Error("bad ciphertext")), "{}", hex(&point));
+        }
+    }
+
+    #[test]
+    fn version_2_replay_reorder_and_wrong_direction_are_errors() {
+        let (_, mut accepted, mut client) = pair_v2();
+        let first = client.seal(b"one").unwrap();
+        let second = client.seal(b"two").unwrap();
+        assert!(client.open(&first).is_err(), "own frame reflected back");
+        assert!(accepted.channel.open(&second).is_err(), "reorder");
+        assert_eq!(accepted.channel.open(&first).unwrap(), b"one");
+        assert!(accepted.channel.open(&first).is_err(), "replay");
+        assert_eq!(accepted.channel.open(&second).unwrap(), b"two");
+        let down = accepted.channel.seal(b"down").unwrap();
+        assert!(accepted.channel.open(&down).is_err(), "server frame sent back to it");
+        assert_eq!(client.open(&down).unwrap(), b"down");
     }
 }

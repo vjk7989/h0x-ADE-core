@@ -373,11 +373,16 @@ impl Client {
 
     /// The hello exchange, as the page does it, from the device with this secret.
     fn secure(&mut self, f: &Fixture, device: &[u8; 32]) {
-        let pending = e2e::client_start(device).unwrap();
+        self.shake(f, e2e::client_start(device).unwrap());
+    }
+
+    /// The same from a prepared client; returns the server hello.
+    fn shake(&mut self, f: &Fixture, pending: e2e::ClientPending) -> Value {
         self.stream.write_all(&http::client_frame(1, pending.hello())).unwrap();
         let (opcode, hello) = self.frame().unwrap();
         assert_eq!(opcode, 1, "the server hello is the one text frame");
         self.chan = Some(pending.finish(&hello, &f.web.key.fp()).unwrap());
+        serde_json::from_slice(&hello).unwrap()
     }
 
     /// Sends `frame` after sealing it, as if it were a message.
@@ -1435,7 +1440,7 @@ fn links_carry_the_servers_fingerprint_and_it_survives_a_restart() {
     assert_eq!(key.fp().len(), 43, "base64url of a SHA-256");
     assert_eq!(
         pair_link("http://192.168.1.20:8377", "ABCD2345", &key),
-        format!("http://192.168.1.20:8377/#pair=ABCD2345&fp={}", key.fp())
+        format!("http://192.168.1.20:8377/#pair=ABCD2345&v=2&fp={}", key.fp())
     );
     let restarted = Bridge::at(bridge.dir.clone(), Default::default());
     assert_eq!(server_key(&restarted).unwrap().fp(), key.fp(), "stable across restarts");
@@ -1566,6 +1571,130 @@ fn a_hello_of_exactly_the_cap_is_answered_and_one_byte_more_closes() {
     client.stream.write_all(&http::client_frame(1, over.as_bytes())).unwrap();
     assert_eq!(client.frame(), Some((8, 1008u16.to_be_bytes().to_vec())), "one byte over the cap");
     assert!(client.frame().is_none());
+}
+
+/// A version 2 client with this device key.
+fn start_v2(device: &[u8; 32]) -> e2e::ClientPending {
+    let key = |secret: &[u8; 32]| p256::SecretKey::from_slice(secret).unwrap();
+    e2e::start_v2(key(device), key(&[3; 32]), [5; 32], [6; 32])
+}
+
+#[test]
+fn a_version_2_client_pairs_and_talks_beside_a_version_1_client() {
+    let (f, addr) = start();
+    let origin = format!("http://{addr}");
+    let (mut new, mut old) = (ws(addr, &origin), ws(addr, &origin));
+    assert!(new.shake(&f, start_v2(&PHONE)).get("c").is_some());
+    assert!(old.shake(&f, e2e::client_start(&STRANGER).unwrap()).get("c").is_none());
+    for client in [&mut new, &mut old] {
+        client.send("pair", json!({"token": f.code(crate::runtime::now_ms()), "label": "phone"}));
+        assert_eq!(client.recv().unwrap()["name"], "paired");
+        assert_eq!(client.recv().unwrap()["name"], "snapshot");
+    }
+    for id in 0..3 {
+        for client in [&mut new, &mut old] {
+            client.send("command", json!({"cmd": "kill", "terminal": "t1", "id": id}));
+            let reply = client.recv().unwrap();
+            assert_eq!((&reply["data"]["kind"], &reply["data"]["id"]), (&json!("needs_confirm"), &json!(id)));
+        }
+    }
+}
+
+#[test]
+fn a_version_2_hello_of_exactly_the_cap_works_and_one_byte_more_closes() {
+    let (f, addr) = start();
+    assert_eq!(MAX_HELLO, 2560);
+    let padded = |len: usize| {
+        let mut pending = start_v2(&PHONE);
+        assert_eq!(pending.hello.pop(), Some(b'}'));
+        let pad = "a".repeat(len - pending.hello.len() - r#","x":""}"#.len());
+        pending.hello.extend_from_slice(format!(r#","x":"{pad}"}}"#).as_bytes());
+        assert_eq!(pending.hello.len(), len);
+        pending
+    };
+    let mut client = ws(addr, &format!("http://{addr}"));
+    assert!(client.shake(&f, padded(MAX_HELLO)).get("c").is_some());
+    client.send("ping", Value::Null);
+    assert_eq!(client.recv().unwrap()["name"], "pong");
+
+    let mut client = ws(addr, &format!("http://{addr}"));
+    client.stream.write_all(&http::client_frame(1, padded(MAX_HELLO + 1).hello())).unwrap();
+    assert_eq!(client.frame(), Some((8, 1008u16.to_be_bytes().to_vec())), "one byte over the cap");
+    assert!(client.frame().is_none());
+}
+
+#[test]
+fn a_bad_k_closes_with_1008_and_no_hello_comes_back() {
+    let (_f, addr) = start();
+    let hello = String::from_utf8(start_v2(&PHONE).hello().to_vec()).unwrap();
+    let k = serde_json::from_str::<Value>(&hello).unwrap()["k"].as_str().unwrap().to_string();
+    let good = format!(r#""k":"{k}""#);
+    for (what, bad) in [
+        ("null", r#""k":null"#.to_string()),
+        ("a number", r#""k":1"#.to_string()),
+        ("empty", r#""k":"""#.to_string()),
+        ("not base64", r#""k":"***""#.to_string()),
+        ("one byte short", format!(r#""k":"{}""#, e2e::b64(&[0; 1215]))),
+        ("one byte long", format!(r#""k":"{}""#, e2e::b64(&[0; 1217]))),
+        ("coefficients out of range", format!(r#""k":"{}""#, e2e::b64(&[0xff; 1216]))),
+        ("twice", format!("{good},{good}")),
+    ] {
+        let bad = hello.replace(&good, &bad);
+        assert_ne!(bad, hello);
+        let mut client = ws(addr, &format!("http://{addr}"));
+        client.stream.write_all(&http::client_frame(1, bad.as_bytes())).unwrap();
+        assert_eq!(client.frame(), Some((8, 1008u16.to_be_bytes().to_vec())), "{what}");
+        assert!(client.frame().is_none(), "{what}");
+    }
+}
+
+#[test]
+fn a_session_works_over_either_version_but_only_with_its_device_key() {
+    let (f, addr) = start();
+    let connect = |v2: bool, device: &[u8; 32]| {
+        let mut client = ws(addr, &format!("http://{addr}"));
+        client.shake(&f, if v2 { start_v2(device) } else { e2e::client_start(device).unwrap() });
+        client
+    };
+    for paired_v2 in [false, true] {
+        let mut phone = connect(paired_v2, &PHONE);
+        phone.send("pair", json!({"token": f.code(crate::runtime::now_ms()), "label": "phone"}));
+        let session = phone.recv().unwrap()["data"]["session"].as_str().unwrap().to_string();
+        drop(phone);
+
+        let mut thief = connect(!paired_v2, &STRANGER);
+        thief.send("auth", json!({"session": session}));
+        let refused = thief.recv().unwrap();
+        assert!(refused["data"]["message"].as_str().unwrap().contains("pair again"), "{refused}");
+        assert!(thief.hung_up());
+
+        let mut phone = connect(!paired_v2, &PHONE);
+        phone.send("auth", json!({"session": session}));
+        assert_eq!(phone.recv().unwrap()["name"], "hello", "paired over version 2: {paired_v2}");
+    }
+}
+
+#[test]
+fn a_version_2_handshake_leaves_no_key_or_secret_in_the_log() {
+    let (f, addr) = start();
+    let mut phone = ws(addr, &format!("http://{addr}"));
+    let pending = start_v2(&PHONE);
+    let k = serde_json::from_slice::<Value>(pending.hello()).unwrap()["k"].as_str().unwrap().to_string();
+    let c = phone.shake(&f, pending)["c"].as_str().unwrap().to_string();
+    let code = f.code(crate::runtime::now_ms());
+    phone.send("pair", json!({"token": code, "label": "phone"}));
+    let session = phone.recv().unwrap()["data"]["session"].as_str().unwrap().to_string();
+
+    let mut thief = ws(addr, &format!("http://{addr}"));
+    thief.shake(&f, start_v2(&STRANGER));
+    thief.send("auth", json!({"session": session}));
+    assert!(thief.hung_up());
+
+    let log = audit_of(&f);
+    assert!(log.contains("\"command\":\"auth\""), "the refusal is logged: {log}");
+    for (what, secret) in [("k", &k[..32]), ("c", &c[..32]), ("code", code.as_str()), ("session", session.as_str())] {
+        assert!(!log.contains(secret), "{what} is in the log: {log}");
+    }
 }
 
 #[test]
@@ -2476,7 +2605,7 @@ fn pair_running_gives_link_app_link_code_expiry_and_qr_for_the_live_panel() {
     let code = out["code"].as_str().unwrap();
     let fp = server_key(&h.bridge()).unwrap().fp();
     let link = out["link"].as_str().unwrap();
-    assert_eq!(link, format!("{base}/#pair={code}&fp={fp}"));
+    assert_eq!(link, format!("{base}/#pair={code}&v=2&fp={fp}"));
     assert_eq!(out["expires_ms"].as_u64().unwrap(), now + 5 * 60_000, "absolute epoch ms, five minutes on");
     let app = out["app_link"].as_str().unwrap();
     let encoded = app.strip_prefix("hyperox://pair?link=").expect(app);

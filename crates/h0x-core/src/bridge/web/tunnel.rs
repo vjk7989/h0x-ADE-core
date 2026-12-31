@@ -989,7 +989,7 @@ mod tests {
         let lan = super::super::pair_link("http://192.168.1.20:8377", "ABCD2345", &key);
         assert_eq!(
             lan.rsplit_once("&fp="),
-            link.rsplit_once("&fp=").map(|(_, fp)| ("http://192.168.1.20:8377/#pair=ABCD2345", fp))
+            link.rsplit_once("&fp=").map(|(_, fp)| ("http://192.168.1.20:8377/#pair=ABCD2345&v=2", fp))
         );
         let _ = bridge.secret_del("web.key");
         let _ = std::fs::remove_dir_all(&bridge.dir);

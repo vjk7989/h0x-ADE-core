@@ -383,6 +383,19 @@ test('the first frame is the plain client hello, every later frame is sealed bin
   }
 });
 
+test('a link that names version 2 pairs as before', async () => {
+  for (const opts of [{}, NOBLE_ONLY]) {
+    const w = load({ href: `http://192.168.1.20:8377/#pair=ABCD2345&v=2&fp=${V.fp}`, pinned: null, ...opts });
+    assert.deepEqual(w.history, [['replace', null, '', '/']]);
+    await w.ws().open();
+    assert.deepEqual(w.ws().sent, [{ name: 'pair', data: { token: 'ABCD2345', label: 'Linux browser' } }]);
+    await w.ws().msg('paired', { session: 'S9' });
+    assert.equal(w.saved.get('h0x-session'), 'S9');
+    assert.equal(w.saved.get('h0x-fp'), V.fp);
+    assert.equal(w.$('list').hidden, false);
+  }
+});
+
 test('the fingerprint is pinned only once the pairing succeeded, then used without the link', async () => {
   const w = load({ href: LINK, pinned: null });
   await w.ws().open();

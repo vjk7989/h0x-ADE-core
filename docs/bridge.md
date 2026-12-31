@@ -142,7 +142,7 @@ h0x.example.com {
 }
 ```
 
-The pairing link and QR code then use `https://h0x.example.com/#pair=...&fp=...`, and that name is added to the accepted `Host` and `Origin` values.
+The pairing link and QR code then use `https://h0x.example.com/#pair=...&v=2&fp=...`, and that name is added to the accepted `Host` and `Origin` values.
 Keep the proxy's `Host` header as it received it (Caddy and nginx's `proxy_set_header Host $host` do), and let it pass WebSocket upgrades.
 The panel only sees your proxy (the ssh forward connects from 127.0.0.1), so it takes each visitor's address, for the failure counts and the per-source limit below, from the last hop of `X-Forwarded-For`, or else `X-Real-IP`, on requests for your public host that arrive from loopback. Caddy's `reverse_proxy` sets `X-Forwarded-For`; with nginx add `proxy_set_header X-Forwarded-For $remote_addr;`. A proxy must set the header it uses itself, replacing or appending to what the visitor sent; `X-Forwarded-For` is the one to set. When a request carries both headers and they name different addresses, the visitor counts as 127.0.0.1 and cannot sign in with a password. Without either header every visitor counts as 127.0.0.1, so one visitor's failures would refuse everyone. The headers are ignored in every other mode (LAN, localhost, Cloudflare tunnel).
 
@@ -155,7 +155,7 @@ What the server accepts:
 - Only its own address (and, with `--via`, your public name) in `Host`, so a hostile web page can't reach it through DNS rebinding.
   A browser's `Origin`, when sent, must be the panel itself. Apps that send no `Origin` still have to authenticate.
 - No CORS headers, no request bodies (`GET` only), request heads up to 8 KB that arrive within 10 seconds, and WebSocket messages up to 64 KB.
-  Frames must be masked and unfragmented; the first is the client hello (text, at most 1 KB) and every later one a sealed binary frame. Anything else closes the connection.
+  Frames must be masked and unfragmented; the first is the client hello (text, at most 2,560 bytes) and every later one a sealed binary frame. Anything else closes the connection.
 - A connection must pair or authenticate within 30 seconds and say something at least every 60.
   The server sends a heartbeat every 20 seconds.
 - Every answer carries `Content-Security-Policy: default-src 'self'; frame-ancestors 'none'`, `Referrer-Policy: no-referrer` and `X-Content-Type-Options: nosniff`.
@@ -204,10 +204,11 @@ Reconnecting is the device's job: authenticate again with the session token.
 
 Nothing goes over the WebSocket in the clear. The messages above are the plain content; on the wire each one is sealed.
 
-- The pairing link is `https://host/#pair=CODE&fp=FP`. `FP` is the fingerprint (SHA-256, base64url) of the panel's long-term key. The page pins it the first time and refuses any other.
+- The pairing link is `https://host/#pair=CODE&v=2&fp=FP`. `v=2` says that the panel offers the quantum-safe key exchange below. `FP` is the fingerprint (SHA-256, base64url) of the panel's long-term key. The page pins it the first time and refuses any other.
   The key is made when the panel first starts and kept in the OS secret store as `web.key`, so the fingerprint stays the same across restarts. It is never printed or logged.
   If it is ever damaged, a new one is made and phones must pair again.
 - The first frame from the page is a hello (text) with a device key the phone made for itself. The panel answers with its hello. Both keys are mixed with fresh one-time keys, so each connection has its own session keys.
+  A device that supports it adds a quantum-safe key exchange (MLKEM768-X25519) to this one. The proof of who is who stays as it was.
   From then on every frame, both ways, is one binary frame: the JSON message sealed with AES-256-GCM, with a counter that never repeats.
   A text frame after the hello, a frame that does not open, or a binary frame before the hello closes the connection. A plain-text client (before this change) is closed at once and its pairing code is not used up.
 - Pairing records the device's key with its session. `auth` only works from that same device key; from any other it fails like a wrong token and counts toward the block.

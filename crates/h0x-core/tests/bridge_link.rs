@@ -231,7 +231,7 @@ fn assert_link_works(home: &Home, base: &str) -> Value {
     let out = home.json(&["bridge", "pair", "--transport", "web", "--link"]);
     let link = out["link"].as_str().unwrap();
     let code = out["code"].as_str().unwrap();
-    assert!(link.starts_with(&format!("{}/#pair={code}&fp=", base.trim_end_matches('/'))), "{link} for {base}");
+    assert!(link.starts_with(&format!("{}/#pair={code}&v=2&fp=", base.trim_end_matches('/'))), "{link} for {base}");
     assert!(!link.contains("//#"), "{link}");
     let app = out["app_link"].as_str().unwrap();
     assert_eq!(percent_decode(app.strip_prefix("hyperox://pair?link=").unwrap()), link);

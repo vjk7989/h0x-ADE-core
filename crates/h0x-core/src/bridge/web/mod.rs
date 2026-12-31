@@ -296,8 +296,9 @@ fn server_key(bridge: &Bridge) -> Result<e2e::ServerKey, RpcError> {
 
 /// The link a device opens to pair: the one-time code and the fingerprint of
 /// the panel's key, which the page pins before it says anything (ADR-064).
+/// A phone that sees `v=2` never falls back to version 1.
 fn pair_link(base: &str, code: &str, key: &e2e::ServerKey) -> String {
-    format!("{}/#pair={code}&fp={}", base.trim_end_matches('/'), key.fp())
+    format!("{}/#pair={code}&v=2&fp={}", base.trim_end_matches('/'), key.fp())
 }
 
 /// The file in the bridge folder that tells `bridge pair --link` where the running panel is.
@@ -1062,8 +1063,8 @@ async fn send(wr: &mut tokio::net::tcp::OwnedWriteHalf, chan: &mut Option<e2e::C
     write(wr, &http::encode(2, &sealed)).await
 }
 
-/// The client hello is about 200 bytes; this is generous and still small.
-const MAX_HELLO: usize = 1024;
+/// A version 2 hello is about 1,875 bytes; this is generous and still small.
+const MAX_HELLO: usize = 2560;
 
 /// The close code for a frame the decoder refused.
 fn close_code(why: &str) -> u16 {

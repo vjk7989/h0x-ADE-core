@@ -1,8 +1,9 @@
-paulmillr noble libraries, bundled into the web panel script noble.js: @noble/curves 2.4.0, @noble/hashes 2.4.0, @noble/ciphers 2.4.0 (all MIT)
+paulmillr noble libraries, bundled into the web panel scripts noble.js: @noble/curves 2.4.0, @noble/hashes 2.4.0, @noble/ciphers 2.4.0, and pq.js: @noble/post-quantum 0.8.1, @noble/curves 2.5.2, @noble/hashes 2.5.1 (all MIT)
 
 The MIT License (MIT)
 
 Copyright (c) 2022 Paul Miller (https://paulmillr.com)
+Copyright (c) 2024 Paul Miller (https://paulmillr.com) (@noble/post-quantum only)
 Copyright (c) 2016 Thomas Pornin <pornin@bolet.org> (@noble/ciphers only)
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
