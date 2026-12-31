@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+### Fixed
+- A terminal whose folder or program is on a drive that does not answer holds up only itself. Starting one there says after 8 seconds that the folder does not answer.
+- Core starts even when the background process of earlier terminals does not answer. Those terminals stay listed, and core reaches them again by itself when it answers.
+- A terminal that lost its connection twice in a row is reconnected by itself. Until then it says that it does not answer, instead of taking keys that go nowhere.
+- Kept terminals in a folder on a missing network drive start in the home folder instead of holding up core.
+- Core downloads and the install scripts stop after a minute without any data, instead of waiting for ever. Slow downloads still finish.
+- Agents on a connected computer that is off or out of reach no longer count as working.
+- Locking, unpairing or resetting remote control always wins over a sign-in that is being checked, also from another h0x-core.
+- A parent agent is told about a child that finished before core restarted, once.
+
 ## [0.1.35] - 2026-12-31
 
 Text appears at once after a cancelled control sequence, and a failed start says why.

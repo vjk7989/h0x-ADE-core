@@ -68,6 +68,21 @@ impl Core {
             }
         };
         let base_env = crate::platform::program_env().await;
+        let looks: Vec<_> = {
+            let st = self.lock();
+            let due = st.reg.terminals.values().filter(|t| t.is_live() && t.keep && t.holder.is_none());
+            due.filter(|t| startup || t.restart_after_ms <= now_ms())
+                .map(|t| {
+                    let folders = [t.last_cwd.clone(), Some(t.cwd.clone())];
+                    let find = || folders.into_iter().flatten().find(|f| Path::new(f).is_dir());
+                    (t.id(), tokio::spawn(crate::exec::look(find)))
+                })
+                .collect()
+        };
+        let mut folders = std::collections::HashMap::new();
+        for (id, look) in looks {
+            folders.insert(id, look.await.ok().flatten().flatten());
+        }
         let mut st = self.lock();
         if st.stopping
             || self.restart.load(Ordering::SeqCst)
@@ -80,7 +95,7 @@ impl Core {
             .reg
             .terminals
             .values()
-            .filter(|t| t.is_live() && t.keep && t.holder.is_none() && (startup || t.restart_after_ms <= now_ms()))
+            .filter(|t| t.is_live() && t.keep && t.holder.is_none() && folders.contains_key(&t.id()))
             .map(|t| t.id())
             .collect();
         let shell_path = Path::new(shell.first().map_or("", String::as_str));
@@ -94,15 +109,9 @@ impl Core {
             // The agent's run ends with its program: a crash loop never resumes twice.
             t.agent = None;
             let env = crate::api::child_env(base_env.clone(), t.restart_env.clone());
-            let cwd = t
-                .last_cwd
-                .as_ref()
-                .filter(|p| std::path::Path::new(p).is_dir())
-                .or_else(|| std::path::Path::new(&t.cwd).is_dir().then_some(&t.cwd))
-                .cloned()
-                .unwrap_or_else(|| {
-                    env.get("HOME").or_else(|| env.get("USERPROFILE")).cloned().unwrap_or_else(|| "/".into())
-                });
+            let cwd = folders.remove(&id).flatten().unwrap_or_else(|| {
+                env.get("HOME").or_else(|| env.get("USERPROFILE")).cloned().unwrap_or_else(|| "/".into())
+            });
             let (env, scope) = crate::api::terminal_env(&self, id, &cwd, env, t.parent.is_some());
             t.scope = Some(scope);
             t.holder = Some(instance);

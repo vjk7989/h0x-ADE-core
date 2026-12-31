@@ -51,7 +51,8 @@ New-Item -ItemType Directory -Force $tmp | Out-Null
 # page, so a path fails for a user name with letters outside it.
 function Get-File($url, $name) {
     Push-Location -LiteralPath $tmp
-    try { curl.exe -fsSL --proto "=https" --proto-redir "=https" $url -o $name } finally { Pop-Location }
+    # A minute without a byte ends it; a slow download may take as long as it needs.
+    try { curl.exe -fsSL --speed-limit 1 --speed-time 60 --proto "=https" --proto-redir "=https" $url -o $name } finally { Pop-Location }
 }
 try {
   $archive = "$tmp\h0x-core.zip"

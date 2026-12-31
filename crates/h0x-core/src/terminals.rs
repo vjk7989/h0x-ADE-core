@@ -294,6 +294,9 @@ pub struct Registry {
     /// The holder these terminals run under.
     pub holder: Option<String>,
     pub terminals: BTreeMap<u32, Terminal>,
+    /// Notes from other machines for parents here, until typed.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub afar_notes: BTreeMap<u32, Vec<String>>,
 }
 
 #[derive(Default)]

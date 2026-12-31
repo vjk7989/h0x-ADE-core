@@ -307,6 +307,17 @@ impl Core {
             .collect()
     }
 
+    /// At start: what a parent was not told before the last core ended.
+    pub fn resume_notes(&self) {
+        let st = self.lock();
+        let parents: std::collections::BTreeSet<&String> =
+            st.reg.terminals.values().filter_map(|t| t.parent.as_ref()).collect();
+        for parent in parents.into_iter().filter(|p| !self.unseen(&st, p).is_empty()) {
+            let _ = self.jobs.send(parse_id(parent).map_or_else(|| Job::NotesAfar(parent.clone()), Job::Notes));
+        }
+        st.reg.afar_notes.keys().for_each(|id| drop(self.jobs.send(Job::Notes(*id))));
+    }
+
     /// Runs jobs for as long as the core runs.
     pub async fn run_jobs(self: Arc<Self>, mut jobs: tokio::sync::mpsc::UnboundedReceiver<Job>) {
         while let Some(job) = jobs.recv().await {
@@ -366,7 +377,8 @@ impl Core {
     async fn deliver_notes(self: Arc<Self>, parent: u32) {
         let enabled = self.notes_on();
         loop {
-            let ready = |st: &State| st.reg.terminals.get(&parent).is_none_or(|t| !t.is_live() || can_take_note(t));
+            let takes = |st: &State, t: &Terminal| can_take_note(t) && st.reachable(parent).is_ok();
+            let ready = |st: &State| st.reg.terminals.get(&parent).is_none_or(|t| !t.is_live() || takes(st, t));
             while !self.wait_for(Duration::from_secs(60), ready).await {}
             let alive = self.lock().reg.terminals.get(&parent).is_some_and(|t| t.is_live());
             if !alive || !enabled {
@@ -378,7 +390,9 @@ impl Core {
                 Err(_) => continue, // it got busy while we waited for quiet: try again
             }
             let mut st = self.lock();
-            if self.unseen(&st, &crate::terminals::address(parent)).is_empty() && !st.afar_notes.contains_key(&parent) {
+            if self.unseen(&st, &crate::terminals::address(parent)).is_empty()
+                && !st.reg.afar_notes.contains_key(&parent)
+            {
                 st.note_tasks.remove(&parent);
                 return;
             }
@@ -394,7 +408,7 @@ impl Core {
             .and_then(crate::config::span)
             .unwrap_or_else(crate::input::quiet);
         // Notes from other machines arrive already tagged and escaped (see afar_note).
-        let afar = self.lock().afar_notes.remove(&parent).unwrap_or_default();
+        let mut afar: Vec<String> = Vec::new();
         let mut told: Vec<(u32, u64)> = Vec::new();
         let mut pasted = false;
         let typed = self
@@ -403,6 +417,7 @@ impl Core {
                     return Err(RpcError::new("busy", "the parent got busy", ""));
                 }
                 let kids = self.unseen(st, &crate::terminals::address(parent));
+                afar = st.reg.afar_notes.get(&parent).cloned().unwrap_or_default();
                 if kids.is_empty() && afar.is_empty() {
                     return Ok(((), Vec::new()));
                 }
@@ -426,12 +441,19 @@ impl Core {
         if let Err(e) = typed
             && !pasted
         {
-            if !afar.is_empty() {
-                self.lock().afar_notes.entry(parent).or_default().splice(0..0, afar);
-            }
             return Err(e);
         }
         let mut st = self.lock();
+        if let Some(notes) = st.reg.afar_notes.get_mut(&parent) {
+            for typed in &afar {
+                if let Some(at) = notes.iter().position(|n| n == typed) {
+                    notes.remove(at);
+                }
+            }
+            if notes.is_empty() {
+                st.reg.afar_notes.remove(&parent);
+            }
+        }
         for (id, news) in &told {
             if let Some(t) = st.reg.terminals.get_mut(id) {
                 t.noted = t.noted.max(*news);
@@ -845,7 +867,7 @@ mod tests {
                 argv: vec!["-zsh".into()],
                 cwd: "/".into(),
             });
-            st.afar_notes.insert(id, vec!["news".into()]);
+            st.reg.afar_notes.insert(id, vec!["news".into()]);
             st.note_tasks.insert(id);
             id
         };
@@ -859,7 +881,7 @@ mod tests {
         assert!(polls < 10, "looked {polls} times with nothing new");
         {
             let mut st = core.lock();
-            assert_eq!(st.afar_notes[&id], ["news"], "kept, not typed");
+            assert_eq!(st.reg.afar_notes[&id], ["news"], "kept, not typed");
             st.reg.finish(id, Some(0), None, "exited", 1);
         }
         core.changed.notify_waiters();
@@ -1108,15 +1130,15 @@ mod tests {
         let desk = Desk::new(0.3);
         let queue = |notes: &[&str]| {
             let mut st = desk.core.lock();
-            st.afar_notes.entry(desk.parent).or_default().extend(notes.iter().map(|n| n.to_string()));
+            st.reg.afar_notes.entry(desk.parent).or_default().extend(notes.iter().map(|n| n.to_string()));
         };
-        let queued = || desk.core.lock().afar_notes.get(&desk.parent).cloned().unwrap_or_default();
+        let queued = || desk.core.lock().reg.afar_notes.get(&desk.parent).cloned().unwrap_or_default();
         // Refused before typing: a person just typed, and the parent blocks during that wait.
         desk.press(UP);
         assert_eq!(desk.next(), UP);
         queue(&["one", "two"]);
         let (refused, ()) = tokio::join!(desk.core.type_note(desk.parent), async {
-            assert!(queued().is_empty(), "taken, to be typed");
+            assert_eq!(queued(), ["one", "two"], "kept until typed");
             queue(&["three"]);
             desk.say(desk.parent, "blocked");
         });

@@ -96,6 +96,9 @@ struct State {
     /// whichever process locked (ADR-061 addendum).
     #[serde(default)]
     locks: u64,
+    /// Times everyone was unpaired or the login changed: a sign-in begun before is void.
+    #[serde(default)]
+    revokes: u64,
     /// Web devices: their user id and the SHA-256 of their session token.
     #[serde(default)]
     sessions: BTreeMap<String, String>,
@@ -155,6 +158,28 @@ impl Bridge {
         Bridge { dir, config, recent: HashMap::new(), tokens: HashMap::new(), failures: Mutex::default() }
     }
 
+    /// Held around every load and save, so no process (the panel, a chat bridge, a command) writes
+    /// back a state another one has changed meanwhile. Never held during slow work.
+    fn exclusive(&self) -> Result<std::fs::File, RpcError> {
+        crate::platform::private_dir(&self.dir).map_err(failed)?;
+        let path = self.dir.join("state.lock");
+        let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path).map_err(failed)?;
+        let began = std::time::Instant::now();
+        while !crate::platform::try_lock(&file) {
+            if began.elapsed() > std::time::Duration::from_secs(5) {
+                return Err(failed("nothing was changed: another h0x-core is using the bridge state; try again"));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        Ok(file)
+    }
+
+    /// What voids a sign-in in progress when it changes: a lock, unpairing everyone, a new login.
+    fn epoch(&self) -> Result<(u64, u64), RpcError> {
+        let st = self.load()?;
+        Ok((st.locks, st.revokes))
+    }
+
     /// The state, or empty when there is none. A file that isn't a JSON
     /// object of the right shape is an error, left untouched for `reset`.
     fn load(&self) -> Result<State, RpcError> {
@@ -181,6 +206,7 @@ impl Bridge {
     /// Moves state.json aside as `state.json.bad-<now>` and starts empty: no
     /// paired accounts, no code, unlocked. Local only. Where it went, if anywhere.
     pub fn reset(&self, now: u64) -> Result<Option<PathBuf>, RpcError> {
+        let _only = self.exclusive()?;
         let (path, aside) = (self.dir.join("state.json"), self.dir.join(format!("state.json.bad-{now}")));
         match std::fs::rename(&path, &aside) {
             Ok(()) => Ok(Some(aside)),
@@ -234,6 +260,7 @@ impl Bridge {
         if !TRANSPORTS.contains(&transport) {
             return Err(failed(format!("unknown transport {transport:?}; one of: {}", TRANSPORTS.join(", "))));
         }
+        let _only = self.exclusive()?;
         let mut st = self.load()?;
         if st.locked {
             return Err(RpcError::new("bridge", "remote control is locked", "run `h0x-core bridge unlock` first"));
@@ -260,6 +287,7 @@ impl Bridge {
         code: &str,
         now: u64,
     ) -> Result<Identity, RpcError> {
+        let _only = self.exclusive()?;
         let mut st = self.load()?;
         let result = verify(&mut st, transport, user_id, label, code, now);
         let outcome = match &result {
@@ -283,7 +311,11 @@ impl Bridge {
 
     /// Removes one paired account, or all of them (`None`): how many went.
     pub fn unpair(&self, id: Option<u32>) -> Result<usize, RpcError> {
+        let _only = self.exclusive()?;
         let mut st = self.load()?;
+        if id.is_none() {
+            st.revokes += 1;
+        }
         let before = st.identities.len();
         st.identities.retain(|i| id.is_some_and(|id| i.id != id));
         // An unpaired device's session goes with it.
@@ -344,6 +376,7 @@ impl Bridge {
     /// Lock refuses every remote command and pairing; only `bridge unlock`
     /// here lifts it (no [`Command`] unlocks).
     pub fn set_locked(&self, locked: bool) -> Result<(), RpcError> {
+        let _only = self.exclusive()?;
         let mut st = self.load()?;
         st.locked = locked;
         if locked {

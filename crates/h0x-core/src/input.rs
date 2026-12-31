@@ -280,6 +280,7 @@ impl Core {
                         )
                     })?;
                     t.check_program()?;
+                    st.reachable(id)?;
                     let left = st.gates.get(&id).map_or(Duration::ZERO, |g| g.wait(quiet, submits));
                     if left.is_zero() {
                         let prepared = prepare(&st, t)?;

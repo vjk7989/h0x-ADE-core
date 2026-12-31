@@ -306,7 +306,7 @@ pub(super) async fn start(
     };
     // A caller on another machine has no folder here: home, then.
     let from_afar = p.caller.as_deref().is_some_and(|c| c.contains('/'));
-    let cwd = crate::exec::folder(p.cwd.as_deref(), from_afar);
+    let cwd = crate::exec::answering_folder(p.cwd.clone(), from_afar).await?;
     let env = child_env(crate::platform::program_env().await, p.env.clone());
     let identity = format!(
         "{} {}",
@@ -415,11 +415,14 @@ pub(super) async fn start(
                 st.screens.remove(&id);
                 core.remove(&mut st, id);
             }
-            let error = match other {
-                Ok(Ok(Err(e))) => e,
-                _ => "the holder did not answer".into(),
+            let (error, hint) = match other {
+                Ok(Ok(Err(e))) => (e, "check the program name and cwd"),
+                _ => (
+                    "the holder did not answer".into(),
+                    "its program may be on a drive that does not answer; check that, then try again",
+                ),
             };
-            Err(RpcError::new("spawn_failed", error, "check the program name and cwd"))
+            Err(RpcError::new("spawn_failed", error, hint))
         }
     }
 }

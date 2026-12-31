@@ -184,27 +184,32 @@ fn emit(line: &Value) {
 }
 
 impl Bridge {
-    /// A web device that signed in with the login `name`: its identity, session token (hashed) and device key.
+    /// A web device that signed in with the login: its identity, session token (hashed) and device key.
     fn add_login_session(
         &self,
-        name: &str,
-        page_label: &str,
+        label: &str,
         user: &str,
         token: &str,
         device: &[u8],
         now: u64,
+        epoch: (u64, u64),
     ) -> Result<super::Identity, RpcError> {
+        let _only = self.exclusive()?;
         let mut st = self.load()?;
         if st.locked {
-            return Err(RpcError::new("bridge", "remote control is locked", "unlock it on that machine"));
+            return Err(super::login::locked());
+        }
+        if (st.locks, st.revokes) != epoch {
+            return Err(RpcError::new("bridge", "remote control was locked or reset meanwhile", "sign in again"));
         }
         st.last_id += 1;
-        let label = match page_label {
-            "" => format!("{}{name}", super::login::LABEL),
-            page => format!("{}{name} · {page}", super::login::LABEL),
+        let identity = super::Identity {
+            id: st.last_id,
+            transport: "web".into(),
+            user_id: user.into(),
+            label: label.into(),
+            paired_at_ms: now,
         };
-        let identity =
-            super::Identity { id: st.last_id, transport: "web".into(), user_id: user.into(), label, paired_at_ms: now };
         st.identities.push(identity.clone());
         st.sessions.insert(user.into(), sha::hex(&sha::sha256(token.as_bytes())));
         st.session_times.insert(user.into(), now);
@@ -215,7 +220,14 @@ impl Bridge {
 
     /// Remembers a web device's session token, hashed, and the device key it paired with.
     fn add_session(&self, user: &str, token: &str, device: &[u8], now: u64) -> Result<(), RpcError> {
+        let _only = self.exclusive()?;
         let mut st = self.load()?;
+        if st.locked {
+            return Err(super::login::locked());
+        }
+        if !st.identities.iter().any(|i| i.transport == "web" && i.user_id == user) {
+            return Err(RpcError::new("bridge", "this device was unpaired meanwhile", "pair it again"));
+        }
         st.sessions.insert(user.into(), sha::hex(&sha::sha256(token.as_bytes())));
         st.session_times.insert(user.into(), now);
         st.devices.insert(user.into(), e2e::b64(device));
@@ -229,6 +241,7 @@ impl Bridge {
     /// from the moment it was made: valid until the instant it turns 30 days old.
     /// One from before sessions expired is dated now, the first time it is seen.
     fn session_user(&self, token: &str, device: &[u8], now: u64) -> Result<Option<String>, RpcError> {
+        let _only = self.exclusive()?;
         let mut st = self.load()?;
         let hash = sha::hex(&sha::sha256(token.as_bytes()));
         let mut found = None;
@@ -768,10 +781,15 @@ impl Web {
             return refuse_code("login_locked", "too many failed attempts; try again later", Some(left));
         }
         // A locked bridge signs no one in, and must not spend a code finding out.
-        let checked = {
+        let (epoch, checked) = {
             let bridge = self.bridge.lock().unwrap();
+            // Read before the lock is: one set after this changes it.
+            let epoch = match bridge.epoch() {
+                Ok(epoch) => epoch,
+                Err(e) => return refuse(&e.message),
+            };
             match bridge.locked() {
-                Ok(false) => bridge.login_check(name, field("password"), field("code"), now),
+                Ok(false) => (epoch, bridge.login_check(name, field("password"), field("code"), now)),
                 Ok(true) => return refuse("remote control is locked"),
                 Err(e) => return refuse(&e.message),
             }
@@ -798,12 +816,15 @@ impl Web {
         self.login_users.clear(&key);
         let page_label = field("label").replace(char::is_control, "");
         let page_label: String = page_label.trim().chars().take(40).collect();
+        let label = match page_label.as_str() {
+            "" => format!("{}{shown}", super::login::LABEL),
+            page => format!("{}{shown} · {page}", super::login::LABEL),
+        };
         let user = crate::platform::random_hex()[..16].to_string();
         let mut secret = [0u8; 32];
         crate::platform::random_bytes(&mut secret);
         let session = sha::hex(&secret);
-        let added =
-            self.bridge.lock().unwrap().add_login_session(&shown, &page_label, &user, &session, &device_key, now);
+        let added = self.bridge.lock().unwrap().add_login_session(&label, &user, &session, &device_key, now, epoch);
         let me = match added {
             Ok(me) => me,
             Err(e) => return refuse(&e.message),

@@ -261,7 +261,7 @@ pub fn forget(core: &Core, st: &mut State, gone: &Machine) {
         core.save(st);
     }
     st.machine_outbox.remove(id);
-    st.afar_notes.retain(|_, notes| {
+    st.reg.afar_notes.retain(|_, notes| {
         notes.retain(|note| crate::notes::after_machine(note, &gone.name).is_none());
         !notes.is_empty()
     });
@@ -313,6 +313,7 @@ async fn supervise(core: Arc<Core>, id: String) {
                 _ => LineState::Unreachable { since_ms, why },
             };
             st.lines.insert(id.clone(), state);
+            forget_working(&core, st, &id);
             core.changed.notify_waiters();
         };
         let hello = json!({"framed": true, "core": core.info, "calls_you": m.name, "features": crate::api::FEATURES});
@@ -352,6 +353,24 @@ async fn supervise(core: Arc<Core>, id: String) {
         }
         tokio::time::sleep(backoff).await;
         backoff = (backoff * 2).min(reconnect_max());
+    }
+}
+
+/// Nobody can tell whether agents on a machine that is out of reach still work: they have no
+/// status until it is back and lists its terminals.
+fn forget_working(core: &Core, st: &mut State, id: &str) {
+    let mirror = st.mirrors.get_mut(id).into_iter().flatten();
+    let changed: Vec<(String, Value, Value)> = mirror
+        .filter(|(_, r)| r["state"] == "live" && r["status"]["state"] == "working")
+        .map(|(address, record)| {
+            let was = record.clone();
+            (record["status"], record["records"]) = (Value::Null, json!({}));
+            (address.clone(), record.clone(), was)
+        })
+        .collect();
+    for (address, record, was) in changed {
+        let data = json!({"status": null, "records": {}, "reported": record["reported"]});
+        core.deliver(st, "status", &address, data, &record, Some(&was));
     }
 }
 
@@ -531,7 +550,7 @@ fn mirror_replace(core: &Core, m: &Machine, terminals: Vec<Value>) {
 
 pub fn rename_mirror(core: &Core, st: &mut State, id: &str, old: &str, new: &str) {
     // Queued notes carry its name, which is how removing it finds them.
-    for note in st.afar_notes.values_mut().flatten() {
+    for note in st.reg.afar_notes.values_mut().flatten() {
         if let Some(rest) = crate::notes::after_machine(note, old) {
             *note = format!("<h0x from=\"{new}{rest}");
         }
@@ -700,7 +719,9 @@ async fn from_machine(core: Arc<Core>, m: Machine, line: Arc<Line>, message: Val
             let mut st = core.lock();
             // Looked at again under this lock: the machine may just have been removed.
             if st.reg.terminals.get(&id).is_some_and(|t| t.afar.contains(&m.id)) {
-                crate::notes::queue_afar(st.afar_notes.entry(id).or_default(), crate::notes::afar_notes(&m.name, text));
+                let notes = crate::notes::afar_notes(&m.name, text);
+                crate::notes::queue_afar(st.reg.afar_notes.entry(id).or_default(), notes);
+                core.save(&st);
                 let _ = core.jobs.send(crate::notes::Job::Notes(id));
             }
         }

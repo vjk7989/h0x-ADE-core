@@ -424,6 +424,12 @@ impl Core {
         }
     }
 
+    /// Every viewer of terminal `id` gets its screen as it is now.
+    pub(crate) fn repaint(&self, st: &mut State, id: u32) {
+        st.viewers.get_mut(&id).into_iter().flatten().for_each(|v| v.repaint_pending = true);
+        self.queue_resize_paints(st, id, None);
+    }
+
     /// On exit there will be no later writer pass over this screen.
     pub(crate) fn queue_resize_paints(&self, st: &mut State, id: u32, conn: Option<&Arc<Conn>>) {
         let ready = |v: &Viewer| {

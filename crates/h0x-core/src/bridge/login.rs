@@ -191,6 +191,10 @@ fn totp_step(seed: &[u8], code: &str, now_ms: u64) -> Option<u64> {
     found
 }
 
+pub(super) fn locked() -> RpcError {
+    RpcError::new("bridge", "remote control is locked", "unlock it on that machine")
+}
+
 impl Bridge {
     /// Turns the login on for `user` (replacing any earlier one: new seed, new
     /// recovery codes) and signs out the browsers that had signed in. A `None`
@@ -208,6 +212,7 @@ impl Bridge {
         let recovery: Vec<String> = (0..RECOVERY_CODES).map(|_| recovery_code()).collect();
         let secret = Secret { hash: hash_password(password)?, seed: seed.clone() };
         self.secret_put(SECRET, &serde_json::to_vec(&secret).map_err(failed)?).map_err(failed)?;
+        let _only = self.exclusive()?;
         let mut st = self.load()?;
         let revoked = revoke(&mut st);
         st.login = Some(LoginState {
@@ -226,6 +231,7 @@ impl Bridge {
     /// Turns the login off (the secret and the state go) and signs out the
     /// browsers that had signed in: how many.
     pub fn login_off(&self, _now_ms: u64) -> Result<usize, RpcError> {
+        let _only = self.exclusive()?;
         let mut st = self.load()?;
         let revoked = revoke(&mut st);
         st.login = None;
@@ -248,7 +254,7 @@ impl Bridge {
     /// are right. Anything wrong gives the same `false` after the same work. A TOTP
     /// step is accepted once; a recovery code is used up.
     pub fn login_check(&self, user: &str, password: &str, code: &str, now_ms: u64) -> Result<bool, RpcError> {
-        let mut st = self.load()?;
+        let st = self.load()?;
         let secret = match &st.login {
             Some(_) => self.secret_get(SECRET).map_err(failed)?.and_then(|s| serde_json::from_slice::<Secret>(&s).ok()),
             None => None,
@@ -261,20 +267,28 @@ impl Bridge {
         }
         let seed = unbase32(&secret.seed).ok_or_else(|| failed("the stored login seed is damaged"))?;
         let (step, used) = (totp_step(&seed, code, now_ms), code_hash(code));
+        // The checks above are slow: the state may have changed since.
+        let _only = self.exclusive()?;
+        let mut now_st = self.load()?;
+        if now_st.locked {
+            return Err(locked());
+        }
+        let same_login = |l: &&mut LoginState| (&l.user, l.created_ms) == (&login.user, login.created_ms);
+        let Some(login) = now_st.login.as_mut().filter(same_login) else { return Ok(false) };
         let recovery = login.recovery.iter().position(|h| same(h.as_bytes(), used.as_bytes()));
-        let login = st.login.as_mut().expect("checked above");
         match (step, recovery) {
             (Some(step), _) if step > login.last_step => login.last_step = step,
             (None, Some(at)) => drop(login.recovery.remove(at)),
             _ => return Ok(false),
         }
-        self.save(&st)?;
+        self.save(&now_st)?;
         Ok(true)
     }
 }
 
 /// Removes the web sessions made by a login: how many.
 fn revoke(st: &mut State) -> usize {
+    st.revokes += 1;
     let gone: Vec<String> = st
         .identities
         .iter()
