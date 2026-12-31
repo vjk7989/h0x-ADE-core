@@ -3332,10 +3332,24 @@ const WRITERS: [(&str, Writer); 12] = [
     ("login_off", |b| b.login_off(T).map(drop)),
 ];
 
+/// A paired web device: only one of these can have a session.
+fn paired(b: &Bridge, users: &[String]) {
+    let mut st = b.load().unwrap();
+    for user in users {
+        st.last_id += 1;
+        let (id, transport, label) = (st.last_id, "web".into(), "Phone".into());
+        st.identities.push(crate::bridge::Identity { id, transport, user_id: user.clone(), label, paired_at_ms: T });
+    }
+    b.save(&st).unwrap();
+}
+
 #[test]
 fn every_writer_takes_the_state_lock_once() {
     let b = crate::bridge::scratch();
     for (name, write) in WRITERS {
+        if name == "add_session" {
+            paired(&b, &["u1".into()]);
+        }
         let began = std::time::Instant::now();
         let done = write(&b);
         assert_eq!(done.is_err(), name == "pair_verify", "{name}: {done:?}");
@@ -3350,6 +3364,7 @@ fn every_writer_takes_the_state_lock_once() {
 fn a_writer_that_cannot_get_the_lock_says_so_and_changes_nothing() {
     let b = crate::bridge::scratch();
     b.login_set("ana", Some(PASSWORD), T).unwrap();
+    paired(&b, &["u1".into()]);
     b.add_session("u1", "token", &[1; 65], T).unwrap();
     let kept = || (std::fs::read(b.dir.join("state.json")).unwrap(), b.secret_get("web.login").unwrap());
     let before = kept();
@@ -3369,6 +3384,13 @@ fn a_writer_that_cannot_get_the_lock_says_so_and_changes_nothing() {
 #[test]
 fn writers_at_the_same_moment_never_undo_each_other() {
     let b = crate::bridge::scratch();
+    paired(
+        &b,
+        &(0..8)
+            .flat_map(|n| (0..5).map(move |i| format!("u{n}-{i}")))
+            .filter(|u| u.as_bytes()[1] % 2 == 1)
+            .collect::<Vec<_>>(),
+    );
     let start = std::sync::Barrier::new(8);
     std::thread::scope(|s| {
         for n in 0..8 {
@@ -3377,16 +3399,19 @@ fn writers_at_the_same_moment_never_undo_each_other() {
             s.spawn(move || {
                 start.wait();
                 for i in 0..5 {
+                    let user = format!("u{n}-{i}");
                     match n % 2 {
-                        0 => own.set_locked(true).unwrap(),
-                        _ => own.add_session(&format!("u{n}-{i}"), "token", &[1; 65], T).unwrap(),
+                        0 => drop(
+                            own.add_login_session("login:ana".into(), &user, "token", &[1; 65], T, (0, 0)).unwrap(),
+                        ),
+                        _ => own.add_session(&user, "token", &[1; 65], T).unwrap(),
                     }
                 }
             });
         }
     });
     let st = b.load().unwrap();
-    assert_eq!((st.locks, st.sessions.len()), (20, 20));
+    assert_eq!((st.last_id, st.identities.len(), st.sessions.len()), (40, 40, 40));
     std::fs::remove_dir_all(&b.dir).unwrap();
 }
 
