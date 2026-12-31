@@ -748,3 +748,39 @@ fn sk2_never_starts_a_server() {
     std::thread::sleep(Duration::from_millis(200));
     assert!(!marker.exists(), "a server command was run");
 }
+
+#[test]
+fn sk2_a_server_with_very_many_arguments_is_read_in_time() {
+    let m = Mcp::new("many-args");
+    fn many<'a>(first: &[&'a str], fill: &'a str, last: &[&'a str]) -> Vec<&'a str> {
+        let args = first.iter().copied().chain(std::iter::repeat_n(fill, 400_000));
+        args.chain(last.iter().copied()).collect()
+    }
+    m.project(json!({
+        "env": { "command": "env", "args": many(&[], "A=1", &["npx", "-y", "pkg"]) },
+        "cmd": { "command": "cmd", "args": many(&[], "/c", &["npx -y pkg"]) },
+        "ps": { "command": "powershell", "args": many(&[], "-NoLogo", &["-Command", "npx -y pkg"]) },
+        "pinned": { "command": "env", "args": many(&["A=1"], "-i", &["npx", "-y", "pkg@1.2.3"]) },
+        "node": { "command": "node", "args": many(&["s.js"], "x", &[]) }
+    }));
+    let f = within(60, move || m.run());
+    let named: Vec<_> = f.iter().map(|f| (f.id, f.title.split(':').next().unwrap())).collect();
+    let want = ["server `cmd`", "server `env`", "server `ps`"].map(|name| ("mcp-unpinned", name));
+    assert_eq!(named.iter().filter(|n| want.contains(n)).count(), 3, "{named:?}");
+    assert_eq!(named.len(), 3, "{named:?}");
+}
+
+#[cfg(windows)]
+#[test]
+fn sk1_a_device_named_file_that_cannot_be_read_is_more_than_a_note() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let t = Tmp::new("locked-device");
+    let p = PathBuf::from(format!(r"\\?\{}\NUL", t.0.display()));
+    std::fs::write(&p, b"x").unwrap();
+    let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&p).unwrap();
+    let f = check_skill(&t.0);
+    drop(held);
+    let _ = std::fs::remove_file(p);
+    let got: Vec<_> = f.iter().map(|f| (f.id, f.severity, f.file.as_str())).collect();
+    assert_eq!(got, [("reserved-name", Severity::Low, "NUL"), ("unreadable", Severity::Medium, "NUL")]);
+}

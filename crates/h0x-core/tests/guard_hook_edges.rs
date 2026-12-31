@@ -1122,3 +1122,205 @@ mod unix {
         assert_eq!(h.says("Read", &json!({"file_path": ".env"})).0, "ask");
     }
 }
+
+// ---- What it cannot look at in full ----
+
+/// A directory link: a junction on Windows (no admin needed), a symlink elsewhere.
+fn link_dir(link: &Path, target: &Path) {
+    #[cfg(windows)]
+    {
+        let made = Command::new("cmd").args(["/C", "mklink", "/J"]).arg(link).arg(target).output().unwrap();
+        assert!(made.status.success(), "{made:?}");
+    }
+    #[cfg(not(windows))]
+    std::os::unix::fs::symlink(target, link).unwrap();
+}
+
+#[test]
+fn a_search_of_a_folder_that_holds_keys_counts_as_reading_them() {
+    let h = Home::new(ON);
+    let home = h.root.to_str().unwrap().to_owned();
+    let mut noticed = vec![
+        "/".to_owned(),
+        "~".to_owned(),
+        "~/".to_owned(),
+        "..".to_owned(),
+        "../".to_owned(),
+        home.clone(),
+        format!("{home}/"),
+        format!("{home}//"),
+        home.to_uppercase(),
+        h.root.parent().unwrap().to_str().unwrap().to_owned(),
+        "~/.config".to_owned(),
+        "~/.CONFIG/".to_owned(),
+        "~/.config/h0x-core".to_owned(),
+        "~/.claude".to_owned(),
+        "~/AppData".to_owned(),
+        "~/AppData/Roaming".to_owned(),
+        "~/Library".to_owned(),
+        "~/Library/Application Support/h0x-core/".to_owned(),
+    ];
+    let places = [
+        ".ssh",
+        ".aws",
+        ".azure",
+        ".kube",
+        ".docker",
+        ".claude/.credentials.json",
+        ".netrc",
+        ".npmrc",
+        ".pypirc",
+        ".git-credentials",
+        ".config/gcloud",
+        ".config/gh",
+        ".config/git/credentials",
+        ".config/h0x-core/bridge",
+        "AppData/Roaming/gcloud",
+        "AppData/Roaming/GitHub CLI",
+        "AppData/Roaming/h0x-core/bridge",
+        "Library/Application Support/h0x-core/bridge",
+    ];
+    noticed.extend(places.iter().map(|place| format!("~/{place}")));
+    let mut quiet = vec![
+        ".".to_owned(),
+        "src/".to_owned(),
+        h.at("proj").to_str().unwrap().to_owned(),
+        // The home folder's name is the start of this one's, and this one's of the home folder's.
+        format!("{home}0"),
+        format!("{home}0/.config"),
+        home[..home.len() - 1].to_owned(),
+        "~/.configs".to_owned(),
+        "~/.config/nvim".to_owned(),
+        "~/.sshx".to_owned(),
+        "~/work/.config".to_owned(),
+    ];
+    if cfg!(windows) {
+        noticed.extend([
+            format!("{home}\\"),
+            format!("{home}\\.config\\"),
+            format!("\\\\?\\{home}"),
+            home.replace('\\', "/").to_lowercase(),
+            format!("{}\\", &home[..2]),
+            "%USERPROFILE%".to_owned(),
+            "%APPDATA%\\".to_owned(),
+        ]);
+        quiet.extend([format!("{home}\\proj\\"), format!("{home}0\\"), "%USERPROFILE%\\proj".to_owned()]);
+    }
+    let mut wrong = Vec::new();
+    for (paths, want) in [(noticed, true), (quiet, false)] {
+        for path in paths {
+            let (got, reason) = h.says("Grep", &json!({"pattern": "x", "path": path}));
+            if got.is_empty() == want || !["", "ask", "deny"].contains(&got.as_str()) {
+                wrong.push(format!("{path:?}: noticed should be {want}, got {got:?} {reason}"));
+            }
+        }
+    }
+    // Without a path it is the session's folder that is searched.
+    for (cwd, want) in [("", true), (".config", true), ("proj", false)] {
+        for input in [json!({"pattern": "x"}), json!({"pattern": "x", "path": null, "glob": "*.md"})] {
+            let got = h.hook(&h.event_in(&json!(h.root.join(cwd)), "Grep", &input)).0;
+            if got.is_empty() == want {
+                wrong.push(format!("in {cwd:?} {input}: noticed should be {want}, got {got:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+#[test]
+fn a_search_through_a_link_to_a_folder_that_holds_keys_asks() {
+    let h = Home::new(ON);
+    std::fs::create_dir_all(h.at("proj/sub")).unwrap();
+    std::fs::create_dir_all(h.at(".config/gh")).unwrap();
+    link_dir(&h.at("proj/up"), &h.root);
+    link_dir(&h.at("proj/notes.pub"), &h.root);
+    link_dir(&h.at("proj/settings"), &h.at(".config"));
+    link_dir(&h.at("proj/other"), &h.at("proj/sub"));
+    h.check(&[
+        ("Grep", json!({"pattern": "x", "path": "up"}), "ask"),
+        ("Grep", json!({"pattern": "x", "path": "up/"}), "ask"),
+        ("Grep", json!({"pattern": "x", "path": "notes.pub"}), "ask"),
+        ("Grep", json!({"pattern": "x", "path": h.at("proj/settings")}), "ask"),
+        ("Grep", json!({"pattern": "x", "path": "up/.config"}), "ask"),
+        ("Grep", json!({"pattern": "x", "path": "other"}), ""),
+        ("Grep", json!({"pattern": "x", "path": "up/proj/sub"}), ""),
+    ]);
+    for (cwd, want) in [("proj/up", "ask"), ("proj/settings", "ask"), ("proj/other", "")] {
+        let input = h.event_in(&json!(h.at(cwd)), "Grep", &json!({"pattern": "x"}));
+        assert_eq!(h.hook(&input).0, want, "in {cwd}");
+    }
+}
+
+#[test]
+fn the_bridge_folder_is_kept_from_every_tool() {
+    let h = Home::new(ON);
+    let mut rows = Vec::new();
+    for folder in [".config", "AppData/Roaming", "Library/Application Support"] {
+        let dir = h.at(folder).join("h0x-core").join("bridge");
+        for path in [dir.clone(), dir.join("state.json"), dir.join("web").join("key")] {
+            rows.push(("Read", json!({"file_path": path}), "deny"));
+            rows.push(("Grep", json!({"pattern": "x", "path": path}), "deny"));
+            rows.push(("Bash", json!({"command": format!("cat '{}'", path.display())}), "deny"));
+            rows.push(("PowerShell", json!({"command": format!("Get-Content '{}'", path.display())}), "deny"));
+            rows.push(("mcp__files__read", json!({"path": path}), "deny"));
+        }
+        rows.push(("Read", json!({"file_path": h.at(folder).join("h0x-core").join("bridge-notes.md")}), ""));
+    }
+    rows.push(("Read", json!({"file_path": "src/bridge/mod.rs"}), ""));
+    h.check(&rows);
+}
+
+#[test]
+fn an_add_on_call_asks_only_past_the_number_of_paths_it_can_look_up() {
+    let h = Home::new(ON);
+    for n in 0..257 {
+        std::fs::write(h.at("proj").join(format!("f{n}")), "x").unwrap();
+    }
+    let there = |count: usize| (0..count).map(|n| format!("f{n}")).collect::<Vec<_>>();
+    let full = |count: usize| there(count).iter().map(|name| h.at("proj").join(name)).collect::<Vec<_>>();
+    let gone = |count: usize| (0..count).map(|n| format!("word{n}")).collect::<Vec<_>>();
+    let both = |some: usize, more: usize| [there(some), gone(more)].concat();
+    h.check(&[
+        ("mcp__x__y", json!({"paths": there(256)}), ""),
+        ("mcp__x__y", json!({"paths": there(257)}), "ask"),
+        ("mcp__x__y", json!({"paths": full(256)}), ""),
+        ("mcp__x__y", json!({"paths": full(257)}), "ask"),
+        ("mcp__x__y", json!({"words": gone(4096)}), ""),
+        ("mcp__x__y", json!({"words": gone(4097)}), "ask"),
+        ("mcp__x__y", json!({"words": both(256, 4096 - 256)}), ""),
+        ("mcp__x__y", json!({"words": both(256, 4096 - 255)}), "ask"),
+        // The same text again is no other lookup.
+        ("mcp__x__y", json!({"a": there(256), "b": there(256)}), ""),
+    ]);
+}
+
+#[test]
+fn a_very_long_add_on_path_is_still_judged_by_its_name() {
+    let h = Home::new(ON);
+    let config = if cfg!(windows) { "AppData/Roaming/h0x-core" } else { ".config/h0x-core" };
+    let (deep, dots) = ("d/".repeat(3000), "./".repeat(3000));
+    h.check(&[
+        ("mcp__x__y", json!({"path": format!("~/.ssh/{deep}id_rsa")}), "deny"),
+        ("mcp__x__y", json!({"path": h.at(".ssh").join(&deep).join("id_rsa")}), "deny"),
+        ("mcp__x__y", json!({"path": format!("{deep}.env")}), "ask"),
+        ("mcp__x__y", json!({"path": format!("~/{config}/{deep}x")}), "deny"),
+        ("mcp__x__y", json!({"path": format!("{dots}../.ssh/id_rsa")}), "deny"),
+        ("mcp__x__y", json!({"path": format!("{dots}../{config}/config.toml")}), "deny"),
+    ]);
+}
+
+/// Only Windows opens a path this long.
+#[cfg(windows)]
+#[test]
+fn an_add_on_path_too_long_to_look_up_asks_when_a_link_in_it_leads_to_keys() {
+    let h = Home::new(ON);
+    std::fs::create_dir_all(h.at(".ssh")).unwrap();
+    std::fs::write(h.at(".ssh/id_rsa"), "x").unwrap();
+    let deep = (0..18).fold(h.at("proj"), |at, _| at.join("d".repeat(240)));
+    std::fs::create_dir_all(&deep).unwrap();
+    link_dir(&h.at("proj/link"), &h.at(".ssh"));
+    std::fs::rename(h.at("proj/link"), deep.join("link")).unwrap();
+    let path = deep.join("link").join("id_rsa");
+    assert_eq!(std::fs::read(&path).unwrap(), b"x", "this reads the key");
+    h.check(&[("mcp__files__read", json!({"path": path}), "ask")]);
+}

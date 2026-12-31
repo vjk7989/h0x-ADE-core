@@ -389,4 +389,49 @@ mod tests {
         let said = n.line(&event("status", "t1", status("blocked", "")), 0);
         assert_eq!((said[0].agent.as_str(), said[0].folder.as_str()), ("ssh", "/srv"));
     }
+
+    #[test]
+    fn each_field_is_cut_one_character_over_its_limit_and_never_at_it() {
+        let notice = |agent: &str, folder: &str, msg: &str| {
+            let record = json!([{"address": "m/t1", "argv": ["claude"], "cwd": folder, "state": "live"}]);
+            let data = json!({"status": {"state": "blocked", "app": agent, "msg": msg}});
+            Notices::new(0, &record).line(&event("status", "m/t1", data), 0).remove(0)
+        };
+        for wide in ["x", "é", "🎉", "\u{301}"] {
+            let of = |n: usize| wide.repeat(n);
+            let cut = |n: usize| format!("{}…", of(n - 1));
+            let whole = notice(&of(64), &of(200), &of(200));
+            assert_eq!((whole.agent, whole.folder, whole.excerpt), (of(64), of(200), of(200)), "{wide}");
+            let over = notice(&of(65), &of(201), &of(201));
+            assert_eq!((over.agent, over.folder, over.excerpt), (cut(64), cut(200), cut(200)), "{wide}");
+        }
+        let empty = notice("", "", "");
+        assert_eq!((empty.agent.as_str(), empty.folder.as_str(), empty.excerpt.as_str()), ("claude", "", ""));
+        let windows = notice("claude-code", &format!(r"C:\work\{}", "é".repeat(300)), "?");
+        assert_eq!(windows.folder, format!(r"C:\work\{}…", "é".repeat(191)));
+        // What counts is the length after the key is blanked, in every field.
+        let key = format!("sk-{}", "Zq9".repeat(60));
+        let folder = format!("/{} {key}", "d".repeat(188));
+        let blanked = notice(&key, &folder, &format!("{} {key}", "m".repeat(189)));
+        assert_eq!(blanked.agent, "[redacted]");
+        assert_eq!(blanked.folder, folder.replace(&key, "[redacted]"));
+        assert_eq!(blanked.excerpt, format!("{} [redacted]", "m".repeat(189)));
+    }
+
+    #[test]
+    fn a_finish_reason_is_blanked_and_cut_and_the_address_never_changes() {
+        let key = format!("sk-{}", "Zq9".repeat(8));
+        let address = format!("{key}/{}", "t".repeat(300));
+        let finished = |reason: &str| {
+            let end = event("finished", &address, json!({"reason": reason}));
+            let notice = Notices::new(0, &Value::Null).line(&end, 0).remove(0);
+            assert_eq!((notice.terminal.as_str(), notice.kind), (address.as_str(), Kind::Finished));
+            notice.excerpt
+        };
+        assert_eq!(finished(&format!("stopped by {key}")), "stopped by [redacted]");
+        assert_eq!(finished(&"é".repeat(200)), "é".repeat(200));
+        assert_eq!(finished(&"é".repeat(201)), format!("{}…", "é".repeat(199)));
+        assert_eq!(finished(&format!("{} {key}", "x".repeat(195))), format!("{} [re…", "x".repeat(195)));
+        assert_eq!(finished(""), "");
+    }
 }

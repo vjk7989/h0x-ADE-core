@@ -508,3 +508,20 @@ fn skill_scan_is_on_only_for_a_top_level_boolean_true() {
     }
     assert!(!scan_on(None), "no config file");
 }
+
+#[test]
+fn a_skills_quarantine_that_is_a_link_is_refused_and_nothing_moves() {
+    let t = Tmp::plain("qlink");
+    let a = t.skill("home/.claude/skills/a");
+    let outside = t.p("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    t.scan();
+    assert!(link_dir(&t.claude_quarantine(), &outside));
+    refused(&t, &a, "a quarantine folder that is a link");
+    assert!(a.join("SKILL.md").is_file() && is_link(&t.claude_quarantine()));
+    assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0, "nothing lands behind the link");
+    // A link that leads nowhere is no better.
+    std::fs::remove_dir(&outside).unwrap();
+    assert!(quarantine(&t.state(), &a, NOW).is_err());
+    assert!(a.join("SKILL.md").is_file() && !outside.exists());
+}

@@ -619,6 +619,53 @@ mod tests {
     }
 
     #[test]
+    fn waiting_notes_from_machines_keep_the_newest_in_order_within_both_limits() {
+        let numbered = |r: std::ops::Range<usize>| r.map(|n| n.to_string()).collect::<Vec<_>>();
+        let mut queue = Vec::new();
+        queue_afar(&mut queue, Vec::new());
+        assert!(queue.is_empty());
+        queue_afar(&mut queue, numbered(0..200));
+        assert_eq!(queue, numbered(0..200));
+        queue_afar(&mut queue, numbered(200..201));
+        assert_eq!(queue, numbered(1..201));
+        queue_afar(&mut queue, numbered(201..5000));
+        assert_eq!(queue, numbered(4800..5000), "one long burst");
+
+        let quarter = |c: &str| c.repeat(MAX_QUEUED_NOTE_BYTES / 4);
+        let mut queue = ["a", "b", "c", "d"].map(quarter).to_vec();
+        queue_afar(&mut queue, Vec::new());
+        assert_eq!(queue.len(), 4, "exactly at the limit");
+        queue_afar(&mut queue, vec!["e".into()]);
+        assert!(queue == [quarter("b"), quarter("c"), quarter("d"), "e".into()]);
+        let whole = "w".repeat(MAX_QUEUED_NOTE_BYTES);
+        queue_afar(&mut queue, vec![whole.clone()]);
+        assert!(queue == [whole]);
+        // One that can never fit is not kept, and those after it are.
+        queue_afar(&mut queue, vec!["x".repeat(MAX_QUEUED_NOTE_BYTES + 1), "after".into()]);
+        assert_eq!(queue, ["after"]);
+        queue_afar(&mut queue, vec!["x".repeat(MAX_QUEUED_NOTE_BYTES + 1)]);
+        assert!(queue.iter().all(|n| n == "after"));
+        queue_afar(&mut queue, vec!["last".into()]);
+        assert_eq!(queue.last().unwrap(), "last");
+    }
+
+    #[test]
+    fn a_waiting_note_belongs_to_the_machine_its_tag_names_whole() {
+        let of = |machine: &str, text: &str| afar_notes(machine, text).remove(0);
+        for text in ["plain", "<h0x>t1 exited</h0x>", "<h0x from=\"t7\">hi</h0x>", "<h0x from=\"rohan/t1\">hi</h0x>"] {
+            for machine in ["rohan", "rohan2", "rohan-2", "rohan.lan", "roh", "other"] {
+                let note = of(machine, text);
+                for asked in ["rohan", "rohan2", "rohan-2", "rohan.lan", "roh", "other", "t7", ""] {
+                    assert_eq!(after_machine(&note, asked).is_some(), asked == machine, "{note} for {asked:?}");
+                }
+            }
+        }
+        for own in ["", "<h0x>rohan/t7 exited</h0x>", "rohan/t7", "<h0x from=\"rohan", "x<h0x from=\"rohan\">x</h0x>"] {
+            assert!(after_machine(own, "rohan").is_none(), "{own}");
+        }
+    }
+
+    #[test]
     fn a_caller_from_another_machine_cannot_break_out_of_its_tag() {
         let root = crate::platform::test_scratch().join(format!(
             "h0x-core-notes-tag-{}-{}",

@@ -1814,4 +1814,125 @@ mod tests {
         let text = std::fs::read_to_string(f.bridge.dir.join("audit.jsonl")).unwrap();
         assert!(!text.contains("sk-abc") && !text.contains("essay"));
     }
+
+    /// What a read of `lines` lines sends out when the terminal holds `text`.
+    fn shown(text: &str, lines: usize) -> String {
+        let mut f = fixture(BridgeConfig::default());
+        let core = |method: &str, _: Value| {
+            assert_eq!(method, "terminal.read");
+            Ok(json!({"text": text}))
+        };
+        match f.bridge.execute(&core, &me(), Command::Read { terminal: "t1".into(), lines }, T) {
+            Reply::Done(out) => out,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_read_blanks_a_key_block_that_starts_above_the_lines_shown() {
+        let (begin, end) = (format!("-----{} PRIVATE KEY-----", "BEGIN"), format!("-----{} PRIVATE KEY-----", "END"));
+        let rows = |name: &str| (1..=6).map(|n| format!("{name} {n} ✓")).collect::<Vec<_>>();
+        let (before, after, body) = (rows("before"), rows("after"), vec!["Q".repeat(64); 30]);
+        let mark = || vec!["[redacted]".to_string()];
+        for (parts, want) in [
+            // Whole; no END line yet; its BEGIN line is not in the text at all.
+            (
+                vec![before.clone(), vec![begin.clone()], body.clone(), vec![end.clone()], after.clone()],
+                [before.clone(), mark(), after.clone()].concat(),
+            ),
+            (vec![before.clone(), vec![begin], body.clone()], [before, mark()].concat()),
+            (vec![body, vec![end], after.clone()], [mark(), after].concat()),
+        ] {
+            for eol in ["\n", "\r\n"] {
+                for blank in ["", eol, &eol.repeat(5)] {
+                    let text = parts.concat().join(eol) + blank;
+                    for lines in 1..=want.len() + 1 {
+                        let last = &want[want.len().saturating_sub(lines)..];
+                        assert_eq!(shown(&text, lines), last.join("\n"), "{lines} lines, {eol:?}, {blank:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_read_of_an_empty_or_one_line_terminal_and_of_one_with_nothing_to_blank() {
+        for empty in ["", "\n", "\r\n\r\n", "  \n\t\n"] {
+            assert_eq!(shown(empty, 5), "", "{empty:?}");
+        }
+        for one in ["é $", "é $\n", "é $\r\n\r\n"] {
+            assert_eq!(shown(one, 1), "é $", "{one:?}");
+            assert_eq!(shown(one, 200), "é $", "{one:?}");
+        }
+        assert_eq!(shown("a\n\n  b\nc\n\n", 3), "\n  b\nc", "blank lines in between count");
+        let many: Vec<String> = (0..300).map(|n| n.to_string()).collect();
+        for (asked, given) in [(0, 1), (1, 1), (199, 199), (200, 200), (201, 200)] {
+            assert_eq!(shown(&many.join("\n"), asked), many[300 - given..].join("\n"), "{asked}");
+        }
+    }
+
+    #[test]
+    fn a_confirmation_types_nothing_once_another_program_is_in_front() {
+        let front = |program: &str| k3(program, Value::Null);
+        for terminal in ["k3", "box/k3"] {
+            for command in [
+                Command::Send { terminal: terminal.into(), text: "make".into() },
+                Command::Keys { terminal: terminal.into(), keys: vec![Key::Y, Key::Enter] },
+            ] {
+                let mut f = fixture(BridgeConfig::default());
+                for (asked, then, said) in [
+                    ("bash", front("ssh"), "now runs ssh, not bash; nothing was typed"),
+                    ("pwsh.exe", front("cmd.exe"), "now runs cmd, not pwsh; nothing was typed"),
+                    // A known agent takes text without asking, but the person was asked about the shell.
+                    ("bash", front("claude"), "now runs claude, not bash; nothing was typed"),
+                    ("ssh", front("bash"), "now runs bash, not ssh; nothing was typed"),
+                ] {
+                    *f.k3.borrow_mut() = front(asked);
+                    let token = token(&f.send(command.clone(), T));
+                    *f.k3.borrow_mut() = then;
+                    let reply = f.send(Command::Confirm { token: token.clone() }, T + 1);
+                    assert_eq!(reply, Reply::Failed(format!("{terminal} {said}")));
+                    assert!(f.acted().is_empty(), "{said}");
+                    // Back again: the confirmation is used up.
+                    *f.k3.borrow_mut() = front(asked);
+                    let again = f.send(Command::Confirm { token }, T + 2);
+                    assert!(matches!(&again, Reply::Failed(m) if m.contains("no such confirmation")), "{again:?}");
+                    assert!(f.acted().is_empty(), "{said}");
+                }
+                *f.k3.borrow_mut() = front("bash");
+                let token = token(&f.send(command.clone(), T));
+                *f.k3.borrow_mut() = Value::Null;
+                let gone = f.send(Command::Confirm { token }, T + 1);
+                assert_eq!(gone, Reply::Failed(format!("no terminal {terminal}")));
+                assert!(f.acted().is_empty(), "gone");
+            }
+        }
+    }
+
+    #[test]
+    fn a_confirmation_still_types_when_the_same_program_is_in_front() {
+        let mut f = fixture(BridgeConfig::default());
+        let started = |argv: Value, foreground: Value| json!({"state": "live", "argv": argv, "cwd": "/work", "foreground": foreground});
+        let bash = json!({"name": "bash.exe", "argv": [r"C:\Program Files\Git\bin\bash.exe"], "cwd": r"C:\other"});
+        for (command, method) in [
+            (Command::Send { terminal: "k3".into(), text: "make".into() }, "terminal.send"),
+            (Command::Keys { terminal: "k3".into(), keys: vec![Key::Up] }, "terminal.keys"),
+        ] {
+            // The folder, the prompt and how the program is written may differ; no foreground is what it started with.
+            for then in [
+                k3("bash", Value::Null),
+                k3("bash", json!({"state": "blocked", "kind": "question", "msg": "?"})),
+                started(json!(["pwsh.exe"]), bash.clone()),
+                started(json!(["/bin/bash", "-l"]), Value::Null),
+            ] {
+                *f.k3.borrow_mut() = k3("bash", Value::Null);
+                let token = token(&f.send(command.clone(), T));
+                *f.k3.borrow_mut() = then.clone();
+                let reply = f.send(Command::Confirm { token }, T + 1);
+                assert!(matches!(reply, Reply::Done(_)), "{then}: {reply:?}");
+                let acted: Vec<String> = f.acted().into_iter().map(|(method, _)| method).collect();
+                assert_eq!(acted, [method], "{then}: once");
+            }
+        }
+    }
 }

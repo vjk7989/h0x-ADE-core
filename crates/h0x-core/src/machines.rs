@@ -794,4 +794,154 @@ mod tests {
             )
         );
     }
+
+    /// No test of its own: started in place of ssh by the tests below, it does what `STAND_IN` says.
+    #[test]
+    fn stand_in_for_ssh() {
+        let Ok(does) = std::env::var("STAND_IN") else { return };
+        let (mut out, mut err) = (io::stdout().lock(), io::stderr());
+        let endless = |pipe: &mut dyn Write| while pipe.write_all(&[b'x'; 1 << 16]).is_ok() {};
+        let mut code = 0;
+        match does.as_str() {
+            "endless output" => endless(&mut out),
+            "endless errors" => endless(&mut err),
+            "errors at the limit" => err.write_all(&vec![b'x'; MAX_PAYLOAD]).unwrap(),
+            "errors over the limit" => err.write_all(&vec![b'x'; MAX_PAYLOAD + 1]).unwrap(),
+            "output" => out.write_all(b"one\ntwo\n").unwrap(),
+            "input" => {
+                let read = io::copy(&mut io::stdin(), &mut io::sink()).unwrap();
+                writeln!(out, "{read}").unwrap();
+            }
+            "failure" => {
+                err.write_all(b"first\nwhy\n").unwrap();
+                code = 3;
+            }
+            "nothing" => {}
+            "banner" => {
+                out.write_all(b"\n\xff\xfe no text\n{\"id\":2}\n{\"id\"\n").unwrap();
+                for n in 0..5000 {
+                    writeln!(out, "Welcome, line {n}").unwrap();
+                }
+                // The longest line there may be.
+                out.write_all(&vec![b'x'; MAX_PAYLOAD - 1]).unwrap();
+                out.write_all(b"\n{\"id\":1,\"result\":{\"version\":\"9\"}}\n").unwrap();
+            }
+            "refusal" => {
+                err.write_all(b"debug\nConnection refused\n").unwrap();
+                code = 255;
+            }
+            "errors after its output ends" => {
+                #[cfg(unix)]
+                drop(unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(1) });
+                #[cfg(windows)]
+                {
+                    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+                    drop(unsafe { OwnedHandle::from_raw_handle(out.as_raw_handle()) });
+                }
+                err.write_all(&vec![b'x'; MAX_PAYLOAD + 1000]).unwrap();
+                code = 255;
+            }
+            other => panic!("{other}"),
+        }
+        let _ = out.flush();
+        std::process::exit(code);
+    }
+
+    /// Runs `test` again for each case, in a process of its own whose ssh is the stand-in; there it returns the case.
+    fn stand_in_case(test: &str, cases: &[&str]) -> Option<String> {
+        if let Ok(case) = std::env::var("STAND_IN") {
+            return Some(case);
+        }
+        let exe = std::env::current_exe().unwrap();
+        for case in cases {
+            let ran = std::process::Command::new(&exe)
+                .args(["--exact", &format!("machines::tests::{test}")])
+                .env("STAND_IN", case)
+                .env("H0X_CORE_SSH", &exe)
+                .env("RUST_TEST_NOCAPTURE", "1")
+                .env("RUST_TEST_THREADS", "2")
+                .output()
+                .unwrap();
+            let (out, err) = (String::from_utf8_lossy(&ran.stdout), String::from_utf8_lossy(&ran.stderr));
+            assert!(ran.status.success() && out.contains("1 passed"), "{case}: {out}{err}");
+        }
+        None
+    }
+
+    const STAND_IN: Reach = Reach { target: "stand_in_for_ssh", via: false };
+
+    fn no_paths() -> crate::paths::Paths {
+        let root = crate::platform::test_scratch().join("h0x-core-no-paths");
+        crate::paths::Paths {
+            socket: root.join("core.sock"),
+            holder_socket: root.join("holder.sock"),
+            state: root.clone(),
+            config: root.join("config.toml"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_greeting_may_follow_a_long_banner_but_never_an_endless_line() {
+        let cases = ["banner", "endless output", "refusal", "errors after its output ends"];
+        let test = "a_greeting_may_follow_a_long_banner_but_never_an_endless_line";
+        let Some(case) = stand_in_case(test, &cases) else { return };
+        let dialed = dial(&no_paths(), STAND_IN, None, json!({})).await;
+        if case == "banner" {
+            let hello = dialed.unwrap_or_else(|e| panic!("{}", e.message)).hello;
+            assert_eq!(hello, json!({"version": "9"}));
+            return;
+        }
+        let e = dialed.err().expect("no greeting");
+        assert_eq!(e.kind, "unreachable");
+        assert!(e.message.len() < 1 << 16, "a reason of {} bytes, kept and shown for the machine", e.message.len());
+        match case.as_str() {
+            "endless output" => {
+                assert!(e.message.ends_with("its greeting has a line too long to read"), "{}", e.message)
+            }
+            "refusal" => assert!(e.message.ends_with(": Connection refused"), "{}", e.message),
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn a_command_run_there_ends_when_it_prints_too_much_and_is_unchanged_otherwise() {
+        let test = "a_command_run_there_ends_when_it_prints_too_much_and_is_unchanged_otherwise";
+        let ends = ["endless output", "endless errors", "errors over the limit"];
+        let cases = [&ends[..], &["errors at the limit", "output", "input", "failure", "nothing"]].concat();
+        let Some(case) = stand_in_case(test, &cases) else { return };
+        let input = if case == "input" { vec![b'i'; 3 << 20] } else { Vec::new() };
+        let ran = run_raw(&no_paths(), STAND_IN, "a command", &input);
+        if ends.contains(&case.as_str()) {
+            let e = ran.err().expect("too much output");
+            assert_eq!(e.kind, "unreachable");
+            assert!(e.message.ends_with(": it printed too much"), "{}", e.message);
+            return;
+        }
+        let ran = ran.unwrap_or_else(|e| panic!("{}", e.message));
+        assert_eq!(ran.status.code(), Some(if case == "failure" { 3 } else { 0 }));
+        match case.as_str() {
+            "errors at the limit" => assert_eq!(ran.stderr.len(), MAX_PAYLOAD),
+            "failure" => assert_eq!(ran.stderr, b"first\nwhy\n"),
+            _ => assert!(ran.stderr.is_empty()),
+        }
+        let last = run_there(&no_paths(), STAND_IN, "a command", &input);
+        match case.as_str() {
+            "output" => {
+                assert!(ran.stdout.ends_with(b"one\ntwo\n"));
+                assert_eq!(last.ok().unwrap(), "two");
+            }
+            "input" => assert_eq!(last.ok().unwrap(), input.len().to_string()),
+            "failure" => assert_eq!(last.unwrap_err().message, "on stand_in_for_ssh: why"),
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn output_is_read_one_byte_past_the_limit_at_most() {
+        use std::io::Read;
+        for (printed, kept) in [(0, 0), (1, 1), (MAX_PAYLOAD, MAX_PAYLOAD), (MAX_PAYLOAD + 5, MAX_PAYLOAD + 1)] {
+            assert_eq!(collect(io::repeat(b'x').take(printed as u64)).recv().unwrap().len(), kept);
+        }
+        assert_eq!(collect(io::repeat(b'x')).recv().unwrap().len(), MAX_PAYLOAD + 1);
+    }
 }
