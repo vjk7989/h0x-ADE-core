@@ -16,7 +16,7 @@ jobs:
           $k = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*','HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*' -EA 0 | ? { $_.DisplayName -match 'Hyper' } | select -First 1
           $k | fl DisplayName, DisplayVersion, InstallLocation, UninstallString
           $exe = Get-ChildItem $k.InstallLocation -Recurse -Filter h0x-ade.exe | select -First 1 -Expand FullName
-          $v = (& $exe --version | Out-String).Trim(); "app: $v"; if ($v -notmatch '0\.1\.56') { throw "wrong version $v" }
+          $v = (& $exe --version | Out-String).Trim(); "app: $v"; if ($v -notmatch '0\.1\.61') { throw "wrong version $v" }
           Get-ChildItem ([Environment]::GetFolderPath('Programs')) -Recurse -Filter '*yper*' | select -Expand FullName
           $a = Start-Process $exe -PassThru; Start-Sleep 25; if ($a.HasExited) { throw "app ended, exit $($a.ExitCode)" }; "app still runs after 25 s"; Get-Process h0x* | ft Name, Id
           Get-Process h0x-ade -EA 0 | Stop-Process -Force
