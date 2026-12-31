@@ -43,6 +43,8 @@ pub struct Viewer {
     display: Display,
     /// An unfinished sequence exceeded continuation tracking; skip its tail.
     pub(crate) recovering: bool,
+    /// The terminal it is shown in, if it runs in one.
+    pub(crate) caller: Option<String>,
 }
 
 impl Display {
@@ -65,6 +67,7 @@ pub struct AttachRequest {
     pub size: (u16, u16),
     pub display: Display,
     pub resumed: bool,
+    pub caller: Option<String>,
 }
 
 impl Core {
@@ -74,6 +77,7 @@ impl Core {
         if let Some(t) = st.reg.terminals.get(&id) {
             t.check_program()?;
         }
+        crate::remote::refuse_ring(self, &st, &crate::terminals::address(id), req.caller.as_deref())?;
         if !st.screens.contains_key(&id) {
             return Err(RpcError::new(
                 "finished",
@@ -93,6 +97,7 @@ impl Core {
             active_at: (!req.resumed).then(Instant::now),
             display: req.display,
             recovering,
+            caller: req.caller,
         });
         if !req.observe {
             self.apply_size(&mut st, id);

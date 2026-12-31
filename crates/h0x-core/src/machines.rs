@@ -213,11 +213,38 @@ fn ssh(paths: &crate::paths::Paths, target: &str, extra: &[&str]) -> std::proces
         ssh.arg("-S").arg(control_path(paths, target)).args(["-o", &format!("ControlMaster={master}")]);
     }
     #[cfg(windows)]
-    let _ = (paths, target); // Windows OpenSSH has no ControlMaster support.
+    let _ = target; // Windows OpenSSH has no ControlMaster support.
     for option in extra {
         ssh.args(["-o", option]);
     }
+    if extra.contains(&"BatchMode=yes")
+        && let Some(config) = batch_config(paths)
+    {
+        ssh.arg("-F").arg(config);
+    }
     ssh
+}
+
+/// A jump host's ssh takes none of our `-o` options, only `-F`: this is how `BatchMode` reaches it.
+/// The usual files still apply, after it. None (no `-F`) when the path has a space: ssh hands it
+/// to the jump host's ssh unquoted.
+fn batch_config(paths: &crate::paths::Paths) -> Option<std::path::PathBuf> {
+    #[cfg(unix)]
+    let (dir, system) = (paths.socket.parent()?, "/etc/ssh/ssh_config".to_string());
+    #[cfg(windows)]
+    let (dir, system) = (
+        paths.state.as_path(),
+        format!("{}/ssh/ssh_config", std::env::var("ProgramData").unwrap_or_else(|_| "C:/ProgramData".into())),
+    );
+    let path = dir.join("ssh_batch_config");
+    if path.to_string_lossy().contains(char::is_whitespace) {
+        return None;
+    }
+    let text = format!("BatchMode yes\nInclude ~/.ssh/config\nInclude \"{system}\"\n");
+    if std::fs::read_to_string(&path).ok().as_deref() != Some(text.as_str()) {
+        let _ = crate::paths::write_atomic_unique(&path, text.as_bytes());
+    }
+    path.is_file().then_some(path)
 }
 
 /// Logs in from this terminal, so ssh can ask for a password or a code. The
@@ -237,7 +264,9 @@ pub fn login(paths: &crate::paths::Paths, to: Reach) -> Result<(), RpcError> {
     }
     cmd.arg(target).arg("exit");
     match cmd.status() {
-        Ok(s) if s.success() => Ok(()),
+        // 255 is ssh's own failure. Any other code comes from the shell there, whose startup
+        // files can set it: the login worked, and what the core there answers decides the rest.
+        Ok(s) if s.code().is_some_and(|code| code != 255) => Ok(()),
         Ok(_) => Err(RpcError::new("needs_login", format!("logging in to {target} failed"), "ssh said why, above")),
         Err(e) => Err(unreachable(to, &format!("cannot run ssh: {e}"))),
     }
@@ -652,6 +681,9 @@ fn install_windows(paths: &crate::paths::Paths, target: &str, session: Option<&s
         .arg(format!("ControlPath={}", control_path(paths, target).display()))
         .args(["-o", "ControlMaster=no"]);
     scp.args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]);
+    if let Some(config) = batch_config(paths) {
+        scp.arg("-F").arg(config);
+    }
     scp.arg("--").arg(&zip).args(&sig).arg(&script).arg(format!("{target}:"));
     let to = Reach { target, via: false };
     let out = scp.output().map_err(|e| unreachable(to, &format!("cannot run scp: {e}")))?;

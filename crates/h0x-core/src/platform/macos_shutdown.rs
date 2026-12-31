@@ -4,7 +4,8 @@
 use std::ffi::{CString, c_char, c_int, c_ulong, c_void};
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::time::Duration;
 
 const PREFIX: &str = "com.apple.system.loginwindow.";
 const INTENT_LIFETIME_NS: u64 = 2 * 60 * 60 * 1_000_000_000;
@@ -78,7 +79,40 @@ fn requested_recently(at: u64, now_ns: u64) -> bool {
     at != 0 && now_ns.checked_sub(at).is_some_and(|age| age <= SHUTDOWN_LIFETIME_NS)
 }
 
-pub fn monitor() -> Option<Registration> {
+/// The watch, kept by its own thread until this is dropped.
+pub struct Monitor(Option<(mpsc::Sender<()>, std::thread::JoinHandle<()>)>);
+
+impl Drop for Monitor {
+    fn drop(&mut self) {
+        if let Some((stop, thread)) = self.0.take() {
+            drop(stop);
+            let _ = thread.join();
+        }
+    }
+}
+
+const RETRY_MAX: Duration = Duration::from_secs(60);
+
+/// Tries `attempt` with growing pauses until it works, then holds what it gave until `stop` closes.
+fn keep_trying<T>(stop: &mpsc::Receiver<()>, mut attempt: impl FnMut() -> io::Result<T>) {
+    let mut pause = Duration::from_secs(1);
+    let held = loop {
+        match attempt() {
+            Ok(held) => break held,
+            // Said once: this may go on for as long as the core runs.
+            Err(e) if pause == Duration::from_secs(1) => eprintln!("core: cannot watch host shutdown yet: {e}"),
+            Err(_) => {}
+        }
+        if stop.recv_timeout(pause) != Err(mpsc::RecvTimeoutError::Timeout) {
+            return;
+        }
+        pause = (pause * 2).min(RETRY_MAX);
+    };
+    let _ = stop.recv();
+    drop(held);
+}
+
+pub fn monitor() -> Monitor {
     let requested = SHUTDOWN.get_or_init(Default::default).clone();
     let watcher = Arc::new(Watcher {
         intent: Mutex::new(None),
@@ -86,13 +120,11 @@ pub fn monitor() -> Option<Registration> {
         #[cfg(test)]
         seen: Default::default(),
     });
-    match Registration::new(PREFIX, watcher) {
-        Ok(registration) => Some(registration),
-        Err(e) => {
-            eprintln!("core: cannot watch host shutdown: {e}");
-            None
-        }
-    }
+    let (stop, stopped) = mpsc::channel();
+    let thread = std::thread::Builder::new()
+        .name("host-shutdown".into())
+        .spawn(move || keep_trying(&stopped, || Registration::new(PREFIX, watcher.clone())));
+    Monitor(thread.map_err(|e| eprintln!("core: cannot watch host shutdown: {e}")).ok().map(|thread| (stop, thread)))
 }
 
 // libSystem provides notify(3), libdispatch and the Blocks runtime.

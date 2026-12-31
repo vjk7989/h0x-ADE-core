@@ -26,7 +26,7 @@ mod types;
 use doc::*;
 mod waiting;
 use run::*;
-pub(crate) use run::{check_levels, child_env, not_stopping, tail, terminal_env};
+pub(crate) use run::{check_levels, child_env, no_pagers, not_stopping, tail, terminal_env};
 pub use types::*;
 use waiting::*;
 
@@ -579,16 +579,6 @@ async fn terminal_attach(core: Ctx<'_>, p: AttachParams) -> Result<AttachResult,
         ));
     };
     let id = resolve(core, &p.terminal)?;
-    if p.caller.as_deref().and_then(crate::terminals::parse_id) == Some(id) {
-        return Err(RpcError::new(
-            "refused",
-            format!(
-                "{} is the terminal you are in: attached to itself, it would show its own output forever",
-                crate::terminals::address(id)
-            ),
-            "attach from another terminal",
-        ));
-    }
     let req = crate::viewers::AttachRequest {
         observe: p.observe,
         resize_notifications: p.resize_notifications,
@@ -596,6 +586,7 @@ async fn terminal_attach(core: Ctx<'_>, p: AttachParams) -> Result<AttachResult,
         size: (p.cols, p.rows),
         display: p.display,
         resumed: p.resumed,
+        caller: p.caller,
     };
     let channel = core.attach(conn, id, req)?;
     Ok(AttachResult {

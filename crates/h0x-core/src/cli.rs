@@ -681,6 +681,9 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
             Out { json: r, human }
         }
         Cmd::Send(mut p) => {
+            if p.text == "-" {
+                p.text = piped_text()?;
+            }
             p.caller = Some(caller());
             let r = call("terminal.send", to(&p))?;
             let started = match r["started"].as_bool() {
@@ -715,6 +718,10 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
                 (p.line, p.argv) = (Some(line), Vec::new());
             }
             p.wait = !p.bg;
+            // Not without a program: that is a shell for a person to attach to.
+            if p.bg && (p.line.is_some() || !p.argv.is_empty()) {
+                crate::api::no_pagers(&mut p.env);
+            }
             p.die_with_parent = !p.outlive_parent; // what an older core reads
             let r = call("terminal.run", to(&p))?;
             if p.wait && !asked {
@@ -1044,6 +1051,18 @@ fn here() -> Option<String> {
     let real = std::env::current_dir().ok()?;
     let logical = std::env::var("PWD").ok().filter(|p| std::fs::canonicalize(p).ok() == real.canonicalize().ok());
     Some(logical.unwrap_or_else(|| real.display().to_string()))
+}
+
+/// What `send <terminal> -` types: the piped text, without the BOM Windows PowerShell 5.1 puts
+/// first or the line end a shell adds (send presses Enter itself).
+fn piped_text() -> Result<String, RpcError> {
+    let text =
+        String::from_utf8(piped(1 << 20)?).map_err(|_| RpcError::invalid_params("what is piped in is not text"))?;
+    let text = text.trim_start_matches('\u{feff}').trim_end_matches(['\r', '\n']);
+    if text.is_empty() {
+        return Err(RpcError::new("usage", "nothing piped in", "pipe it in: h0x-core send <terminal> - < file"));
+    }
+    Ok(text.to_string())
 }
 
 /// A folder here as the caller means it: relative ones start where h0x-core runs,
