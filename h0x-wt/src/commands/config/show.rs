@@ -529,7 +529,7 @@ fn render_gemini_status(out: &mut String) -> anyhow::Result<()> {
             state_with_advice(
                 "Extension not installed",
                 Some(cformat!(
-                    "To install, run <underline>gemini extensions install https://github.com/vjk7989/h0x-ADE-core</>"
+                    "To install, run <underline>gemini extensions install https://github.com/max-sixty/worktrunk</>"
                 ))
             )
         )?;
