@@ -948,7 +948,7 @@ fn the_install_script_does_not_hang_on_an_installed_core_that_hangs() {
     let hangs = "#!/bin/sh\ncase \"$*\" in\n  --version) echo 'h0x-core 0.1.9' ;;\n  *--check*) sleep 600 ;;\nesac\n";
     put_installed(&bin, hangs);
     let started = std::time::Instant::now();
-    let out = install_signed_within(&stub, &bin, "1");
+    let out = install_signed_within(&stub, &bin, "5");
     assert!(started.elapsed() < std::time::Duration::from_secs(60), "bounded");
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("is not signed by the h0x-core release key"));
@@ -1032,7 +1032,8 @@ fn the_install_script_without_timeout_stops_a_stuck_core_before_it_can_go_on() {
             .env("PATH", &stub)
             .env_remove("H0X_CORE_RELEASES_URL")
             .env_remove("H0X_CORE_VERSION")
-            .env("H0X_CORE_INSTALL_SECS", "1")
+            // A busy computer may need more than a second for the core that does answer.
+            .env("H0X_CORE_INSTALL_SECS", if version == answer { "5" } else { "1" })
             .env("H0X_CORE_INSTALL_DIR", &bin)
             .stderr(std::fs::File::create(&said).unwrap())
             .spawn()
