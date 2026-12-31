@@ -50,6 +50,19 @@
 - Locking, unpairing or resetting remote control always wins over a sign-in that is being checked, also from another h0x-core.
 - A parent agent is told about a child that finished before core restarted, once.
 
+## [0.1.36]
+
+### Fixed
+- `h0x-core run --bg` gives its program `cat` as its pager, like a run that waits, so a command such as `git log` can no longer stop at a pager nobody sees. A pager set in the request is kept.
+- Attaching terminals to each other in a ring, which repeated their output without end, is refused.
+- `h0x-core send <terminal> -` types the text piped into it, and says so when nothing is piped in.
+- Adding a computer works when its shell start-up files end with an error.
+- Mac: if watching for a shutdown cannot start, core keeps trying.
+- A template file that cannot be read is reported.
+- Windows: `.cmd` and `.bat` programs are run by the system's own `cmd.exe`.
+- Windows: an environment variable holding a zero character, or a name holding `=`, is refused. Terminals no longer get the `WT_` variables of the Windows Terminal core was started from.
+- Connections to other computers through a jump host never ask for a password there.
+
 ## [0.1.35] - 2026-12-31
 
 Text appears at once after a cancelled control sequence, and a failed start says why.

@@ -37,6 +37,7 @@ fn resize_drags_serialize_nothing_without_observers_and_only_latest_when_stalled
         size: (80, 24),
         display: Display::default(),
         resumed: false,
+        caller: None,
     };
     let channel = core.attach(&leader, id, request(false, false)).unwrap();
     PAINTS.set(0);

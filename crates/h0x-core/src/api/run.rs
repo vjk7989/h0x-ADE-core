@@ -22,10 +22,7 @@ pub(super) async fn terminal_run(core: Ctx<'_>, mut p: RunParams) -> Result<RunR
     let caller = p.caller.clone();
     let timeout = if p.wait { Some(wait_timeout(core, p.timeout)?) } else { None }; // checked before it starts
     if p.wait {
-        // A pager in a real terminal waits for a person: a waited run would hang on it.
-        for pager in ["PAGER", "GIT_PAGER", "GH_PAGER"] {
-            p.env.insert(pager.into(), "cat".into());
-        }
+        no_pagers(&mut p.env);
     }
     let (started, hold) = start(core, p, template).await?;
     let id = started.id();
@@ -62,6 +59,13 @@ pub(super) async fn terminal_run(core: Ctx<'_>, mut p: RunParams) -> Result<RunR
     drop(hold); // read: a finished `--rm` terminal goes before the reply
     let _ = core.flush_observed().await; // it runs, saved or not; `save_error` tells
     Ok(RunResult { terminal: Public(started), first_message, wait, output })
+}
+
+/// A pager in a real terminal waits for a person: a run nobody types into would hang on it.
+pub(crate) fn no_pagers(env: &mut std::collections::BTreeMap<String, String>) {
+    for pager in ["PAGER", "GIT_PAGER", "GH_PAGER"] {
+        env.entry(pager.into()).or_insert_with(|| "cat".into());
+    }
 }
 
 /// Output a run hands back: at most `RUN_OUTPUT` bytes, whole lines from the
@@ -512,7 +516,9 @@ pub(crate) fn child_env(base: BTreeMap<String, String>, extra: BTreeMap<String, 
     let mut env: BTreeMap<String, String> = base
         .into_iter()
         .filter(|(k, _)| {
-            !IDENTITY_VARS.contains(&k.as_str())
+            // WT_*: the Windows Terminal the core was started in, not this terminal.
+            !k.get(..3).is_some_and(|prefix| prefix.eq_ignore_ascii_case("WT_"))
+                && !IDENTITY_VARS.contains(&k.as_str())
                 && ![
                     "H0X_TERMINAL_ID",
                     "H0X_CORE_EXE",

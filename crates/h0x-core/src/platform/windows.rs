@@ -17,6 +17,7 @@ use windows_sys::Win32::System::Console::*;
 use windows_sys::Win32::System::IO::*;
 use windows_sys::Win32::System::JobObjects::*;
 use windows_sys::Win32::System::Pipes::*;
+use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows_sys::Win32::System::Threading::*;
 use windows_sys::core::BOOL;
 
@@ -768,7 +769,7 @@ pub fn spawn_detached(cmd: Command, log: File) -> io::Result<()> {
     let parts: Vec<String> =
         std::iter::once(cmd.get_program()).chain(cmd.get_args()).map(|a| quote(&a.to_string_lossy())).collect();
     let mut line = wide(parts.join(" ").as_ref());
-    let mut block = env_block(&env);
+    let mut block = env_block(&env)?;
     let nul = std::fs::OpenOptions::new().read(true).write(true).open("NUL")?;
     unsafe {
         let handles = [nul.as_raw_handle() as HANDLE, log.as_raw_handle() as HANDLE];
@@ -1089,12 +1090,22 @@ fn command_line(argv: &[String], env: &BTreeMap<String, String>) -> io::Result<V
     Ok(wide(line.join(" ").as_ref()))
 }
 
+/// The system's own cmd.exe, by its full path.
+fn system_cmd() -> io::Result<String> {
+    let mut folder = [0u16; 260];
+    let len = unsafe { GetSystemDirectoryW(folder.as_mut_ptr(), folder.len() as u32) } as usize;
+    match folder.get(..len).filter(|f| !f.is_empty()) {
+        Some(folder) => Ok(format!("{}\\cmd.exe", String::from_utf16_lossy(folder))),
+        None => Err(io::Error::other("cannot find the Windows system folder")),
+    }
+}
+
 /// A .cmd/.bat (how npm installs agents) runs through cmd, which reads
 /// `& | < > ^ %` itself: each argument is quoted, `"` doubled and `%`
 /// defused, so a prompt arrives as one literal argument (the scheme Rust's
 /// std uses since BatBadBut). cmd can't carry a line break in an argument.
 fn batch_line(script: &Path, args: &[String]) -> io::Result<String> {
-    let mut line = format!("cmd.exe /e:ON /v:OFF /d /c \"\"{}\"", script.display());
+    let mut line = format!("\"{}\" /e:ON /v:OFF /d /c \"\"{}\"", system_cmd()?, script.display());
     for arg in args {
         if arg.contains(['\r', '\n', '\0']) {
             return Err(io::Error::new(
@@ -1180,14 +1191,21 @@ fn quote(arg: &str) -> String {
     out
 }
 
-fn env_block(env: &BTreeMap<String, String>) -> Vec<u16> {
+fn env_block(env: &BTreeMap<String, String>) -> io::Result<Vec<u16>> {
     let mut block: Vec<u16> = Vec::new();
     for (k, v) in env {
+        // A block can't hold these. A leading `=` is Windows' own (`=C:`).
+        if k.is_empty() || k.contains('\0') || k.chars().skip(1).any(|c| c == '=') || v.contains('\0') {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("environment variable {k:?}: no zero character, and no `=` in its name"),
+            ));
+        }
         block.extend(format!("{k}={v}").encode_utf16());
         block.push(0);
     }
     block.push(0);
-    block
+    Ok(block)
 }
 
 pub fn spawn_pty(
@@ -1198,7 +1216,7 @@ pub fn spawn_pty(
     rows: u16,
 ) -> io::Result<(Pty, Process)> {
     let mut cmd = command_line(argv, env)?;
-    let mut block = env_block(env);
+    let mut block = env_block(env)?;
     let cwd = wide(cwd.as_ref());
     unsafe {
         // Ctrl+C ignored is inherited (an ssh session sets it): the program

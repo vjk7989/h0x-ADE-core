@@ -83,7 +83,9 @@ pub fn load(paths: &Paths, name: &str) -> Result<Option<Template>, RpcError> {
         Ok(text) => parse(name, &text).map(Some).map_err(|e| {
             RpcError::new("invalid_template", format!("{}: {e}", path.display()), "see h0x-core templates")
         }),
-        Err(_) => Ok(None),
+        // A name no file can have is no template either.
+        Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidFilename) => Ok(None),
+        Err(e) => Err(RpcError::new("invalid_template", format!("{}: {e}", path.display()), "see h0x-core templates")),
     }
 }
 

@@ -1018,6 +1018,7 @@ mod tests {
                 size: (80, 24),
                 display: crate::viewers::Display::default(),
                 resumed: false,
+                caller: None,
             };
             let channel = core.attach(&person, parent, look).unwrap();
             let desk = Desk { core, root, parent, kid, typed, person, channel };

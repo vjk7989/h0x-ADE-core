@@ -31,6 +31,7 @@ async fn keys_pressed_during_a_paste_follow_its_submit() {
                 size: (80, 24),
                 display: Display::default(),
                 resumed: false,
+                caller: None,
             },
         )
         .unwrap();
@@ -1716,6 +1717,7 @@ fn an_observer_never_sets_the_size_and_its_leaving_resizes_nothing() {
         size,
         display: Default::default(),
         resumed: false,
+        caller: None,
     };
     let watcher = Arc::new(crate::wire::Conn::default());
     let watching = core.attach(&watcher, id, request(true, (40, 10))).unwrap();

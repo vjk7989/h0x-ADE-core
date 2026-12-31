@@ -31,6 +31,7 @@ const MAX_CALLS_PER_MACHINE: usize = 256;
 mod viewers;
 #[cfg(test)]
 use viewers::automatic_input;
+pub(crate) use viewers::refuse_ring;
 use viewers::{RESIZE_LOST, negotiate_resize, reattach};
 pub use viewers::{Relayed, attach, conn_gone, relay_in};
 

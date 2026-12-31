@@ -626,6 +626,7 @@ mod tests {
             size: (80, 24),
             display: Default::default(),
             resumed: false,
+            caller: None,
         };
         let channel = core.attach(&conn, id, request).unwrap();
         (core, id, conn, channel, root)
