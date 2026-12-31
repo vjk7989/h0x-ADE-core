@@ -1,9 +1,10 @@
-//! Lost kept records stay live without a holder until a replacement shell starts.
+//! Lost kept records, and sleeping ones, stay live without a holder until a replacement shell starts.
 use crate::holder_proto as proto;
 use crate::input::Step;
-use crate::runtime::{Core, now_ms};
-use crate::terminals::{KEEP_RETRY_MS, Terminal};
-use std::collections::HashSet;
+use crate::rpc::RpcError;
+use crate::runtime::{Core, State, now_ms};
+use crate::terminals::{AgentRun, KEEP_RETRY_MS, Terminal};
+use std::collections::{BTreeMap, HashSet};
 use std::io::{self, Write};
 use std::path::Path;
 use std::sync::Arc;
@@ -49,25 +50,21 @@ impl Core {
     }
 
     pub(crate) async fn recover_kept(self: Arc<Self>, startup: bool) {
-        let pending = self.lock().reg.terminals.values().any(|t| t.is_live() && t.keep && t.holder.is_none());
+        let lost = |t: &Terminal| t.is_live() && t.keep && !t.asleep && t.holder.is_none();
+        let pending = self.lock().reg.terminals.values().any(lost);
         if !pending || crate::platform::host_shutdown_in_progress() {
             return;
         }
         if self.sweeps.load(Ordering::SeqCst) != 0 || self.lock().stopping || self.restart.load(Ordering::SeqCst) {
             return;
         }
-        if let Err(e) = self.ensure_holder().await {
-            let _ = writeln!(io::stderr(), "core: kept terminals waiting for a holder: {e}");
-            return;
-        }
-        let shell = match crate::config::load(&self.paths.config).and_then(|settings| settings.shell()) {
-            Ok(shell) => shell,
+        let (shell, base_env) = match self.replacement_shell().await {
+            Ok(ready) => ready,
             Err(e) => {
-                let _ = writeln!(io::stderr(), "core: kept terminals waiting for a shell: {}", e.message);
+                let _ = writeln!(io::stderr(), "core: kept terminals waiting for {e}");
                 return;
             }
         };
-        let base_env = crate::platform::program_env().await;
         let mut st = self.lock();
         if st.stopping
             || self.restart.load(Ordering::SeqCst)
@@ -80,56 +77,13 @@ impl Core {
             .reg
             .terminals
             .values()
-            .filter(|t| t.is_live() && t.keep && t.holder.is_none() && (startup || t.restart_after_ms <= now_ms()))
+            .filter(|t| lost(t) && (startup || t.restart_after_ms <= now_ms()))
             .map(|t| t.id())
             .collect();
-        let shell_path = Path::new(shell.first().map_or("", String::as_str));
-        let (mut claimed, mut typed) = (HashSet::new(), Vec::new());
+        let mut typed = Vec::new();
         for id in ids {
-            let Some(holder) = st.current() else { break };
-            let instance = holder.instance.clone();
-            let resume = resume_line(&st.reg, id, shell_path, &claimed);
-            let seen = st.output_seq.get(&id).copied().unwrap_or(0);
-            let t = st.reg.terminals.get_mut(&id).expect("pending");
-            // The agent's run ends with its program: a crash loop never resumes twice.
-            t.agent = None;
-            let env = crate::api::child_env(base_env.clone(), t.restart_env.clone());
-            let cwd = t
-                .last_cwd
-                .as_ref()
-                .filter(|p| std::path::Path::new(p).is_dir())
-                .or_else(|| std::path::Path::new(&t.cwd).is_dir().then_some(&t.cwd))
-                .cloned()
-                .unwrap_or_else(|| {
-                    env.get("HOME").or_else(|| env.get("USERPROFILE")).cloned().unwrap_or_else(|| "/".into())
-                });
-            let (env, scope) = crate::api::terminal_env(&self, id, &cwd, env, t.parent.is_some());
-            t.scope = Some(scope);
-            t.holder = Some(instance);
-            t.argv = shell.clone();
-            t.cwd = cwd.clone();
-            t.template = None;
-            t.reported = false;
-            t.title.clear();
-            t.full_screen = false;
-            t.win32_input = false;
-            t.printed = 0;
-            t.screen = "exact".into();
-            t.submit = None;
-            t.stop = None;
-            t.paste_gap_ms = None;
-            let spawn = proto::Spawn { argv: t.argv.clone(), env, cwd, cols: t.cols, rows: t.rows };
-            let mut screen = ghostty_vt::Terminal::new(t.cols, t.rows, self.history_bytes());
-            screen.set_xtversion(&t.identity);
-            st.screens.insert(id, screen);
-            // Claim and queue the snapshot before sending: a slow holder never gets a second spawn.
-            // If a crash leaves the spawn unrecorded, the next start kills it.
-            self.save(&st);
-            if let Some(link) = st.link(id) {
-                link.send(&proto::json_frame(proto::SPAWN, id, &spawn));
-            }
-            if let Some((session, line)) = resume {
-                claimed.insert(session);
+            let Some(instance) = st.current().map(|h| h.instance.clone()) else { break };
+            if let Some((seen, line)) = self.start_shell(&mut st, id, instance, &shell, base_env.clone()) {
                 typed.push((id, seen, line));
             }
         }
@@ -137,6 +91,181 @@ impl Core {
         for (id, seen, line) in typed {
             tokio::spawn(self.clone().type_resume(id, seen, line));
         }
+    }
+
+    /// A holder for a replacement shell, the shell and the environment it starts from.
+    async fn replacement_shell(self: &Arc<Self>) -> Result<(Vec<String>, BTreeMap<String, String>), String> {
+        self.ensure_holder().await.map_err(|e| format!("a holder: {e}"))?;
+        let shell = crate::config::load(&self.paths.config)
+            .and_then(|settings| settings.shell())
+            .map_err(|e| format!("a shell: {}", e.message))?;
+        Ok((shell, crate::platform::program_env().await))
+    }
+
+    /// Asks the holder `instance` for a new shell in terminal `id`. Returns the output count
+    /// now and the line to type into the shell, when its agent's session can be resumed.
+    fn start_shell(
+        self: &Arc<Self>,
+        st: &mut State,
+        id: u32,
+        instance: String,
+        shell: &[String],
+        base_env: BTreeMap<String, String>,
+    ) -> Option<(u64, String)> {
+        let shell_path = Path::new(shell.first().map_or("", String::as_str));
+        let resume = resume_line(&st.reg, id, shell_path, &claimed_sessions(st, id, shell_path));
+        let seen = st.output_seq.get(&id).copied().unwrap_or(0);
+        let t = st.reg.terminals.get_mut(&id).expect("pending");
+        // Its folder is gone: an agent must not carry on in another one.
+        let resume = resume.filter(|_| Path::new(t.last_cwd.as_ref().unwrap_or(&t.cwd)).is_dir());
+        // The agent's run ends with its program: a crash loop never resumes twice.
+        let run = t.agent.take();
+        let env = crate::api::child_env(base_env, t.restart_env.clone());
+        let cwd = t
+            .last_cwd
+            .as_ref()
+            .filter(|p| std::path::Path::new(p).is_dir())
+            .or_else(|| std::path::Path::new(&t.cwd).is_dir().then_some(&t.cwd))
+            .cloned()
+            .unwrap_or_else(|| {
+                env.get("HOME").or_else(|| env.get("USERPROFILE")).cloned().unwrap_or_else(|| "/".into())
+            });
+        let (env, scope) = crate::api::terminal_env(self, id, &cwd, env, t.parent.is_some());
+        t.scope = Some(scope);
+        t.holder = Some(instance);
+        t.argv = shell.to_vec();
+        t.cwd = cwd.clone();
+        t.template = None;
+        t.reported = false;
+        t.title.clear();
+        t.full_screen = false;
+        t.win32_input = false;
+        t.printed = 0;
+        t.screen = "exact".into();
+        t.submit = None;
+        t.stop = None;
+        t.paste_gap_ms = None;
+        let spawn = proto::Spawn { argv: t.argv.clone(), env, cwd, cols: t.cols, rows: t.rows };
+        let mut screen = ghostty_vt::Terminal::new(t.cols, t.rows, self.history_bytes());
+        screen.set_xtversion(&t.identity);
+        st.screens.insert(id, screen);
+        // Claim and queue the snapshot before sending: a slow holder never gets a second spawn.
+        // If a crash leaves the spawn unrecorded, the next start kills it.
+        self.save(st);
+        if let Some(link) = st.link(id) {
+            link.send(&proto::json_frame(proto::SPAWN, id, &spawn));
+        }
+        st.resumed.remove(&id);
+        let (session, line) = resume?;
+        st.resumed.insert(id, (session, run));
+        Some((seen, line))
+    }
+
+    /// Ends the programs of `ids`, all at once, and keeps their records asleep. One that
+    /// does not end in time keeps running; one still starting is left alone.
+    pub(crate) async fn sleep(&self, ids: &[u32]) {
+        let (mut mine, mut theirs) = (Vec::new(), Vec::new());
+        {
+            let mut st = self.lock();
+            let State { reg, sleeping, resumed, waking, .. } = &mut *st;
+            for &id in ids {
+                waking.remove(&id);
+                let Some(t) = reg.terminals.get(&id).filter(|t| t.is_live() && !t.asleep && !t.starting()) else {
+                    continue;
+                };
+                if sleeping.contains_key(&id) {
+                    theirs.push(id);
+                    continue;
+                }
+                let cwd = t.foreground.as_ref().map(|f| f.cwd.clone()).or_else(|| t.last_cwd.clone());
+                // One closed right after a wake still has the agent that was being resumed.
+                let run = t.agent.clone().or_else(|| resumed.get(&id).and_then(|(_, run)| run.clone()));
+                sleeping.insert(id, (run, cwd));
+                mine.push(id);
+            }
+        }
+        self.kill(&mine).await;
+        {
+            let mut st = self.lock();
+            for id in &mine {
+                st.sleeping.remove(id);
+            }
+        }
+        self.changed.notify_waiters();
+        // Another call is ending these: answer when it has.
+        self.wait_for(Duration::from_secs(5), |st| !theirs.iter().any(|id| st.sleeping.contains_key(id))).await;
+    }
+
+    /// The end of a program ended by `sleep`: the record stays, with what a wake needs.
+    pub(crate) fn put_to_sleep(&self, st: &mut State, id: u32, (agent, last_cwd): (Option<AgentRun>, Option<String>)) {
+        let t = st.reg.terminals.get_mut(&id).expect("live id");
+        t.asleep = true;
+        t.keep = true;
+        t.agent = agent;
+        t.last_cwd = last_cwd;
+        t.reason = Some("asleep".into());
+        (t.holder, t.pid, t.scope, t.foreground) = (None, None, None, None);
+        (t.restart_after_ms, t.restart_delay_ms, t.program_started_ms) = (0, 0, None);
+        st.resumed.remove(&id);
+        self.emit(st, "asleep", id, serde_json::json!({"asleep": true}));
+        self.close_screen(st, id, &serde_json::json!({"reason": "asleep"}));
+        self.save(st);
+        self.changed.notify_waiters();
+    }
+
+    /// Gives the sleeping terminal `id` its shell, as `recover_kept` does a lost one.
+    /// Nothing to do when it is awake.
+    pub(crate) async fn wake(self: &Arc<Self>, id: u32) -> Result<(), RpcError> {
+        // One wake at a time; input that comes meanwhile waits for the shell.
+        let queue = self.lock().queues.entry(id).or_default().clone();
+        let _turn = queue.lock().await;
+        self.wait_for(Duration::from_secs(5), |st| !st.sleeping.contains_key(&id)).await;
+        {
+            let mut st = self.lock();
+            if !is_asleep(&st, id)? {
+                return Ok(());
+            }
+            st.waking.insert(id);
+        }
+        let (shell, base_env) =
+            self.replacement_shell().await.map_err(|e| wake_failed(id, &format!("waiting for {e}")))?;
+        let (run, typed, spawned) = {
+            let mut st = self.lock();
+            crate::api::not_stopping(&st)?;
+            if !is_asleep(&st, id)? {
+                return Ok(());
+            }
+            if !st.waking.remove(&id) {
+                return Err(wake_failed(id, "it was put to sleep meanwhile"));
+            }
+            let t = &st.reg.terminals[&id];
+            if t.holder.is_some() {
+                return Err(wake_failed(id, "its shell is still starting"));
+            }
+            let run = t.agent.clone();
+            let instance = st.current().ok_or_else(|| wake_failed(id, "the holder disconnected"))?.instance.clone();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            st.pending.insert(id, tx);
+            (run, self.start_shell(&mut st, id, instance, &shell, base_env), rx)
+        };
+        let why = match tokio::time::timeout(Duration::from_secs(10), spawned).await {
+            Ok(Ok(Ok(_))) => {
+                if let Some((seen, line)) = typed {
+                    tokio::spawn(self.clone().type_resume(id, seen, line));
+                }
+                return Ok(());
+            }
+            Ok(Ok(Err(e))) => e,
+            _ => "the holder did not answer".into(),
+        };
+        let mut st = self.lock();
+        st.pending.remove(&id);
+        st.resumed.remove(&id);
+        if let Some(t) = st.reg.terminals.get_mut(&id).filter(|t| t.asleep) {
+            t.agent = run; // for the next try
+            self.save(&st);
+        }
+        Err(wake_failed(id, &why))
     }
 
     /// Stops the idle agent in terminal `id` (ctrl+c twice) and types the line that resumes its
@@ -253,6 +382,30 @@ impl Drop for RestartGuard<'_> {
     }
 }
 
+/// Whether live terminal `id` sleeps.
+fn is_asleep(st: &State, id: u32) -> Result<bool, RpcError> {
+    let address = crate::terminals::address(id);
+    match st.reg.terminals.get(&id) {
+        Some(t) if t.is_live() => Ok(t.asleep),
+        Some(_) => Err(RpcError::new("finished", format!("{address} has finished"), "nothing to wake")),
+        None => Err(RpcError::new("not_found", format!("{address} was removed"), "see `h0x-core ls --all`")),
+    }
+}
+
+fn wake_failed(id: u32, why: &str) -> RpcError {
+    let address = crate::terminals::address(id);
+    RpcError::new("spawn_failed", format!("{address} did not wake: {why}"), "it stays asleep; try again")
+}
+
+/// Sessions another terminal runs or was just given: `id` never resumes one of them too.
+fn claimed_sessions(st: &State, id: u32, shell: &Path) -> HashSet<String> {
+    let other = |o: u32| o != id && st.reg.terminals.get(&o).is_some_and(|t| t.is_live() && !t.asleep);
+    let given = st.resumed.iter().filter(|(o, _)| other(**o)).map(|(_, (session, _))| session.clone());
+    let running = st.reg.terminals.values().filter(|t| t.holder.is_some() && other(t.id()));
+    let run = running.filter_map(|t| session_line(&st.reg, t.id(), shell, &HashSet::new()));
+    given.chain(run.map(|(session, _)| session)).collect()
+}
+
 /// `session_line` for a lost terminal, unless resume is off (`h0x.resume=off`).
 fn resume_line(
     reg: &crate::terminals::Registry,
@@ -281,9 +434,10 @@ fn session_line(
         let (agent, session) = o.labels.get("h0x.session")?.split_once(':')?;
         (agent == run.agent).then(|| session.to_string())
     };
-    let session = run
-        .id
-        .clone()
+    // Claude's hook keeps the label current across `/clear`; its arguments still name the first session.
+    let session = labelled(t)
+        .filter(|_| run.agent == "claude")
+        .or_else(|| run.id.clone())
         .or_else(|| labelled(t))
         .or_else(|| {
             let held = |s: &str| {
@@ -313,6 +467,23 @@ pub(crate) fn runs_a_command(argv: &[String]) -> bool {
     })
 }
 
+/// The shell left to type into once `argv` has done its command; None when it exits with it.
+fn staying_shell(argv: &[String]) -> Option<&str> {
+    let first = argv.first()?;
+    if !runs_a_command(argv) {
+        return Some(first);
+    }
+    let name = first.rsplit(['/', '\\']).next().unwrap_or_default().to_ascii_lowercase();
+    if (name.starts_with("pwsh") || name.starts_with("powershell"))
+        && argv.iter().any(|a| a.eq_ignore_ascii_case("-noexit"))
+    {
+        return Some(first);
+    }
+    // The app's wrapper around an agent: `"$@"; exec "$0" -li`, and in fish `exec $argv[1] -li`.
+    let last = argv.get(2)?.rsplit("; ").next()?;
+    (last.starts_with("exec \"$0\" -") || last.starts_with("exec $argv[1] -")).then(|| argv.get(3))?.map(String::as_str)
+}
+
 /// The agent, session and resume line for restarting the agent in terminal `id`: it must be
 /// running, neither working nor blocked, with a session and a shell that can take the line.
 fn restart_plan(reg: &crate::terminals::Registry, id: u32) -> Result<(String, String, String), crate::rpc::RpcError> {
@@ -334,10 +505,8 @@ fn restart_plan(reg: &crate::terminals::Registry, id: u32) -> Result<(String, St
             "wait until the agent is idle; nothing was typed",
         ));
     }
-    let shell = Path::new(t.argv.first().map_or("", String::as_str));
-    let (session, line) = Some(shell)
-        .filter(|_| !runs_a_command(&t.argv))
-        .and_then(|shell| session_line(reg, id, shell, &HashSet::new()))
+    let (session, line) = staying_shell(&t.argv)
+        .and_then(|shell| session_line(reg, id, Path::new(shell), &HashSet::new()))
         .ok_or_else(|| {
             RpcError::new(
                 "cannot_resume",
@@ -461,6 +630,104 @@ mod tests {
     }
 
     #[test]
+    fn a_session_given_to_one_terminal_is_claimed_until_it_sleeps() {
+        let mut st = State::default();
+        let a = lost(&mut st.reg, "codex", Some(UUID));
+        let b = lost(&mut st.reg, "codex", Some(UUID));
+        st.resumed.insert(a, (UUID.into(), None));
+        assert!(claimed_sessions(&st, b, Path::new("/bin/sh")).contains(UUID));
+        assert!(claimed_sessions(&st, a, Path::new("/bin/sh")).is_empty(), "its own");
+        st.reg.terminals.get_mut(&a).unwrap().asleep = true;
+        assert!(claimed_sessions(&st, b, Path::new("/bin/sh")).is_empty());
+    }
+
+    #[test]
+    fn restart_types_into_a_shell_that_stays_after_the_agent() {
+        let argv = |words: &[&str]| words.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        let stays = |words: &[&str]| staying_shell(&argv(words)).map(str::to_string);
+        assert_eq!(stays(&["pwsh.exe", "-NoExit", "-Command", "& 'claude'"]).as_deref(), Some("pwsh.exe"));
+        let wrapper = ["/bin/zsh", "-lic", "\"$@\"; exec \"$0\" -li", "/bin/zsh", "claude"];
+        assert_eq!(stays(&wrapper).as_deref(), Some("/bin/zsh"));
+        let fish = ["/usr/bin/fish", "-ic", "command $argv[2..]; exec $argv[1] -i", "/usr/bin/fish", "claude"];
+        assert_eq!(stays(&fish).as_deref(), Some("/usr/bin/fish"));
+        assert_eq!(stays(&["pwsh", "-Command", "claude"]), None);
+        assert_eq!(stays(&["sh", "-c", "claude"]), None);
+    }
+
+    /// Windows has the shell itself in front once the agent it ran has ended.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_powershell_prompt_ends_the_agent_run() {
+        let root = std::env::temp_dir().join(format!("h0x-core-prompt-{}", crate::platform::random_hex()));
+        let paths = crate::paths::Paths {
+            state: root.join("state"),
+            config: root.join("config.toml"),
+            socket: root.join("run/core.sock"),
+            holder_socket: root.join("run/core.holder.sock"),
+        };
+        paths.create_dirs().unwrap();
+        let core = Core::start(paths, crate::api::CoreInfo { id: "test".into(), name: "test".into() }).unwrap();
+        {
+            let mut st = core.lock();
+            let id = lost(&mut st.reg, "claude", Some(UUID));
+            st.reg.terminals.get_mut(&id).unwrap().pid = Some(7);
+            let argv = vec!["pwsh.exe".into(), "-NoExit".into(), "-Command".into(), "claude".into()];
+            let shell = crate::foreground::Foreground { pid: 7, name: "pwsh.exe".into(), argv, cwd: "C:\\".into() };
+            core.foreground_is(&mut st, id, Some(shell));
+            assert!(st.reg.terminals[&id].agent.is_none());
+        }
+        drop(core);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn a_sleeping_terminal_keeps_its_record_until_it_is_killed() {
+        let root = std::env::temp_dir().join(format!("h0x-core-sleep-{}", crate::platform::random_hex()));
+        let paths = crate::paths::Paths {
+            state: root.join("state"),
+            config: root.join("config.toml"),
+            socket: root.join("run/core.sock"),
+            holder_socket: root.join("run/core.holder.sock"),
+        };
+        paths.create_dirs().unwrap();
+        let info = crate::api::CoreInfo { id: "test".into(), name: "test".into() };
+        let core = Core::start(paths, info).unwrap();
+        let id = {
+            let mut st = core.lock();
+            let id = lost(&mut st.reg, "codex", Some(UUID));
+            st.reg.terminals.get_mut(&id).unwrap().keep = false;
+            id
+        };
+        let address = crate::terminals::address(id);
+        let call = crate::api::Call { core: &core, conn: None, plain: None, peer: None };
+        let ask = |method: &'static str, params| crate::api::dispatch(&call, method, params);
+
+        let named = serde_json::json!({"terminals": [address]});
+        let both = tokio::join!(ask("terminal.sleep", serde_json::json!({})), ask("terminal.sleep", named));
+        for r in [both.0, both.1] {
+            assert_eq!(r.unwrap(), serde_json::json!({"slept": [address], "left": []}));
+        }
+        core.clone().recover_kept(true).await;
+        {
+            let st = core.lock();
+            let t = &st.reg.terminals[&id];
+            assert_eq!((t.is_live(), t.asleep, t.keep, t.holder.as_deref()), (true, true, true, None));
+            assert_eq!(t.agent.as_ref().and_then(|a| a.id.as_deref()), Some(UUID));
+        }
+        let saved = std::fs::read_to_string(root.join("state/terminals.json")).unwrap();
+        assert!(saved.contains(r#""asleep":true"#), "{saved}");
+        let send = serde_json::json!({"terminal": address, "text": "hi"});
+        assert_eq!(ask("terminal.send", send).await.unwrap_err().kind, "asleep");
+
+        let r = ask("terminal.kill", serde_json::json!({"terminal": address})).await.unwrap();
+        assert_eq!((r["state"].as_str(), r.get("asleep")), (Some("finished"), None), "{r}");
+        let wake = ask("terminal.wake", serde_json::json!({"terminal": address})).await;
+        assert_eq!(wake.unwrap_err().kind, "finished");
+        drop(core);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn auto_resume_types_the_table_resume_words_for_the_recorded_id() {
         let mut reg = Registry::default();
         let id = lost(&mut reg, "codex", Some(UUID));
@@ -566,9 +833,13 @@ mod tests {
         }
         label(&mut reg, &format!("claude:{UUID}"));
         assert_eq!(line(&reg, id, &[]).unwrap().0, UUID);
-        // The recorded id wins over the label.
+        // Claude's label is newer than the id in its arguments (`/clear`).
         reg.terminals.get_mut(&id).unwrap().agent.as_mut().unwrap().id = Some(OTHER.into());
-        assert_eq!(line(&reg, id, &[]).unwrap().0, OTHER);
+        assert_eq!(line(&reg, id, &[]).unwrap().0, UUID);
+        // For other agents the recorded id wins over the label.
+        let codex = nowhere(&mut reg, "codex", Some(OTHER));
+        reg.terminals.get_mut(&codex).unwrap().labels.insert("h0x.session".into(), format!("codex:{UUID}"));
+        assert_eq!(line(&reg, codex, &[]).unwrap().0, OTHER);
         // Another terminal's label is never this terminal's session.
         let mut reg = Registry::default();
         let mine = nowhere(&mut reg, "claude", None);

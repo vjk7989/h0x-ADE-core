@@ -224,12 +224,16 @@ impl Core {
     /// terminal back: one that crashed or never turned them off would have
     /// every move of the mouse typed at the shell's prompt.
     pub(crate) fn foreground_is(&self, st: &mut State, id: u32, now: Option<Foreground>) {
+        let stopping = st.stopping;
         let Some(t) = st.reg.terminals.get_mut(&id).filter(|t| t.is_live()) else {
             return;
         };
         // A child that exited back to the shell leaves its status behind: clear it.
-        let at_shell = crate::platform::foreground_tracks_jobs()
-            && now.as_ref().is_some_and(|n| Some(n.pid as u32) == t.pid && shell_root(n));
+        let own = now.as_ref().filter(|n| Some(n.pid as u32) == t.pid);
+        let jobs = crate::platform::foreground_tracks_jobs();
+        let at_shell = jobs && own.is_some_and(shell_root);
+        // Without jobs (Windows) the terminal's own shell at its prompt means the agent ended.
+        let ended = at_shell || !jobs && own.is_some_and(at_prompt);
         let change = (at_shell && (t.status.is_some() || !t.records.is_empty())).then(|| {
             t.first_task_turn = None;
             crate::status::reset(t)
@@ -240,7 +244,13 @@ impl Core {
             t.last_cwd = Some(f.cwd.clone());
         }
         t.foreground = now.clone();
-        let agent_changed = note_agent(t, now.as_ref(), at_shell && !crate::platform::host_shutdown_in_progress());
+        let ending = stopping || crate::platform::host_shutdown_in_progress();
+        let agent_changed = note_agent(t, now.as_ref(), ended && !ending);
+        if t.agent.is_some()
+            && let Some((_, run)) = st.resumed.get_mut(&id)
+        {
+            *run = None;
+        }
         if change.is_some() || foreground_changed || agent_changed {
             self.save_soon();
         }

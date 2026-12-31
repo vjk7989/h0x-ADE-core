@@ -402,6 +402,27 @@ pub struct KeepParams {
     pub keep: bool,
 }
 
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct SleepParams {
+    /// The terminals to put to sleep; every live one on this computer when absent.
+    #[serde(default)]
+    pub terminals: Option<Vec<String>>,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct SleepResult {
+    /// Asleep now.
+    pub slept: Vec<String>,
+    /// Not put to sleep.
+    pub left: Vec<LeftAwake>,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct LeftAwake {
+    pub terminal: String,
+    pub why: String,
+}
+
 #[derive(Serialize, JsonSchema)]
 pub struct RemoveResult {
     pub removed: String,

@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+## 0.1.36
+
+Closing the app can free the memory its terminals use.
+
+### Added
+- `terminal.sleep` ends the programs of terminals on this computer and keeps the terminals, and `terminal.wake` gives one back a shell in its folder, with its agent's session resumed. Sleeping terminals stay asleep across restarts of core.
+
+### Fixed
+- After `/clear` in Claude Code, a restart brings back the new conversation, not the old one.
+- On Windows, an agent you quit no longer starts again after a restart.
+- Restart agent works for agents started by the app and with the default Windows shell.
+
 ## [0.1.35] - 2026-12-31
 
 Text appears at once after a cancelled control sequence, and a failed start says why.
