@@ -251,14 +251,14 @@ async fn connection(
         }
         let handling = handle(&core, None, Some(&plain), peer, line.as_bytes());
         // An exec ends when its caller goes away.
-        let method = serde_json::from_str::<Value>(&line).ok().and_then(|r| r["method"].as_str().map(String::from));
-        let handled = match method.as_deref() {
+        let request = serde_json::from_str::<Value>(&line).unwrap_or_default();
+        let handled = match request["method"].as_str() {
             Some("machine.exec") => tokio::select! {
                 handled = handling => handled,
                 () = closed(&mut read, &mut ahead) => return Ok(()),
             },
             // So does a wait: what it took would reach nobody.
-            Some("terminal.send" | "terminal.wait") => {
+            _ if ends_with_caller(&request) => {
                 let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
                 let handling = SEND_CANCELLED.scope(cancelled.clone(), handling);
                 tokio::pin!(handling);
@@ -511,6 +511,15 @@ async fn read_frames(core: &Arc<Core>, conn: &Arc<Conn>, read: &mut Reader) -> i
     Ok(())
 }
 
+/// A send, or a call that waits.
+fn ends_with_caller(request: &Value) -> bool {
+    match request["method"].as_str() {
+        Some("terminal.send" | "terminal.wait") => true,
+        Some("terminal.run") => request["params"]["wait"] == true,
+        _ => false,
+    }
+}
+
 /// Only the draft hold and waits observe cancellation; input already being typed
 /// must finish.
 #[derive(Default)]
@@ -519,7 +528,7 @@ pub(crate) struct Sends(Vec<(String, std::sync::Weak<std::sync::atomic::AtomicBo
 impl Sends {
     pub(crate) fn track(&mut self, request: &Value) -> Arc<std::sync::atomic::AtomicBool> {
         let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        if matches!(request["method"].as_str(), Some("terminal.send" | "terminal.wait")) {
+        if ends_with_caller(request) {
             self.0.retain(|(_, flag)| flag.strong_count() > 0);
             self.0.push((request["id"].to_string(), Arc::downgrade(&cancelled)));
         }

@@ -111,7 +111,8 @@ impl Core {
                 let size = [t.cols.to_le_bytes(), t.rows.to_le_bytes()].concat();
                 out.resize(channel, &size);
             }
-            out.data(channel, &paint);
+            // Queued whatever its size: a refused history would leave the viewer empty.
+            out.data_replacing(channel, &paint);
         });
         Ok(channel)
     }
@@ -402,7 +403,8 @@ impl Core {
         }
         self.apply_display(st, id, display.as_ref());
         let rec = st.reg.terminals.get_mut(&id).expect("live terminal");
-        if (rec.cols, rec.rows) == (cols, rows) || cols == 0 || rows == 0 {
+        // One column can keep a program redrawing for ever (Windows).
+        if (rec.cols, rec.rows) == (cols, rows) || cols < 2 || rows == 0 {
             return;
         }
         st.screens.get_mut(&id).expect("live screen").resize(cols, rows);

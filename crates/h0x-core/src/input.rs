@@ -153,6 +153,7 @@ impl Gate {
     /// Viewer bytes: straight through, or held while an agent types.
     /// Only human input resets the quiet period.
     pub fn viewer(&mut self, bytes: &[u8], human: bool) -> Vec<u8> {
+        let human = human && !(self.sequence.is_empty() && !self.pasting && only_moves_and_focus(bytes));
         if human {
             self.last_human = Some(Instant::now());
             self.track(bytes);
@@ -165,6 +166,30 @@ impl Gate {
             bytes.to_vec()
         }
     }
+}
+
+/// Whether `bytes` are only mouse moves with no button held and focus changes.
+fn only_moves_and_focus(mut bytes: &[u8]) -> bool {
+    // Motion (32) with no button (3), not the wheel or extra buttons (64, 128).
+    let moved = |code: u8| code & (32 | 3 | 64 | 128) == 32 | 3;
+    if bytes.is_empty() {
+        return false;
+    }
+    while !bytes.is_empty() {
+        let Some(rest) = bytes.strip_prefix(b"\x1b[") else { return false };
+        let len = match rest {
+            [b'I' | b'O', ..] => Some(1),
+            [b'M', code, _, _, ..] => code.checked_sub(32).filter(|c| moved(*c)).map(|_| 4),
+            [b'<', report @ ..] => report.iter().position(|b| matches!(b, b'M' | b'm')).and_then(|end| {
+                let code = std::str::from_utf8(&report[..end]).ok()?.split(';').next()?.parse().ok()?;
+                moved(code).then_some(end + 2)
+            }),
+            _ => None,
+        };
+        let Some(len) = len else { return false };
+        bytes = &rest[len..];
+    }
+    true
 }
 
 pub enum Step {
@@ -451,7 +476,9 @@ impl Core {
                 let paste = if first_task { Step::FirstTask(bytes) } else { Step::Write(bytes) };
                 let submit = if force { Step::Write(submit) } else { Step::Submit(submit) };
                 let steps = vec![paste, Step::Pause(gap), submit];
-                Ok(((word, t.turn, t.reported), steps))
+                // A shell its agent left behind reports nothing.
+                let reported = t.reported && !crate::foreground::at_command_line(t);
+                Ok(((word, t.turn, reported), steps))
             })
             .await?;
         let started = if reported {
@@ -521,7 +548,8 @@ impl Core {
             let st = self.lock();
             let t = st.reg.terminals.get(&id).ok_or_else(|| RpcError::new("not_found", "terminal removed", ""))?;
             t.check_program()?;
-            (t.reported, t.pid.unwrap_or(0) as i32)
+            // Once its agent has ended it is a shell again: ctrl+c, and watch the foreground.
+            (t.reported && !crate::foreground::at_command_line(t), t.pid.unwrap_or(0) as i32)
         };
         let before = if reported { -1 } else { self.foreground(id).await };
         let key = self

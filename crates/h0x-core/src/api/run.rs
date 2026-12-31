@@ -27,7 +27,12 @@ pub(super) async fn terminal_run(core: Ctx<'_>, mut p: RunParams) -> Result<RunR
     let (started, hold) = start(core, p, template).await?;
     let id = started.id();
     let first_message = match first.filter(|text| !text.is_empty()) {
-        Some(text) => Some(core.first_message(id, quiet_ready, &text, caller.as_deref()).await),
+        // The program is started: its task is typed even if the caller leaves, only the wait ends.
+        Some(text) => Some(
+            crate::server::SEND_CANCELLED
+                .scope(Default::default(), core.first_message(id, quiet_ready, &text, caller.as_deref()))
+                .await,
+        ),
         None => None,
     };
     if let Some(failed) = first_message.as_ref().filter(|f| !f.sent) {

@@ -176,9 +176,10 @@ fn short(text: &str, max: usize) -> String {
 pub fn watch(paths: &Paths, quiet_ms: u64, mut on: impl FnMut(Notice)) -> Result<(), RpcError> {
     use std::io::BufRead;
     let stream = crate::client::connect_or_start(paths)?;
-    let snapshot = crate::client::call(&stream, "events.subscribe", json!({}))?;
+    let mut reader = std::io::BufReader::new(&stream);
+    let snapshot = crate::client::call_buffered(&mut reader, "events.subscribe", json!({}))?;
     let mut notices = Notices::new(quiet_ms, &snapshot["terminals"]);
-    for line in std::io::BufReader::new(&stream).lines() {
+    for line in reader.lines() {
         let Ok(line) = line else { break };
         let message = serde_json::from_str(&line).unwrap_or_default();
         notices.line(&message, crate::runtime::now_ms()).into_iter().for_each(&mut on);

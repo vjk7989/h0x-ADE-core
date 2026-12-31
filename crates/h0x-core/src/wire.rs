@@ -120,6 +120,8 @@ pub struct Conn {
     pub wake: tokio::sync::Notify,
     /// It fell too far behind (`MAX_CONTROL`): the connection must end.
     pub overflowed: tokio::sync::Notify,
+    /// The id of the core that dialed in on it, kept when it dials in again elsewhere.
+    pub peer: std::sync::OnceLock<String>,
     next_channel: std::sync::atomic::AtomicU32,
 }
 
@@ -265,7 +267,7 @@ impl Outbox {
         true
     }
 
-    /// What replaces a dropped backlog is queued whatever its size: a long list would never arrive.
+    /// A first picture, or what replaces a dropped backlog, is queued whatever its size: else it would never arrive.
     pub fn data_replacing(&mut self, channel: u32, bytes: &[u8]) {
         if let Some(s) = self.streams.get_mut(&channel) {
             s.pending.extend(bytes);
