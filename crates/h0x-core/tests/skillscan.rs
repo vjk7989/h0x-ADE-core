@@ -220,9 +220,7 @@ fn sk1_odd_file_names_are_checked_and_named() {
     assert!(f.iter().all(|f| f.severity == Severity::High && f.line == Some(2)));
 }
 
-/// Windows reserved names can be created through a `\\?\` path. The scan must not hang on them.
-/// On Windows 11, `<dir>\NUL` still opens the NUL device, so its content is not seen (reported gap);
-/// CON, AUX and COM1 open as normal files and must be checked.
+/// Windows reserved names can be created through a `\\?\` path. The scan must not hang on them, and reads them.
 #[cfg(windows)]
 #[test]
 fn sk1_windows_reserved_names_do_not_hang() {
@@ -235,13 +233,13 @@ fn sk1_windows_reserved_names_do_not_hang() {
     let dir = t.0.clone();
     let f = within(30, move || check_skill(&dir));
     eprintln!("reserved-name findings: {f:?}");
-    // Decided (SK-1 fix round 1): reserved device names are never opened; each gets one Low note instead.
+    // Each is read as the file it is, and keeps one Low note about its name.
     for name in names {
         assert!(
             f.iter().any(|f| f.file == name && f.id == "reserved-name" && f.severity == Severity::Low),
             "{name} has no reserved-name note: {f:?}"
         );
-        assert!(!f.iter().any(|f| f.file == name && f.id == "remote-script"), "{name} was read: {f:?}");
+        assert!(f.iter().any(|f| f.file == name && f.id == "remote-script"), "{name} was not read: {f:?}");
     }
     for name in names {
         let _ = std::fs::remove_file(PathBuf::from(format!(r"\\?\{}\{name}", t.0.display())));
@@ -309,7 +307,7 @@ fn sk1_file_cap_is_exactly_ten_thousand_with_one_note() {
     }
     let f = check_skill(&t.0);
     assert_eq!(ids(&f), vec![("pyc", "a.pyc"), ("limit", ".")], "one note, no more: {f:?}");
-    assert_eq!(f[1].severity, Severity::Low);
+    assert_eq!(f[1].severity, Severity::Medium);
 }
 
 #[test]
@@ -323,7 +321,7 @@ fn sk1_depth_twenty_is_checked_and_twenty_one_is_a_note() {
     t.put(&format!("{}x.pyc", nested(21)), b"x");
     let f = check_skill(&t.0);
     assert_eq!(f.len(), 1, "{f:?}");
-    assert_eq!((f[0].id, f[0].severity), ("limit", Severity::Low));
+    assert_eq!((f[0].id, f[0].severity), ("limit", Severity::Medium));
     assert_eq!(f[0].file, nested(21).trim_end_matches('/'));
 }
 
