@@ -1375,3 +1375,29 @@ report working; await a; report done; await b; report working; await c; exit 5
     s.file("c", "");
     s.shows(&p, &format!("got:<h0x>{kid} exited (exit 5)"));
 }
+
+#[test]
+fn an_update_by_force_alone_never_takes_an_older_release() {
+    let s = Session::new();
+    // In a folder of its own: never the build under test.
+    let exe = s.root.join(r"my bin\h0x-core.exe");
+    std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+    std::fs::copy(BIN, &exe).unwrap();
+    let list = json!({"version": "0.0.1", "generation": h0x_core::api::GENERATION, "targets": {}});
+    std::fs::create_dir_all(s.root.join("latest/download")).unwrap();
+    std::fs::write(s.root.join("latest/download/latest.json"), list.to_string()).unwrap();
+    let site = format!("file:///{}", s.root.display().to_string().replace('\\', "/"));
+    let update = |args: &[&str]| {
+        let mut cmd = cmd_at(&exe, &s.name, &s.root);
+        cmd.env("H0X_CORE_RELEASES_URL", &site).args(["--json", "update"]).args(args).output().unwrap()
+    };
+    let out = update(&["--force"]);
+    assert!(!out.status.success());
+    let said = String::from_utf8_lossy(&out.stderr).into_owned();
+    let e: Value = serde_json::from_str(said.lines().last().unwrap_or("")).unwrap_or_else(|_| panic!("{said}"));
+    assert_eq!(e["error"]["kind"], "refused", "{e}");
+    assert!(e["error"]["message"].as_str().unwrap().contains("0.0.1, older than this"), "{e}");
+    assert_eq!(std::fs::read_dir(exe.parent().unwrap()).unwrap().count(), 1, "nothing was swapped or left");
+    let out = update(&[]);
+    assert_eq!(serde_json::from_slice::<Value>(&out.stdout).unwrap()["updated"], false);
+}

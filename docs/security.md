@@ -119,6 +119,7 @@ The core then listens on 127.0.0.1 only, on a random port, for OTLP/HTTP JSON.
 Terminals the core starts get Claude Code's telemetry settings for logs only, tagged `h0x.terminal`.
 Prompt and response logging is never turned on, and any `OTEL_*` value you set yourself wins.
 The core keeps counts per terminal, agent, model and session: requests, cost in USD and tokens.
+The receiver takes only requests that carry the token the core puts in those terminals, and none sent by a web page.
 They are saved in `agent-usage.json` in the state directory, at most 1000 rows.
 It never stores email, account or organization ids, prompts or responses.
 Nothing leaves your machine.

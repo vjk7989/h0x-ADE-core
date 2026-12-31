@@ -53,6 +53,12 @@ pub fn telemetry_on(config: &Path) -> bool {
     crate::config::load(config).map(|c| c.telemetry == Some(true)).unwrap_or(false)
 }
 
+/// What a sender of usage records must show: made once, given to agents in their environment.
+pub fn token() -> &'static str {
+    static TOKEN: OnceLock<String> = OnceLock::new();
+    TOKEN.get_or_init(crate::platform::random_hex)
+}
+
 /// Remembers the port the receiver listens on (first call wins).
 pub fn set_port(port: u16) {
     let _ = PORT.set(port);

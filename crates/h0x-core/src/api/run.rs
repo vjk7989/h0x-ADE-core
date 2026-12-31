@@ -486,6 +486,22 @@ fn claude_telemetry_env(env: &mut BTreeMap<String, String>, port: Option<u16>, t
     ] {
         env.entry(key.into()).or_insert_with(|| value.into());
     }
+    let set = |key: &str| env.get(key).is_some_and(|v| !v.is_empty());
+    // The token goes only to our own receiver, after any headers already set.
+    if env["OTEL_EXPORTER_OTLP_ENDPOINT"] != endpoint || set("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT") {
+        return;
+    }
+    const COMMON: &str = "OTEL_EXPORTER_OTLP_HEADERS";
+    const LOGS: &str = "OTEL_EXPORTER_OTLP_LOGS_HEADERS";
+    // The logs' own headers override the common ones; another signal's endpoint must not get the token.
+    let logs_only =
+        set(LOGS) || set("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT") || set("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT");
+    let mut headers = env.get(if set(LOGS) { LOGS } else { COMMON }).cloned().unwrap_or_default();
+    if !headers.is_empty() {
+        headers.push(',');
+    }
+    headers.push_str(&format!("x-h0x-token={}", crate::telemetry::token()));
+    env.insert(if logs_only { LOGS } else { COMMON }.into(), headers);
 }
 
 /// The core's environment with its own terminal identity and explicit client overrides.
@@ -1197,5 +1213,68 @@ mod tests {
             assert_eq!(after(argv, "t12"), argv, "stays as given");
         }
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn the_usage_token_goes_after_the_callers_headers_and_only_to_our_own_endpoint() {
+        const HEADERS: &str = "OTEL_EXPORTER_OTLP_HEADERS";
+        const ENDPOINT: &str = "OTEL_EXPORTER_OTLP_ENDPOINT";
+        let token = crate::telemetry::token();
+        let ours = format!("x-h0x-token={token}");
+        let env = |endpoint: Option<&str>, headers: Option<&str>, port: Option<u16>| {
+            let given = [(ENDPOINT, endpoint), (HEADERS, headers)];
+            let mut env: BTreeMap<String, String> =
+                given.iter().filter_map(|(k, v)| Some((k.to_string(), v.as_ref()?.to_string()))).collect();
+            super::claude_telemetry_env(&mut env, port, "t1");
+            env
+        };
+        for endpoint in [None, Some("http://127.0.0.1:4318")] {
+            assert_eq!(env(endpoint, None, Some(4318))[HEADERS], ours);
+            assert_eq!(env(endpoint, Some(""), Some(4318))[HEADERS], ours);
+            for theirs in ["a=b", "a=b,c=d%20e", " a = b "] {
+                assert_eq!(env(endpoint, Some(theirs), Some(4318))[HEADERS], format!("{theirs},{ours}"));
+            }
+        }
+        for endpoint in [
+            "",
+            "http://collector:4318",
+            "https://127.0.0.1:4318",
+            "http://127.0.0.1:43181",
+            "http://127.0.0.1:4318.example.com",
+            "http://127.0.0.1:4318@example.com",
+            "http://example.com/http://127.0.0.1:4318",
+        ] {
+            for theirs in [None, Some(""), Some("a=b")] {
+                let env = env(Some(endpoint), theirs, Some(4318));
+                assert_eq!(env[ENDPOINT], endpoint);
+                assert_eq!(env.get(HEADERS).map(String::as_str), theirs, "{endpoint}");
+                assert!(!env.values().any(|v| v.contains(token)), "{endpoint}: {env:?}");
+            }
+        }
+        let off = env(None, Some("a=b"), None);
+        assert_eq!(off, BTreeMap::from([(HEADERS.to_string(), "a=b".to_string())]));
+    }
+
+    /// OpenTelemetry sends a signal to its own endpoint, with the common headers, when one is set.
+    #[test]
+    fn the_usage_token_stays_away_from_an_endpoint_set_for_one_signal() {
+        let token = crate::telemetry::token();
+        let mut wrong = Vec::new();
+        for signal in ["LOGS", "METRICS", "TRACES"] {
+            let (endpoint, own) =
+                (format!("OTEL_EXPORTER_OTLP_{signal}_ENDPOINT"), format!("OTEL_EXPORTER_OTLP_{signal}_HEADERS"));
+            let mut env = BTreeMap::from([
+                (endpoint.clone(), "https://collector.example.com/v1".to_string()),
+                (format!("OTEL_{signal}_EXPORTER"), "otlp".to_string()),
+            ]);
+            super::claude_telemetry_env(&mut env, Some(4318), "t1");
+            assert_eq!(env[&endpoint], "https://collector.example.com/v1");
+            for name in ["OTEL_EXPORTER_OTLP_HEADERS", own.as_str()] {
+                if env.get(name).is_some_and(|headers| headers.contains(token)) {
+                    wrong.push(format!("{endpoint} gets the token of {name}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 }

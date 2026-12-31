@@ -939,10 +939,9 @@ pub fn random_bytes(bytes: &mut [u8]) {
 /// SHA-256 as lowercase hex, by Windows (no sha256sum there).
 pub fn sha256(bytes: &[u8]) -> Option<String> {
     use windows_sys::Win32::Security::Cryptography::{BCRYPT_SHA256_ALG_HANDLE, BCryptHash};
+    let len = u32::try_from(bytes.len()).ok()?;
     let mut out = [0u8; 32];
-    let status = unsafe {
-        BCryptHash(BCRYPT_SHA256_ALG_HANDLE, null(), 0, bytes.as_ptr(), bytes.len() as u32, out.as_mut_ptr(), 32)
-    };
+    let status = unsafe { BCryptHash(BCRYPT_SHA256_ALG_HANDLE, null(), 0, bytes.as_ptr(), len, out.as_mut_ptr(), 32) };
     (status == 0).then(|| out.iter().map(|b| format!("{b:02x}")).collect())
 }
 
