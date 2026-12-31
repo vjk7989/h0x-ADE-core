@@ -27,5 +27,5 @@ if (Test-Path "$env:SCOOP\apps\hyper-0x-ade") { throw "uninstall left files" }; 
 scoop install hyper-0x/hyper-0x-ade; Is 0.1.61 fresh; Starts fresh
 # The release check finds the version and its checksum by itself.
 $out = & "$env:SCOOP\apps\scoop\current\bin\checkver.ps1" hyper-0x-ade -Dir "$src\bucket" *>&1 | Out-String; $out
-if ($out -notmatch "0\.1\.55") { throw "checkver" }
+if ($out -notmatch "0\.1\.61") { throw "checkver" }
 "ALL PASS"
