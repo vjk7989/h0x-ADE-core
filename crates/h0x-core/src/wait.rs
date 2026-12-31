@@ -211,7 +211,7 @@ impl Core {
                             }
                             prev = new;
                         }
-                        Some("finished") | Some("lost") | Some("removed") => {
+                        Some("finished") | Some("lost") | Some("removed") | Some("asleep") => {
                             // With --rm the record may already be gone: the event says how it ended.
                             let mut r = result(true, "exit", None);
                             let data = &event["data"];

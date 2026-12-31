@@ -89,6 +89,13 @@ pub struct State {
     pub holders: Vec<Link>,
     pub pending: HashMap<u32, oneshot::Sender<Result<crate::terminals::Terminal, String>>>,
     pub killing: HashSet<u32>,
+    /// Being put to sleep, with the agent run and folder to keep, taken before the program ends.
+    pub sleeping: HashMap<u32, (Option<crate::terminals::AgentRun>, Option<String>)>,
+    /// The session last typed into a new shell of each terminal, so no other one resumes it;
+    /// with its agent run until that agent is seen.
+    pub resumed: HashMap<u32, (String, Option<crate::terminals::AgentRun>)>,
+    /// Wakes not yet at their spawn; a sleep cancels them.
+    pub waking: HashSet<u32>,
     pub stopping: bool,
     pub machines: Vec<crate::machines::Machine>,
     /// The line to each machine, by its core id, and the task keeping it up.
@@ -902,8 +909,10 @@ impl Core {
         // always comes before `finished`.
         let waiting = st.pending.get(&id).is_some_and(|tx| !tx.is_closed());
         let result = match (result, st.reg.terminals.get_mut(&id)) {
-            (Ok(pid), Some(t)) if t.is_live() => {
+            // A sleeping one without a holder was ended while its wake was starting it.
+            (Ok(pid), Some(t)) if t.is_live() && !(t.asleep && t.holder.is_none()) => {
                 let restarted = t.reason.is_some();
+                let woke = std::mem::take(&mut t.asleep);
                 t.pid = Some(pid);
                 t.program_started_ms = Some(now_ms());
                 t.reason = None;
@@ -912,6 +921,9 @@ impl Core {
                 let created = t.clone();
                 let public = serde_json::to_value(crate::terminals::Public(created.clone())).unwrap_or_default();
                 self.emit(st, if restarted { "restarted" } else { "created" }, id, public);
+                if woke {
+                    self.emit(st, "asleep", id, serde_json::json!({"asleep": false}));
+                }
                 self.save(st);
                 Ok(created)
             }
@@ -946,7 +958,10 @@ impl Core {
     }
 
     pub(crate) fn record_finish(&self, st: &mut State, id: u32, exit: Exit, reason: &str) {
-        if !st.reg.terminals.get(&id).is_some_and(|t| t.is_live()) {
+        let Some(t) = st.reg.terminals.get_mut(&id).filter(|t| t.is_live()) else { return };
+        if t.asleep && !st.killing.contains(&id) {
+            // A wake's shell went with its holder, or the core is stopping: still asleep.
+            (t.holder, t.pid) = (None, None);
             return;
         }
         let reason = if st.killing.remove(&id) {
@@ -958,8 +973,14 @@ impl Core {
         };
         if let Some(t) = st.reg.terminals.get_mut(&id) {
             t.first_task_turn = None;
+            t.asleep = false;
             let change = crate::status::reset(t);
             self.status_changed(st, id, change);
+        }
+        if let Some(kept) = st.sleeping.remove(&id)
+            && reason != "killed"
+        {
+            return self.put_to_sleep(st, id, kept);
         }
         st.reg.finish(id, exit.code, exit.signal, reason, now_ms());
         let finished_ms = st.reg.terminals.get(&id).and_then(|t| t.finished_ms);
@@ -975,6 +996,17 @@ impl Core {
             let _ = self.jobs.send(crate::notes::Job::Orphaned(id));
             crate::remote::orphaned_afar(self, st, id); // before `--rm` forgets where it reached
         }
+        self.close_screen(st, id, &end);
+        // `--rm`: gone now, unless someone is waiting to read how it ended.
+        let rm = !st.waited(id) && st.reg.terminals.get(&id).is_some_and(|t| !t.is_live() && t.rm);
+        if rm {
+            self.remove(st, id);
+        }
+        self.prune(st);
+    }
+
+    /// Ends the viewers of a terminal whose program is gone, and keeps its last screen on disk.
+    pub(crate) fn close_screen(&self, st: &mut State, id: u32, end: &serde_json::Value) {
         if let (Some(relay), Some(screen)) = (st.relays.get_mut(&id), st.screens.get_mut(&id)) {
             relay.flush(screen);
         }
@@ -988,12 +1020,6 @@ impl Core {
         {
             let _ = writeln!(io::stderr(), "core: cannot save screen of {}: {e}", crate::terminals::address(id));
         }
-        // `--rm`: gone now, unless someone is waiting to read how it ended.
-        let rm = !st.waited(id) && st.reg.terminals.get(&id).is_some_and(|t| !t.is_live() && t.rm);
-        if rm {
-            self.remove(st, id);
-        }
-        self.prune(st);
     }
 
     /// Forgets finished terminals past their retention. Runs when one finishes,
@@ -1050,10 +1076,11 @@ impl Core {
 
     /// Hang up, then escalate. Returns once the program ended or KILL timed out.
     pub async fn kill(&self, ids: &[u32]) {
-        let all_done = |st: &State| {
-            ids.iter().all(|id| !st.reg.terminals.get(id).is_some_and(|t| t.is_live() && t.holder.is_some()))
+        // `scope` names the program: a wake may start another one before this looks again.
+        let running = |st: &State, (id, scope): &(u32, Option<String>)| {
+            st.reg.terminals.get(id).is_some_and(|t| t.is_live() && t.holder.is_some() && t.scope == *scope)
         };
-        {
+        let asked: Vec<(u32, Option<String>)> = {
             let mut st = self.lock();
             for &id in ids {
                 if st
@@ -1071,15 +1098,16 @@ impl Core {
                 }
             }
             self.save(&st);
-        }
+            ids.iter().filter_map(|id| Some((*id, st.reg.terminals.get(id)?.scope.clone()))).collect()
+        };
         for (signal, wait) in [(signal::HUP, 500), (signal::TERM, 500), (signal::KILL, 2000)] {
             {
                 let st = self.lock();
-                for &id in ids {
-                    self.signal(&st, id, signal);
+                for program in asked.iter().filter(|p| running(&st, p)) {
+                    self.signal(&st, program.0, signal);
                 }
             }
-            if self.wait_for(Duration::from_millis(wait), all_done).await {
+            if self.wait_for(Duration::from_millis(wait), |st| !asked.iter().any(|p| running(st, p))).await {
                 return;
             }
         }

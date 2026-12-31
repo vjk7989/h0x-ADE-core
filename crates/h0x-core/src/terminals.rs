@@ -43,7 +43,8 @@ pub struct Terminal {
     /// exited, killed, server_stop, host_shutdown (Windows
     /// is ending the session, including logout), signaled (a kept program
     /// died by signal without an exit code), holder_lost (its holder
-    /// died), stopped_by_restart (nothing ran it any more after a restart).
+    /// died), stopped_by_restart (nothing ran it any more after a restart),
+    /// asleep.
     pub reason: Option<String>,
     pub created_ms: u64,
     pub finished_ms: Option<u64>,
@@ -96,6 +97,9 @@ pub struct Terminal {
     /// Removed right after it exits (once a waiting parent has the exit code).
     #[serde(default)]
     pub rm: bool,
+    /// Put to sleep: live with no program until `terminal.wake`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub asleep: bool,
     /// Notable events so far: turns that ended, blocks, the exit.
     #[serde(default)]
     pub news: u64,
@@ -231,11 +235,23 @@ impl Terminal {
             && self.reason.as_deref().is_none_or(|r| r == "spawn_pending")
     }
 
+    /// Its first program has not started yet.
+    pub(crate) fn starting(&self) -> bool {
+        self.holder.is_some() && self.pid.is_none() && self.reason.as_deref().is_none_or(|r| r == "spawn_pending")
+    }
+
     pub(crate) fn program_lost(&self) -> bool {
         self.is_live() && self.pid.is_none() && self.reason.as_deref().is_some_and(|r| r != "spawn_pending")
     }
 
     pub fn check_program(&self) -> Result<(), RpcError> {
+        if self.asleep {
+            return Err(RpcError::new(
+                "asleep",
+                format!("{} is asleep", self.address),
+                format!("wake it first (terminal.wake); h0x-core read {} shows its last screen", self.address),
+            ));
+        }
         if self.is_live() && self.pid.is_none() && self.reason.is_some() {
             return Err(RpcError::new(
                 "unavailable",
@@ -378,6 +394,7 @@ impl Registry {
                 notify: new.notify,
                 die_with_parent: new.die_with_parent,
                 rm: new.rm,
+                asleep: false,
                 news: 0,
                 seen: 0,
                 noted: 0,

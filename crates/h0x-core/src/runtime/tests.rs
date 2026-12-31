@@ -1791,6 +1791,53 @@ async fn a_finished_rm_terminal_stays_for_its_waits_and_goes_with_the_last_even_
     assert_eq!(waiting, 0);
 }
 
+fn on_fake_link(core: &Core) -> (u32, mpsc::Receiver<Vec<u8>>) {
+    let (link, frames) = Link::fake("fake");
+    let id = new_terminal(core);
+    let mut st = core.lock();
+    let t = st.reg.terminals.get_mut(&id).unwrap();
+    (t.holder, t.pid, t.scope) = (Some("fake".into()), Some(7), Some("old".into()));
+    st.holders.push(link);
+    (id, frames)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_kill_ends_only_the_program_it_was_asked_for() {
+    use std::future::{Future, poll_fn};
+
+    let (core, root) = test_core();
+    let (id, frames) = on_fake_link(&core);
+    {
+        let ids = [id];
+        let kill = core.kill(&ids);
+        tokio::pin!(kill);
+        poll_fn(|cx| {
+            assert!(kill.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        // A wake got there before the kill looked again.
+        core.lock().reg.terminals.get_mut(&id).unwrap().scope = Some("new".into());
+        kill.await;
+    }
+    let hup = proto::json_frame(proto::SIGNAL, id, &proto::Signal { signal: platform::signal::HUP });
+    assert_eq!(frames.try_iter().collect::<Vec<_>>(), [hup]);
+    drop(core);
+    remove_root(&root);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_holder_that_never_answers_leaves_one_foreground_question_behind() {
+    let (core, root) = test_core();
+    let (id, _frames) = on_fake_link(&core);
+    for _ in 0..3 {
+        assert_eq!(core.foreground(id).await, -1);
+    }
+    assert_eq!(core.lock().foreground[&id].len(), 1);
+    drop(core);
+    remove_root(&root);
+}
+
 impl Link {
     /// A holder that only shows what it is sent.
     pub(crate) fn fake(instance: &str) -> (Link, mpsc::Receiver<Vec<u8>>) {

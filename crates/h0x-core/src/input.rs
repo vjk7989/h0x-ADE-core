@@ -594,9 +594,11 @@ impl Core {
         let (tx, rx) = tokio::sync::oneshot::channel();
         {
             let mut st = self.lock();
-            st.foreground.entry(id).or_default().push(tx);
             let Some(link) = st.link(id) else { return -1 };
             link.send(&proto::frame(proto::FOREGROUND, id, &[]));
+            let asked = st.foreground.entry(id).or_default();
+            asked.retain(|tx| !tx.is_closed()); // a holder that never answers
+            asked.push(tx);
         }
         tokio::time::timeout(Duration::from_secs(1), rx).await.ok().and_then(Result::ok).unwrap_or(-1)
     }
