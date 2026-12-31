@@ -1942,7 +1942,9 @@ fn starts_what_the_ask_file_says() {
     let ask: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
     let args: Vec<String> = serde_json::from_value(ask["args"].clone()).unwrap();
     let env: Vec<(String, String)> = serde_json::from_value(ask["env"].clone()).unwrap();
-    let out = Command::new(ask["program"].as_str().unwrap()).args(args).envs(env).output().unwrap();
+    let mut cmd = Command::new(ask["program"].as_str().unwrap());
+    // Set when an agent runs the tests.
+    let out = cmd.args(args).env_remove("CLAUDECODE").envs(env).output().unwrap();
     let said = serde_json::json!({"code": out.status.code(), "err": String::from_utf8_lossy(&out.stderr)});
     std::fs::write(file.with_extension("said"), said.to_string()).unwrap();
 }
