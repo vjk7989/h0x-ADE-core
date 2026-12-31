@@ -235,7 +235,7 @@ fn impl_label(after: &str) -> String {
 }
 
 /// Fit to print, the tabs of source code kept.
-fn shown_text(s: &str) -> String {
+pub(crate) fn shown_text(s: &str) -> String {
     s.split('\t').map(crate::status::plain).collect::<Vec<_>>().join("\t")
 }
 

@@ -147,14 +147,18 @@ pub(super) fn items(terminals: &[Value], header: bool) -> Vec<picker::Item> {
     title.into_iter().chain(rows).collect()
 }
 
-/// `v` with every string fit to print.
+/// `v` with every string, keys too, fit to print on one line.
 fn cleaned(v: &Value) -> Value {
     match v {
-        Value::String(s) => crate::status::plain(s).into(),
+        Value::String(s) => one_line(s).into(),
         Value::Array(a) => a.iter().map(cleaned).collect(),
-        Value::Object(o) => Value::Object(o.iter().map(|(k, v)| (k.clone(), cleaned(v))).collect()),
+        Value::Object(o) => Value::Object(o.iter().map(|(k, v)| (one_line(k), cleaned(v))).collect()),
         v => v.clone(),
     }
+}
+
+fn one_line(s: &str) -> String {
+    crate::status::plain(&s.replace(['\n', '\r', '\t'], " "))
 }
 
 /// The facts an agent acts on; `h0x-core get` has the full record.
@@ -174,6 +178,7 @@ pub(super) fn short(t: &Value) -> Value {
 }
 
 pub(super) fn describe_wait(r: &Value) -> String {
+    let r = &cleaned(r);
     let t = r["terminal"].as_str().unwrap_or("?");
     let mut lines: Vec<String> = r["children"].as_array().into_iter().flatten().map(describe_wait).collect();
     if r["reason"] == "message" || !r["from"].is_null() {
@@ -274,6 +279,7 @@ pub(super) fn line_state(m: &Value) -> String {
 }
 
 pub(super) fn describe(t: &Value) -> String {
+    let t = &cleaned(t);
     let labels: Vec<String> = t["labels"]
         .as_object()
         .into_iter()

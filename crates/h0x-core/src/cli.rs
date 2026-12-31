@@ -407,6 +407,12 @@ fn print(out: &Out, json: bool) {
     }
 }
 
+/// An error may quote another computer: fit to print and not endless, its lines and tabs kept.
+fn error_text(s: &str) -> String {
+    let s: String = s.chars().take(8192).collect();
+    s.split('\n').map(crate::map::shown_text).collect::<Vec<_>>().join("\n")
+}
+
 fn fail(err: &RpcError, json: bool) -> i32 {
     if err.kind == "cancelled" {
         // Esc in the picker: nothing to report.
@@ -416,9 +422,9 @@ fn fail(err: &RpcError, json: bool) -> i32 {
         let body = json!({"error": {"kind": err.kind, "message": err.message, "hint": err.hint}});
         eprintln!("{body}");
     } else {
-        eprintln!("error: {}", err.message);
+        eprintln!("error: {}", error_text(&err.message));
         if !err.hint.is_empty() {
-            eprintln!("hint: {}", err.hint);
+            eprintln!("hint: {}", error_text(&err.hint));
         }
     }
     err.exit_code()
