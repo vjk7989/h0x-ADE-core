@@ -1875,3 +1875,185 @@ impl Link {
         (Link { writer, pid: 0, instance: instance.into(), current: true, bye, bye_rx: None }, frames)
     }
 }
+
+/// A core whose folder has room for the short names of unix sockets.
+fn scratch_core() -> (Arc<Core>, PathBuf) {
+    let root = platform::test_scratch().join(format!("h0x-core-{}", &platform::random_hex()[..12]));
+    (start_on(&root), root)
+}
+
+/// A holder at a new socket. It answers nothing, or (`answers`) the hello and the goodbye.
+/// What each of its connections sent, by frame kind, arrives when that connection ends.
+fn scripted_holder(root: &std::path::Path, instance: &str, answers: bool) -> (PathBuf, mpsc::Receiver<Vec<u8>>) {
+    let pipe = format!("h0x-core-test-{}", platform::random_hex());
+    let socket = if cfg!(windows) { PathBuf::from(r"\\.\pipe\").join(pipe) } else { root.join("run").join(instance) };
+    let listener = platform::listen(&socket).unwrap();
+    let (tell, seen) = mpsc::channel();
+    let welcome = proto::Welcome {
+        version: proto::VERSION,
+        instance: instance.into(),
+        pid: 0,
+        build: crate::client::build_id(),
+        previous: "crash".into(),
+        terminals: vec![],
+    };
+    let welcome = proto::json_frame(proto::WELCOME, 0, &welcome);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let (mut stream, tell, welcome) = (stream.unwrap(), tell.clone(), welcome.clone());
+            std::thread::spawn(move || {
+                let mut kinds = Vec::new();
+                while let Ok(Some((kind, _, payload))) = proto::read(&mut stream) {
+                    kinds.push(kind);
+                    if answers && kind == proto::HELLO {
+                        let _ = io::Write::write_all(&mut stream, &welcome);
+                    }
+                    if kind == proto::GOODBYE {
+                        assert_eq!(proto::parse::<Goodbye>(&payload).unwrap(), Goodbye::Shutdown);
+                        if answers {
+                            let _ = io::Write::write_all(&mut stream, &proto::frame(proto::BYE, 0, &[]));
+                        }
+                        break;
+                    }
+                }
+                let _ = tell.send(kinds);
+            });
+        }
+    });
+    (socket, seen)
+}
+
+/// `socket` as a lost holder that is tried again after 50 ms.
+fn lose_holder(core: &Arc<Core>, key: &str, socket: &std::path::Path) {
+    {
+        let mut st = core.lock();
+        st.disconnected.insert(key.into(), socket.into());
+        st.relink_pauses.insert(key.into(), (Instant::now(), Duration::from_millis(50)));
+    }
+    core.keep_trying(key.into(), socket.into());
+}
+
+#[tokio::test]
+async fn a_stop_during_a_try_says_goodbye_to_every_holder_and_connects_to_none_afterwards() {
+    let (core, root) = scratch_core();
+    let (linked, linked_saw) = scripted_holder(&root, "linked", true);
+    let (lost, lost_saw) = scripted_holder(&root, "lost", false);
+    core.take_over(platform::connect(&linked).unwrap(), false, &linked, HOLDER_WAIT).unwrap();
+    let id = new_terminal(&core);
+    core.lock().reg.terminals.get_mut(&id).unwrap().holder = Some("lost".into());
+    lose_holder(&core, "lost", &lost);
+    // The first try got no answer and ended; the next one starts 100 ms later.
+    assert_eq!(lost_saw.recv_timeout(Duration::from_secs(5)).unwrap(), [proto::HELLO]);
+    std::thread::sleep(Duration::from_millis(150));
+    core.shutdown().await.unwrap();
+    let linked: Vec<_> = linked_saw.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(linked, [proto::HELLO, proto::GOODBYE]);
+    let mut tries: Vec<_> = lost_saw.try_iter().collect();
+    assert_eq!(tries.pop().as_deref(), Some(&[proto::HELLO, proto::GOODBYE][..]), "the last one ends it");
+    assert!(tries.iter().all(|t| *t == [proto::HELLO]), "{tries:?}");
+    assert_eq!(core.lock().reg.terminals[&id].reason.as_deref(), Some("server_stop"));
+    assert!(lost_saw.recv_timeout(Duration::from_millis(900)).is_err(), "tried again after the stop");
+    assert!(core.lock().disconnected.is_empty() && core.lock().holders.is_empty());
+    drop(core);
+    remove_root(&root);
+}
+
+#[test]
+fn a_lost_holder_is_connected_to_only_while_core_neither_stops_nor_restarts() {
+    for going in ["on", "to stop", "to restart"] {
+        let (core, root) = scratch_core();
+        let (lost, seen) = scripted_holder(&root, "lost", false);
+        lose_holder(&core, "lost", &lost);
+        core.lock().stopping = going == "to stop";
+        core.restart.store(going == "to restart", std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(seen.recv_timeout(Duration::from_secs(1)).is_ok(), going == "on", "core goes {going}");
+        core.lock().stopping = true;
+        drop(core);
+        remove_root(&root);
+    }
+}
+
+fn start_on(root: &std::path::Path) -> Arc<Core> {
+    let paths = Paths {
+        state: root.join("state"),
+        config: root.join("config.toml"),
+        socket: root.join("run/core.sock"),
+        holder_socket: root.join("run/core.holder.sock"),
+    };
+    paths.create_dirs().unwrap();
+    Core::start(paths, CoreInfo { id: "test".into(), name: "test".into() }).unwrap()
+}
+
+#[tokio::test]
+async fn the_newest_damaged_documents_are_the_ones_told_and_the_older_copy_stays() {
+    let (core, root) = test_core();
+    drop(core);
+    let state = root.join("state");
+    for (text, kept) in [("{first", "docs.json.bad"), ("{second", "docs.json.bad-2")] {
+        std::fs::write(state.join("docs.json"), text).unwrap();
+        let core = start_on(&root);
+        let call = crate::api::Call { core: &core, conn: None, plain: None, peer: None };
+        let list = crate::api::dispatch(&call, "machine.list", json!({})).await.unwrap();
+        let told = list["set_aside"].as_str().unwrap();
+        assert!(told.ends_with(&state.join(kept).display().to_string()), "{told}");
+        assert_eq!(std::fs::read_to_string(state.join(kept)).unwrap(), text);
+    }
+    assert_eq!(std::fs::read_to_string(state.join("docs.json.bad")).unwrap(), "{first");
+    remove_root(&root);
+}
+
+#[tokio::test]
+async fn documents_that_cannot_be_written_keep_their_old_value_until_they_can() {
+    let (core, root) = test_core();
+    let blocked = root.join("state/docs.tmp");
+    let call = crate::api::Call { core: &core, conn: None, plain: None, peer: None };
+    let set = |value: &str, version: u64| json!({"name": "app", "value": value, "version": version});
+    let get = || crate::api::dispatch(&call, "doc.get", json!({"name": "app"}));
+    crate::api::dispatch(&call, "doc.set", set("one", 0)).await.unwrap();
+    std::fs::create_dir(&blocked).unwrap();
+    for _ in 0..2 {
+        let err = crate::api::dispatch(&call, "doc.set", set("two", 1)).await.unwrap_err();
+        assert!(err.message.contains("cannot save document"), "{}", err.message);
+        assert_eq!(get().await.unwrap(), json!({"value": "one", "version": 1}));
+    }
+    std::fs::remove_dir(&blocked).unwrap();
+    assert_eq!(crate::api::dispatch(&call, "doc.set", set("three", 1)).await.unwrap()["version"], 2);
+    drop(core);
+    let core = start_on(&root);
+    assert_eq!(serde_json::to_value(&core.lock().docs["app"]).unwrap(), json!({"value": "three", "version": 2}));
+    drop(core);
+    remove_root(&root);
+}
+
+/// Another program stands in the agent's place: the agent's old reports, read once more after a crash,
+/// do not make it the agent; a report that is new after a restart does.
+#[test]
+fn only_a_new_report_makes_what_is_in_front_the_agent() {
+    for (previous, takes_text) in [("crash", false), ("handover", true)] {
+        let (core, root) = test_core();
+        let id = new_terminal(&core);
+        let front = |pid| {
+            let argv = vec!["x".to_string()];
+            Some(crate::foreground::Foreground { pid, name: "x".into(), argv, cwd: "/".into() })
+        };
+        let mut st = core.lock();
+        let t = st.reg.terminals.get_mut(&id).unwrap();
+        (t.holder, t.reported, t.reporter, t.foreground) = (Some("fake".into()), true, Some(7), front(8));
+        std::fs::write(core.snapshot_path(id), Screen::new(80, 24, 1 << 20).snapshot().unwrap()).unwrap();
+        let held = proto::HeldTerminal { id, pid: 1, cols: 80, rows: 24, exit: None, raw_offset: 0, saved_offset: 0 };
+        let welcome = proto::Welcome {
+            version: proto::VERSION,
+            instance: "fake".into(),
+            pid: 0,
+            build: crate::client::build_id(),
+            previous: previous.into(),
+            terminals: vec![held],
+        };
+        core.adopt(&mut st, &welcome, HashMap::from([(id, b"\x1b]7501;state=idle\x1b\\".to_vec())]));
+        core.foreground_is(&mut st, id, front(8));
+        assert_eq!(!crate::foreground::agent_left(&st.reg.terminals[&id]), takes_text, "{previous}");
+        drop(st);
+        drop(core);
+        remove_root(&root);
+    }
+}

@@ -1186,4 +1186,63 @@ mod tests {
         desk.press(UP);
         assert_eq!(desk.next(), UP, "neither Enter nor the note again");
     }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn a_note_and_a_report_wait_while_another_program_stands_in_the_agents_place() {
+        let desk = Desk::new(0.0);
+        let front = |pid: i32, name: &str| {
+            let argv = vec![name.to_string()];
+            let now = crate::foreground::Foreground { pid, name: name.into(), argv, cwd: "/".into() };
+            desk.core.foreground_is(&mut desk.core.lock(), desk.parent, Some(now));
+            desk.core.changed.notify_waiters();
+        };
+        let kid = crate::terminals::address(desk.kid);
+        let report =
+            || desk.core.send_from(Some(crate::input::Asker::Child(desk.kid)), desk.parent, "finished", false, None);
+        front(7, "claude"); // who reported idle
+        front(8, "vim");
+        desk.say(desk.kid, "blocked");
+        assert_eq!(report().await.err().map(|e| e.kind).as_deref(), Some("at_shell"));
+        tokio::time::sleep(Duration::from_secs(600)).await;
+        assert!(desk.typed.try_recv().is_err(), "typed into another program");
+        assert!(desk.delivering(), "the note still waits");
+
+        front(9, "codex");
+        tokio::time::sleep(Duration::from_secs(600)).await;
+        assert!(desk.typed.try_recv().is_err(), "an agent that said nothing yet may be anything");
+        desk.say(desk.parent, "working");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(desk.next(), format!("<h0x>{kid} is blocked (waiting). See: h0x-core read {kid}</h0x>"));
+        assert_eq!(desk.next(), "\r");
+        front(9, "codex");
+        assert!(report().await.is_ok());
+        assert_eq!((desk.next(), desk.next()), ("finished".into(), "\r".into()));
+        tokio::time::sleep(Duration::from_secs(600)).await;
+        assert!(desk.typed.try_recv().is_err() && !desk.delivering(), "told once");
+    }
+
+    /// As when its holder is slow to say, or the first program of a pipe has ended.
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn not_knowing_what_is_in_front_does_not_bring_the_agent_back() {
+        let desk = Desk::new(0.0);
+        let front = |pid: Option<i32>| {
+            let argv = vec!["x".to_string()];
+            let now = pid.map(|pid| crate::foreground::Foreground { pid, name: "x".into(), argv, cwd: "/".into() });
+            desk.core.foreground_is(&mut desk.core.lock(), desk.parent, now);
+            desk.core.changed.notify_waiters();
+        };
+        front(Some(7)); // who reported idle
+        front(Some(8));
+        desk.say(desk.kid, "blocked");
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert!(desk.typed.try_recv().is_err() && desk.delivering());
+        front(None);
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert_eq!(desk.typed.try_recv().ok(), None, "typed into whatever runs there");
+        front(Some(7));
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert!(desk.next().contains("is blocked"), "the agent has the terminal back");
+    }
 }

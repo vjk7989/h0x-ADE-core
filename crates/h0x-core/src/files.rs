@@ -250,4 +250,90 @@ mod tests {
         assert_eq!((r.text.as_str(), r.first, r.last, r.lines), ("", 1, 0, 0));
         assert_eq!(lines("1\n", 3, 1, 100).err().map(|e| e.kind), Some("invalid_params".into()));
     }
+
+    #[cfg(windows)]
+    #[test]
+    fn read_only_files_linked_targets_and_new_files_have_the_rights_they_should() {
+        let dir = std::env::temp_dir().join(format!("h0x-core-files-{}", crate::platform::random_hex()));
+        let real = dir.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        // Its access list without the path in front of it.
+        let rights = |path: &Path| {
+            let out = std::process::Command::new("icacls").arg(path).output().unwrap();
+            assert!(out.status.success(), "{out:?}");
+            let shown = String::from_utf8_lossy(&out.stdout).replace(&path.display().to_string(), "");
+            shown.split_whitespace().map(String::from).collect::<Vec<_>>()
+        };
+        let owner_only = |path: &Path| {
+            let args = ["/inheritance:r", "/grant:r", "*S-1-3-4:F"];
+            assert!(std::process::Command::new("icacls").arg(path).args(args).output().unwrap().status.success());
+        };
+        let read_only = |path: &Path| std::fs::metadata(path).unwrap().permissions().readonly();
+
+        let fixed = real.join("fixed.txt");
+        std::fs::write(&fixed, "old").unwrap();
+        owner_only(&fixed);
+        let mut attributes = std::fs::metadata(&fixed).unwrap().permissions();
+        attributes.set_readonly(true);
+        std::fs::set_permissions(&fixed, attributes).unwrap();
+        let own = rights(&fixed);
+        // Windows itself refuses to replace it.
+        let holds = if swap_in(&fixed, b"new").is_ok() { "new" } else { "old" };
+        assert_eq!((std::fs::read_to_string(&fixed).unwrap().as_str(), read_only(&fixed)), (holds, true));
+        assert_eq!(rights(&fixed), own);
+
+        // Windows allows file links only to some users; a junction to the folder goes for everyone.
+        let (target, link, junction) = (real.join("target.txt"), dir.join("link.txt"), dir.join("junction"));
+        std::fs::write(&target, "old").unwrap();
+        owner_only(&target);
+        let made =
+            std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&junction).arg(&real).output().unwrap();
+        assert!(made.status.success(), "{made:?}");
+        let linked = std::os::windows::fs::symlink_file(&target, &link).is_ok();
+        for through in [junction.join("target.txt")].into_iter().chain(linked.then(|| link.clone())) {
+            let text = through.display().to_string();
+            swap_in(&through, text.as_bytes()).unwrap();
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), text);
+            assert_eq!(rights(&target), own, "{text}");
+        }
+        assert!(!linked || link.is_symlink(), "the link stays a link");
+
+        let (plain, new) = (real.join("plain.txt"), real.join("new.txt"));
+        std::fs::write(&plain, "").unwrap();
+        swap_in(&new, b"x").unwrap();
+        assert_eq!(rights(&new), rights(&plain), "as the folder gives them");
+        assert_eq!(std::fs::read_dir(&real).unwrap().count(), 4, "no temporary file left");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_replaced_file_keeps_its_mode_and_group_also_in_a_folder_that_sets_another() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt, chown};
+        let dir = std::env::temp_dir().join(format!("h0x-core-files-{}", crate::platform::random_hex()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut groups = [0; 64];
+        let n = unsafe { libc::getgroups(64, groups.as_mut_ptr()) }.max(0) as usize;
+        let own = unsafe { libc::getegid() };
+        // With one group only, the folder's is the file's.
+        let other = groups[..n].iter().copied().find(|g| *g != own && chown(&dir, None, Some(*g)).is_ok());
+        let folder = other.unwrap_or(own);
+        chown(&dir, None, Some(folder)).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o2770)).unwrap();
+        let file = dir.join("file");
+        for mode in [0o444, 0o640, 0o600, 0o2755, 0o777] {
+            let _ = std::fs::remove_file(&file);
+            std::fs::write(&file, "old").unwrap();
+            chown(&file, None, Some(own)).unwrap();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
+            swap_in(&file, b"new").unwrap();
+            let now = std::fs::metadata(&file).unwrap();
+            assert_eq!((now.mode() & 0o7777, now.gid()), (mode, own), "{mode:o}");
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), "new");
+        }
+        swap_in(&dir.join("new"), b"x").unwrap();
+        assert_eq!(std::fs::metadata(dir.join("new")).unwrap().gid(), folder, "a new file is the folder's");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2, "no temporary file left");
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

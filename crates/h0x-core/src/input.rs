@@ -971,4 +971,129 @@ mod tests {
         drop(core);
         let _ = std::fs::remove_dir_all(root);
     }
+
+    #[test]
+    fn mouse_moves_and_focus_reports_are_not_typing() {
+        let typed_first = |bytes: &[&[u8]]| {
+            let mut g = Gate::default();
+            for part in bytes {
+                assert_eq!(g.viewer(part, true), *part, "it still reaches the program");
+            }
+            g.last_human.is_some()
+        };
+        for passive in [
+            &b"\x1b[I"[..],
+            b"\x1b[O",
+            b"\x1b[<35;1;1M",
+            b"\x1b[<35;300;120m",
+            b"\x1b[<63;5;5M",   // with shift, alt and ctrl
+            b"\x1b[MC!!",       // 32 + 35, at 1;1
+            b"\x1b[M_\xff\xff", // with every modifier, at the far corner
+            b"\x1b[<35;1;1M\x1b[<35;2;1M\x1b[I\x1b[MC!!",
+        ] {
+            assert!(!typed_first(&[passive]), "{passive:?}");
+        }
+        for active in [
+            &[&b"\x1b[<0;1;1M"[..]][..], // a press, its release, a drag, the wheel, an extra button
+            &[b"\x1b[<0;1;1m"],
+            &[b"\x1b[<32;1;1M"],
+            &[b"\x1b[<64;1;1M"],
+            &[b"\x1b[<99;1;1M"],
+            &[b"\x1b[<163;1;1M"],
+            &[b"\x1b[M !!"],
+            &[b"\x1b[M@!!"],
+            &[b"\x1b[I", b"a"],
+            &[b"\x1b[Ia"],
+            &[b"\x1b[<35;1;1M\r"],
+            &[b"\x1b[A"],
+            &[b"\x1b"],
+            &[b"\x1b[<35;1"], // not whole: it may become anything
+            &[b"\x1b[MC!"],
+            &[b"\x1b[<;1;1M"],
+            &[b"\x1b[<M"],
+            &[b"\x1b[200~", b"\x1b[I"], // pasted text
+        ] {
+            assert!(typed_first(active), "{active:?}");
+        }
+
+        // Neither a note nor a draft waits longer for them, and none counts as a person's key while an agent types.
+        let mut g = Gate::default();
+        g.viewer(b"hey", true);
+        let (at, draft) = (g.last_human, g.draft);
+        g.viewer(b"\x1b[<35;1;1M\x1b[O", true);
+        assert_eq!((g.last_human, g.draft, g.draft_ended), (at, draft, false));
+        g.viewer(b"\r", true);
+        g.viewer(b"\x1b[<35;2;1M", true);
+        assert!(g.draft_ended && g.wait(Duration::from_secs(3), true) <= PASTE_GAP);
+        g.set_busy(true);
+        assert!(g.viewer(b"\x1b[I", true).is_empty());
+        assert!(!g.has_held());
+        assert_eq!(g.set_busy(false), b"\x1b[I", "held, not dropped");
+    }
+
+    /// A shell whose agent ended, or the agent itself, in front: what a send and an interrupt make of it.
+    #[tokio::test(start_paused = true)]
+    async fn a_send_and_an_interrupt_treat_the_prompt_an_agent_left_as_a_shell() {
+        use proto::{FOREGROUND, INPUT, frame};
+        let root = crate::platform::test_scratch().join(format!("h0x-core-input-{}", crate::platform::random_hex()));
+        let paths = crate::paths::Paths {
+            socket: root.join("core.sock"),
+            holder_socket: root.join("holder.sock"),
+            state: root.clone(),
+            config: root.join("config.toml"),
+        };
+        paths.create_dirs().unwrap();
+        let info = crate::api::CoreInfo { id: "here".into(), name: "here".into() };
+        let core = Core::start(paths, info).unwrap();
+        for (name, shell) in [("zsh", true), ("pwsh.exe", true), ("claude", false)] {
+            let (link, frames) = crate::runtime::Link::fake(name);
+            let id = {
+                let mut st = core.lock();
+                let new = crate::terminals::NewTerminal { argv: vec![name.into()], ..Default::default() };
+                let id = st.reg.create(new, 0).unwrap();
+                st.screens.insert(id, ghostty_vt::Terminal::new(80, 24, 1 << 16));
+                st.holders.push(link);
+                let t = st.reg.terminals.get_mut(&id).unwrap();
+                (t.holder, t.pid, t.reported, t.reporter) = (Some(name.into()), Some(7), true, Some(7));
+                let argv = vec![name.to_string()];
+                t.foreground = Some(crate::foreground::Foreground { pid: 7, name: name.into(), argv, cwd: "/".into() });
+                id
+            };
+            let start = tokio::time::Instant::now();
+            let sent = core.send(id, "ls", false, None).await.map_err(|e| e.message).unwrap();
+            assert_eq!(sent.started, (!shell).then_some(false), "{name}: a shell reports no start");
+            assert_eq!(start.elapsed() < started_window(), shell, "{name}: nor is one waited for");
+            assert_eq!(
+                frames.try_iter().collect::<Vec<_>>(),
+                [&b"ls"[..], b"\r"].map(|b| frame(INPUT, id, b)),
+                "{name}"
+            );
+
+            // The shell runs a job until ctrl+c arrives.
+            let mut typed = Vec::new();
+            let answering = async {
+                loop {
+                    for f in frames.try_iter() {
+                        if f[0] == FOREGROUND {
+                            let front = if typed.is_empty() { 99 } else { 7 };
+                            for asked in core.lock().foreground.remove(&id).unwrap_or_default() {
+                                let _ = asked.send(front);
+                            }
+                        } else {
+                            typed.push(f);
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            };
+            let (outcome, key) = tokio::select! {
+                done = core.interrupt(id, Duration::from_secs(2)) => done.map_err(|e| e.message).unwrap(),
+                () = answering => unreachable!(),
+            };
+            assert!(matches!(outcome, Interrupted::Stopped), "{name}");
+            assert_eq!(key, if shell { "ctrl+c" } else { "esc" }, "{name}");
+        }
+        drop(core);
+        let _ = std::fs::remove_dir_all(root);
+    }
 }

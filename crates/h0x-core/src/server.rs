@@ -702,4 +702,18 @@ mod tests {
             })
             .await;
     }
+
+    #[test]
+    fn a_run_is_cancelled_with_its_caller_only_when_it_waits() {
+        use serde_json::json;
+        let mut sends = Sends::default();
+        let mut run = |wait: Value| {
+            sends.track(&json!({"id": 1, "method": "terminal.run", "params": {"argv": ["x"], "wait": wait}}))
+        };
+        let waits = run(json!(true));
+        let others = [json!(false), Value::Null, json!("true"), json!(1)].map(&mut run);
+        drop(sends);
+        assert!(waits.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(others.iter().all(|c| !c.load(std::sync::atomic::Ordering::Relaxed)));
+    }
 }

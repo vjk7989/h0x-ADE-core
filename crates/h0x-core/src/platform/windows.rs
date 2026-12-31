@@ -2078,6 +2078,95 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    #[test]
+    fn what_stands_in_the_place_of_our_own_folder_is_refused_and_left_as_it_is() {
+        let root = std::env::temp_dir().join(format!("h0x-core-own-{}", crate::platform::random_hex()));
+        let (ours, file, junction) = (root.join("ours"), root.join("file"), root.join("junction"));
+        super::make_own_dir(&ours).unwrap();
+        std::fs::write(&file, "kept").unwrap();
+        // Even to a folder that is this account's alone.
+        let made = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&junction).arg(&ours).output();
+        assert!(made.unwrap().status.success());
+        for taken in [&file, &junction] {
+            assert!(!super::only_ours(taken), "{}", taken.display());
+            let refused = super::make_own_dir(taken).unwrap_err();
+            assert_eq!(refused.kind(), std::io::ErrorKind::PermissionDenied, "{}", taken.display());
+        }
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "kept");
+        std::fs::write(ours.join("tool.exe"), "x").unwrap();
+        super::make_own_dir(&ours).unwrap();
+        assert!(ours.join("tool.exe").exists(), "what an install left in it stays");
+        let _ = std::fs::remove_dir(junction);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn names_from_before_a_salt_change_are_found_whatever_else_the_list_of_old_salts_holds() {
+        let root = std::env::temp_dir().join(format!("h0x-core-salt-{}", crate::platform::random_hex()));
+        let state = root.join("h0x-core").join("default");
+        let old = root.join("h0x-core").join("pipe-salt.old");
+        std::fs::create_dir_all(&state).unwrap();
+        let salt = || read_pipe_salt(&state).unwrap();
+        let older = |tag: &str| super::older_names(&state, &format!("a-{}-{tag}", salt()));
+        assert!(super::older_names(&state, "a-b").is_empty(), "no salt at all");
+        ensure_pipe_salt(&state).unwrap();
+        assert!(older("none").is_empty(), "never changed");
+        let mut found = Vec::new();
+        for (n, damage) in [&b""[..], b"", b"\r\nshort\n\n", b"cut in the midd", b"\xff\xfe\n"].into_iter().enumerate()
+        {
+            let mut list = std::fs::read(&old).unwrap_or_default();
+            list.extend_from_slice(damage);
+            if !damage.is_empty() {
+                std::fs::write(&old, list).unwrap();
+            }
+            let before = salt();
+            let socket = PathBuf::from(format!(r"\\.\pipe\h0x-core-t-{before}-{}.sock", crate::platform::random_hex()));
+            let _held = busy_pipe(&socket);
+            super::leave_taken_name(&state, &socket).unwrap();
+            assert_ne!(salt(), before);
+            found.push(format!("a-{before}-x"));
+            assert_eq!(older("x"), found, "change {n}, after {:?}", String::from_utf8_lossy(damage));
+        }
+        std::fs::remove_file(&old).unwrap();
+        assert!(older("x").is_empty(), "a missing list is no list");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Pipes of others under our holders' names: core starts after one shared wait, and what they may run stays.
+    #[test]
+    fn busy_pipes_under_holder_names_hold_up_a_start_once_and_end_nothing() {
+        use crate::runtime::Core;
+        let tag = crate::platform::random_hex();
+        let root = std::env::temp_dir().join(format!("h0x-core-held-{tag}"));
+        let pipe = |end: &str| PathBuf::from(format!(r"\\.\pipe\h0x-core-held-{tag}{end}.sock"));
+        let paths = || crate::paths::Paths {
+            socket: pipe(""),
+            holder_socket: pipe(".holder"),
+            state: root.join("state"),
+            config: root.join("config.toml"),
+        };
+        paths().create_dirs().unwrap();
+        let mut reg = crate::terminals::Registry::default();
+        let new = crate::terminals::NewTerminal { argv: vec!["x".into()], ..Default::default() };
+        let id = reg.create(new, 0).unwrap();
+        reg.terminals.get_mut(&id).unwrap().holder = Some("out of reach".into());
+        std::fs::write(root.join("state").join("terminals.json"), serde_json::to_vec(&reg).unwrap()).unwrap();
+        let _held: Vec<_> = (0..4).map(|n| busy_pipe(&pipe(&format!(".holder.0000000{n}")))).collect();
+        let start = std::time::Instant::now();
+        let info = crate::api::CoreInfo { id: "test".into(), name: "test".into() };
+        let core = Core::start(paths(), info).unwrap();
+        let took = start.elapsed();
+        assert!(took < Duration::from_secs(4), "four pipes, one wait of 2 s: {took:?}");
+        {
+            let st = core.lock();
+            assert_eq!(st.disconnected.len(), 4, "each is tried again");
+            assert!(st.reg.terminals[&id].is_live());
+            assert_eq!(st.reachable(id).unwrap_err().kind, "unavailable");
+        }
+        drop(core);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     /// The pipe io tests count handles and time reads: one at a time.
     static PIPE_IO: std::sync::Mutex<()> = std::sync::Mutex::new(());
 

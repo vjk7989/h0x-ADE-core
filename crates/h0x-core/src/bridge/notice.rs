@@ -441,4 +441,35 @@ mod tests {
         assert_eq!(finished(&format!("{} {key}", "x".repeat(195))), format!("{} [re…", "x".repeat(195)));
         assert_eq!(finished(""), "");
     }
+
+    #[test]
+    fn an_event_that_came_together_with_the_reply_becomes_a_notice() {
+        let name = format!("h0x-core-test-{}", crate::platform::random_hex());
+        let root = crate::platform::test_scratch().join(&name);
+        let socket =
+            if cfg!(windows) { std::path::Path::new(r"\\.\pipe\").join(&name) } else { root.join("core.sock") };
+        let paths = Paths {
+            socket,
+            holder_socket: root.join("holder.sock"),
+            state: root.clone(),
+            config: root.join("config.toml"),
+        };
+        paths.create_dirs().unwrap();
+        let listener = crate::platform::listen(&paths.socket).unwrap();
+        std::thread::spawn(move || {
+            let mut stream = listener.incoming().next().unwrap().unwrap();
+            std::io::BufRead::read_line(&mut std::io::BufReader::new(&stream), &mut String::new()).unwrap();
+            let reply = json!({"jsonrpc": "2.0", "id": 1, "result": {"terminals": snapshot()}});
+            let asks = event("status", "t1", status("blocked", "Allow?"));
+            let fails = event("status", "m/t2", status("error", ""));
+            std::io::Write::write_all(&mut stream, format!("{reply}\n{asks}\n{fails}\n").as_bytes()).unwrap();
+            // Open until the other side has read it all and leaves.
+            let _ = std::io::Read::read(&mut stream, &mut [0]);
+        });
+        let (tell, told) = std::sync::mpsc::channel();
+        std::thread::spawn(move || watch(&paths, 10_000, |notice| tell.send(notice).unwrap()));
+        let next = || told.recv_timeout(std::time::Duration::from_secs(10)).expect("a notice");
+        assert_eq!(kinds(vec![next(), next()]), [("t1".into(), Kind::NeedsYou), ("m/t2".into(), Kind::Error)]);
+        let _ = std::fs::remove_dir_all(root);
+    }
 }

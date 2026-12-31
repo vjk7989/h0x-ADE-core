@@ -2003,3 +2003,149 @@ async fn a_dialed_machine_waits_only_on_the_terminal_never_on_its_children() {
     drop(core);
     let _ = std::fs::remove_dir_all(root);
 }
+
+/// Only one direction of a line may break: what can't be sent any more ends it.
+/// (A test on Windows cannot close only the reading end: a read under way keeps it open.)
+#[cfg(unix)]
+#[tokio::test]
+async fn a_line_that_can_only_be_heard_is_given_up_with_the_calls_on_it() {
+    let (core, root, machine) = here_with_rohan("half-line");
+    let mut there = There::new(&core, &machine).await;
+    let line = match &core.lock().lines[&machine.id] {
+        LineState::Connected(line) => line.clone(),
+        _ => panic!("connected"),
+    };
+    // Nobody reads there any more, but its end still talks.
+    let (gone, _) = io::pipe().unwrap();
+    there.heard = tokio::process::ChildStdout::from_std(std::process::ChildStdout::from(Owned::from(gone))).unwrap();
+    let call = line.call("rohan", "terminal.get", json!({"terminal": "t1"}), Duration::from_secs(60));
+    let failed = tokio::time::timeout(Duration::from_secs(10), call).await.expect("not at its deadline").unwrap_err();
+    assert!(line_lost(&failed), "{}", failed.message);
+    tokio::time::timeout(Duration::from_secs(10), &mut there.task).await.expect("the line closes").unwrap();
+    assert!(!matches!(core.lock().lines[&machine.id], LineState::Connected(_)), "it is dialed again");
+    drop((core, there));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn a_machine_that_dialed_in_twice_is_known_on_both_lines() {
+    let (core, root, _) = here_with_rohan("two-lines");
+    let hello = json!({"core": {"id": "their-id", "name": "desk"}});
+    let [old, new, plain] = [(); 3].map(|()| Arc::new(Conn::default()));
+    peer_joined(&core, &old, &hello);
+    peer_joined(&core, &new, &hello);
+    let caller = |conn| from_peer(&core, Some(conn), json!({"caller": "their-id/t3"}))["caller"].take();
+    let known = || [&old, &new, &plain].map(|conn| (is_peer(conn), caller(conn)));
+    let both = [(true, json!("desk/t3")), (true, json!("desk/t3")), (false, json!("their-id/t3"))];
+    assert_eq!(known(), both);
+    peer_left(&core, &new);
+    assert_eq!(known(), both, "what is still on its way over the old one is no person's here");
+    drop(core);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn a_run_there_is_given_up_with_its_caller_only_when_it_waits() {
+    let (frames, mut rx) = mpsc::unbounded_channel();
+    let line = Line::new(frames, &json!({}));
+    for wait in [true, false] {
+        let left = Arc::new(AtomicBool::new(true));
+        let params = json!({"argv": ["x"], "wait": wait});
+        let call = line.call("away", "terminal.run", params, Duration::from_millis(500));
+        let failed = crate::server::SEND_CANCELLED.scope(left, call).await.unwrap_err();
+        assert_eq!(failed.kind, if wait { "cancelled" } else { "unavailable" });
+        let told = std::iter::from_fn(|| rx.try_recv().ok()).collect::<Vec<_>>();
+        assert_eq!(told.len(), 2, "the call, and that nobody waits for it");
+    }
+}
+
+/// 200 notes are being typed when more arrive: those push typed ones out of the queue.
+#[tokio::test]
+async fn notes_that_arrive_while_a_full_queue_is_typed_follow_once() {
+    let (core, root, machine) = here_with_rohan("full-queue");
+    let (id, typed) = reachable_from_rohan(&core, Some("working"), &["claude"]);
+    let (frames, _rx) = mpsc::unbounded_channel();
+    let line = Line::new(frames, &json!({}));
+    let note = |text: String| from_machine(core.clone(), machine.clone(), line.clone(), note_from(id, "t7", &text));
+    let block = |text: String| format!("<h0x from=\"rohan/t7\">{text}</h0x>");
+    for n in 0..200 {
+        note(n.to_string()).await;
+    }
+    let jobs = core.jobs_rx.lock().unwrap().take().unwrap();
+    tokio::spawn(core.clone().run_jobs(jobs));
+    let mut got = Vec::new();
+    let start = std::time::Instant::now();
+    let mut added = false;
+    while got.len() < 4 {
+        assert!(start.elapsed() < Duration::from_secs(10), "{} writes", got.len());
+        got.extend(typed.try_recv());
+        if got.len() == 1 && !added {
+            added = true;
+            // Between the paste and its Enter. One says what a typed one said.
+            for text in ["199", "a", "b"] {
+                note(text.into()).await;
+            }
+            assert_eq!(waiting_notes(&core, id).len(), 200);
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let text = |notes: Vec<String>| notes.into_iter().map(block).collect::<Vec<_>>().join("\n");
+    let all = [text((0..200).map(|n| n.to_string()).collect()), text(vec!["199".into(), "a".into(), "b".into()])];
+    assert_eq!(got, all.iter().flat_map(|text| typed_and_sent(id, text)).collect::<Vec<_>>());
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(waiting_notes(&core, id).is_empty() && typed.try_recv().is_err());
+    drop(core);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn only_the_machine_that_does_not_answer_loses_its_working_statuses() {
+    let (core, root, machine) = here_with_rohan("silent-one");
+    let other = Machine { name: "other".into(), id: "third".into(), ..machine.clone() };
+    core.lock().machines.push(other.clone());
+    let terminal = |address: &str, state: &str, word: &str| {
+        let status = json!({"state": word, "app": "", "title": "", "msg": ""});
+        json!({"address": address, "state": state, "status": status, "records": {"a": status}, "reported": true})
+    };
+    let list = || {
+        vec![
+            terminal("t1", "live", "working"),
+            terminal("t2", "live", "blocked"),
+            terminal("t3", "finished", "working"),
+        ]
+    };
+    mirror_replace(&core, &machine, list());
+    mirror_replace(&core, &other, list());
+    let words = |id: &str| -> Vec<Value> {
+        core.lock().mirrors[id]
+            .values()
+            .map(|t| json!([t["status"]["state"], t["records"].as_object().unwrap().len()]))
+            .collect()
+    };
+    let before = json!([["working", 1], ["blocked", 1], ["working", 1]]);
+    let conn = Arc::new(Conn::default());
+    conn.with(|out| out.open(1));
+    core.subscribe(&mut core.lock(), Filter::default(), Sink::Framed { conn: conn.clone(), channel: 1 });
+    let told = || {
+        let mut bytes = Vec::new();
+        while let Some(frame) = conn.outbox().next_frame() {
+            bytes.extend_from_slice(&frame[wire::HEADER..]);
+        }
+        let lines = String::from_utf8(bytes).unwrap();
+        lines
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap()["params"]["terminal"].take())
+            .collect::<Vec<_>>()
+    };
+    for (round, events) in [(0, vec![json!("rohan/t1")]), (1, vec![])] {
+        forget_working(&core, &mut core.lock(), &machine.id);
+        assert_eq!(json!(words(&machine.id)), json!([[null, 0], ["blocked", 1], ["working", 1]]));
+        assert_eq!(json!(words(&other.id)), before, "it still answers");
+        assert_eq!(told(), events, "dialed in vain {round} times before");
+    }
+    forget_working(&core, &mut core.lock(), "nobody");
+    mirror_replace(&core, &machine, list());
+    assert_eq!(json!(words(&machine.id)), before, "back as it says");
+    drop(core);
+    let _ = std::fs::remove_dir_all(root);
+}

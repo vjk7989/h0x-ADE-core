@@ -1558,3 +1558,44 @@ fn a_wake_types_the_resume_line_once_and_not_for_an_agent_that_had_ended() {
     assert_eq!(resumed(), format!("--resume {}|", IDS[0]));
     assert_eq!(answers(&s, &ts[1], "'a-shell'"), "a-shell");
 }
+
+/// Another program took core's pipe name while core was gone: the next core moves to a new name
+/// and finds what the holder from before still runs, also after one more restart.
+#[test]
+fn a_core_whose_name_is_taken_moves_off_it_and_finds_its_old_terminals() {
+    use std::os::windows::io::FromRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::PIPE_ACCESS_DUPLEX;
+    use windows_sys::Win32::System::Pipes::{CreateNamedPipeW, PIPE_TYPE_BYTE};
+    let s = Session::new();
+    // The holder must not bring a core back by itself here.
+    let out = cmd(&s.name, &s.root).env("H0X_CORE_HOLDER_GRACE_MS", "300000").args(["server", "start"]).output();
+    let core: Value = serde_json::from_slice(&out.unwrap().stdout).unwrap();
+    let t = s.bg(&["powershell.exe", "-NoProfile"]);
+    s.shows(&t, "PS ");
+    let program = s.json(&["get", &t])["pid"].clone();
+    let state = s.root.join("state").join("h0x-core");
+    let salt = || std::fs::read_to_string(state.join("pipe-salt")).unwrap();
+    let before = salt();
+    let pid = core["pid"].as_u64().unwrap();
+    assert!(Command::new("taskkill").args(["/F", "/PID", &pid.to_string()]).output().unwrap().status.success());
+    wait_until("the core is gone", || !alive(pid));
+
+    let name = std::fs::read_to_string(state.join(&s.name).join("core.lock")).unwrap();
+    assert!(name.contains(&s.name) && name.contains(before.trim()), "{name}");
+    let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
+    let taken = unsafe {
+        CreateNamedPipeW(wide.as_ptr(), PIPE_ACCESS_DUPLEX, PIPE_TYPE_BYTE, 1, 512, 512, 0, std::ptr::null())
+    };
+    assert_ne!(taken as isize, -1);
+    let _taken = unsafe { std::os::windows::io::OwnedHandle::from_raw_handle(taken as _) };
+    let _busy = std::fs::OpenOptions::new().read(true).write(true).open(&name).unwrap();
+
+    for restarted in [false, true] {
+        s.json(&["server", if restarted { "restart" } else { "start" }]);
+        assert_ne!(salt(), before);
+        assert_eq!(std::fs::read_to_string(state.join("pipe-salt.old")).unwrap().trim(), before.trim());
+        let found = s.json(&["get", &t]);
+        assert_eq!((&found["state"], &found["pid"]), (&json!("live"), &program), "restarted: {restarted}: {found}");
+        assert_eq!(answers(&s, &t, "'still here'"), "still here");
+    }
+}
