@@ -177,7 +177,7 @@ impl Core {
                     let fresh = || notification("missed", self.snapshot(st, &sub.filter));
                     conn.with(|out| {
                         if !out.data_lines(*channel, line.as_bytes()) {
-                            out.data(*channel, fresh().as_bytes());
+                            out.data_replacing(*channel, fresh().as_bytes());
                         }
                     });
                     true
@@ -210,7 +210,7 @@ impl Core {
                 Sink::Framed { conn, channel } => {
                     conn.with(|out| {
                         if !out.data_lines(*channel, line.as_bytes()) {
-                            out.data(*channel, line.as_bytes());
+                            out.data_replacing(*channel, line.as_bytes());
                         }
                     });
                     true

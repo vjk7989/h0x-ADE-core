@@ -12,16 +12,21 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::{self, Write};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Semaphore, mpsc, oneshot};
 
 /// A viewer here that a stream there goes to: its connection and channel.
 type Sink = (Arc<Conn>, u32);
 /// A pending reply, its stream sink and whether resize support is required.
 type Waiting = (oneshot::Sender<Value>, Option<(Sink, bool)>);
+
+// Per added machine, each far above what real use reaches.
+const MAX_MIRRORED_TERMINALS: usize = 10_000;
+const MAX_MIRROR_BYTES: usize = 4 * wire::MAX_PAYLOAD;
+const MAX_CALLS_PER_MACHINE: usize = 256;
 
 mod viewers;
 #[cfg(test)]
@@ -47,6 +52,8 @@ pub struct Line {
     /// The events subscription that keeps this machine's mirror: its call id,
     /// then its channel, and a line of events not yet whole.
     mirror: Mutex<(u64, Option<u32>, Vec<u8>)>,
+    /// The mirror's size when last measured, plus the event bytes since.
+    mirrored: AtomicUsize,
     /// What the core there said it can do (its `hello`).
     features: Vec<String>,
     closed: AtomicBool,
@@ -63,6 +70,7 @@ impl Line {
             streams: Mutex::default(),
             next: AtomicU64::new(2),
             mirror: Mutex::default(),
+            mirrored: AtomicUsize::new(0),
         })
     }
 
@@ -242,7 +250,21 @@ pub fn keep_up(core: &Arc<Core>, id: String) {
     }
 }
 
-pub fn forget(core: &Core, st: &mut State, id: &str) {
+pub fn forget(core: &Core, st: &mut State, gone: &Machine) {
+    let id = gone.id.as_str();
+    // Its say over terminals here, and what waits to go to it or be typed from it, end with it.
+    let mut revoked = false;
+    for t in st.reg.terminals.values_mut() {
+        revoked |= t.afar.remove(id);
+    }
+    if revoked {
+        core.save(st);
+    }
+    st.machine_outbox.remove(id);
+    st.afar_notes.retain(|_, notes| {
+        notes.retain(|note| crate::notes::after_machine(note, &gone.name).is_none());
+        !notes.is_empty()
+    });
     for (address, record) in st.mirrors.remove(id).unwrap_or_default() {
         core.deliver(st, "removed", &address, json!({}), &record, Some(&record));
     }
@@ -367,7 +389,10 @@ async fn hold(core: &Arc<Core>, m: &Machine, mut d: crate::machines::Dialed) {
     // Silence is no bytes at all: a big frame on a slow link keeps flowing.
     let heard = wire::Heard::default();
     let mut stdout = heard.watch(&mut d.stdout);
+    // Dropped with this task (the machine removed), it cancels its sends and waits.
     let mut sends = crate::server::Sends::default();
+    let calls = Arc::new(Semaphore::new(MAX_CALLS_PER_MACHINE));
+    let mut refused = false;
     loop {
         let (channel, kind, payload) = tokio::select! {
             frame = wire::read_frame(&mut stdout) => match frame {
@@ -394,18 +419,38 @@ async fn hold(core: &Arc<Core>, m: &Machine, mut d: crate::machines::Dialed) {
                     }
                     None => line.take_reply(message),
                     Some("$/cancelRequest") => sends.cancel(Some(&message["params"]["id"].to_string())),
+                    // Never waits: done here, so a burst of notes is no burst of calls.
+                    Some("notes") => from_machine(core.clone(), m.clone(), line.clone(), message).await,
                     Some(_) => {
+                        let Ok(permit) = calls.clone().try_acquire_owned() else {
+                            if !std::mem::replace(&mut refused, true) {
+                                let _ = writeln!(
+                                    io::stderr(),
+                                    "core: {} has too many calls open: more are refused",
+                                    m.name
+                                );
+                            }
+                            if let Some(id) = message.get("id") {
+                                let busy =
+                                    RpcError::new("unavailable", "too many calls open at once", "try again later");
+                                line.message(&crate::rpc::response(id.clone(), Err(busy)));
+                            }
+                            continue;
+                        };
                         let cancelled = sends.track(&message);
-                        drop(tokio::spawn(
-                            crate::server::SEND_CANCELLED
-                                .scope(cancelled, from_machine(core.clone(), m.clone(), line.clone(), message)),
-                        ));
+                        let call = from_machine(core.clone(), m.clone(), line.clone(), message);
+                        drop(tokio::spawn(crate::server::SEND_CANCELLED.scope(cancelled, async move {
+                            call.await;
+                            drop(permit);
+                        })));
                     }
                 }
             }
             (0, _) => {}
             (there, wire::DATA) if lock(&line.mirror).1 == Some(there) => {
-                mirror_events(core, m, &line, &payload);
+                if !mirror_events(core, m, &line, &payload) {
+                    break;
+                }
                 let _ = line.frames.send(wire::encode(there, wire::CREDIT, &(payload.len() as u32).to_le_bytes()));
             }
             (there, wire::DATA) => {
@@ -464,9 +509,13 @@ fn lost_notice(machine: &str) -> String {
 fn mirror_replace(core: &Core, m: &Machine, terminals: Vec<Value>) {
     let mut st = core.lock();
     let Some(name) = st.machines.iter().find(|current| current.id == m.id).map(|m| m.name.clone()) else { return };
+    if terminals.len() > MAX_MIRRORED_TERMINALS {
+        let _ = writeln!(io::stderr(), "core: {name} lists too many terminals: only {MAX_MIRRORED_TERMINALS} shown");
+    }
     let fresh: std::collections::BTreeMap<String, Value> = terminals
         .into_iter()
         .filter(|t| theirs(&t["address"]))
+        .take(MAX_MIRRORED_TERMINALS)
         .map(|t| localize_in(core, &st, &name, &[], t))
         .map(|t| (t["address"].as_str().unwrap_or_default().to_string(), t))
         .collect();
@@ -481,6 +530,12 @@ fn mirror_replace(core: &Core, m: &Machine, terminals: Vec<Value>) {
 }
 
 pub fn rename_mirror(core: &Core, st: &mut State, id: &str, old: &str, new: &str) {
+    // Queued notes carry its name, which is how removing it finds them.
+    for note in st.afar_notes.values_mut().flatten() {
+        if let Some(rest) = crate::notes::after_machine(note, old) {
+            *note = format!("<h0x from=\"{new}{rest}");
+        }
+    }
     let Some(records) = st.mirrors.remove(id) else { return };
     let mut renamed = std::collections::BTreeMap::new();
     for record in records.values() {
@@ -508,13 +563,18 @@ fn theirs(address: &Value) -> bool {
 }
 
 /// Event lines from a machine: applied to its mirror, passed on as seen from here.
-fn mirror_events(core: &Core, m: &Machine, line: &Line, payload: &[u8]) {
-    let lines: Vec<Vec<u8>> = {
+/// False: the machine sent more than is kept for one, and the line must close.
+fn mirror_events(core: &Core, m: &Machine, line: &Line, payload: &[u8]) -> bool {
+    let (lines, bytes): (Vec<Vec<u8>>, usize) = {
         let mut mirror = lock(&line.mirror);
         mirror.2.extend_from_slice(payload);
         let whole = mirror.2.iter().rposition(|b| *b == b'\n').map_or(0, |at| at + 1);
         let done: Vec<u8> = mirror.2.drain(..whole).collect();
-        done.split(|b| *b == b'\n').filter(|l| !l.is_empty()).map(<[u8]>::to_vec).collect()
+        if mirror.2.len() > wire::MAX_PAYLOAD {
+            let _ = writeln!(io::stderr(), "core: {} sent an event too long to keep: line closed", m.name);
+            return false;
+        }
+        (done.split(|b| *b == b'\n').filter(|l| !l.is_empty()).map(<[u8]>::to_vec).collect(), done.len())
     };
     for l in lines {
         let Ok(msg) = serde_json::from_slice::<Value>(&l) else { continue };
@@ -527,6 +587,16 @@ fn mirror_events(core: &Core, m: &Machine, line: &Line, payload: &[u8]) {
             _ => {}
         }
     }
+    // Measured only now and then: serializing the mirror costs.
+    if line.mirrored.fetch_add(bytes, Ordering::Relaxed) + bytes > MAX_MIRROR_BYTES {
+        let kept = core.lock().mirrors.get(&m.id).map_or(0, |r| r.values().map(|v| v.to_string().len()).sum());
+        line.mirrored.store(kept, Ordering::Relaxed);
+        if kept > MAX_MIRROR_BYTES {
+            let _ = writeln!(io::stderr(), "core: {}'s terminal records are too big to keep: line closed", m.name);
+            return false;
+        }
+    }
+    true
 }
 
 fn mirror_event(core: &Core, m: &Machine, p: Value) {
@@ -549,7 +619,14 @@ fn mirror_event(core: &Core, m: &Machine, p: Value) {
     let mirror = st.mirrors.entry(m.id.clone()).or_default();
     let (record, was) = match kind {
         "created" | "restarted" => {
+            let full = mirror.len() >= MAX_MIRRORED_TERMINALS;
+            if full && !mirror.contains_key(address) {
+                return;
+            }
             mirror.insert(address.into(), data.clone());
+            if !full && mirror.len() == MAX_MIRRORED_TERMINALS {
+                let _ = writeln!(io::stderr(), "core: {name} has many terminals: further new ones are not shown");
+            }
             (data.clone(), None)
         }
         "removed" => match mirror.remove(address) {
@@ -600,6 +677,8 @@ fn from_afar(machine: &str, params: &mut Value) {
     params["caller"] = caller.into();
     if let Some(p) = params.as_object_mut() {
         p.remove("force");
+        // Would wait on every child of the terminal here, not only the caller's own.
+        p.remove("children");
     }
 }
 
@@ -615,9 +694,15 @@ async fn from_machine(core: Arc<Core>, m: Machine, line: Arc<Line>, message: Val
         st.reg.terminals.get(&id).filter(|t| t.afar.contains(&m.id)).map(|_| id)
     });
     if method == "notes" {
-        if let (Some(id), Some(text)) = (parent, params["text"].as_str()) {
-            core.lock().afar_notes.entry(id).or_default().extend(crate::notes::afar_notes(&m.name, text));
-            let _ = core.jobs.send(crate::notes::Job::Notes(id));
+        if let (Some(id), Some(text)) = (parent, params["text"].as_str())
+            && core.notes_on()
+        {
+            let mut st = core.lock();
+            // Looked at again under this lock: the machine may just have been removed.
+            if st.reg.terminals.get(&id).is_some_and(|t| t.afar.contains(&m.id)) {
+                crate::notes::queue_afar(st.afar_notes.entry(id).or_default(), crate::notes::afar_notes(&m.name, text));
+                let _ = core.jobs.send(crate::notes::Job::Notes(id));
+            }
         }
         return;
     }

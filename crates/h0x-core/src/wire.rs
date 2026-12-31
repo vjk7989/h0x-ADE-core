@@ -265,6 +265,13 @@ impl Outbox {
         true
     }
 
+    /// What replaces a dropped backlog is queued whatever its size: a long list would never arrive.
+    pub fn data_replacing(&mut self, channel: u32, bytes: &[u8]) {
+        if let Some(s) = self.streams.get_mut(&channel) {
+            s.pending.extend(bytes);
+        }
+    }
+
     pub fn queued(&self, channel: u32) -> usize {
         self.streams.get(&channel).map_or(0, |s| s.pending.len())
     }
