@@ -19,7 +19,7 @@ fn failed_registry_and_stderr_writes_do_not_stop_persistence() {
     let started = s.json(&["run", "--bg", "--name", "during", "sleep", "600"]);
     let listed = s.json(&["machine", "ls"]);
     fs::remove_file(&tmp).unwrap();
-    assert!(started["pid"].is_u64(), "it runs, saved or not: {started}");
+    assert_eq!(started["state"], "live", "it runs, saved or not: {started}");
     assert!(listed["save_error"].as_str().unwrap().contains("the disk is full"), "{listed}");
     wait_until("failed registry save retried without another mutation", || {
         let saved: serde_json::Value =

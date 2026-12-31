@@ -1006,6 +1006,11 @@ fn on_a_paused_clock(f: &Fixture, listener: std::net::TcpListener, sent: &[u8], 
             for byte in trickle {
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 let _ = wr.write_all(&[*byte]).await;
+                // Time for the byte to arrive: idle, the clock would run on without it.
+                let sent = std::time::Instant::now();
+                while sent.elapsed() < Duration::from_millis(5) {
+                    tokio::task::yield_now().await;
+                }
             }
         };
         let mut heard = Vec::new();
