@@ -31,6 +31,16 @@
 - On macOS a secret counts as saved in the keychain only after it reads back the same; otherwise it is kept in the owner-only file.
 - The usage receiver accepts records only from agents started by h0x-core.
 
+### Added
+- `machine.list` has `save_error` while core can't save its state: the reason and what helps.
+
+### Fixed
+- Saved spaces and tabs are kept when their file is locked or can't be opened as core starts. Only a file with broken content is put aside, and an earlier copy is never overwritten.
+- Adding, renaming or removing a machine fails, and changes nothing, when it can't be saved.
+- A terminal that started is reported as started when the disk is full.
+- A finished update is no longer reported as failed when `last-good.json` can't be written; the answer has a `warning`.
+- The Token Saver total and the agent usage totals no longer restart from zero when their file can't be read for a moment. A file with broken content is kept beside the new one.
+
 ## [0.1.35] - 2026-12-31
 
 Text appears at once after a cancelled control sequence, and a failed start says why.

@@ -4,7 +4,7 @@
 use crate::api::CoreInfo;
 use crate::holder_proto::{self as proto, Exit, Goodbye};
 use crate::paths::Paths;
-use crate::paths::{read_state, write_atomic};
+use crate::paths::{advice, read_or_put_aside, read_state, write_atomic};
 use crate::platform::{self, Stream as UnixStream, signal};
 use crate::relay::Relay;
 use crate::terminals::Registry;
@@ -53,6 +53,8 @@ pub struct Core {
 pub struct State {
     pub reg: Registry,
     pub docs: std::collections::BTreeMap<String, crate::api::DocGetResult>,
+    /// Why `docs` could not be read; until it is, documents are neither given nor written.
+    pub docs_unread: Option<String>,
     pub screens: HashMap<u32, Screen>,
     pub relays: HashMap<u32, Relay>,
     pub viewers: HashMap<u32, Vec<Viewer>>,
@@ -200,14 +202,13 @@ fn finish_reason(killed: bool, stopping: bool, host_shutdown: bool) -> &'static 
 impl Core {
     pub fn start(paths: Paths, info: CoreInfo) -> io::Result<Arc<Core>> {
         let reg: Registry = read_state(&paths.state.join("terminals.json"))?;
-        let docs_path = paths.state.join("docs.json");
-        let docs = read_state(&docs_path).unwrap_or_else(|e| {
-            let _ = writeln!(io::stderr(), "core: cannot load documents, starting empty: {e}");
-            if let Err(e) = std::fs::rename(&docs_path, paths.state.join("docs.json.bad")) {
-                let _ = writeln!(io::stderr(), "core: cannot quarantine documents: {e}");
+        let (docs, docs_unread) = match read_or_put_aside(&paths.state.join("docs.json")) {
+            Ok(docs) => (docs, None),
+            Err(e) => {
+                let _ = writeln!(io::stderr(), "core: cannot read documents: {e}");
+                (Default::default(), Some(advice(&e)))
             }
-            Default::default()
-        });
+        };
         std::fs::create_dir_all(paths.state.join("screens"))?;
         let machines = read_state(&paths.state.join("machines.json"))?;
         let peers = read_state(&paths.state.join("peers.json"))?;
@@ -219,7 +220,7 @@ impl Core {
             restart: Default::default(),
             registry_writer: RegistryWriter::new(paths.state.join("terminals.json"))?,
             paths,
-            state: Mutex::new(State { reg, docs, machines, peers, ..Default::default() }),
+            state: Mutex::new(State { reg, docs, docs_unread, machines, peers, ..Default::default() }),
             changed: Notify::new(),
             jobs,
             jobs_rx: Mutex::new(Some(jobs_rx)),
@@ -291,6 +292,13 @@ impl Core {
                 "check the terminal and disk before retrying",
             )
         })
+    }
+
+    /// What can't be saved now and what a person can do about it; None while saving works.
+    pub fn save_error(&self, st: &State) -> Option<String> {
+        let terminals = self.registry_writer.error().map(|why| format!("Terminals can't be saved: {why}"));
+        let docs = || st.docs_unread.as_ref().map(|why| format!("Saved spaces and tabs can't be read: {why}"));
+        Some(format!("{} Folder: {}", terminals.or_else(docs)?, self.paths.state.display()))
     }
 
     /// Return the action's observed result even when a registry write failed.

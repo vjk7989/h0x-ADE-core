@@ -16,15 +16,17 @@ fn failed_registry_and_stderr_writes_do_not_stop_persistence() {
     let tmp = state.join("terminals.tmp");
     // Both the registry snapshot and its error diagnostic return ENOSPC, without root or a full disk.
     symlink("/dev/full", &tmp).unwrap();
-    let (_, error) = s.err(&["--json", "run", "--bg", "--name", "during", "sleep", "600"]);
+    let started = s.json(&["run", "--bg", "--name", "during", "sleep", "600"]);
+    let listed = s.json(&["machine", "ls"]);
     fs::remove_file(&tmp).unwrap();
-    assert_eq!(error["error"]["kind"], "unavailable", "{error}");
-    assert!(error["error"]["message"].as_str().unwrap().contains("may already have completed"), "{error}");
+    assert!(started["pid"].is_u64(), "it runs, saved or not: {started}");
+    assert!(listed["save_error"].as_str().unwrap().contains("the disk is full"), "{listed}");
     wait_until("failed registry save retried without another mutation", || {
         let saved: serde_json::Value =
             serde_json::from_slice(&fs::read(state.join("terminals.json")).unwrap()).unwrap();
         saved["terminals"].as_object().unwrap().len() == 2
     });
+    wait_until("the save error is gone", || s.json(&["machine", "ls"]).get("save_error").is_none());
     let terminals = [before.as_str(), "during"];
     let pids: Vec<_> = terminals.iter().map(|id| get(&s, id)["pid"].clone()).collect();
     s.json(&["server", "restart"]);

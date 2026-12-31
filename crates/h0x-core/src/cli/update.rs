@@ -116,19 +116,23 @@ pub(super) fn update(paths: &Paths, from: &std::path::Path, force: bool) -> Resu
         }
         return Err(RpcError::new("rolled_back", message, ""));
     }
-    let pid = if restarted { call(paths, "server.status", json!({}))?["pid"].clone() } else { Value::Null };
+    let status = if restarted { call(paths, "server.status", json!({})).ok() } else { None };
+    let pid = status.map_or(Value::Null, |s| s["pid"].clone());
     let version = now.strip_prefix("h0x-core ").unwrap_or(&now);
-    std::fs::write(last_good_path(&dest), json!({"version": version}).to_string())
-        .map_err(|e| RpcError::internal(format!("cannot write last-good.json: {e}")))?;
-    let human = if restarted {
+    let noted = std::fs::write(last_good_path(&dest), json!({"version": version}).to_string());
+    let mut human = if restarted {
         format!("{shown}: {was} -> {now}; core running again (pid {pid}), terminals kept")
     } else {
         format!("{shown}: {was} -> {now}; no core was running")
     };
-    Ok(Out {
-        json: json!({"path": shown, "was": was, "now": now, "restarted": restarted, "pid": pid, "rolled_back": false}),
-        human,
-    })
+    let mut json =
+        json!({"path": shown, "was": was, "now": now, "restarted": restarted, "pid": pid, "rolled_back": false});
+    if let Err(e) = noted {
+        let warning = format!("updated, but last-good.json could not be written: {e}");
+        human.push_str(&format!("; {warning}"));
+        json["warning"] = warning.into();
+    }
+    Ok(Out { json, human })
 }
 
 /// Where the replaced h0x-core (and, on Windows, its ConPTY files) is kept: a folder beside the install.

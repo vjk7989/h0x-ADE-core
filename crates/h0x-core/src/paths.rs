@@ -2,7 +2,7 @@
 //! state files are read and written.
 
 use crate::rpc::RpcError;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 /// Where one core keeps its socket and state. `H0X_CORE_SESSION` names an isolated core.
@@ -67,14 +67,70 @@ impl Paths {
     }
 }
 
+const READ_TRIES: u32 = 5;
+const READ_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
+
 /// A state file, or the empty default only when it doesn't exist yet: an
-/// unreadable or broken one is an error, never silently replaced.
+/// unreadable or broken one is an error, never silently replaced. Broken
+/// content is `InvalidData`; a failed read (a locked file) is tried again briefly.
 pub fn read_state<T: serde::de::DeserializeOwned + Default>(path: &Path) -> io::Result<T> {
     let at = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
-    match std::fs::read(path) {
-        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| io::Error::other(at(&e))),
+    let mut tries = 1;
+    let read = loop {
+        match std::fs::read(path) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound && tries < READ_TRIES => {
+                tries += 1;
+                std::thread::sleep(READ_WAIT);
+            }
+            read => break read,
+        }
+    };
+    match read {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, at(&e))),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(T::default()),
         Err(e) => Err(io::Error::new(e.kind(), at(&e))),
+    }
+}
+
+/// `read_state`, but broken content is put aside and the default returned. Any other error leaves the file alone.
+pub(crate) fn read_or_put_aside<T: serde::de::DeserializeOwned + Default>(path: &Path) -> io::Result<T> {
+    match read_state(path) {
+        Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+            let kept = put_aside(path)?;
+            let _ = writeln!(io::stderr(), "core: broken file kept as {}, starting empty: {e}", kept.display());
+            Ok(T::default())
+        }
+        read => read,
+    }
+}
+
+/// Renames a broken file to the first free of `<file>.bad`, `<file>.bad-2`, ...
+pub(crate) fn put_aside(path: &Path) -> io::Result<PathBuf> {
+    let named = |suffix: String| {
+        let mut name = path.file_name().unwrap_or_default().to_os_string();
+        name.push(suffix);
+        path.with_file_name(name)
+    };
+    let mut to = named(".bad".into());
+    let mut n = 1;
+    while to.symlink_metadata().is_ok() {
+        n += 1;
+        to = named(format!(".bad-{n}"));
+    }
+    std::fs::rename(path, &to)?;
+    Ok(to)
+}
+
+/// Why a state file can't be used, and what a person can do about it.
+pub(crate) fn advice(e: &io::Error) -> String {
+    match e.kind() {
+        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => {
+            "the disk is full. Free some space; it is tried again by itself.".into()
+        }
+        _ => format!(
+            "{e}. Check that the disk works, that you may write to the folder and that no other program \
+             (a virus scan, a backup) holds the file; it is tried again by itself."
+        ),
     }
 }
 
@@ -133,6 +189,23 @@ mod tests {
         assert!(super::read_state::<Vec<u32>>(&dir.join("broken.json")).is_err());
         super::write_atomic(&dir.join("ok.json"), b"[1,2]").unwrap();
         assert_eq!(super::read_state::<Vec<u32>>(&dir.join("ok.json")).unwrap(), [1, 2]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn only_broken_content_is_put_aside_and_every_copy_is_kept() {
+        let dir = std::env::temp_dir().join(format!("h0x-core-aside-test-{}", std::process::id()));
+        let file = dir.join("docs.json");
+        std::fs::create_dir_all(&file).unwrap();
+        assert!(super::read_or_put_aside::<Vec<u32>>(&file).is_err(), "it can't be read");
+        assert!(file.is_dir() && !dir.join("docs.json.bad").exists(), "left where it is");
+        std::fs::remove_dir(&file).unwrap();
+        for (text, kept) in [("[1,", "docs.json.bad"), ("{}", "docs.json.bad-2"), ("", "docs.json.bad-3")] {
+            std::fs::write(&file, text).unwrap();
+            assert_eq!(super::read_or_put_aside::<Vec<u32>>(&file).unwrap(), Vec::<u32>::new());
+            assert_eq!(std::fs::read_to_string(dir.join(kept)).unwrap(), text);
+        }
+        assert_eq!(std::fs::read_to_string(dir.join("docs.json.bad")).unwrap(), "[1,", "the first copy stays");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

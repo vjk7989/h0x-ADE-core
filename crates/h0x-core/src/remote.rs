@@ -332,7 +332,7 @@ async fn supervise(core: Arc<Core>, id: String) {
                     if let Some(saved) = st.machines.iter_mut().find(|x| x.id == id) {
                         saved.version = v.into();
                     }
-                    crate::machines::save(&core.paths.state, &st.machines);
+                    let _ = crate::machines::save(&core.paths.state, &st.machines);
                 }
                 hold(&core, &m, d).await;
                 // Dial again at once: most drops are a restart there. Calls meanwhile

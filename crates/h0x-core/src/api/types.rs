@@ -858,6 +858,9 @@ pub struct MachineRenameParams {
 #[derive(Serialize, JsonSchema)]
 pub struct MachineListResult {
     pub machines: Vec<crate::remote::MachineView>,
+    /// Only while this core can't save its state: what fails, why, and what a person can do. Gone once saving works.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub save_error: Option<String>,
 }
 
 #[derive(Serialize, JsonSchema)]

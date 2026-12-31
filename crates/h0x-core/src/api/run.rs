@@ -60,7 +60,7 @@ pub(super) async fn terminal_run(core: Ctx<'_>, mut p: RunParams) -> Result<RunR
         }
     };
     drop(hold); // read: a finished `--rm` terminal goes before the reply
-    core.flush_saved().await?;
+    let _ = core.flush_observed().await; // it runs, saved or not; `save_error` tells
     Ok(RunResult { terminal: Public(started), first_message, wait, output })
 }
 

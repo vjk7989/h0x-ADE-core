@@ -684,6 +684,13 @@
               "$ref": "#/components/schemas/MachineView"
             },
             "type": "array"
+          },
+          "save_error": {
+            "description": "Only while this core can't save its state: what fails, why, and what a person can do. Gone once saving works.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -2486,7 +2493,15 @@
     },
     {
       "description": "What the Token Saver has saved on this machine: tokens, replaced outputs, bytes in and bytes shown (zeros when it never ran).",
-      "errors": [],
+      "errors": [
+        {
+          "code": -32000,
+          "data": {
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
+        }
+      ],
       "name": "gate.stats",
       "paramStructure": "by-name",
       "params": [],
@@ -5225,6 +5240,13 @@
             "kind": "incompatible"
           },
           "message": "incompatible"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
         }
       ],
       "name": "machine.add",
@@ -5297,7 +5319,7 @@
       }
     },
     {
-      "description": "The machines this core has added.",
+      "description": "The machines this core has added, and `save_error` while its state can't be saved.",
       "errors": [],
       "name": "machine.list",
       "paramStructure": "by-name",
@@ -5363,6 +5385,13 @@
             "kind": "machine_unknown"
           },
           "message": "machine_unknown"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
         }
       ],
       "name": "machine.rename",
@@ -5403,6 +5432,13 @@
             "kind": "machine_unknown"
           },
           "message": "machine_unknown"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
         }
       ],
       "name": "machine.rm",
