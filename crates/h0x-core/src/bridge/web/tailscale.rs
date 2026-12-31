@@ -164,7 +164,8 @@ pub(super) fn end_with_us(cmd: Command) -> Command {
         let found = if program.components().count() > 1 {
             program.is_file()
         } else {
-            std::env::var_os("PATH").is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join(program).is_file()))
+            std::env::var_os("PATH")
+                .is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join(program).is_file()))
         };
         if !found {
             return cmd;
