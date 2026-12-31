@@ -124,6 +124,8 @@ impl Line {
         deadline: Duration,
     ) -> Result<Value, RpcError> {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
+        // Given up on with its caller: what only types or waits there.
+        let ends_with_caller = method == "terminal.send" || waits(method, &params);
         let req = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}).to_string();
         // Too big for one frame would end the whole line: refuse just this call.
         if req.len() > wire::MAX_PAYLOAD {
@@ -161,7 +163,7 @@ impl Line {
                     },
                 )
             })?,
-            err = crate::server::send_cancelled(), if method == "terminal.send" => return Err(err),
+            err = crate::server::send_cancelled(), if ends_with_caller => return Err(err),
         };
         let reply = reply.map_err(|_| lost())?;
         match reply.get("error") {
@@ -394,7 +396,7 @@ async fn hold(core: &Arc<Core>, m: &Machine, mut d: crate::machines::Dialed) {
     lock(&line.mirror).0 = id;
     line.message(&json!({"jsonrpc": "2.0", "id": id, "method": "events.subscribe", "params": {}}));
     let mut stdin = d.stdin;
-    let writer = tokio::spawn(async move {
+    let mut writer = tokio::spawn(async move {
         while let Some(frame) = out.recv().await {
             if stdin.write_all(&frame).await.is_err() {
                 return;
@@ -420,6 +422,8 @@ async fn hold(core: &Arc<Core>, m: &Machine, mut d: crate::machines::Dialed) {
                 Ok(Some(frame)) => frame,
                 _ => break,
             },
+            // Nothing can be sent any more: the line is lost though it may still be heard.
+            _ = &mut writer => break,
             () = heard.silent_for(silence) => {
                 let _ = writeln!(io::stderr(), "core: {} sent nothing for {} s: line given up", m.name, silence.as_secs());
                 break;
@@ -780,6 +784,7 @@ pub fn peer_joined(core: &Arc<Core>, conn: &Arc<Conn>, hello: &Value) {
     let (Some(id), Some(name)) = (hello["core"]["id"].as_str(), hello["core"]["name"].as_str()) else { return };
     let (frames, mut out) = mpsc::unbounded_channel::<Vec<u8>>();
     let line = Line::new(frames, hello);
+    let _ = conn.peer.set(id.into());
     let c = conn.clone();
     tokio::spawn(async move {
         while let Some(frame) = out.recv().await {
@@ -806,11 +811,11 @@ pub fn peer_joined(core: &Arc<Core>, conn: &Arc<Conn>, hello: &Value) {
 
 /// A call from a peer: its callers (`<its id>/t3`) as this core calls them.
 pub fn from_peer(core: &Core, conn: Option<&Arc<Conn>>, mut params: Value) -> Value {
-    let Some(conn) = conn else { return params };
+    let Some(id) = conn.and_then(|c| c.peer.get()) else { return params };
     let st = core.lock();
-    let key = conn_key(conn);
-    let Some((id, (_, line))) = st.peer_lines.iter().find(|(_, (k, _))| *k == key) else { return params };
-    negotiate_resize(line, &mut params);
+    if let Some((_, line)) = st.peer_lines.get(id) {
+        negotiate_resize(line, &mut params);
+    }
     if let (Some(rest), Some(peer)) =
         (params["caller"].as_str().and_then(|c| c.strip_prefix(&format!("{id}/"))), st.peers.get(id))
     {
@@ -820,9 +825,8 @@ pub fn from_peer(core: &Core, conn: Option<&Arc<Conn>>, mut params: Value) -> Va
 }
 
 /// Whether `conn` is a core that dialed in.
-pub fn is_peer(core: &Core, conn: &Arc<Conn>) -> bool {
-    let key = conn_key(conn);
-    core.lock().peer_lines.values().any(|(k, _)| *k == key)
+pub fn is_peer(conn: &Conn) -> bool {
+    conn.peer.get().is_some()
 }
 
 pub fn peer_left(core: &Core, conn: &Arc<Conn>) {

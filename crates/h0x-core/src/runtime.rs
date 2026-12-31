@@ -409,16 +409,16 @@ impl Core {
     fn attach_all(self: &Arc<Self>) -> io::Result<()> {
         let prefix = self.holder_prefix();
         let dir = self.paths.holder_socket.parent().expect("socket has a dir");
-        let mut sockets: Vec<PathBuf> = std::fs::read_dir(dir)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| {
-                let p = p.display().to_string();
-                p == self.paths.holder_socket.display().to_string() || (p.starts_with(&prefix) && p.ends_with(".sock"))
-            })
-            .collect();
+        // A listing that fails must not pass for "no holders": every terminal would be ended.
+        let failed = |e: io::Error| io::Error::new(e.kind(), format!("cannot look for holders: {e}"));
+        let mut sockets = Vec::new();
+        for entry in std::fs::read_dir(dir).map_err(failed)? {
+            let path = entry.map_err(failed)?.path();
+            let p = path.display().to_string();
+            if p == self.paths.holder_socket.display().to_string() || (p.starts_with(&prefix) && p.ends_with(".sock")) {
+                sockets.push(path);
+            }
+        }
         sockets.sort();
         let mut adopted = HashSet::new();
         let mut silent = Vec::new();

@@ -62,6 +62,15 @@
 - Windows: `.cmd` and `.bat` programs are run by the system's own `cmd.exe`.
 - Windows: an environment variable holding a zero character, or a name holding `=`, is refused. Terminals no longer get the `WT_` variables of the Windows Terminal core was started from.
 - Connections to other computers through a jump host never ask for a password there.
+- A terminal with a long coloured history no longer opens empty.
+- A view one column wide no longer resizes the terminal, which could keep a processor core busy.
+- A line to another computer that can no longer send counts as lost, and calls on it fail at once.
+- Moving the mouse or changing focus no longer holds back text waiting to be sent.
+- After an agent has ended, `send` and `interrupt` treat its terminal as a shell again.
+- A `run` that waits stops waiting when its caller is gone, and the news of the end is not used up.
+- If core cannot list its holders at start, it stops with an error instead of marking running terminals as stopped.
+- A connected computer keeps the same limits on every connection it opens.
+- `events` and notices lose no event that arrives together with the first answer.
 
 ## [0.1.35] - 2026-12-31
 

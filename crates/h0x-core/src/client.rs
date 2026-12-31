@@ -355,11 +355,18 @@ pub fn explain_closed(paths: &Paths, err: RpcError) -> RpcError {
 
 /// One plain-mode call. Returns the result, the core's error, or `unavailable`.
 pub fn call(stream: &Stream, method: &str, params: Value) -> Result<Value, RpcError> {
+    call_buffered(&mut BufReader::new(stream), method, params)
+}
+
+/// `call` for a connection that is read on afterwards (events): what came with
+/// the reply stays in `reader`.
+pub fn call_buffered(reader: &mut BufReader<&Stream>, method: &str, params: Value) -> Result<Value, RpcError> {
+    let mut stream: &Stream = reader.get_ref();
     let lost = |e: std::io::Error| unavailable(format!("lost the core: {e}"));
     let req = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
-    (&*stream).write_all(format!("{req}\n").as_bytes()).map_err(lost)?;
+    stream.write_all(format!("{req}\n").as_bytes()).map_err(lost)?;
     let mut line = String::new();
-    BufReader::new(stream).read_line(&mut line).map_err(lost)?;
+    reader.read_line(&mut line).map_err(lost)?;
     if line.is_empty() {
         return Err(unavailable(CLOSED.into()));
     }

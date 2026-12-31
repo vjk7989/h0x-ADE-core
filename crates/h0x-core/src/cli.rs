@@ -1116,13 +1116,14 @@ fn caller() -> String {
 fn follow_events(paths: &Paths, params: Value, json: bool) -> Result<(), RpcError> {
     use std::io::BufRead;
     let stream = client::connect_or_start(paths)?;
-    let snapshot = client::call(&stream, "events.subscribe", params)?;
+    let mut reader = std::io::BufReader::new(&stream);
+    let snapshot = client::call_buffered(&mut reader, "events.subscribe", params)?;
     if json {
         println!("{snapshot}");
     } else {
         println!("{}", table(&json!({"terminals": snapshot["terminals"]})));
     }
-    for line in std::io::BufReader::new(&stream).lines() {
+    for line in reader.lines() {
         let Ok(line) = line else { break };
         if json {
             println!("{line}");
