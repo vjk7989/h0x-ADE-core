@@ -373,11 +373,16 @@ impl Client {
 
     /// The hello exchange, as the page does it, from the device with this secret.
     fn secure(&mut self, f: &Fixture, device: &[u8; 32]) {
-        let pending = e2e::client_start(device).unwrap();
+        self.shake(f, e2e::client_start(device).unwrap());
+    }
+
+    /// The same from a prepared client; returns the server hello.
+    fn shake(&mut self, f: &Fixture, pending: e2e::ClientPending) -> Value {
         self.stream.write_all(&http::client_frame(1, pending.hello())).unwrap();
         let (opcode, hello) = self.frame().unwrap();
         assert_eq!(opcode, 1, "the server hello is the one text frame");
         self.chan = Some(pending.finish(&hello, &f.web.key.fp()).unwrap());
+        serde_json::from_slice(&hello).unwrap()
     }
 
     /// Sends `frame` after sealing it, as if it were a message.
@@ -487,6 +492,7 @@ fn the_page_and_its_assets_are_served_whole_with_the_security_headers_and_nothin
         ("/app.js", "text/javascript", SCRIPT),
         ("/style.css", "text/css", STYLE),
         ("/noble.js", "text/javascript", NOBLE),
+        ("/pq.js", "text/javascript", PQ),
         ("/app.js?v=2", "text/javascript", SCRIPT),
         ("/style.css?", "text/css", STYLE),
         ("/app.js#top", "text/javascript", SCRIPT),
@@ -515,6 +521,8 @@ fn the_page_and_its_assets_are_served_whole_with_the_security_headers_and_nothin
         "/app.js.map",
         "/NOBLE.JS",
         "/noble.js/",
+        "/PQ.JS",
+        "/pq.js/",
         "/style.css.map",
         "/static/app.js",
         "/./app.js",
@@ -532,7 +540,7 @@ fn the_page_and_its_assets_are_served_whole_with_the_security_headers_and_nothin
     }
     assert!(ask("GET", "app.js").starts_with("HTTP/1.1 400 "), "a path without its slash");
     for method in ["HEAD", "POST", "OPTIONS"] {
-        for path in ["/app.js", "/style.css", "/noble.js", "/app.js?v=2"] {
+        for path in ["/app.js", "/style.css", "/noble.js", "/pq.js", "/app.js?v=2"] {
             assert!(ask(method, path).starts_with("HTTP/1.1 405 "), "{method} {path}");
         }
     }
@@ -1435,7 +1443,7 @@ fn links_carry_the_servers_fingerprint_and_it_survives_a_restart() {
     assert_eq!(key.fp().len(), 43, "base64url of a SHA-256");
     assert_eq!(
         pair_link("http://192.168.1.20:8377", "ABCD2345", &key),
-        format!("http://192.168.1.20:8377/#pair=ABCD2345&fp={}", key.fp())
+        format!("http://192.168.1.20:8377/#pair=ABCD2345&v=2&fp={}", key.fp())
     );
     let restarted = Bridge::at(bridge.dir.clone(), Default::default());
     assert_eq!(server_key(&restarted).unwrap().fp(), key.fp(), "stable across restarts");
@@ -1566,6 +1574,130 @@ fn a_hello_of_exactly_the_cap_is_answered_and_one_byte_more_closes() {
     client.stream.write_all(&http::client_frame(1, over.as_bytes())).unwrap();
     assert_eq!(client.frame(), Some((8, 1008u16.to_be_bytes().to_vec())), "one byte over the cap");
     assert!(client.frame().is_none());
+}
+
+/// A version 2 client with this device key.
+fn start_v2(device: &[u8; 32]) -> e2e::ClientPending {
+    let key = |secret: &[u8; 32]| p256::SecretKey::from_slice(secret).unwrap();
+    e2e::start_v2(key(device), key(&[3; 32]), [5; 32], [6; 32])
+}
+
+#[test]
+fn a_version_2_client_pairs_and_talks_beside_a_version_1_client() {
+    let (f, addr) = start();
+    let origin = format!("http://{addr}");
+    let (mut new, mut old) = (ws(addr, &origin), ws(addr, &origin));
+    assert!(new.shake(&f, start_v2(&PHONE)).get("c").is_some());
+    assert!(old.shake(&f, e2e::client_start(&STRANGER).unwrap()).get("c").is_none());
+    for client in [&mut new, &mut old] {
+        client.send("pair", json!({"token": f.code(crate::runtime::now_ms()), "label": "phone"}));
+        assert_eq!(client.recv().unwrap()["name"], "paired");
+        assert_eq!(client.recv().unwrap()["name"], "snapshot");
+    }
+    for id in 0..3 {
+        for client in [&mut new, &mut old] {
+            client.send("command", json!({"cmd": "kill", "terminal": "t1", "id": id}));
+            let reply = client.recv().unwrap();
+            assert_eq!((&reply["data"]["kind"], &reply["data"]["id"]), (&json!("needs_confirm"), &json!(id)));
+        }
+    }
+}
+
+#[test]
+fn a_version_2_hello_of_exactly_the_cap_works_and_one_byte_more_closes() {
+    let (f, addr) = start();
+    assert_eq!(MAX_HELLO, 2560);
+    let padded = |len: usize| {
+        let mut pending = start_v2(&PHONE);
+        assert_eq!(pending.hello.pop(), Some(b'}'));
+        let pad = "a".repeat(len - pending.hello.len() - r#","x":""}"#.len());
+        pending.hello.extend_from_slice(format!(r#","x":"{pad}"}}"#).as_bytes());
+        assert_eq!(pending.hello.len(), len);
+        pending
+    };
+    let mut client = ws(addr, &format!("http://{addr}"));
+    assert!(client.shake(&f, padded(MAX_HELLO)).get("c").is_some());
+    client.send("ping", Value::Null);
+    assert_eq!(client.recv().unwrap()["name"], "pong");
+
+    let mut client = ws(addr, &format!("http://{addr}"));
+    client.stream.write_all(&http::client_frame(1, padded(MAX_HELLO + 1).hello())).unwrap();
+    assert_eq!(client.frame(), Some((8, 1008u16.to_be_bytes().to_vec())), "one byte over the cap");
+    assert!(client.frame().is_none());
+}
+
+#[test]
+fn a_bad_k_closes_with_1008_and_no_hello_comes_back() {
+    let (_f, addr) = start();
+    let hello = String::from_utf8(start_v2(&PHONE).hello().to_vec()).unwrap();
+    let k = serde_json::from_str::<Value>(&hello).unwrap()["k"].as_str().unwrap().to_string();
+    let good = format!(r#""k":"{k}""#);
+    for (what, bad) in [
+        ("null", r#""k":null"#.to_string()),
+        ("a number", r#""k":1"#.to_string()),
+        ("empty", r#""k":"""#.to_string()),
+        ("not base64", r#""k":"***""#.to_string()),
+        ("one byte short", format!(r#""k":"{}""#, e2e::b64(&[0; 1215]))),
+        ("one byte long", format!(r#""k":"{}""#, e2e::b64(&[0; 1217]))),
+        ("coefficients out of range", format!(r#""k":"{}""#, e2e::b64(&[0xff; 1216]))),
+        ("twice", format!("{good},{good}")),
+    ] {
+        let bad = hello.replace(&good, &bad);
+        assert_ne!(bad, hello);
+        let mut client = ws(addr, &format!("http://{addr}"));
+        client.stream.write_all(&http::client_frame(1, bad.as_bytes())).unwrap();
+        assert_eq!(client.frame(), Some((8, 1008u16.to_be_bytes().to_vec())), "{what}");
+        assert!(client.frame().is_none(), "{what}");
+    }
+}
+
+#[test]
+fn a_session_works_over_either_version_but_only_with_its_device_key() {
+    let (f, addr) = start();
+    let connect = |v2: bool, device: &[u8; 32]| {
+        let mut client = ws(addr, &format!("http://{addr}"));
+        client.shake(&f, if v2 { start_v2(device) } else { e2e::client_start(device).unwrap() });
+        client
+    };
+    for paired_v2 in [false, true] {
+        let mut phone = connect(paired_v2, &PHONE);
+        phone.send("pair", json!({"token": f.code(crate::runtime::now_ms()), "label": "phone"}));
+        let session = phone.recv().unwrap()["data"]["session"].as_str().unwrap().to_string();
+        drop(phone);
+
+        let mut thief = connect(!paired_v2, &STRANGER);
+        thief.send("auth", json!({"session": session}));
+        let refused = thief.recv().unwrap();
+        assert!(refused["data"]["message"].as_str().unwrap().contains("pair again"), "{refused}");
+        assert!(thief.hung_up());
+
+        let mut phone = connect(!paired_v2, &PHONE);
+        phone.send("auth", json!({"session": session}));
+        assert_eq!(phone.recv().unwrap()["name"], "hello", "paired over version 2: {paired_v2}");
+    }
+}
+
+#[test]
+fn a_version_2_handshake_leaves_no_key_or_secret_in_the_log() {
+    let (f, addr) = start();
+    let mut phone = ws(addr, &format!("http://{addr}"));
+    let pending = start_v2(&PHONE);
+    let k = serde_json::from_slice::<Value>(pending.hello()).unwrap()["k"].as_str().unwrap().to_string();
+    let c = phone.shake(&f, pending)["c"].as_str().unwrap().to_string();
+    let code = f.code(crate::runtime::now_ms());
+    phone.send("pair", json!({"token": code, "label": "phone"}));
+    let session = phone.recv().unwrap()["data"]["session"].as_str().unwrap().to_string();
+
+    let mut thief = ws(addr, &format!("http://{addr}"));
+    thief.shake(&f, start_v2(&STRANGER));
+    thief.send("auth", json!({"session": session}));
+    assert!(thief.hung_up());
+
+    let log = audit_of(&f);
+    assert!(log.contains("\"command\":\"auth\""), "the refusal is logged: {log}");
+    for (what, secret) in [("k", &k[..32]), ("c", &c[..32]), ("code", code.as_str()), ("session", session.as_str())] {
+        assert!(!log.contains(secret), "{what} is in the log: {log}");
+    }
 }
 
 #[test]
@@ -2395,7 +2527,8 @@ fn record_panel_writes_exactly_base_origin_mode_pid_and_start_and_no_secret() {
     let text = std::fs::read_to_string(h.record()).unwrap();
     let saved: Value = serde_json::from_str(&text).unwrap();
     let keys: Vec<&str> = saved.as_object().unwrap().keys().map(String::as_str).collect();
-    assert_eq!(keys.len(), 5, "{text}");
+    assert_eq!(keys.len(), 6, "{text}");
+    assert_eq!(saved["format"], 1, "{text}");
     for key in ["base", "origin", "mode", "pid", "started_ms"] {
         assert!(keys.contains(&key), "{key}: {text}");
     }
@@ -2476,7 +2609,7 @@ fn pair_running_gives_link_app_link_code_expiry_and_qr_for_the_live_panel() {
     let code = out["code"].as_str().unwrap();
     let fp = server_key(&h.bridge()).unwrap().fp();
     let link = out["link"].as_str().unwrap();
-    assert_eq!(link, format!("{base}/#pair={code}&fp={fp}"));
+    assert_eq!(link, format!("{base}/#pair={code}&v=2&fp={fp}"));
     assert_eq!(out["expires_ms"].as_u64().unwrap(), now + 5 * 60_000, "absolute epoch ms, five minutes on");
     let app = out["app_link"].as_str().unwrap();
     let encoded = app.strip_prefix("hyperox://pair?link=").expect(app);
@@ -3328,11 +3461,13 @@ const WRITERS: [(&str, Writer); 12] = [
     ("pair_verify", |b| b.pair_verify("telegram", "666", "", "AAAAAAAA", T).map(drop)),
     ("lock", |b| b.set_locked(true)),
     ("unlock", |b| b.set_locked(false)),
-    ("add_session", |b| b.add_session("u1", "token", &[1; 65], T)),
-    ("session_user", |b| b.session_user("token", &[1; 65], T).map(drop)),
+    ("add_session", |b| b.add_session("u1", "token", &[1; 65], false, T)),
+    ("session_user", |b| b.session_user("token", &[1; 65], false, T).map(drop)),
     ("login_set", |b| b.login_set("ana", Some(PASSWORD), T).map(drop)),
     ("login_check", |b| b.login_check("ana", PASSWORD, "no code", T).map(drop)),
-    ("add_login_session", |b| b.add_login_session("login:ana".into(), "u2", "t2", &[2; 65], T, b.epoch()?).map(drop)),
+    ("add_login_session", |b| {
+        b.add_login_session("login:ana".into(), "u2", "t2", (&[2; 65], false), T, b.epoch()?).map(drop)
+    }),
     ("unpair", |b| b.unpair(None).map(drop)),
     ("login_off", |b| b.login_off(T).map(drop)),
 ];
@@ -3370,7 +3505,7 @@ fn a_writer_that_cannot_get_the_lock_says_so_and_changes_nothing() {
     let b = crate::bridge::scratch();
     b.login_set("ana", Some(PASSWORD), T).unwrap();
     paired(&b, &["u1".into()]);
-    b.add_session("u1", "token", &[1; 65], T).unwrap();
+    b.add_session("u1", "token", &[1; 65], false, T).unwrap();
     let kept = || (std::fs::read(b.dir.join("state.json")).unwrap(), b.secret_get("web.login").unwrap());
     let before = kept();
     // A folder in the lock file's place: it can never be opened.
@@ -3407,9 +3542,10 @@ fn writers_at_the_same_moment_never_undo_each_other() {
                     let user = format!("u{n}-{i}");
                     match n % 2 {
                         0 => drop(
-                            own.add_login_session("login:ana".into(), &user, "token", &[1; 65], T, (0, 0)).unwrap(),
+                            own.add_login_session("login:ana".into(), &user, "token", (&[1; 65], false), T, (0, 0))
+                                .unwrap(),
                         ),
-                        _ => own.add_session(&user, "token", &[1; 65], T).unwrap(),
+                        _ => own.add_session(&user, "token", &[1; 65], false, T).unwrap(),
                     }
                 }
             });
@@ -3504,7 +3640,7 @@ fn a_full_lockout_table_takes_a_new_key_only_once_an_entry_has_ended() {
 fn a_login_changed_or_off_since_the_password_was_checked_signs_nobody_in() {
     let (f, _) = login_fixture();
     let bridge = f.web.bridge.lock().unwrap();
-    let add = |checked| bridge.add_login_session("login:ana".into(), "u1", "token", &[1; 65], T + 5, checked);
+    let add = |checked| bridge.add_login_session("login:ana".into(), "u1", "token", (&[1; 65], false), T + 5, checked);
     let first = bridge.epoch().unwrap();
     assert!(add(first).is_ok(), "unchanged");
     bridge.login_set("ana", Some(PASSWORD), T + 1).unwrap();
@@ -3514,6 +3650,164 @@ fn a_login_changed_or_off_since_the_password_was_checked_signs_nobody_in() {
     assert!(add(second).unwrap_err().message.contains("login changed"));
     let st = bridge.load().unwrap();
     assert!(st.identities.is_empty() && st.sessions.is_empty() && st.devices.is_empty());
+}
+
+/// The web users recorded with the quantum-safe key exchange, as `bridge ls` reads them.
+fn quantum_safe_users(f: &Fixture) -> Vec<String> {
+    f.web.bridge.lock().unwrap().identities_and_quantum_safe().unwrap().1.into_iter().collect()
+}
+
+#[test]
+fn the_key_exchange_of_each_devices_last_connection_is_kept_over_the_socket() {
+    let (f, addr) = start();
+    let connect = |v2: bool| {
+        let mut client = ws(addr, &format!("http://{addr}"));
+        client.shake(&f, if v2 { start_v2(&PHONE) } else { e2e::client_start(&PHONE).unwrap() });
+        client
+    };
+    let mut expected = Vec::new();
+    for paired_v2 in [true, false] {
+        let mut phone = connect(paired_v2);
+        phone.send("pair", json!({"token": f.code(crate::runtime::now_ms()), "label": "phone"}));
+        let session = phone.recv().unwrap()["data"]["session"].as_str().unwrap().to_string();
+        let user = f.web.bridge.lock().unwrap().identities().unwrap().pop().unwrap().user_id;
+        assert_eq!(quantum_safe_users(&f).contains(&user), paired_v2, "on pairing");
+
+        for v2 in [!paired_v2, paired_v2, paired_v2] {
+            let before = quantum_safe_users(&f);
+            let mut phone = connect(v2);
+            assert_eq!(quantum_safe_users(&f), before, "a hello alone records nothing");
+            phone.send("auth", json!({"session": session}));
+            assert_eq!(phone.recv().unwrap()["name"], "hello");
+            assert_eq!(quantum_safe_users(&f).contains(&user), v2, "paired over version 2: {paired_v2}");
+        }
+        if paired_v2 {
+            expected.push(user);
+        }
+    }
+    assert_eq!(quantum_safe_users(&f), expected, "each device has its own");
+}
+
+#[test]
+fn a_login_records_its_key_exchange_and_a_removed_device_leaves_none_behind() {
+    let (f, recovery) = login_fixture();
+    let over = |quantum_safe: bool| Conn { quantum_safe, ..from("192.168.1.7") };
+    let login = |quantum_safe: bool, code: &str| {
+        let mut conn = over(quantum_safe);
+        let data = json!({"user": "ana", "password": PASSWORD, "code": code});
+        let step = f.say(&mut conn, "login", data, T);
+        (conn.device.unwrap().user_id, step.out[0]["data"]["session"].as_str().unwrap().to_string())
+    };
+    let pair = || {
+        let mut conn = over(true);
+        assert!(!f.say(&mut conn, "pair", json!({"token": f.code(T)}), T).close);
+        conn.device.unwrap().user_id
+    };
+    let sorted = |users: &[&String]| {
+        let mut users: Vec<String> = users.iter().map(|user| user.to_string()).collect();
+        users.sort();
+        users
+    };
+    let (new, session) = login(true, &recovery[0]);
+    let (old, _) = login(false, &recovery[1]);
+    let (kept, other) = (pair(), pair());
+    assert_eq!(quantum_safe_users(&f), sorted(&[&new, &kept, &other]), "not {old}");
+
+    for (quantum_safe, users) in [(false, sorted(&[&kept, &other])), (true, sorted(&[&new, &kept, &other]))] {
+        assert!(!f.say(&mut over(quantum_safe), "auth", json!({"session": session}), T + 1).close);
+        assert_eq!(quantum_safe_users(&f), users);
+    }
+
+    assert_eq!(f.web.bridge.lock().unwrap().login_off(T + 2).unwrap(), 2);
+    assert_eq!(quantum_safe_users(&f), sorted(&[&kept, &other]), "signed out");
+    let last = f.web.bridge.lock().unwrap().identities().unwrap().pop().unwrap();
+    assert_eq!(last.user_id, other);
+    f.web.bridge.lock().unwrap().unpair(Some(last.id)).unwrap();
+    assert_eq!(quantum_safe_users(&f), [kept], "only the unpaired one went");
+    f.web.bridge.lock().unwrap().unpair(None).unwrap();
+    let state: Value = serde_json::from_slice(&std::fs::read(f.dir.join("state.json")).unwrap()).unwrap();
+    assert_eq!(state["quantum_safe"], json!([]), "{state}");
+}
+
+#[test]
+fn only_a_good_auth_that_changes_the_key_exchange_writes_the_state() {
+    let f = fixture(Vec::new());
+    let (removed, removed_session) = f.paired();
+    f.web.bridge.lock().unwrap().unpair(None).unwrap();
+    let (mine, session) = f.paired();
+    let user = mine.device.unwrap().user_id;
+    let path = f.dir.join("state.json");
+    let on_disk = || std::fs::read_to_string(&path).unwrap();
+    // The bridge saves indented JSON: a file put on one line shows any later write.
+    let flatten = || {
+        let flat = serde_json::from_str::<Value>(&on_disk()).unwrap().to_string();
+        std::fs::write(&path, &flat).unwrap();
+        flat
+    };
+    let blocked: Option<IpAddr> = Some("192.168.1.7".parse().unwrap());
+    for n in 0..5 {
+        assert!(f.say(&mut from("192.168.1.7"), "auth", json!({"session": "0"}), T + n).close);
+    }
+
+    for recorded in [true, false] {
+        let auth = |quantum_safe: bool, conn: Conn, session: &str, now: u64| {
+            f.say(&mut Conn { quantum_safe, ..conn }, "auth", json!({"session": session}), now)
+        };
+        assert!(!auth(recorded, phone(), &session, T).close);
+        let flat = flatten();
+        let unknown = "0".repeat(64);
+        for (what, conn, token, now) in [
+            ("no token", phone(), "", T),
+            ("an unknown token", phone(), unknown.as_str(), T),
+            ("an unpaired device", phone(), removed_session.as_str(), T),
+            ("another device key", with_device(&STRANGER), session.as_str(), T),
+            ("a blocked address", Conn { peer: blocked, ..phone() }, session.as_str(), T + 10),
+            ("an expired session", phone(), session.as_str(), T + SESSION_MS),
+        ] {
+            assert!(auth(!recorded, conn, token, now).close, "{what}");
+            assert_eq!(on_disk(), flat, "{what} wrote the state");
+        }
+        assert!(!auth(recorded, phone(), &session, T + SESSION_MS - 1).close);
+        assert_eq!(on_disk(), flat, "nothing changed, nothing written");
+
+        assert!(!auth(!recorded, phone(), &session, T + 1).close);
+        assert_ne!(on_disk(), flat, "a change is written");
+        assert_eq!(quantum_safe_users(&f).contains(&user), !recorded);
+        let flat = flatten();
+        assert!(!auth(!recorded, phone(), &session, T + 2).close);
+        assert_eq!(on_disk(), flat, "and only once");
+
+        let in_the_way = f.dir.join("state.json.tmp");
+        std::fs::create_dir(&in_the_way).unwrap();
+        assert!(!auth(recorded, phone(), &session, T + 3).close, "a save that fails refuses no good session");
+        assert_eq!(on_disk(), flat);
+        std::fs::remove_dir(&in_the_way).unwrap();
+    }
+    assert!(!quantum_safe_users(&f).contains(&removed.device.unwrap().user_id));
+}
+
+#[test]
+fn a_state_without_key_exchanges_reads_as_standard_and_one_with_them_keeps_them() {
+    let f = fixture(Vec::new());
+    let (conn, session) = f.paired();
+    let user = conn.device.unwrap().user_id;
+    let path = f.dir.join("state.json");
+    let mut state: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let fields = state.as_object_mut().unwrap();
+    assert!(fields.remove("quantum_safe").is_some(), "the new field is saved");
+    assert!(fields.remove("session_times").is_some());
+    std::fs::write(&path, state.to_string()).unwrap();
+
+    let (identities, quantum_safe) = f.web.bridge.lock().unwrap().identities_and_quantum_safe().unwrap();
+    assert_eq!((identities.len(), quantum_safe.len()), (1, 0), "paired, and standard");
+    // The first auth both dates the session and records its key exchange.
+    let mut conn = Conn { quantum_safe: true, ..phone() };
+    assert!(!f.say(&mut conn, "auth", json!({"session": session}), T + 5).close);
+    for locked in [true, false] {
+        f.web.bridge.lock().unwrap().set_locked(locked).unwrap();
+    }
+    let state: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!((&state["quantum_safe"], &state["session_times"][&user]), (&json!([user]), &json!(T + 5)), "{state}");
 }
 
 #[test]
@@ -3612,4 +3906,166 @@ fn a_panel_that_starts_while_a_link_is_made_still_holds_its_record() {
     std::thread::sleep(Duration::from_millis(150));
     drop(looking);
     assert!(panel.join().unwrap());
+}
+
+#[test]
+fn only_a_well_formed_no_link_of_a_local_panel_holds_its_link_back() {
+    let root = std::env::temp_dir().join(format!("h0x-core-Ünï cfg-{}", crate::platform::random_hex()));
+    let paths = Paths {
+        socket: root.join("s"),
+        holder_socket: root.join("h"),
+        state: root.join("state"),
+        config: root.join("config.toml"),
+    };
+    let bridge = Bridge::open(&paths).unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = listener.local_addr().unwrap().to_string();
+    let _live = hold_panel(&bridge, &origin).unwrap();
+    let base = format!("http://{origin}");
+    let linked = |mode: &str, no_link: Option<&Value>| {
+        let mut saved = json!({"base": base, "origin": origin, "mode": mode, "pid": 1, "started_ms": 1, "format": 1});
+        if let Some(no_link) = no_link {
+            saved["no_link"] = no_link.clone();
+        }
+        bridge.write_private(super::PANEL, saved.to_string().as_bytes()).unwrap();
+        pair_running(&paths, T).map(|(out, _)| out["link"].as_str().unwrap().starts_with(&format!("{base}/#pair=")))
+    };
+    let held = [json!(["starting", "The tunnel is still starting."]), json!(["tunnel", "It failed. Trying again."])];
+    for no_link in &held {
+        let refused = linked("local", Some(no_link)).unwrap_err();
+        assert_eq!(json!([refused.kind, refused.message]), *no_link);
+        for mode in ["lan", "tailscale", "vps", "tunnel"] {
+            assert_eq!(linked(mode, Some(no_link)), Ok(true), "{mode} works without the tunnel");
+        }
+    }
+    // Anything odd counts as none.
+    assert_eq!(linked("local", None), Ok(true));
+    for odd in [json!(null), json!("starting"), json!([]), json!(["starting"]), json!([1, 2]), json!({"0": "a"})] {
+        assert_eq!(linked("local", Some(&odd)), Ok(true), "{odd}");
+    }
+    bridge.set_locked(true).unwrap();
+    let refused = linked("local", Some(&held[0])).unwrap_err();
+    assert_eq!(refused.message, "remote control is locked", "the lock is what to undo first");
+    let _ = bridge.secret_del("web.key");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_panel_from_before_the_update_gives_no_link_and_leaves_the_live_codes_alone() {
+    let h = link_home();
+    let b = h.bridge();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = listener.local_addr().unwrap().to_string();
+    let _panel = hold_panel(&b, &origin);
+    let (web, _) = b.pair("web", T).unwrap();
+    let (chat, _) = b.pair("telegram", T).unwrap();
+    let state = std::fs::read(b.dir.join("state.json")).unwrap();
+    for mode in ["local", "lan", "tailscale", "tunnel", "vps"] {
+        h.write_record(
+            &json!({"base": format!("http://{origin}"), "origin": origin, "mode": mode, "pid": 1, "started_ms": 1})
+                .to_string(),
+        );
+        let refused = pair_running(&h.paths, T).unwrap_err();
+        assert_eq!(
+            (refused.kind.as_str(), refused.message.as_str()),
+            ("old_panel", "The phone panel is still the old version. Stop it and start it again."),
+            "{mode}"
+        );
+    }
+    assert_eq!(std::fs::read(b.dir.join("state.json")).unwrap(), state, "no code made, none dropped");
+    assert!(b.pair_verify("web", "phone", "", &web, T).is_ok());
+    assert!(b.pair_verify("telegram", "42", "", &chat, T).is_ok());
+
+    // Started again, it links.
+    record_panel(&b, &format!("http://{origin}"), &origin, "local");
+    assert!(pair_running(&h.paths, T).is_ok());
+}
+
+#[test]
+fn a_taken_port_is_waited_for_then_named_and_never_swapped_for_another() {
+    let held = || {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        (listener, port)
+    };
+    let timed = |bridge: &Bridge, ip: Ipv4Addr, port: u16| {
+        let began = std::time::Instant::now();
+        (listen(bridge, ip, port).map(|(port, _)| port), began.elapsed())
+    };
+    // Side by side: each refusal takes the whole 5 s.
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let bridge = crate::bridge::scratch();
+            let (listener, port) = held();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(400));
+                drop(listener);
+            });
+            let (got, took) = timed(&bridge, Ipv4Addr::LOCALHOST, port);
+            assert_eq!(got, Ok(port), "taken over once it is free");
+            assert!(took >= Duration::from_millis(300) && took < PORT_WAIT, "{took:?}");
+        });
+        // Ours and running; ours but gone, so another program has the port now; never ours.
+        for (recorded, running) in [(true, true), (true, false), (false, false)] {
+            scope.spawn(move || {
+                let bridge = crate::bridge::scratch();
+                let (_listener, port) = held();
+                let origin = format!("127.0.0.1:{port}");
+                let _live = running.then(|| hold_panel(&bridge, &origin).unwrap());
+                if recorded {
+                    // Its base is a tunnel's now; the port is in the origin.
+                    record_panel(&bridge, "https://a-b.trycloudflare.com", &origin, "tunnel");
+                }
+                let (got, took) = timed(&bridge, Ipv4Addr::LOCALHOST, port);
+                let refused = got.unwrap_err();
+                let message = if running {
+                    format!("A phone panel is already running on port {port}.")
+                } else {
+                    format!("Port {port} is used by another program. Close it, or choose another with --port.")
+                };
+                assert_eq!((refused.kind.as_str(), refused.message), ("port", message));
+                assert!(took >= Duration::from_millis(4500), "tried for about 5 s: {took:?}");
+                let _ = std::fs::remove_dir_all(&bridge.dir);
+            });
+        }
+        scope.spawn(|| {
+            let bridge = crate::bridge::scratch();
+            // Not an address of this machine (TEST-NET-1).
+            let (got, took) = timed(&bridge, Ipv4Addr::new(192, 0, 2, 1), 8377);
+            let refused = got.unwrap_err();
+            assert_eq!(refused.kind, "bridge");
+            assert!(refused.message.starts_with("192.0.2.1:8377: "), "{}", refused.message);
+            assert!(took < Duration::from_secs(3), "at once: {took:?}");
+        });
+    });
+}
+
+#[test]
+fn computers_that_did_not_answer_are_in_the_machines_field_and_the_snapshot_lines() {
+    let answer = |machines: Value| {
+        let f = fixture_core(move |_, _| {
+            let t = json!({"address": "t1", "argv": ["claude"], "cwd": r"C:\w", "state": "live", "status": null});
+            let mut list = json!({"terminals": [t]});
+            if !machines.is_null() {
+                list["machines"] = machines.clone();
+            }
+            Ok(list)
+        });
+        let (mut conn, _) = f.paired();
+        let sessions = f.say(&mut conn, "command", json!({"cmd": "sessions", "id": 1}), T).out[0]["data"].clone();
+        let snapshot = f.say(&mut conn, "snapshot", Value::Null, T).out[0]["data"]["lines"].clone();
+        (sessions, snapshot)
+    };
+    let (mut before, lines) = answer(Value::Null);
+    assert_eq!(lines.as_array().unwrap().len(), 1, "{lines}");
+    assert!(before.get("machines").is_none(), "{before}");
+    let up = json!({"name": "ok", "state": "connected"});
+    assert_eq!(answer(json!([up])), (before.clone(), lines.clone()), "all answered: as without computers");
+    assert_eq!(answer(json!([])), (before.clone(), lines.clone()));
+
+    let silent = json!({"name": "mac", "state": "connected", "why": "not answering"});
+    let (sessions, snapshot) = answer(json!([silent, up, {"name": "box", "state": "unreachable", "why": "x"}]));
+    before["machines"] = json!(["mac is not answering", "box is offline"]);
+    assert_eq!(sessions, before, "beside the rows, not among them");
+    assert_eq!(snapshot, json!([lines[0], "mac is not answering", "box is offline"]));
 }

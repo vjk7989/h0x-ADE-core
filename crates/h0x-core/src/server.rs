@@ -169,7 +169,7 @@ struct Identity {
 /// What a copy of another machine's disk must not bring along: that
 /// machine's terminals, screens, files, execs and the cores that dialed it.
 /// Kept: the machines it reaches and the clients' docs (settings, not life).
-const CLONE_FORGETS: &[&str] = &["terminals.json", "peers.json", "screens", "files", "execs"];
+const CLONE_FORGETS: &[&str] = &["terminals.json", "peers.json", "screens", "files", "execs", "line.key"];
 
 /// Permanent core identity: created on first start, kept until state is
 /// wiped, or until the disk turns up under another machine id (a snapshot,
@@ -647,6 +647,22 @@ mod tests {
         assert_eq!(id(Some("c")), "old");
         assert_eq!(id(Some("c")), "old");
         assert_ne!(id(Some("d")), "old", "and from then on a copy is told apart");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_copied_disk_does_not_bring_the_line_key_along() {
+        let dir = std::env::temp_dir().join(format!("h0x-core-line-key-{}", platform::random_hex()));
+        std::fs::create_dir_all(&dir).unwrap();
+        load_identity(&dir, Some("a".into())).unwrap();
+        let first = crate::line::key(&dir).unwrap().fp();
+        for same in [Some("a".into()), None] {
+            load_identity(&dir, same).unwrap();
+            assert_eq!(crate::line::key(&dir).unwrap().fp(), first, "the same machine keeps its key");
+        }
+        load_identity(&dir, Some("b".into())).unwrap();
+        assert!(!dir.join("line.key").exists());
+        assert_ne!(crate::line::key(&dir).unwrap().fp(), first);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

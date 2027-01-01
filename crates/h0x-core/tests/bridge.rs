@@ -26,7 +26,8 @@ fn core(s: &Session) -> impl Fn(&str, Value) -> Result<Value, h0x_core::rpc::Rpc
 #[test]
 fn pairing_locking_and_the_log_through_the_cli() {
     let s = Session::new();
-    assert_eq!(s.json(&["bridge", "ls"]), json!({"identities": [], "locked": false, "telegram_token": "unset"}));
+    let empty = json!({"identities": [], "locked": false, "telegram_token": "unset", "telegram_token_in_file": false});
+    assert_eq!(s.json(&["bridge", "ls"]), empty);
     let pair = s.json(&["bridge", "pair"]);
     assert_eq!(pair["transport"], "telegram");
     bridge(&s).pair_verify("telegram", "42", "vijay", pair["code"].as_str().unwrap(), now_ms()).unwrap();
@@ -54,9 +55,55 @@ fn pairing_locking_and_the_log_through_the_cli() {
     assert!(message.contains("h0x-core bridge reset"), "{message}");
     let moved = s.json(&["bridge", "reset"]);
     assert!(moved["moved_to"].as_str().unwrap().contains("state.json.bad-"), "{moved}");
-    assert_eq!(s.json(&["bridge", "ls"]), json!({"identities": [], "locked": false, "telegram_token": "unset"}));
+    assert_eq!(s.json(&["bridge", "ls"]), empty);
     assert_eq!(s.json(&["bridge", "reset"]), json!({"moved_to": null}));
     assert!(!s.connect_ok(), "bridge commands never start a core");
+}
+
+#[test]
+fn ls_shows_the_key_exchange_of_web_devices_only_as_json_and_as_text() {
+    let s = Session::new();
+    let dir = s.root.join("config/h0x-core/bridge");
+    std::fs::create_dir_all(&dir).unwrap();
+    // The chat account has the same user id as a web device: it still gets no key exchange.
+    let account = |id: u32, transport: &str, user: &str, label: &str| {
+        let mut account = json!({"id": id, "transport": transport, "user_id": user, "label": label});
+        account["paired_at_ms"] = json!(0);
+        account
+    };
+    let identities =
+        [account(1, "telegram", "a1", "chat"), account(2, "web", "a1", "phone"), account(3, "web", "b2", "tablet")];
+    let mut state = json!({"identities": identities, "last_id": 3, "quantum_safe": ["a1"]});
+
+    for phone in ["quantum-safe", "standard"] {
+        std::fs::write(dir.join("state.json"), state.to_string()).unwrap();
+        let mut listed = identities.clone();
+        listed[1]["key_exchange"] = json!(phone);
+        listed[2]["key_exchange"] = json!("standard");
+        assert_eq!(
+            s.json(&["bridge", "ls"]),
+            json!({"identities": listed, "locked": false, "telegram_token": "unset", "telegram_token_in_file": false})
+        );
+
+        // The text is for a terminal, so it runs in one.
+        let root = s.root.display();
+        let line = format!("HOME={root} XDG_CONFIG_HOME={root}/config {BIN} bridge ls; sleep 100");
+        let t = run(&s, &["sh", "-c", &line]);
+        wait_until("the list", || text(&s, &t).contains("telegram token: unset"));
+        let shown = text(&s, &t);
+        let rows: Vec<&str> = shown.lines().map(str::trim_end).collect();
+        let row =
+            |start: &str| *rows.iter().find(|r| r.starts_with(start)).unwrap_or_else(|| panic!("{start}: {shown}"));
+        let chat = row("1    telegram  a1               chat                 paired ");
+        assert!(chat.ends_with("d ago"), "{chat}");
+        let web = row("2    web       a1               phone                paired ");
+        assert!(web.ends_with(&format!("d ago · {phone} key exchange")), "{web}");
+        let web = row("3    web       b2               tablet               paired ");
+        assert!(web.ends_with("d ago · standard key exchange"), "{web}");
+
+        // The next round reads a file from before the field.
+        state.as_object_mut().unwrap().remove("quantum_safe");
+    }
 }
 
 #[test]
@@ -119,13 +166,69 @@ fn sessions_list_live_and_finished_real_terminals() {
     let done = run(&s, &["true"]);
     wait_until("true ends", || get(&s, &done)["state"] == "finished");
     let call = core(&s);
-    let Reply::Sessions(all) = b.execute(&call, &me(), Command::Sessions, now_ms()) else { panic!() };
+    let Reply::Sessions(all, _) = b.execute(&call, &me(), Command::Sessions, now_ms()) else { panic!() };
     let find = |a: &str| all.iter().find(|x| x.address == a).unwrap_or_else(|| panic!("{a} in {all:?}"));
     assert!(find(&live).live, "{all:?}");
     assert!(!find(&live).folder.is_empty(), "{all:?}");
     assert!(!find(&done).live, "a finished terminal is listed, not live: {all:?}");
     let stranger = Sender { transport: "telegram".into(), user_id: "7".into() };
     assert_eq!(b.execute(&call, &stranger, Command::Sessions, now_ms()), Reply::NotPaired);
+}
+
+#[test]
+fn frozen_computers_are_named_and_cost_one_time_limit_together_and_an_offline_one_is_too() {
+    use std::time::{Duration, Instant};
+    let (mac, nas) = (Session::new(), Session::new());
+    let mut s = Session::new();
+    s.env.push(fake_ssh(&s, &[("mac", &mac), ("nas", &nas)]));
+    s.env.push(("H0X_CORE_RECONNECT_MS".into(), "200".into()));
+    std::fs::create_dir_all(s.root.join("config/h0x-core")).unwrap();
+    std::fs::write(s.root.join("config/h0x-core/config.toml"), "machine_timeout = 2\n").unwrap();
+    let pids = [&mac, &nas].map(|far| far.json(&["server", "status"])["pid"].as_i64().unwrap() as i32);
+    run(&mac, &["sleep", "100"]);
+    let here = run(&s, &["cat"]);
+    s.json(&["machine", "add", "mac"]);
+    s.json(&["machine", "add", "nas"]);
+    let states = || -> Vec<Value> {
+        let list = s.json(&["machine", "ls"]);
+        list["machines"].as_array().unwrap().iter().map(|m| m["state"].clone()).collect()
+    };
+    wait_until("both connected", || states() == ["connected", "connected"]);
+
+    let mut b = bridge(&s);
+    let (code, _) = b.pair("telegram", now_ms()).unwrap();
+    b.pair_verify("telegram", "42", "", &code, now_ms()).unwrap();
+    let call = core(&s);
+    let mut list = || match b.execute(&call, &me(), Command::List, now_ms()) {
+        Reply::Done(text) => text,
+        other => panic!("{other:?}"),
+    };
+    let before = list();
+    assert!(before.contains("mac/t1 ") && !before.contains(" is "), "all answered: {before}");
+
+    let signal = |signal| {
+        for pid in pids {
+            unsafe { libc::kill(pid, signal) };
+        }
+    };
+    signal(libc::SIGSTOP); // alive and connected, answering nothing
+    let began = Instant::now();
+    let frozen = list();
+    let took = began.elapsed();
+    signal(libc::SIGCONT);
+    let rows: Vec<&str> = frozen.lines().collect();
+    assert_eq!(rows[1..], ["mac is not answering", "nas is not answering"], "{frozen}");
+    assert!(rows[0].starts_with(&here), "ours is still there: {frozen}");
+    assert!(took < Duration::from_millis(3500), "2 s for both, not 2 s each: {took:?}");
+    let silent = |m: &Value| m["why"] == "not answering";
+    wait_until("both answer again", || !s.json(&["ls"])["machines"].as_array().unwrap().iter().any(silent));
+    assert_eq!(list(), before);
+
+    std::fs::write(s.root.join("down"), "").unwrap();
+    mac.core(&["server", "restart"]); // drops the line
+    wait_until("mac unreachable", || states()[0] == "unreachable");
+    let offline = list();
+    assert!(offline.ends_with("\nmac is offline"), "nas still answers: {offline}");
 }
 
 const TOKEN: &str = "123456:ABCdef_ghi-JKLmnoPQRstuVWXyz0123";
@@ -535,8 +638,10 @@ fn a_secret_in_the_keyring_is_noted_and_a_missing_secret_tool_is_then_an_error()
     let ls = |path: &std::path::Path| s.cmd().env("PATH", path).args(["bridge", "ls"]).output().unwrap();
     let shows = |path: &std::path::Path, token: &str| {
         let out = ls(path);
+        let in_file = dir.join("telegram.token").exists();
         let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
         assert!(said.contains(&format!(r#""telegram_token":"{token}""#)), "{said}");
+        assert!(said.contains(&format!(r#""telegram_token_in_file":{in_file}"#)), "{said}");
     };
     let store = |path: &std::path::Path| {
         let mut child = s.cmd();

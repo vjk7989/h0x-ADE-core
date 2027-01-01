@@ -404,7 +404,7 @@ pub struct KeepParams {
 
 #[derive(Serialize, Deserialize, JsonSchema)]
 pub struct SleepParams {
-    /// The terminals to put to sleep; every live one on this computer when absent.
+    /// The terminals to put to sleep; when absent, every live one on this computer without an `h0x-bridge` label.
     #[serde(default)]
     pub terminals: Option<Vec<String>>,
 }

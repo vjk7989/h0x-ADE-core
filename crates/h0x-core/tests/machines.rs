@@ -3,7 +3,7 @@
 mod common;
 
 use common::*;
-use serde_json::json;
+use serde_json::{Value, json};
 
 #[test]
 fn a_machine_is_added_renamed_kept_and_forgotten() {
@@ -207,7 +207,7 @@ fn an_ssh_connection_failure_does_not_try_the_windows_line() {
 fn a_windows_probe_keeps_a_native_protocol_mismatch() {
     let mut s = Session::new();
     let wrapper = s.root.join("incompatible-ssh");
-    std::fs::write(&wrapper, "#!/bin/sh\ncase \"$2\" in sh\\ *) exit 0;; esac\nprintf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"data\":{\"kind\":\"unsupported_generation\"}}}'\n").unwrap();
+    std::fs::write(&wrapper, "#!/bin/sh\ncase \"$2\" in sh\\ *) exit 0;; esac\nprintf '%s\\n' '{\"id\":0,\"error\":{\"data\":{\"kind\":\"unknown_method\"}}}' '{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"data\":{\"kind\":\"unsupported_generation\"}}}'\n").unwrap();
     std::fs::set_permissions(&wrapper, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
     s.env.push(("H0X_CORE_SSH".into(), wrapper.display().to_string()));
     let (_, error) = s.err(&["--json", "machine", "add", "old-windows"]);
@@ -218,7 +218,7 @@ fn a_windows_probe_keeps_a_native_protocol_mismatch() {
 fn a_windows_probe_keeps_native_core_errors() {
     let mut s = Session::new();
     let wrapper = s.root.join("unavailable-ssh");
-    std::fs::write(&wrapper, "#!/bin/sh\ncase \"$2\" in sh\\ *) exit 0;; esac\nprintf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"message\":\"native startup failed\",\"data\":{\"kind\":\"unavailable\"}}}'\n").unwrap();
+    std::fs::write(&wrapper, "#!/bin/sh\ncase \"$2\" in sh\\ *) exit 0;; esac\nprintf '%s\\n' '{\"id\":0,\"error\":{\"data\":{\"kind\":\"unknown_method\"}}}' '{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"message\":\"native startup failed\",\"data\":{\"kind\":\"unavailable\"}}}'\n").unwrap();
     std::fs::set_permissions(&wrapper, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
     s.env.push(("H0X_CORE_SSH".into(), wrapper.display().to_string()));
     let (_, error) = s.err(&["--json", "machine", "add", "unavailable-windows"]);
@@ -522,8 +522,11 @@ fn the_id_of_another_core_is_shown_clean_and_cut_to_80_characters() {
             .to_string()
     };
     let at = |name: &str| s.root.join(name).display().to_string();
-    std::fs::write(at("first"), answer("away-id") + "\n").unwrap();
-    std::fs::write(at("later"), answer(&format!("a\u{202e}b\u{9b}{}", "x".repeat(200))) + "\n").unwrap();
+    // Each dial is met like by an older core: it refuses `secure`, then answers hello.
+    let older = json!({"id": 0, "error": {"data": {"kind": "unknown_method"}}});
+    std::fs::write(at("first"), format!("{older}\n{}\n", answer("away-id"))).unwrap();
+    let other = answer(&format!("a\u{202e}b\u{9b}{}", "x".repeat(200)));
+    std::fs::write(at("later"), format!("{older}\n{other}\n")).unwrap();
     // The first dial adds the machine; every later one meets another core.
     std::fs::write(
         at("dial"),
@@ -538,4 +541,470 @@ fn the_id_of_another_core_is_shown_clean_and_cut_to_80_characters() {
         !why.is_null()
     });
     assert_eq!(why, want);
+}
+
+/// Stands between two cores. Keeps what passes in `up.<number>.<pid>` and `down.<number>.<pid>`, a pair per dial.
+/// The file `mode` says what it does from its next dial on: `older` (the core there does not know `secure`),
+/// `answer` or `record` (one bit changed in the answer to `secure`, or in every record after it), `hold` (keeps
+/// the answer back). The file `flip` changes one bit in the next record.
+const RELAY: &str = r#"
+import os, subprocess, sys, threading, time
+root, ssh = sys.argv[1], sys.argv[2]
+path = lambda name: os.path.join(root, name)
+mode = open(path("mode")).read() if os.path.exists(path("mode")) else ""
+name = "%04d.%d" % (sum(f.startswith("up.") for f in os.listdir(root)), os.getpid())
+down = open(path("down." + name), "wb", 0)
+up = open(path("up." + name), "wb", 0)
+there = subprocess.Popen([ssh] + sys.argv[3:], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+def upward():
+    try:
+        data = sys.stdin.buffer.readline()
+        up.write(data)
+        if mode == "older":
+            data = data.replace(b'"secure"', b'"older"')
+        while data:
+            there.stdin.write(data)
+            there.stdin.flush()
+            data = sys.stdin.buffer.read1(65536)
+            up.write(data)
+        there.stdin.close()
+    except OSError:
+        pass
+def downward(data):
+    down.write(data)
+    sys.stdout.buffer.write(data)
+    sys.stdout.buffer.flush()
+def changed(data, at):
+    return data[:at] + bytes([data[at] ^ 1]) + data[at + 1:]
+threading.Thread(target=upward, daemon=True).start()
+try:
+    answer = there.stdout.readline()
+    while mode == "hold":
+        time.sleep(0.05)
+    downward(changed(answer, len(answer) // 2) if mode == "answer" else answer)
+    while mode == "older" and (data := there.stdout.read1(65536)):
+        downward(data)
+    while head := there.stdout.read(4):
+        record = there.stdout.read(int.from_bytes(head, "big"))
+        flip = os.path.exists(path("flip"))
+        if record and (flip or mode == "record"):
+            record = changed(record, 0)
+        if flip:
+            os.remove(path("flip"))
+        downward(head + record)
+except OSError:
+    pass
+os._exit(there.wait())
+"#;
+
+/// `rohan` as `s` reaches it through `RELAY`.
+fn relayed(s: &mut Session, rohan: &Session) {
+    let (var, ssh) = fake_ssh(s, &[("rohan", rohan)]);
+    let relay = s.root.join("relay.py");
+    std::fs::write(&relay, RELAY).unwrap();
+    let ssh =
+        executable(s, &format!("#!/bin/sh\nexec python3 {} {} {ssh} \"$@\"\n", relay.display(), s.root.display()));
+    s.env.push((var, ssh));
+    s.env.push(("H0X_CORE_RECONNECT_MS".into(), "100".into()));
+}
+
+fn mode(s: &Session, mode: &str) {
+    std::fs::write(s.root.join("mode"), mode).unwrap();
+}
+
+struct Dial {
+    pid: i64,
+    up: Vec<u8>,
+    down: Vec<u8>,
+}
+
+/// The dials so far, in order.
+fn dials(s: &Session) -> Vec<Dial> {
+    let entries = std::fs::read_dir(&s.root).unwrap();
+    let mut names: Vec<String> = entries.map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+    names.retain(|name| name.starts_with("up."));
+    names.sort();
+    let dial = |name: &String| Dial {
+        pid: name.rsplit_once('.').unwrap().1.parse().unwrap(),
+        up: std::fs::read(s.root.join(name)).unwrap(),
+        down: std::fs::read(s.root.join(name.replacen("up", "down", 1))).unwrap(),
+    };
+    names.iter().map(dial).collect()
+}
+
+/// Every dial from the `from`th on was sent the `secure` line and nothing after it.
+fn only_secure_was_sent(s: &Session, from: usize) {
+    let dials = dials(s);
+    assert!(dials[from..].iter().any(|d| !d.up.is_empty()), "no dial");
+    for d in &dials[from..] {
+        // Empty: that dial has only begun.
+        let one_line = d.up.is_empty() || d.up.iter().position(|b| *b == b'\n') == Some(d.up.len() - 1);
+        assert!(one_line, "{}", String::from_utf8_lossy(&d.up));
+    }
+}
+
+fn has(bytes: &[u8], text: &str) -> bool {
+    bytes.windows(text.len()).any(|w| w == text.as_bytes())
+}
+
+/// The only machine `s` has, as `machine ls` shows it.
+fn machine(s: &Session) -> Value {
+    let list = s.json(&["machine", "ls"]);
+    assert_eq!(list["machines"].as_array().unwrap().len(), 1, "{list}");
+    list["machines"][0].clone()
+}
+
+fn connected(s: &Session, encryption: &str) {
+    wait_until(&format!("connected with {encryption}"), || {
+        let m = machine(s);
+        assert_eq!(m.get("encryption").is_some(), m["state"] == "connected", "only while connected: {m}");
+        m["encryption"] == encryption
+    });
+}
+
+/// Waits until the machine is down for a reason with `text`; that reason.
+fn refused(s: &Session, text: &str) -> String {
+    let mut why = String::new();
+    wait_until(text, || {
+        let m = machine(s);
+        why = m["why"].as_str().unwrap_or_default().into();
+        why.contains(text) && m["state"] == "unreachable" && m.get("encryption").is_none()
+    });
+    why
+}
+
+fn saved_machines(s: &Session) -> Value {
+    serde_json::from_slice(&std::fs::read(s.root.join("state/h0x-core/test/machines.json")).unwrap()).unwrap()
+}
+
+#[test]
+fn two_new_cores_encrypt_all_between_them_and_keep_the_key_over_a_restart_and_a_rename() {
+    let rohan = Session::new();
+    let mut s = Session::new();
+    relayed(&mut s, &rohan);
+    let key = s.json(&["machine", "add", "can@rohan"])["line_key"].clone();
+    assert!(key.as_str().is_some_and(|key| !key.is_empty()), "{key}");
+    connected(&s, "quantum-safe");
+    assert_eq!((&machine(&s)["line_key"], &saved_machines(&s)[0]["line_key"]), (&key, &key));
+
+    let t = run(&s, &["--on", "rohan", "sh", "-c", "echo mark-start; while read l; do echo mark-$l; done"]);
+    s.json(&["send", &t, "before"]);
+    wait_until("typed there", || text(&s, &t).contains("mark-before"));
+    let content = "mark-file ".repeat(5000);
+    let file = s.root.join("sent.txt");
+    std::fs::write(&file, &content).unwrap();
+    let there = s.json(&["put", &t, file.to_str().unwrap()])["path"].as_str().unwrap().to_string();
+    assert_eq!(std::fs::read_to_string(&there).unwrap(), content);
+    let back = s.core(&["exec", "--on", "rohan", "cat", &there]);
+    assert!(back.stdout == content.as_bytes(), "{}", String::from_utf8_lossy(&back.stderr));
+
+    let pid = get(&s, &t)["pid"].clone();
+    touch(&s, "down");
+    rohan.core(&["server", "restart"]);
+    refused(&s, "Connection refused");
+    assert_eq!(machine(&s)["line_key"], key);
+    std::fs::remove_file(s.root.join("down")).unwrap();
+    connected(&s, "quantum-safe");
+    assert_eq!((&get(&s, &t)["pid"], &machine(&s)["line_key"]), (&pid, &key), "the same program and key");
+    s.json(&["send", &t, "after"]);
+    wait_until("typed there again", || text(&s, &t).contains("mark-after"));
+
+    s.json(&["machine", "rename", "rohan", "vps"]);
+    assert_eq!((&machine(&s)["line_key"], &saved_machines(&s)[0]["line_key"]), (&key, &key));
+
+    // The first line of each direction sets the layer up; the rest is unreadable.
+    let mut read = 0;
+    for d in dials(&s) {
+        for (way, bytes) in [("up", &d.up), ("down", &d.down)] {
+            let end = bytes.iter().position(|b| *b == b'\n').map_or(bytes.len(), |at| at + 1);
+            let (first, rest) = bytes.split_at(end);
+            assert!(first.is_empty() || has(first, "hello"), "{way}: {}", String::from_utf8_lossy(first));
+            for plain in ["jsonrpc", "\"method\"", "\"result\"", "mark-", "sent.txt"] {
+                assert!(!has(rest, plain), "{way}: {plain} in the clear");
+            }
+            read += rest.len();
+        }
+    }
+    assert!(read > 2 * content.len(), "the file passed there and back: {read}");
+}
+
+#[test]
+fn an_older_core_there_works_through_ssh_alone_until_it_has_shown_a_key() {
+    let rohan = Session::new();
+    let mut s = Session::new();
+    relayed(&mut s, &rohan);
+    mode(&s, "older");
+    let added = s.json(&["machine", "add", "rohan"]);
+    assert!(added.get("line_key").is_none(), "{added}");
+    connected(&s, "ssh");
+    let out = s.core(&["exec", "--on", "rohan", "echo", "works"]);
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "works\n");
+    assert!(machine(&s).get("line_key").is_none());
+    assert!(saved_machines(&s)[0].get("line_key").is_none());
+    let line = dials(&s).pop().unwrap();
+    assert!(has(&line.up, "events.subscribe") && has(&line.down, "\"result\""), "readable outside our layer");
+
+    // Updated there. The list saved here has no key yet.
+    mode(&s, "");
+    s.core(&["server", "restart"]);
+    connected(&s, "quantum-safe");
+    let key = machine(&s)["line_key"].clone();
+    assert!(key.is_string(), "learnt at the next dial");
+    assert_eq!(saved_machines(&s)[0]["line_key"], key);
+
+    // From now on the layer is never left out.
+    let before = dials(&s).len();
+    mode(&s, "older");
+    rohan.core(&["server", "restart"]);
+    let why = refused(&s, "rohan runs an older h0x-core without the encryption used before");
+    assert!(why.contains("`h0x-core machine update rohan`"), "{why}");
+    only_secure_was_sent(&s, before);
+    assert_eq!(saved_machines(&s)[0]["line_key"], key);
+    mode(&s, "");
+    connected(&s, "quantum-safe");
+    assert_eq!(machine(&s)["line_key"], key);
+}
+
+#[test]
+fn a_key_that_cannot_be_saved_is_not_shown_and_is_learnt_again_at_the_next_dial() {
+    let rohan = Session::new();
+    let mut s = Session::new();
+    relayed(&mut s, &rohan);
+    mode(&s, "older");
+    s.json(&["machine", "add", "rohan"]);
+    connected(&s, "ssh");
+    let before = saved_machines(&s);
+
+    // A folder where the list is written first: that fails for every user, and only for this file.
+    let blocked = s.root.join("state/h0x-core/test/machines.tmp");
+    std::fs::create_dir(&blocked).unwrap();
+    mode(&s, "");
+    rohan.core(&["server", "restart"]);
+    connected(&s, "quantum-safe");
+    assert!(machine(&s).get("line_key").is_none(), "{}", machine(&s));
+    assert_eq!(saved_machines(&s), before);
+    let out = s.core(&["exec", "--on", "rohan", "echo", "works"]);
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "works\n");
+
+    std::fs::remove_dir(&blocked).unwrap();
+    rohan.core(&["server", "restart"]);
+    wait_until("the key is learnt", || machine(&s)["line_key"].is_string());
+    assert_eq!(saved_machines(&s)[0]["line_key"], machine(&s)["line_key"]);
+    connected(&s, "quantum-safe");
+}
+
+#[test]
+fn a_computer_with_another_key_is_refused_until_it_is_added_again() {
+    let rohan = Session::new();
+    let mut s = Session::new();
+    relayed(&mut s, &rohan);
+    s.json(&["machine", "add", "can@rohan", "--name", "box", "--session", "test"]);
+    connected(&s, "quantum-safe");
+    let key = machine(&s)["line_key"].clone();
+
+    let before = dials(&s).len();
+    let key_file = rohan.root.join("state/h0x-core/test/line.key");
+    std::fs::remove_file(&key_file).unwrap();
+    rohan.core(&["server", "restart"]);
+    let why = refused(&s, "box has another key than before, so it was not connected");
+    only_secure_was_sent(&s, before);
+    assert_eq!((&machine(&s)["line_key"], &saved_machines(&s)[0]["line_key"]), (&key, &key));
+    let steps: Vec<&str> = why.split('`').skip(1).step_by(2).collect();
+    assert_eq!(steps, ["h0x-core machine rm box", "h0x-core machine add can@rohan --name box --session test"]);
+    for step in steps {
+        s.json(&step.split(' ').skip(1).collect::<Vec<_>>());
+    }
+    connected(&s, "quantum-safe");
+    let new_key = machine(&s)["line_key"].clone();
+    assert!(new_key.is_string() && new_key != key, "{new_key}");
+
+    // A damaged key file there says so here, and is never a reason to go on without the layer.
+    let before = dials(&s).len();
+    std::fs::write(&key_file, "damaged").unwrap();
+    rohan.core(&["server", "restart"]);
+    let why = refused(&s, "the key file is damaged");
+    assert!(why.contains(&key_file.display().to_string()) && why.contains("delete it to make a new key"), "{why}");
+    s.json(&["machine", "rm", "box"]);
+    let (_, error) = s.err(&["--json", "machine", "add", "can@rohan"]);
+    assert_eq!(error["error"]["kind"], "secure_failed", "{error}");
+    assert!(error["error"]["message"].as_str().unwrap().contains("the key file is damaged"), "{error}");
+    only_secure_was_sent(&s, before);
+    assert_eq!(saved_machines(&s), json!([]));
+    assert_eq!(std::fs::read(&key_file).unwrap(), b"damaged");
+}
+
+#[test]
+fn a_changed_byte_on_the_way_never_connects_and_a_later_one_dials_again() {
+    let rohan = Session::new();
+    let mut s = Session::new();
+    relayed(&mut s, &rohan);
+    for changed in ["answer", "record"] {
+        mode(&s, changed);
+        let (_, error) = s.err(&["--json", "machine", "add", "rohan"]);
+        assert!(["secure_failed", "unreachable"].contains(&error["error"]["kind"].as_str().unwrap()), "{error}");
+        assert!(!error["error"]["message"].as_str().unwrap().is_empty(), "{error}");
+        assert_eq!(s.json(&["machine", "ls"])["machines"], json!([]), "{changed}");
+    }
+
+    // Added without the layer: a first record that does not open teaches no key.
+    mode(&s, "older");
+    s.json(&["machine", "add", "rohan"]);
+    connected(&s, "ssh");
+    mode(&s, "record");
+    rohan.core(&["server", "restart"]);
+    refused(&s, "the encrypted connection could not be opened");
+    assert!(machine(&s).get("line_key").is_none());
+    assert!(saved_machines(&s)[0].get("line_key").is_none());
+    mode(&s, "");
+    connected(&s, "quantum-safe");
+
+    let core = s.json(&["server", "status"])["pid"].clone();
+    let key = machine(&s)["line_key"].clone();
+    let t = run(&s, &["--on", "rohan", "sleep", "100"]);
+    let pid = get(&s, &t)["pid"].clone();
+    let before = dials(&s).len();
+    touch(&s, "flip");
+    // Its answer is the changed record, unless an event passes before it.
+    s.core(&["exec", "--on", "rohan", "true"]);
+    wait_until("another dial", || dials(&s).len() > before);
+    connected(&s, "quantum-safe");
+    assert_eq!((&get(&s, &t)["pid"], &machine(&s)["line_key"]), (&pid, &key));
+    assert_eq!(s.json(&["server", "status"])["pid"], core, "the core here went on");
+}
+
+#[test]
+fn a_computer_removed_while_it_is_dialed_leaves_no_key_and_no_process() {
+    let rohan = Session::new();
+    let mut s = Session::new();
+    relayed(&mut s, &rohan);
+    mode(&s, "older");
+    s.json(&["machine", "add", "rohan"]);
+    connected(&s, "ssh");
+
+    // A dial that would learn the key, stopped just before.
+    let before = dials(&s).len();
+    mode(&s, "hold");
+    rohan.core(&["server", "restart"]);
+    wait_until("the dial is on its way", || dials(&s).get(before).is_some_and(|d| !d.up.is_empty()));
+    let dial = dials(&s)[before].pid;
+    assert!(pid_alive(dial));
+    s.json(&["machine", "rm", "rohan"]);
+    assert_eq!(saved_machines(&s), json!([]));
+    mode(&s, "older");
+    s.json(&["machine", "add", "rohan"]);
+    connected(&s, "ssh");
+    wait_until("the old dial's process is gone", || !pid_alive(dial));
+    assert!(machine(&s).get("line_key").is_none());
+    assert!(saved_machines(&s)[0].get("line_key").is_none());
+}
+
+/// What ssh writes to stderr at `LogLevel=DEBUG1` until it is logged in.
+fn ssh_says(kex: &str) -> String {
+    format!(
+        "debug1: Connecting to 192.0.2.7 [192.0.2.7] port 22.\ndebug1: kex: algorithm: {kex}\n\
+         Authenticated to 192.0.2.7 ([192.0.2.7]:22) using \"publickey\".\ndebug1: pledge: fork\n"
+    )
+}
+
+/// `command` with the file `said` written to stderr first; it stops there while the file `broken` exists.
+fn speaking(s: &Session, command: &str) -> String {
+    let root = s.root.display();
+    std::fs::write(s.root.join("said"), "").unwrap();
+    executable(s, &format!("#!/bin/sh\ncat {root}/said >&2\n[ -e {root}/broken ] && exit 255\nexec {command} \"$@\"\n"))
+}
+
+/// Waits until the only machine is connected with `encryption` over `kex`. The text of
+/// `machine ls` is checked in src/cli/output.rs: piped stdout is JSON.
+fn connected_over(s: &Session, encryption: &str, kex: Option<&str>) {
+    wait_until(&format!("connected with {encryption} over {kex:?}"), || {
+        let m = machine(s);
+        m["state"] == "connected"
+            && m["encryption"] == encryption
+            && m.get("ssh_kex").map(|name| name.as_str().unwrap()) == kex
+    });
+}
+
+#[test]
+fn the_key_exchange_of_ssh_is_shown_for_as_long_as_its_connection_lasts() {
+    let rohan = Session::new();
+    let mut s = Session::new();
+    relayed(&mut s, &rohan);
+    let ssh = s.env.iter().position(|(name, _)| name == "H0X_CORE_SSH").unwrap();
+    s.env[ssh].1 = speaking(&s, &s.env[ssh].1);
+    let says = |text: &str| std::fs::write(s.root.join("said"), text).unwrap();
+
+    mode(&s, "older");
+    s.json(&["machine", "add", "rohan"]);
+    connected_over(&s, "ssh", None);
+
+    mode(&s, "");
+    says(&ssh_says("mlkem768x25519-sha256"));
+    rohan.core(&["server", "restart"]);
+    connected_over(&s, "quantum-safe", Some("mlkem768x25519-sha256"));
+
+    says(&ssh_says("curve25519-sha256"));
+    touch(&s, "down");
+    rohan.core(&["server", "restart"]);
+    let why = refused(&s, "Connection refused");
+    assert!(!why.contains("debug1"), "{why}");
+    assert!(machine(&s).get("ssh_kex").is_none(), "{}", machine(&s));
+    std::fs::remove_file(s.root.join("down")).unwrap();
+    connected_over(&s, "quantum-safe", Some("curve25519-sha256"));
+}
+
+#[test]
+fn nothing_a_connection_command_says_is_taken_for_ssh() {
+    let rohan = Session::new();
+    let mut s = Session::new();
+    s.env.push(("H0X_CORE_RECONNECT_MS".into(), "100".into()));
+    let (_, command) = fake_ssh(&s, &[("rohan", &rohan)]);
+    let via = format!("{} rohan", speaking(&s, &command));
+    std::fs::write(s.root.join("said"), ssh_says("mlkem768x25519-sha256") + "debug1: tunnel closed\n").unwrap();
+    s.json(&["machine", "add", "--via", &via, "--name", "box"]);
+    connected_over(&s, "quantum-safe", None);
+
+    touch(&s, "broken");
+    rohan.core(&["server", "restart"]);
+    let why = refused(&s, "debug1: tunnel closed");
+    assert!(why.ends_with(": debug1: tunnel closed"), "{why}");
+}
+
+#[test]
+#[ignore = "set H0X_CORE_OLD_CORE to a released h0x-core binary without the encryption layer"]
+fn a_released_core_works_in_both_directions_and_shares_its_key_once_updated() {
+    let old = std::env::var("H0X_CORE_OLD_CORE").expect("H0X_CORE_OLD_CORE");
+    let hears = |s: &Session| {
+        let out = s.core(&["exec", "--on", "rohan", "echo", "works"]);
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "works\n", "{}", String::from_utf8_lossy(&out.stderr));
+    };
+    let mut rohan = Session::new();
+    rohan.bin = old.clone().into();
+    let mut s = Session::new();
+    let (var, ssh) = fake_ssh(&s, &[("rohan", &rohan)]);
+    s.env.push((var, ssh.clone()));
+    s.env.push(("H0X_CORE_RECONNECT_MS".into(), "100".into()));
+    let added = s.json(&["machine", "add", "rohan"]);
+    assert!(added.get("line_key").is_none(), "{added}");
+    connected(&s, "ssh");
+    hears(&s);
+
+    rohan.bin = BIN.into();
+    let _ = fake_ssh(&s, &[("rohan", &rohan)]);
+    rohan.core(&["server", "restart"]);
+    connected(&s, "quantum-safe");
+    assert!(saved_machines(&s)[0]["line_key"].is_string());
+    hears(&s);
+
+    // The older core here reads the list with the key, and dials without `secure`.
+    s.core(&["server", "stop"]);
+    s.bin = old.into();
+    // A released core knows no `H0X_CORE_SSH`: it finds the stand-in as `ssh`, with ssh's options.
+    let bin = s.root.join("ssh-bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let script =
+        executable(&s, &format!("#!/bin/sh\nwhile [ \"$1\" != -- ]; do shift; done\nshift\nexec {ssh} \"$@\"\n"));
+    std::fs::rename(script, bin.join("ssh")).unwrap();
+    s.env.push(("PATH".into(), format!("{}:/usr/bin:/bin", bin.display())));
+    wait_until("connected by the older core", || machine(&s)["state"] == "connected");
+    hears(&s);
 }

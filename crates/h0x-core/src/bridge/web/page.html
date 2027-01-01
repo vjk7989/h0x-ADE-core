@@ -18,6 +18,7 @@
 <p id="insecure" class="banner warn" hidden>Messages are end-to-end encrypted. This page itself comes over plain http, so use it only on a Wi-Fi you trust.</p>
 <p id="tunnel" class="banner warn" hidden>Messages are end-to-end encrypted; Cloudflare only sees ciphertext, but it delivers this page, so you rely on it not to alter the page.</p>
 <p id="locked" class="banner bad" hidden>Remote control is locked. Nothing can be run from here until you unlock it on the computer: <code>h0x-core bridge unlock</code></p>
+<p id="unfit" class="banner bad" role="alert" hidden></p>
 
 <main>
   <section id="pair" class="view" hidden aria-labelledby="pair-title">
@@ -58,6 +59,7 @@
     <p id="pull" class="pull" aria-hidden="true">Release to refresh</p>
     <ul id="agents" class="agents" aria-live="polite"></ul>
     <p id="empty" class="muted" hidden>No running agents.</p>
+    <p id="kex" class="muted" hidden><small>Quantum-safe key exchange</small></p>
   </section>
 
   <section id="agent" class="view" hidden aria-labelledby="agent-title">

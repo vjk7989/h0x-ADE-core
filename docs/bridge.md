@@ -2,7 +2,7 @@
 
 The bridge lets chat accounts you pair drive this machine's terminals while you are away from it.
 They can see what your agents are doing, answer their questions, send text and keys, start agents and commands, and stop them.
-It is built into core and doesn't depend on any one transport. Telegram is the only one today: a bot you create, run by `h0x-core bridge run`.
+It is built into core and doesn't depend on any one transport. There are two today: a Telegram bot you create, run by `h0x-core bridge run`, and the [web panel](#web-panel).
 
 [Back to the README](../README.md) · [Security](security.md) · [Commands](commands.md)
 
@@ -12,14 +12,15 @@ It is built into core and doesn't depend on any one transport. Telegram is the o
 2. Store the token on this machine; it is read from stdin and not shown as you type:
 
    ```sh
-   h0x-core bridge telegram token
+   h0x-core bridge telegram token --check
    ```
 
+   `--check` asks Telegram first and stores only a token it accepts, naming your bot.
    It is kept in the bridge folder, mode 0600, and never logged or printed: `h0x-core bridge ls` only says whether it is set. `h0x-core bridge telegram token --clear` removes it.
-3. Print a pairing code:
+3. Print a pairing code with its link and QR code:
 
    ```sh
-   h0x-core bridge pair
+   h0x-core bridge pair --link
    ```
 
 4. Start the bot so it can hear you. It keeps running until stopped; under core it survives your terminal closing:
@@ -28,10 +29,12 @@ It is built into core and doesn't depend on any one transport. Telegram is the o
    h0x-core run --bg --keep -- h0x-core bridge run
    ```
 
-5. In a private chat with your bot, send `/pair CODE` within 10 minutes. The bot answers that you are paired.
+5. Within 10 minutes, open the link (or scan the QR code) and press Start, or send `/pair CODE` to your bot in a private chat. The bot answers that you are paired.
+
+The bot stops with an error if Telegram refuses the token.
 
 The bot only talks to paired accounts in private chats.
-Group chats are ignored. Messages from accounts that aren't paired get no answer, except `/pair`.
+Group chats are ignored. Messages from accounts that aren't paired get no answer, except `/pair CODE` or `/start CODE`.
 Messages from other bots and commands addressed to another bot (`/agents@OtherBot`) are ignored too; the bot learns its own name from Telegram when it starts.
 
 It only makes outbound connections: it long-polls `api.telegram.org` over https through the system `curl` and never listens on a port.
@@ -67,7 +70,7 @@ The desktop app's Settings page drives the same commands; they all print JSON wi
 
 - `h0x-core bridge qr <text> --json` prints `{"size": N, "rows": ["0101...", ...]}`: N rows of N modules, `1` dark, no quiet zone. Without `--json` it draws the code in the terminal. Empty text, or text longer than a QR code holds, is an error.
 - `h0x-core bridge telegram token --file <path>` reads the token from the first line of that file instead of stdin, and checks it the same way. The file is not deleted: the caller does that. It cannot be combined with `--clear`.
-- `h0x-core bridge web --json` prints one line once the panel is reachable (after the tunnel's address is known when `--tunnel` is set), then keeps serving: `{"url": "http://ip:port/", "pair": "<link>", "tunnel": "<https address or null>", "via": "<public host or null>", "warning": "<text or null>"}`. `warning` says that the page is delivered by your Wi-Fi, Cloudflare or your VPS (whichever apply), so an attacker who controls that path could change it; it is null when the panel is reachable from this machine only. With a tunnel, `pair` is the link through it; `pair` is null when remote control is locked, and `tunnel` is null if the tunnel could not start. Its text output, the QR code included, goes away. Read the line with `h0x-core read <terminal>` when the panel runs under `h0x-core run --bg --keep`.
+- `h0x-core bridge web --json` prints one line once the panel is reachable (after the tunnel's address is known when `--tunnel` is set), then keeps serving: `{"url": "http://ip:port/", "pair": "<link>", "tunnel": "<https address or null>", "via": "<public host or null>", "warning": "<text or null>"}`. `warning` says that the page is delivered by your Wi-Fi, Cloudflare or your VPS (whichever apply), so an attacker who controls that path could change it; it is null when the panel is reachable from this machine only. With a tunnel, `pair` is the link through it; `pair` is null when remote control is locked, and `tunnel` is null if the tunnel could not start. When the tunnel could not start, the line also has `tunnel_error` with the reason. Its text output, the QR code included, goes away. Read the line with `h0x-core read <terminal>` when the panel runs under `h0x-core run --bg --keep`.
 
 ## Web panel
 
@@ -81,7 +84,10 @@ h0x-core bridge web --tailscale   # on this machine's Tailscale address, for a p
 ```
 
 When it starts, it prints the panel's address and a one-time pairing link, as text and as a QR code to scan.
+If the port is taken, the panel tries it for 5 seconds and then stops with error `port`; it never moves to another one by itself.
+A phone's pairing belongs to the address including the port, so after you choose another with `--port`, the phone pairs again.
 The link is valid for 5 minutes and works once. `h0x-core bridge pair --transport web` prints a new code you can type on the panel instead.
+After a core update, a panel that was running is still the old version: `bridge pair --transport web --link` then answers with error `old_panel` until you stop the panel and start it again.
 Opening the link pairs the device: it becomes a paired account in `h0x-core bridge ls`, with transport `web` and the device's label, and it receives a session token.
 The token stays on the device. This machine keeps only its SHA-256 and compares it in constant time.
 Each later connection must give that token as its first message, from the same device (see "Encryption").
@@ -97,6 +103,7 @@ In every mode but localhost the panel prints (and `--json` carries in `warning`)
 The panel then listens on 127.0.0.1 only, and a foreground `tailscale serve --https=<port>` child fronts it as `https://<machine>.<tailnet>.ts.net:<port>/`, the link in the QR code. HTTPS is a secure context, so the page can show notifications and uses the browser's own crypto. The child ends with the panel (Ctrl+C, an error, a normal exit), and Tailscale removes its serve config with it. It never runs `tailscale set`, and never opens Funnel.
 - One-time step: turn on HTTPS for the tailnet in the Tailscale admin console (DNS, Enable HTTPS). If it is off, or serve does not come up within 8 seconds, the panel says so (`warning` in `--json`) and falls back to plain http on the 100.x address, as when Tailscale's CLI is not installed.
 - The machine's name goes into the public Certificate Transparency logs when its certificate is issued; use a machine name you are fine with being public.
+- If it fails for another reason, `warning` carries Tailscale's own first line.
 - If the panel is force-killed, the serve child is ended with it on Windows and Linux. On macOS it can stay behind and the tailnet port then answers 502: stop it with `tailscale serve reset` or by killing the stray `tailscale serve` process.
 - Tip: add a Tailscale grant (access rule) that limits `tcp:<port>` (8377 by default) to your own user, so other people and devices on the tailnet cannot reach the panel.
 
@@ -120,6 +127,14 @@ Nothing is exposed to the internet, and the pairing link works through the forwa
 
 ### Through your VPS
 
+Before you start, check these five points in order:
+
+1. **A name for the server.** An `A` (or `AAAA`) record for `h0x.example.com` points at the server. `nslookup h0x.example.com` shows its address.
+2. **Open ports.** The server's firewall lets 80 and 443 in. Port 8377 stays closed: only the server itself uses it.
+3. **ssh without a question.** Run `ssh you@vps.example.com` once and accept the host key; then `ssh -o BatchMode=yes you@vps.example.com true` must end without any message.
+4. **The proxy.** Caddy runs with the example below. It gets the certificate by itself once points 1 and 2 are right.
+5. **A test.** Start the panel, then open `https://h0x.example.com`. The page: everything works. `502`: Caddy works, the ssh connection does not (point 3, and what the panel prints). No answer or a certificate warning: points 1, 2 and 4.
+
 Add your server once as a machine, then run the panel with `--via`:
 
 ```sh
@@ -142,7 +157,7 @@ h0x.example.com {
 }
 ```
 
-The pairing link and QR code then use `https://h0x.example.com/#pair=...&fp=...`, and that name is added to the accepted `Host` and `Origin` values.
+The pairing link and QR code then use `https://h0x.example.com/#pair=...&v=2&fp=...`, and that name is added to the accepted `Host` and `Origin` values.
 Keep the proxy's `Host` header as it received it (Caddy and nginx's `proxy_set_header Host $host` do), and let it pass WebSocket upgrades.
 The panel only sees your proxy (the ssh forward connects from 127.0.0.1), so it takes each visitor's address, for the failure counts and the per-source limit below, from the last hop of `X-Forwarded-For`, or else `X-Real-IP`, on requests for your public host that arrive from loopback. Caddy's `reverse_proxy` sets `X-Forwarded-For`; with nginx add `proxy_set_header X-Forwarded-For $remote_addr;`. A proxy must set the header it uses itself, replacing or appending to what the visitor sent; `X-Forwarded-For` is the one to set. When a request carries both headers and they name different addresses, the visitor counts as 127.0.0.1 and cannot sign in with a password. Without either header every visitor counts as 127.0.0.1, so one visitor's failures would refuse everyone. The headers are ignored in every other mode (LAN, localhost, Cloudflare tunnel).
 
@@ -155,7 +170,7 @@ What the server accepts:
 - Only its own address (and, with `--via`, your public name) in `Host`, so a hostile web page can't reach it through DNS rebinding.
   A browser's `Origin`, when sent, must be the panel itself. Apps that send no `Origin` still have to authenticate.
 - No CORS headers, no request bodies (`GET` only), request heads up to 8 KB that arrive within 10 seconds, and WebSocket messages up to 64 KB.
-  Frames must be masked and unfragmented; the first is the client hello (text, at most 1 KB) and every later one a sealed binary frame. Anything else closes the connection.
+  Frames must be masked and unfragmented; the first is the client hello (text, at most 2,560 bytes) and every later one a sealed binary frame. Anything else closes the connection.
 - A connection must pair or authenticate within 30 seconds and say something at least every 60.
   The server sends a heartbeat every 20 seconds.
 - Every answer carries `Content-Security-Policy: default-src 'self'; frame-ancestors 'none'`, `Referrer-Policy: no-referrer` and `X-Content-Type-Options: nosniff`.
@@ -185,10 +200,10 @@ From the server:
 
 - `paired` `{session, device, id}`
 - `hello` `{tunnel}`
-- `snapshot` `{lines, tunnel}`: the terminals, as `/agents` lists them.
+- `snapshot` `{lines, tunnel}`: the terminals, as `/agents` lists them. A connected computer that did not answer adds a line: `mac is offline` or `mac is not answering`.
   `tunnel` is true on a connection that came through the Cloudflare tunnel, so the page can say Cloudflare delivers it.
 - `reply` `{id, kind, ...}`, where `kind` is one of:
-  - `done` `{text}`, or `{sessions}` for `sessions`: a list of `{address, name, agent, folder, status, live, kind, msg}` (`kind` is null unless the program is blocked on something; text is redacted)
+  - `done` `{text}`, or `{sessions}` for `sessions`: a list of `{address, name, agent, folder, status, live, kind, msg}` (`kind` is null unless the program is blocked on something; text is redacted). `machines`, only when some computer did not answer, lists them as `mac is offline` or `mac is not answering`
   - `needs_confirm` `{token, what}`
   - `locked`
   - `rate_limited` `{retry_secs}`
@@ -204,10 +219,12 @@ Reconnecting is the device's job: authenticate again with the session token.
 
 Nothing goes over the WebSocket in the clear. The messages above are the plain content; on the wire each one is sealed.
 
-- The pairing link is `https://host/#pair=CODE&fp=FP`. `FP` is the fingerprint (SHA-256, base64url) of the panel's long-term key. The page pins it the first time and refuses any other.
+- The pairing link is `https://host/#pair=CODE&v=2&fp=FP`. `v=2` says that the panel offers the quantum-safe key exchange below. `FP` is the fingerprint (SHA-256, base64url) of the panel's long-term key. The page pins it the first time and refuses any other.
   The key is made when the panel first starts and kept in the OS secret store as `web.key`, so the fingerprint stays the same across restarts. It is never printed or logged.
   If it is ever damaged, a new one is made and phones must pair again.
 - The first frame from the page is a hello (text) with a device key the phone made for itself. The panel answers with its hello. Both keys are mixed with fresh one-time keys, so each connection has its own session keys.
+  A device that supports it adds a quantum-safe key exchange (MLKEM768-X25519) to this one, so that a recording of the connection stays closed even to a later quantum computer. The proof of who is who stays as it was.
+  `h0x-core bridge ls` shows which one each web device used on its last connection. "standard" is the exchange as before, still end-to-end encrypted (P-256); an open page from before gets the quantum-safe one by reloading, and an app that does not offer it stays on "standard".
   From then on every frame, both ways, is one binary frame: the JSON message sealed with AES-256-GCM, with a counter that never repeats.
   A text frame after the hello, a frame that does not open, or a binary frame before the hello closes the connection. A plain-text client (before this change) is closed at once and its pairing code is not used up.
 - Pairing records the device's key with its session. `auth` only works from that same device key; from any other it fails like a wrong token and counts toward the block.
@@ -246,8 +263,16 @@ The tunnel stops, and cloudflared is killed:
 - when its time is up (`--for`, 60 minutes by default);
 - on `h0x-core bridge tunnel off`;
 - within a second of a lock, from a device or with `h0x-core bridge lock`; `tunnel on` is refused while locked;
-- if cloudflared ends by itself;
 - when the panel stops: Ctrl+C, an error, or its core terminal being killed (on Windows the terminal's job ends cloudflared with it).
+
+If cloudflared ends by itself, the panel starts it again after 1 second, then 2, 4 and so on up to 60, until the tunnel's time is up; a tunnel that stayed up for a minute starts the waits over.
+The new tunnel has a new address (Cloudflare's rule for quick tunnels), so a phone that came through the old one must pair again with the new link. Devices connected directly are not affected.
+After a lock is lifted, nothing starts again by itself.
+A first start that gets no address (the network is not ready yet, say) is tried again with the same waits. A missing or untrusted cloudflared is not.
+
+On a panel without `--lan`, `--tailscale` or `--via`, `bridge pair --transport web --link` gives no link while the tunnel is starting (error `starting`) or being tried again after a failed start (error `tunnel`, with the reason).
+If the panel was started with `--tunnel`, it also gives none after the tunnel failed or stopped by the lock or the time limit (error `tunnel`); after `tunnel off` it links this computer again. A panel started without `--tunnel` links this computer again as soon as its tunnel is over.
+When `bridge web --json` could not open the tunnel, its line carries the reason in `tunnel_error`.
 
 If the panel itself is killed some other way, cloudflared may keep running for a while, but the address is no longer accepted: a new panel only answers its own tunnel.
 
@@ -284,7 +309,7 @@ h0x-core bridge pair
 ```
 
 prints a one-time code: 8 characters from the operating system's random source, valid for 10 minutes, usable once.
-A new code replaces the previous one.
+A new code replaces the previous one for the same transport.
 The account that sends the code to the bridge is paired: it is added to the allow-list (`h0x-core bridge ls`) with its transport, its id there, a label and the time.
 Messages from any other account are refused without reaching core.
 

@@ -4,9 +4,11 @@
 //! serve config when the CLI exits, so killing the child undoes it.
 
 use super::http::Request;
+use std::io::{BufRead, BufReader, Read};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{Sender, channel};
 use std::time::{Duration, Instant};
 
 /// How long `tailscale serve` has to start listening on the tailnet address.
@@ -94,12 +96,19 @@ impl Serve {
     pub fn start(cli: &Path, tailnet: Ipv4Addr, port: u16, name: &str) -> Result<Serve, String> {
         let mut cmd = command(cli);
         cmd.arg("serve").arg(format!("--https={port}")).arg(format!("http://127.0.0.1:{port}"));
-        let child = end_with_us(cmd)
+        let mut child = end_with_us(cmd)
             .stdin(held_stdin())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| format!("tailscale serve: {e}"))?;
+        let (say, said) = channel();
+        if let Some(pipe) = child.stdout.take() {
+            listen(pipe, say.clone());
+        }
+        if let Some(pipe) = child.stderr.take() {
+            listen(pipe, say);
+        }
         #[cfg(windows)]
         let _job = kill_on_close(std::os::windows::io::AsRawHandle::as_raw_handle(&child));
         let mut serve = Serve {
@@ -119,8 +128,58 @@ impl Serve {
             }
             std::thread::sleep(Duration::from_millis(200));
         }
-        Err(HTTPS_OFF.into())
+        drop(serve);
+        // Tailscale's own words, unless it said nothing or names the usual cause.
+        let other = said.recv_timeout(Duration::from_millis(500)).ok();
+        let other = other.filter(|text| !text.to_ascii_lowercase().contains("https"));
+        Err(other
+            .map_or_else(|| HTTPS_OFF.into(), |text| format!("Tailscale: {}; using http", text.trim_end_matches('.'))))
     }
+}
+
+/// `line` without ANSI escape sequences (each whole) and other control characters.
+fn plain(line: &str) -> String {
+    let (mut chars, mut out) = (line.chars(), String::new());
+    while let Some(c) = chars.next() {
+        match c {
+            '\x1b' => match chars.next() {
+                Some('[') => _ = chars.find(|c| ('\x40'..='\x7e').contains(c)),
+                // A title or hyperlink: up to BEL, or ESC and the backslash after it.
+                Some(']') if chars.find(|c| matches!(c, '\x07' | '\x1b')) == Some('\x1b') => _ = chars.next(),
+                Some(' '..='/') => _ = chars.next(),
+                _ => {}
+            },
+            c if c.is_whitespace() => out.push(' '),
+            c if !c.is_control() => out.push(c),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// What a program said, fit to show: one line without links or secrets, at most 200 characters.
+fn shown(line: &str) -> Option<String> {
+    let link = |word: &str| {
+        word.contains("://") || word.split_once('/').is_some_and(|(host, _)| host.trim_matches('.').contains('.'))
+    };
+    let line = plain(line);
+    let words: Vec<&str> = line.split_whitespace().filter(|word| !link(word)).collect();
+    let text = crate::bridge::redact::redact(&words.join(" "));
+    (!text.is_empty() && !text.ends_with(':')).then(|| text.chars().take(200).collect())
+}
+
+/// Sends the first line worth showing from `pipe`, then reads it to its end so the child never blocks.
+fn listen(pipe: impl Read + Send + 'static, say: Sender<String>) {
+    std::thread::spawn(move || {
+        let mut say = Some(say);
+        for line in BufReader::new(pipe).split(b'\n').map_while(Result::ok) {
+            if let Some(text) = shown(&String::from_utf8_lossy(&line))
+                && let Some(say) = say.take()
+            {
+                let _ = say.send(text);
+            }
+        }
+    });
 }
 
 /// `sh` script: runs the program and ends it when stdin closes, which this process's death does.
@@ -521,6 +580,103 @@ mod tests {
         let missing = Serve::start(&root.join("missing"), Ipv4Addr::LOCALHOST, closed_port(), "box.ts.net").err();
         assert!(missing.as_deref().is_some_and(|e| e.starts_with("tailscale serve: ")), "{missing:?}");
         assert!(began.elapsed() < Duration::from_secs(1), "{:?}", began.elapsed());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_line_worth_showing_is_one_short_line_without_links_or_secrets() {
+        let long = "ä".repeat(250);
+        let cases: [(&str, Option<&str>); 9] = [
+            ("", None),
+            (" \t\r", None),
+            ("https://login.tailscale.com/a/1234", None),
+            ("To authenticate, visit:", None),
+            ("Visit: https://login.tailscale.com/a/1234", None),
+            ("  error:\tnot   logged in \r", Some("error: not logged in")),
+            ("see https://login.tailscale.com/a/1234 first", Some("see first")),
+            ("API_KEY=abcdef0123456789 refused", Some("API_KEY=[redacted] refused")),
+            (&long, Some(&long[..400])),
+        ];
+        for (line, want) in cases {
+            assert_eq!(shown(line).as_deref(), want, "{line:?}");
+        }
+        // Redacted before it is cut, so no first half of a secret is left at the end.
+        let cut = shown(&format!("{} token=SECRETSECRETSECRET", "x".repeat(188))).unwrap();
+        assert!(cut.chars().count() <= 200 && !cut.contains("SEC"), "{cut}");
+    }
+
+    #[test]
+    fn terminal_sequences_and_bare_links_are_dropped_and_paths_stay() {
+        for (line, want) in [
+            ("\x1b[1;31merror:\x1b[0m port\x1b[K taken", Some("error: port taken")),
+            ("\x1b]0;my title\x07port taken", Some("port taken")),
+            ("\x1b]0;my title\x1b\\port taken", Some("port taken")),
+            ("\x1b]8;;https://x.ts.net\x1b\\port\x1b]8;;\x1b\\ taken", Some("port taken")),
+            ("port taken\x1b[31", Some("port taken")),
+            ("port taken\x1b]0;half a title", Some("port taken")),
+            ("port taken\x1b", Some("port taken")),
+            ("\x1b[2J\x1b[0m", None),
+            ("port\ttaken\r", Some("port taken")),
+            ("\rport\x08 \x07taken\0", Some("port taken")),
+            ("open login.tailscale.com/a/xyz first", Some("open first")),
+            ("login.tailscale.com/a/xyz", None),
+            ("\x1b[4mlogin.tailscale.com/a/xyz\x1b[0m", None),
+            ("no /usr/bin/tailscaled and/or ./run/sock", Some("no /usr/bin/tailscaled and/or ./run/sock")),
+            (r"no C:\Program Files\Tailscale\tailscaled.exe", Some(r"no C:\Program Files\Tailscale\tailscaled.exe")),
+        ] {
+            assert_eq!(shown(line).as_deref(), want, "{line:?}");
+        }
+    }
+
+    #[test]
+    fn the_first_useful_line_is_heard_whatever_bytes_surround_it() {
+        let cases: [(&[u8], Option<&str>); 5] = [
+            (b"", None),
+            (b"\n\r\n  \n", None),
+            (b"https://x.ts.net\nVisit:\nport taken\nmore", Some("port taken")),
+            (b"no line end", Some("no line end")),
+            (b"\xff\xfe oops\nsecond\n", Some("\u{fffd}\u{fffd} oops")),
+        ];
+        for (said, want) in cases {
+            let (say, heard) = channel();
+            listen(std::io::Cursor::new(said.to_vec()), say);
+            let lines: Vec<String> = heard.iter().collect();
+            assert_eq!(lines, Vec::from_iter(want), "{said:?}");
+        }
+    }
+
+    #[test]
+    fn a_failed_serve_gives_tailscales_own_words_and_a_talkative_one_never_blocks() {
+        let root = std::env::temp_dir().join(format!("h0x-ts-words-{}", crate::platform::random_hex()));
+        let done = root.join("done");
+        let talk = "0123456789 ".repeat(10);
+        // Far more than a pipe holds, on both; it ends only if someone reads.
+        let sh = format!(
+            "echo 'serve is off.' >&2\ni=0\nwhile [ $i -lt 1500 ]; do echo '{talk}'; echo '{talk}' >&2; i=$((i+1)); done\necho x > '{}'\nexit 1",
+            done.display()
+        );
+        let cmd = format!(
+            "echo serve is off. 1>&2\r\nfor /l %%i in (1,1,1500) do (\r\necho {talk}\r\necho {talk}1>&2\r\n)\r\n>\"{}\" echo x\r\nexit /b 1",
+            done.display()
+        );
+        let out = "echo port 443 is taken.\nexit 1";
+        let link = "echo https://login.tailscale.com/a/1 >&2\necho 'error: open https://login.tailscale.com/a/1 first' >&2\nexit 1";
+        let link_cmd = "echo https://login.tailscale.com/a/1 1>&2\r\necho error: open https://login.tailscale.com/a/1 first 1>&2\r\nexit /b 1";
+        let https = "echo 'HTTPS is not enabled on your tailnet.' >&2\nexit 1";
+        let https_cmd = "echo HTTPS is not enabled on your tailnet. 1>&2\r\nexit /b 1";
+        for (name, sh, cmd, want) in [
+            ("stdout", out, "echo port 443 is taken.\r\nexit /b 1", "Tailscale: port 443 is taken; using http"),
+            ("https", https, https_cmd, HTTPS_OFF),
+            ("links", link, link_cmd, "Tailscale: error: open first; using http"),
+        ] {
+            let cli = fake(&root.join(name), sh, cmd);
+            let failed = Serve::start(&cli, Ipv4Addr::LOCALHOST, closed_port(), "box.ts.net").err();
+            assert_eq!(failed.as_deref(), Some(want), "{name}");
+        }
+        let cli = fake(&root.join("talks a lot"), &sh, &cmd);
+        let failed = Serve::start(&cli, Ipv4Addr::LOCALHOST, closed_port(), "box.ts.net").err().unwrap();
+        assert!(done.exists(), "it was read to its end, not killed at the time limit: {failed}");
+        assert!(failed.starts_with("Tailscale: ") && !failed.contains('\n') && failed.len() < 250, "{failed}");
         std::fs::remove_dir_all(&root).unwrap();
     }
 

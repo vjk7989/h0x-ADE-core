@@ -84,10 +84,44 @@ fn noble_bundle_is_pinned_and_never_builds_markup_or_reaches_elsewhere() {
     for scheme in ["http://", "https://", "ws://", "wss://", "//cdn", "import("] {
         assert!(!NOBLE.contains(scheme), "noble.js names {scheme}");
     }
-    // app.js asks for it by its own path and nothing else is loaded that way.
-    assert!(SCRIPT.contains("el.src = '/noble.js'"));
+    // app.js loads these two by their own paths and nothing else that way.
+    assert!(SCRIPT.contains("loadScript('/noble.js', "));
+    assert!(SCRIPT.contains("loadScript('/pq.js', "));
+    assert_eq!(SCRIPT.matches("loadScript(").count(), 3, "its definition and two uses");
     assert_eq!(SCRIPT.matches(".src =").count(), 1);
     assert!(NOBLE.len() < 64 * 1024, "{} bytes", NOBLE.len());
+}
+
+#[test]
+fn pq_bundle_is_pinned_and_never_builds_markup_or_reaches_elsewhere() {
+    let pq = include_str!("pq.js");
+    for pinned in [
+        "@noble/post-quantum 0.8.1",
+        "@noble/curves       2.5.2",
+        "@noble/hashes       2.5.1",
+        "esbuild@0.28.2",
+        "sha512-",
+    ] {
+        assert!(pq.contains(pinned), "pq.js header lacks {pinned}");
+    }
+    assert!(pq.starts_with("/* HyperOx web panel"));
+    for banned in [
+        "innerHTML",
+        "outerHTML",
+        "insertAdjacentHTML",
+        "document.write",
+        "eval(",
+        "new Function",
+        "XMLHttpRequest",
+        "fetch(",
+        "WebSocket",
+    ] {
+        assert!(!pq.contains(banned), "pq.js uses {banned}");
+    }
+    for scheme in ["http://", "https://", "ws://", "wss://", "//cdn", "import("] {
+        assert!(!pq.contains(scheme), "pq.js names {scheme}");
+    }
+    assert!(pq.len() < 64 * 1024, "{} bytes", pq.len());
 }
 
 #[test]
@@ -116,6 +150,18 @@ fn app_logic_passes_its_node_tests() {
 #[test]
 fn e2e_vectors_pass_the_webcrypto_check() {
     node_test("e2e_vectors.test.mjs");
+}
+
+/// pq_vectors.test.mjs checks the bundled pq.js against the official X-Wing vectors.
+#[test]
+fn pq_bundle_reproduces_the_official_vectors() {
+    node_test("pq_vectors.test.mjs");
+}
+
+/// e2e_v2_vectors.test.mjs recomputes e2e_v2_vectors.json without any Rust or app.js.
+#[test]
+fn e2e_v2_vectors_pass_the_webcrypto_and_pq_check() {
+    node_test("e2e_v2_vectors.test.mjs");
 }
 
 /// e2e_client.test.mjs runs app.js's own crypto on both paths (WebCrypto and

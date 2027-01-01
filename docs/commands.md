@@ -232,7 +232,7 @@ Usage: h0x-core bridge pair [OPTIONS]
 Options:
       --json                   JSON output even in a terminal
       --transport <TRANSPORT>  Where the account to pair writes from [default: telegram] [possible values: telegram, web]
-      --link                   With --transport web: a code for the running web panel, as a full link and QR code
+      --link                   The code as a full link and QR code: to your Telegram bot, or (--transport web) the running web panel
   -h, --help                   Print help
 ```
 
@@ -316,6 +316,7 @@ Options:
       --clear        Remove the stored token instead
       --json         JSON output even in a terminal
       --file <PATH>  Read the token from the first line of this file instead of stdin
+      --check        Ask Telegram first, and store the token only if it accepts it
   -h, --help         Print help
 ```
 

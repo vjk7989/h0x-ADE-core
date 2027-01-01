@@ -1,4 +1,4 @@
-// The panel's own crypto (app.js, ADR-064) against e2e_vectors.json, on both
+// The panel's own crypto (app.js, ADR-064) against e2e_v2_vectors.json, on both
 // of its paths: WebCrypto, and noble.js for plain-http pages without
 // crypto.subtle. Both must reproduce every public value, key and frame byte for
 // byte and must open each other's frames. The code under test runs inside the
@@ -8,11 +8,11 @@ import assert from 'node:assert/strict';
 import { createECDH } from 'node:crypto';
 import { V, hex, load, unhex } from './fakepage.mjs';
 
-const ecPub = (() => {
+const [sPub, dPub, ecPub, esPub] = [V.s_priv, V.d_priv, V.ec_priv, V.es_priv].map((priv) => {
   const e = createECDH('prime256v1');
-  e.setPrivateKey(Buffer.from(V.ec_priv, 'hex'));
+  e.setPrivateKey(Buffer.from(priv, 'hex'));
   return new Uint8Array(e.getPublicKey(null, 'uncompressed'));
-})();
+});
 const enc = (text) => new TextEncoder().encode(text);
 // A plain Uint8Array: noble, inside its page, does not take a node Buffer.
 const u8 = (...parts) => Uint8Array.from(Buffer.concat(parts));
@@ -26,41 +26,44 @@ async function pages() {
   ];
 }
 
-// The handshake state the vectors fix: D and Ec from their scalars.
+// The handshake state the vectors fix: D and Ec from their scalars, the kem key from its seed.
 async function fixed({ w, be }) {
-  const dev = await be.importPrivate(unhex(V.d_priv), unhex(V.d_pub));
+  const dev = await be.importPrivate(unhex(V.d_priv), dPub);
   const eph = await be.importPrivate(unhex(V.ec_priv), ecPub);
   const nonce = unhex(V.c_nonce);
-  const text = w.run('clientHello')(dev.pub, eph.pub, nonce);
-  return { be, dev, eph, nonce, text, hello: enc(text) };
+  const kem = await w.run('pqKem()');
+  const { publicKey, secretKey } = kem.keygen(unhex(V.kem_seed));
+  const text = w.run('clientHello')(dev.pub, eph.pub, nonce, publicKey);
+  return { be, kem, dev, eph, secretKey, nonce, text, hello: enc(text) };
 }
 
 test('each page picks its backend and fetches noble.js only when it must', async () => {
   const [web, noble] = await pages();
   assert.equal(web.be.kind, 'webcrypto');
-  assert.deepEqual(web.w.scripts, []);
+  assert.deepEqual(web.w.scripts, ['/pq.js']);
   assert.equal(noble.be.kind, 'noble');
-  assert.deepEqual(noble.w.scripts, ['/noble.js']);
+  assert.deepEqual(noble.w.scripts, ['/pq.js', '/noble.js']);
 });
 
-test('both backends reproduce the hello, fingerprint, ecdh outputs and keys of the vectors', async () => {
+test('both backends reproduce the hello, fingerprint, ecdh outputs, kem secret and keys of the vectors', async () => {
   for (const page of await pages()) {
     const { name, be, w } = page;
     const hs = await fixed(page);
     assert.equal(hs.text, V.client_hello, name);
-    assert.equal(w.run('b64')(await be.sha256(unhex(V.s_pub))), V.fp, name);
+    assert.equal(w.run('b64')(await be.sha256(sPub)), V.fp, name);
 
-    const sPub = unhex(V.s_pub);
-    const dPub = unhex(V.d_pub);
-    const esPub = w.run('unb64')(JSON.parse(V.server_hello).e);
+    const answer = JSON.parse(V.server_hello);
+    assert.equal(hex(w.run('unb64')(answer.e)), hex(esPub), name);
+    const shared = hs.kem.decapsulate(w.run('unb64')(answer.c), hs.secretKey);
+    assert.equal(hex(shared), V.kem_shared, name);
     const es = await be.importPrivate(unhex(V.es_priv), esPub);
-    const clientIkm = u8(await be.ecdh(hs.eph.secret, esPub), await be.ecdh(hs.eph.secret, sPub), await be.ecdh(hs.dev.secret, esPub));
+    const clientIkm = u8(await be.ecdh(hs.eph.secret, esPub), await be.ecdh(hs.eph.secret, sPub), await be.ecdh(hs.dev.secret, esPub), shared);
     assert.equal(hex(clientIkm), V.ikm, name);
     const sKey = await be.importPrivate(unhex(V.s_priv), sPub);
-    const serverIkm = u8(await be.ecdh(es.secret, ecPub), await be.ecdh(sKey.secret, ecPub), await be.ecdh(es.secret, dPub));
+    const serverIkm = u8(await be.ecdh(es.secret, ecPub), await be.ecdh(sKey.secret, ecPub), await be.ecdh(es.secret, dPub), unhex(V.kem_shared));
     assert.equal(hex(serverIkm), V.ikm, `${name}: the server's mirror`);
 
-    const info = u8(enc('h0x-bridge v1'), await be.sha256(u8(enc(V.client_hello), enc(V.server_hello))));
+    const info = u8(enc('h0x-bridge v2'), await be.sha256(u8(enc(V.client_hello), enc(V.server_hello))));
     const okm = await be.hkdf(unhex(V.ikm), u8(unhex(V.c_nonce), unhex(V.s_nonce)), info);
     assert.equal(hex(okm.slice(0, 32)), V.k_c2s, name);
     assert.equal(hex(okm.slice(32, 64)), V.k_s2c, name);
@@ -104,8 +107,8 @@ test('a wrong fingerprint is a block, a reformatted hello gives other keys, bad 
     // Off the curve, compressed, wrong length: refused by ecdh on both paths.
     const off = Uint8Array.from([4, ...new Uint8Array(64).fill(1)]);
     await assert.rejects(be.ecdh(hs.eph.secret, off), name);
-    await assert.rejects(be.ecdh(hs.eph.secret, Uint8Array.from([2, ...unhex(V.s_pub).slice(1, 33)])), name);
-    await assert.rejects(be.ecdh(hs.eph.secret, unhex(V.s_pub).slice(0, 64)), name);
+    await assert.rejects(be.ecdh(hs.eph.secret, Uint8Array.from([2, ...sPub.slice(1, 33)])), name);
+    await assert.rejects(be.ecdh(hs.eph.secret, sPub.slice(0, 64)), name);
   }
 });
 

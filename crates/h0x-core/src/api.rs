@@ -426,15 +426,26 @@ async fn terminal_list(core: Ctx<'_>, p: ListParams) -> Result<ListResult, RpcEr
             })
         })
         .collect();
-    for ask in asks {
+    let mut silent = Vec::new();
+    for (ask, m) in asks.into_iter().zip(&machines) {
         if let Ok(Some(r)) = ask.await {
             terminals.extend(r["terminals"].as_array().cloned().unwrap_or_default());
             hidden_finished += r["hidden_finished"].as_u64().unwrap_or(0) as usize;
+        } else {
+            silent.push(&m.id);
         }
     }
     let machines = {
         let st = core.lock();
-        machines.iter().map(|m| crate::remote::view(&st, m)).collect()
+        let view = |m: &crate::machines::Machine| {
+            let mut view = crate::remote::view(&st, m);
+            // Its line is up, yet its terminals are missing from this list.
+            if view.state == "connected" && silent.contains(&&m.id) {
+                view.why = Some("not answering".into());
+            }
+            view
+        };
+        machines.iter().map(view).collect()
     };
     core.flush_observed().await?;
     Ok(ListResult { terminals, hidden_finished, machines })
@@ -471,7 +482,14 @@ async fn terminal_sleep(core: Ctx<'_>, p: SleepParams) -> Result<SleepResult, Rp
         None => {
             let mut st = core.lock();
             st.waking.clear();
-            ids.extend(st.reg.terminals.values().filter(|t| t.is_live() && !t.asleep).map(Terminal::id));
+            // The app's phone panel and Telegram bot outlive "Close all terminals".
+            ids.extend(
+                st.reg
+                    .terminals
+                    .values()
+                    .filter(|t| t.is_live() && !t.asleep && !t.labels.contains_key("h0x-bridge"))
+                    .map(Terminal::id),
+            );
         }
         Some(asked) => {
             for terminal in asked {
@@ -968,7 +986,7 @@ async fn machine_add(core: Ctx<'_>, p: MachineAddParams) -> Result<crate::machin
             }),
     };
     name(&core.lock())?;
-    let hello = crate::machines::hello(&core.paths, to, p.session.as_deref()).await?;
+    let (hello, line_key) = crate::machines::hello(&core.paths, to, p.session.as_deref()).await?;
     let text = |k: &str| hello["core"][k].as_str().unwrap_or_default().to_string();
     let mut st = core.lock();
     let machine = crate::machines::Machine {
@@ -980,6 +998,7 @@ async fn machine_add(core: Ctx<'_>, p: MachineAddParams) -> Result<crate::machin
         id: text("id"),
         host: text("name"),
         version: hello["version"].as_str().unwrap_or_default().into(),
+        line_key,
     };
     if machine.id == core.info.id {
         return Err(RpcError::invalid_params(format!("{} is this core", machine.target))
@@ -992,7 +1011,7 @@ async fn machine_add(core: Ctx<'_>, p: MachineAddParams) -> Result<crate::machin
             return Err(RpcError::new(
                 "already_added",
                 format!("{} answers as {}'s core: it looks like a copy of {}", machine.target, m.name, m.name),
-                "on the copy, stop h0x-core and delete its core.json in h0x-core's state folder, then add it again",
+                "on the copy, stop h0x-core and delete its core.json and line.key in h0x-core's state folder, then add it again",
             ));
         }
         return Err(RpcError::new(

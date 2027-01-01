@@ -20,6 +20,7 @@ pub mod holder_proto;
 pub mod input;
 mod kept;
 pub mod keys;
+pub mod line;
 pub mod locale;
 pub mod machines;
 pub mod map;

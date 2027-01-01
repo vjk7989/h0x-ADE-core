@@ -1,6 +1,7 @@
 //! `h0x-core bridge pair|unpair|ls|lock|unlock|reset|log|qr|telegram|run|web|tunnel`:
 //! who may control this machine remotely, the Telegram bot and the web panel.
-//! Local files only, except `run`, `web` and a cloudflared download.
+//! Local files only, except `run`, `web`, `pair --link`, `telegram token --check`
+//! and a cloudflared download.
 
 use super::*;
 use crate::bridge::Bridge;
@@ -13,7 +14,7 @@ pub(super) enum BridgeCmd {
         /// Where the account to pair writes from.
         #[arg(long, default_value = "telegram", value_parser = clap::builder::PossibleValuesParser::new(crate::bridge::TRANSPORTS))]
         transport: String,
-        /// With --transport web: a code for the running web panel, as a full link and QR code.
+        /// The code as a full link and QR code: to your Telegram bot, or (--transport web) the running web panel.
         #[arg(long)]
         link: bool,
     },
@@ -157,6 +158,9 @@ pub(super) enum TelegramCmd {
         /// Read the token from the first line of this file instead of stdin.
         #[arg(long, value_name = "PATH", conflicts_with = "clear")]
         file: Option<std::path::PathBuf>,
+        /// Ask Telegram first, and store the token only if it accepts it.
+        #[arg(long, conflicts_with = "clear")]
+        check: bool,
     },
 }
 
@@ -267,15 +271,24 @@ pub(super) fn bridge(paths: &Paths, action: BridgeCmd, json: bool) -> Result<Out
     };
     Ok(match action {
         BridgeCmd::Pair { transport, link } => {
-            if link {
-                if transport != "web" {
-                    return Err(RpcError::invalid_params("--link needs --transport web"));
-                }
+            if link && transport == "web" {
                 let (json, human) = crate::bridge::web::pair_running(paths, now)?;
                 return Ok(Out { json, human });
             }
+            // Asked before the code is made: no bot, no code.
+            let bot = if link { Some(bridge.telegram_bot()?) } else { None };
             let (code, expires_ms) = bridge.pair(&transport, now)?;
             let minutes = (expires_ms - now) / 60_000;
+            if let Some(bot) = bot {
+                let link = format!("https://t.me/{bot}?start={code}");
+                let human =
+                    format!("{link}\n{}works once, expires in {minutes} minutes", crate::bridge::web::qr(&link));
+                let json = json!({
+                    "code": code, "transport": transport, "expires_ms": expires_ms,
+                    "link": link, "bot": bot, "qr": crate::bridge::web::qr_json(&link)?,
+                });
+                return Ok(Out { json, human });
+            }
             let mut human = format!(
                 "pairing code for {transport}: {code}\nvalid {minutes} minutes, once; it gives that account full control of this machine"
             );
@@ -289,22 +302,33 @@ pub(super) fn bridge(paths: &Paths, action: BridgeCmd, json: bool) -> Result<Out
             Out { json: json!({"removed": removed}), human: format!("removed {removed} paired account(s)") }
         }
         BridgeCmd::Ls => {
-            let identities = bridge.identities()?;
+            let (identities, quantum_safe) = bridge.identities_and_quantum_safe()?;
             let locked = bridge.locked()?;
-            let mut rows: Vec<String> = identities
-                .iter()
-                .map(|i| {
-                    let when = ago(now, i.paired_at_ms);
-                    format!("{:<4} {:<9} {:<16} {:<20} paired {when}", i.id, i.transport, i.user_id, i.label)
-                })
-                .collect();
+            let mut rows = Vec::new();
+            let mut listed = Vec::new();
+            for i in &identities {
+                let when = ago(now, i.paired_at_ms);
+                let mut row = format!("{:<4} {:<9} {:<16} {:<20} paired {when}", i.id, i.transport, i.user_id, i.label);
+                let mut entry = json!(i);
+                if i.transport == "web" {
+                    let exchange = if quantum_safe.contains(&i.user_id) { "quantum-safe" } else { "standard" };
+                    row.push_str(&format!(" · {exchange} key exchange"));
+                    entry["key_exchange"] = json!(exchange);
+                }
+                rows.push(row);
+                listed.push(entry);
+            }
             if rows.is_empty() {
                 rows.push("no paired accounts (h0x-core bridge pair)".into());
             }
             rows.push(format!("remote control {}", if locked { "locked" } else { "unlocked" }));
-            let token = if bridge.telegram_token()?.is_some() { "set" } else { "unset" };
+            let set = bridge.telegram_token()?.is_some();
+            let token = if set { "set" } else { "unset" };
             rows.push(format!("telegram token: {token}"));
-            let json = json!({"identities": identities, "locked": locked, "telegram_token": token});
+            let json = json!({
+                "identities": listed, "locked": locked, "telegram_token": token,
+                "telegram_token_in_file": set && bridge.telegram_token_in_file()
+            });
             Out { json, human: rows.join("\n") }
         }
         BridgeCmd::Telegram { action: TelegramCmd::Token { clear: true, .. } } => {
@@ -364,11 +388,20 @@ pub(super) fn bridge(paths: &Paths, action: BridgeCmd, json: bool) -> Result<Out
                 human: format!("login off; signed out {revoked} browser(s)"),
             }
         }
-        BridgeCmd::Telegram { action: TelegramCmd::Token { clear: false, file } } => {
-            bridge.set_telegram_token(&read_token(file.as_deref())?)?;
+        BridgeCmd::Telegram { action: TelegramCmd::Token { clear: false, file, check } } => {
+            let token = read_token(file.as_deref())?;
+            let bot = if check { Some(crate::bridge::telegram::bot_name(&token)?) } else { None };
+            bridge.set_telegram_token(&token)?;
             let note =
                 if Bridge::secrets_in_file() { " (no usable OS secret store: kept in an owner-only file)" } else { "" };
-            Out { json: json!({"telegram_token": "set"}), human: format!("telegram token stored{note}") }
+            let mut json = json!({"telegram_token": "set"});
+            let mut human = String::from("telegram token stored");
+            if let Some(bot) = bot {
+                human.push_str(&format!(" for @{bot}"));
+                json["bot"] = bot.into();
+            }
+            human.push_str(note);
+            Out { json, human }
         }
         BridgeCmd::Web { lan, tailscale, port, via, public_host, remote_port, tunnel, how } => {
             let via = match (via, public_host) {
@@ -666,7 +699,7 @@ mod tests {
             let cli = crate::cli::Cli::try_parse_from([&["h0x-core", "bridge", "telegram", "token"], args].concat());
             match cli.map_err(|e| e.kind())?.cmd {
                 Some(crate::cli::Cmd::Bridge {
-                    action: BridgeCmd::Telegram { action: TelegramCmd::Token { clear, file } },
+                    action: BridgeCmd::Telegram { action: TelegramCmd::Token { clear, file, .. } },
                 }) => Ok((clear, file)),
                 _ => panic!("bridge telegram token"),
             }
@@ -682,6 +715,9 @@ mod tests {
         assert_eq!(parse(&["--clear", "--file", windows]), Err(clap::error::ErrorKind::ArgumentConflict));
         assert_eq!(parse(&["--file", windows, "--clear"]), Err(clap::error::ErrorKind::ArgumentConflict));
         assert_eq!(parse(&["--file"]), Err(clap::error::ErrorKind::InvalidValue), "a path is required");
+        assert_eq!(parse(&["--check", "--file", windows]), Ok((false, Some(std::path::PathBuf::from(windows)))));
+        assert_eq!(parse(&["--check", "--clear"]), Err(clap::error::ErrorKind::ArgumentConflict));
+        assert_eq!(parse(&["--clear", "--check"]), Err(clap::error::ErrorKind::ArgumentConflict));
     }
 
     #[test]

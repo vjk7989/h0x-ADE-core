@@ -8,8 +8,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::io::{self, Write};
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 
 #[derive(Serialize, Deserialize, JsonSchema, Clone)]
 pub struct Machine {
@@ -33,6 +34,9 @@ pub struct Machine {
     pub host: String,
     /// Its h0x-core version when last seen.
     pub version: String,
+    /// The fingerprint of the key it encrypts with, once learnt: from then on it is only reached with that key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_key: Option<String>,
 }
 
 impl Machine {
@@ -318,7 +322,9 @@ fn pipe(paths: &crate::paths::Paths, to: Reach, session: Option<&str>, windows: 
             "sh -c 'p=$(command -v h0x-core) || p=$HOME/.local/bin/h0x-core; [ -x \"$p\" ] || {{ echo \"{NOT_HERE}\" >&2; exit 127; }}; {session}exec \"$p\" connect'"
         )
     };
-    let options = ["BatchMode=yes", "ConnectTimeout=10", "ServerAliveInterval=15", "ServerAliveCountMax=4"];
+    // `LogLevel` rather than `-v`: a jump host's ssh takes our `-v` but not our `-o`.
+    let options =
+        ["BatchMode=yes", "ConnectTimeout=10", "ServerAliveInterval=15", "ServerAliveCountMax=4", "LogLevel=DEBUG1"];
     let mut cmd = tokio::process::Command::from(to.command(paths, &options, &remote));
     cmd.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
     cmd.kill_on_drop(true);
@@ -345,19 +351,155 @@ fn wants_login(err: &str) -> bool {
             && ["publickey", "keyboard-interactive", "password"].iter().any(|k| err.contains(k))
 }
 
+type ToThere = Box<dyn AsyncWrite + Send + Unpin>;
+type ReadThere = Box<dyn AsyncRead + Send + Unpin>;
+type FromThere = BufReader<ReadThere>;
+
+/// How the lines start that ssh adds at `LogLevel=DEBUG1`.
+const SSH_ADDS: [&[u8]; 9] = [
+    b"debug1:",
+    b"Authenticated to ",
+    b"Authenticated using ",
+    b"Authenticated with partial success",
+    b"Learned new hostkey: ",
+    b"Deprecating obsolete hostkey: ",
+    b"Transferred: sent ",
+    b"Bytes per second: sent ",
+    b"OpenSSH_",
+];
+
+/// The stderr of the pipe, read from the start: left unread it would fill up and stall ssh.
+pub struct Stderr {
+    said: Arc<Mutex<Said>>,
+    /// Ends the read when dropped: something may hold the pipe open for good.
+    reading: tokio::task::JoinSet<()>,
+}
+
+#[derive(Default)]
+struct Said {
+    /// Our own ssh, at `LogLevel=DEBUG1`.
+    ssh: bool,
+    text: Vec<u8>,
+    /// Where the unfinished line starts in `text`.
+    line: usize,
+    kex: Option<String>,
+    /// `kex` at the last login: what follows it may come from elsewhere.
+    login: Option<Option<String>>,
+    /// Nothing more is kept.
+    done: bool,
+}
+
+impl Said {
+    fn hear(&mut self, bytes: &[u8]) {
+        if self.done {
+            return;
+        }
+        let mut from = self.text.len();
+        self.text.extend_from_slice(bytes);
+        while let Some(at) = self.text[from..].iter().position(|b| *b == b'\n') {
+            let end = from + at + 1;
+            let line = &self.text[self.line..end];
+            if self.ssh
+                && let Some(name) = line.strip_prefix(b"debug1: kex: algorithm: ")
+            {
+                self.kex = kex_name(name);
+            }
+            if self.ssh && line.starts_with(b"Authenticated to ") {
+                self.login = Some(self.kex.clone());
+            }
+            // The other side's last line may have no end: ssh's next message then follows on it.
+            let glued = line.windows(8).position(|w| self.ssh && w == b"debug1: ").filter(|at| *at > 0);
+            if self.added(line) {
+                self.text.drain(self.line..end);
+                from = self.line;
+            } else if let Some(at) = glued {
+                self.text.drain(self.line + at..end - 1);
+                self.line += at + 1;
+                from = self.line;
+            } else {
+                self.line = end;
+                from = end;
+            }
+        }
+        self.text.truncate(MAX_PAYLOAD);
+        self.line = self.line.min(MAX_PAYLOAD);
+    }
+
+    fn added(&self, line: &[u8]) -> bool {
+        self.ssh && SSH_ADDS.iter().any(|start| line.starts_with(start))
+    }
+}
+
+fn kex_name(rest: &[u8]) -> Option<String> {
+    let name = std::str::from_utf8(rest).ok()?.trim_end_matches(['\r', '\n']);
+    let fits =
+        (1..=64).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"@._-".contains(&b));
+    fits.then(|| name.into())
+}
+
+impl Stderr {
+    pub fn read(mut pipe: tokio::process::ChildStderr, ssh: bool) -> Stderr {
+        let said = Arc::new(Mutex::new(Said { ssh, ..Said::default() }));
+        let heard = said.clone();
+        let mut reading = tokio::task::JoinSet::new();
+        reading.spawn(async move {
+            let mut bytes = [0; 4096];
+            while let Ok(n @ 1..) = pipe.read(&mut bytes).await {
+                heard.lock().unwrap_or_else(|p| p.into_inner()).hear(&bytes[..n]);
+            }
+        });
+        Stderr { said, reading }
+    }
+
+    /// What was said so far, without ssh's added lines.
+    fn text(&self) -> String {
+        let said = self.said.lock().unwrap_or_else(|p| p.into_inner());
+        let whole = if said.added(&said.text[said.line..]) { said.line } else { said.text.len() };
+        String::from_utf8_lossy(&said.text[..whole]).into_owned()
+    }
+
+    /// The key exchange of ssh's last login, or the last one named before any login.
+    fn kex(&self) -> Option<String> {
+        let said = self.said.lock().unwrap_or_else(|p| p.into_inner());
+        said.login.clone().unwrap_or_else(|| said.kex.clone())
+    }
+
+    /// Drops the text; the pipe is still read.
+    fn forget(&self) {
+        let mut said = self.said.lock().unwrap_or_else(|p| p.into_inner());
+        (said.text, said.line, said.done) = (Vec::new(), 0, true);
+    }
+}
+
 /// An open pipe to the core there, past its hello.
 pub struct Dialed {
     pub child: tokio::process::Child,
-    pub stdin: tokio::process::ChildStdin,
+    pub stdin: ToThere,
     /// Framed from here on (when dialed framed); may hold bytes already read.
-    pub stdout: BufReader<tokio::process::ChildStdout>,
-    pub stderr: tokio::process::ChildStderr,
+    pub stdout: FromThere,
+    pub stderr: Stderr,
     pub hello: Value,
+    /// The other side's fingerprint when our encryption layer is on.
+    pub key: Option<String>,
+    /// The key exchange ssh itself used, when it said.
+    pub ssh_kex: Option<String>,
 }
 
-/// Dials, says hello and hangs up: the other core's hello, or why not.
-pub async fn hello(paths: &crate::paths::Paths, to: Reach<'_>, session: Option<&str>) -> Result<Value, RpcError> {
-    Ok(dial(paths, to, session, json!({})).await?.hello)
+/// The key a computer had before, and what we call that computer.
+#[derive(Clone, Copy)]
+pub struct Pinned<'a> {
+    pub name: &'a str,
+    pub key: &'a str,
+}
+
+/// Dials, says hello and hangs up: the other core's hello and key, or why not.
+pub async fn hello(
+    paths: &crate::paths::Paths,
+    to: Reach<'_>,
+    session: Option<&str>,
+) -> Result<(Value, Option<String>), RpcError> {
+    let dialed = dial(paths, to, session, json!({}), None).await?;
+    Ok((dialed.hello, dialed.key))
 }
 
 /// Dials and says hello, with `hello` added to its params (`framed`, who we are).
@@ -366,10 +508,11 @@ pub async fn dial(
     to: Reach<'_>,
     session: Option<&str>,
     hello: Value,
+    pinned: Option<Pinned<'_>>,
 ) -> Result<Dialed, RpcError> {
     let mut probe_windows = false;
-    match dial_once(paths, to, session, hello.clone(), is_windows(to.target), &mut probe_windows).await {
-        Err(e) if probe_windows => match dial_once(paths, to, session, hello, true, &mut probe_windows).await {
+    match dial_once(paths, to, session, hello.clone(), pinned, is_windows(to.target), &mut probe_windows).await {
+        Err(e) if probe_windows => match dial_once(paths, to, session, hello, pinned, true, &mut probe_windows).await {
             Err(_) if !is_windows(to.target) => Err(e),
             result => result,
         },
@@ -382,53 +525,38 @@ async fn dial_once(
     to: Reach<'_>,
     session: Option<&str>,
     hello: Value,
+    pinned: Option<Pinned<'_>>,
     windows: bool,
     probe_windows: &mut bool,
 ) -> Result<Dialed, RpcError> {
     let target = to.target;
     let mut child =
         pipe(paths, to, session, windows).spawn().map_err(|e| unreachable(to, &format!("cannot run it: {e}")))?;
-    let (mut stdin, stdout, mut stderr) =
+    let (stdin, stdout, stderr) =
         (child.stdin.take().unwrap(), child.stdout.take().unwrap(), child.stderr.take().unwrap());
+    let mut stderr = Stderr::read(stderr, !to.via);
     let mut params = json!({"generation": crate::api::GENERATION});
     params.as_object_mut().unwrap().extend(hello.as_object().cloned().unwrap_or_default());
     let req = json!({"jsonrpc": "2.0", "id": 1, "method": "hello", "params": params});
-    let _ = stdin.write_all(format!("{req}\n").as_bytes()).await;
-    // A login may print a banner first: the reply is the first line that is one.
-    let mut lines = BufReader::new(stdout);
-    let reply = async {
-        let mut line = Vec::new();
-        loop {
-            line.clear();
-            match (&mut lines).take(MAX_PAYLOAD as u64).read_until(b'\n', &mut line).await {
-                Ok(n @ 1..) if n == MAX_PAYLOAD && !line.ends_with(b"\n") => {
-                    return Err(unreachable(to, "its greeting has a line too long to read"));
-                }
-                Ok(1..) => match serde_json::from_slice::<Value>(&line) {
-                    Ok(reply) if reply["id"] == 1 => return Ok(Some(reply)),
-                    _ => continue,
-                },
-                _ => return Ok(None),
-            }
-        }
-    };
-    let reply = tokio::time::timeout(Duration::from_secs(20), reply).await;
-    let reply = match reply {
+    let opening =
+        open(to, session, windows, pinned, req, Box::new(stdin), BufReader::new(Box::new(stdout) as ReadThere));
+    let opened = match tokio::time::timeout(Duration::from_secs(20), opening).await {
         Err(_) => return Err(unreachable(to, "no answer within 20 s")),
-        Ok(Err(e)) => return Err(e),
-        Ok(Ok(Some(reply))) => reply,
-        Ok(Ok(None)) => {
+        Ok(opened) => opened?,
+    };
+    let (reply, stdin, lines, key) = match opened {
+        Some(opened) => opened,
+        None => {
             // Bounded: something it started may hold stderr open, and a dial
             // that never ends leaves the machine "connecting" for good.
-            let mut err = Vec::new();
             let status = tokio::time::timeout(Duration::from_secs(5), async {
-                let _ = (&mut stderr).take(MAX_PAYLOAD as u64).read_to_end(&mut err).await;
+                stderr.reading.join_next().await;
                 child.wait().await.ok().and_then(|s| s.code())
             })
             .await
             .ok()
             .flatten();
-            let err = String::from_utf8_lossy(&err);
+            let err = stderr.text();
             if !windows {
                 // Windows may find Git's sh but fail in its shim or mangle
                 // the script's quoting. Only our marker proves the script ran.
@@ -464,9 +592,6 @@ async fn dial_once(
             return Err(unreachable(to, &shown(why.trim())));
         }
     };
-    if windows && !is_windows(target) {
-        WINDOWS.lock().unwrap_or_else(|p| p.into_inner()).push(target.to_string());
-    }
     match reply.get("error") {
         Some(e) if e["data"]["kind"] == "unsupported_generation" => Err(RpcError::new(
             "incompatible",
@@ -486,9 +611,115 @@ async fn dial_once(
                     *v = shown(text).into();
                 }
             }
-            Ok(Dialed { child, stdin, stdout: lines, stderr, hello })
+            let ssh_kex = stderr.kex();
+            stderr.forget();
+            Ok(Dialed { child, stdin, stdout: lines, stderr, hello, key, ssh_kex })
         }
     }
+}
+
+/// The reply to hello, the pipe it came through, and the key proven by it.
+type Opened = (Value, ToThere, FromThere, Option<String>);
+
+/// Opens our encryption layer where the other core has it, and says hello. None: the pipe closed.
+async fn open(
+    to: Reach<'_>,
+    session: Option<&str>,
+    windows: bool,
+    pinned: Option<Pinned<'_>>,
+    hello: Value,
+    mut stdin: ToThere,
+    mut lines: FromThere,
+) -> Result<Option<Opened>, RpcError> {
+    let target = to.target;
+    let (secure, dialing) = crate::line::dial();
+    let _ = stdin.write_all(secure.as_bytes()).await;
+    let Some(answer) = answer_to(&mut lines, 0, to).await? else { return Ok(None) };
+    if windows && !is_windows(target) {
+        WINDOWS.lock().unwrap_or_else(|p| p.into_inner()).push(target.to_string());
+    }
+    let not_set_up = || {
+        RpcError::new(
+            "secure_failed",
+            format!("{target} did not set up the encryption"),
+            "update h0x-core on both computers",
+        )
+    };
+    let (mut stdin, mut lines, key) = match answer["result"]["hello"].as_str() {
+        Some(theirs) => {
+            let (key, channel) =
+                dialing.finish(theirs, pinned.map(|p| p.key)).map_err(|refused| match (refused, pinned) {
+                    (crate::line::Refused::OtherKey, Some(pinned)) => other_key(to, session, pinned.name),
+                    _ => not_set_up(),
+                })?;
+            let (reader, writer) = crate::line::spawn(channel, lines, stdin);
+            (Box::new(writer) as ToThere, BufReader::new(Box::new(reader) as ReadThere), Some(key))
+        }
+        // An older core, without the layer.
+        None if answer["error"]["data"]["kind"] == "unknown_method" => {
+            if let Some(Pinned { name, .. }) = pinned {
+                return Err(RpcError::new(
+                    "encryption_missing",
+                    format!("{name} runs an older h0x-core without the encryption used before"),
+                    format!(
+                        "update h0x-core there: `h0x-core machine update {name}`; if it is not older, someone may be in between"
+                    ),
+                ));
+            }
+            (stdin, lines, None)
+        }
+        None => {
+            return Err(match answer.get("error") {
+                Some(e) => {
+                    let e = RpcError::from_json(e);
+                    RpcError::new("secure_failed", format!("{target}: {}", shown(&e.message)), shown(&e.hint))
+                }
+                None => not_set_up(),
+            });
+        }
+    };
+    let _ = stdin.write_all(format!("{hello}\n").as_bytes()).await;
+    match answer_to(&mut lines, 1, to).await? {
+        Some(reply) => Ok(Some((reply, stdin, lines, key))),
+        None if key.is_some() => Err(RpcError::new(
+            "unreachable",
+            format!("cannot reach {target}: the encrypted connection could not be opened"),
+            "try again; if it stays, update h0x-core on both computers",
+        )),
+        None => Ok(None),
+    }
+}
+
+/// The first line that is the reply to call `id`, past any banner a login prints; None at the end.
+async fn answer_to(lines: &mut FromThere, id: u64, to: Reach<'_>) -> Result<Option<Value>, RpcError> {
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        match (&mut *lines).take(MAX_PAYLOAD as u64).read_until(b'\n', &mut line).await {
+            Ok(n @ 1..) if n == MAX_PAYLOAD && !line.ends_with(b"\n") => {
+                return Err(unreachable(to, "its greeting has a line too long to read"));
+            }
+            Ok(1..) => match serde_json::from_slice::<Value>(&line) {
+                Ok(reply) if reply["id"] == id => return Ok(Some(reply)),
+                _ => continue,
+            },
+            _ => return Ok(None),
+        }
+    }
+}
+
+fn other_key(to: Reach, session: Option<&str>, name: &str) -> RpcError {
+    let mut add = format!("{} --name {name}", to.add().trim_end_matches(" --name <name>"));
+    if let Some(session) = session {
+        add.push_str(&format!(" --session {session}"));
+    }
+    RpcError::new(
+        "other_key",
+        format!("{name} has another key than before, so it was not connected"),
+        format!(
+            "if h0x-core was reinstalled there: `h0x-core machine rm {name}`, then `{add}`; otherwise someone may be in between"
+        ),
+    )
 }
 
 /// `uname -sm` as this binary names platforms: `linux x86_64`, `macos aarch64`.
@@ -832,6 +1063,66 @@ mod tests {
         );
     }
 
+    // What ssh adds at `LogLevel=DEBUG1`.
+    const BEFORE_LOGIN: &str = "OpenSSH_9.6p1, OpenSSL 3.2.1 30 Jan 2024\n\
+        debug1: Reading configuration data C:\\Users\\me/.ssh/config\n\
+        debug1: Connecting to 192.0.2.7 [192.0.2.7] port 22.\n\
+        debug1: kex: algorithm: sntrup761x25519-sha512@openssh.com\n\
+        debug1: kex: host key algorithm: ssh-ed25519\n\
+        debug1: Authentications that can continue: publickey,password\n";
+    const LOGIN: &str = "Authenticated to 192.0.2.7 ([192.0.2.7]:22) using \"publickey\".\n\
+        debug1: channel 0: new session [client-session] (inactive timeout: 0)\n";
+    const AT_THE_END: &str = "debug1: client_input_channel_req: channel 0 rtype exit-status reply 0\n\
+        Transferred: sent 3532, received 4132 bytes, in 0.0 seconds\n\
+        Bytes per second: sent 75917.8, received 88814.4\n\
+        debug1: Exit status 1\n";
+
+    const ADDED: &str = ", with what ssh adds";
+
+    /// A failure: its name, what is written to stderr, the exit code; the error's kind, how its message ends,
+    /// and whether the line for Windows is tried next.
+    const FAILURES: &[(&str, &str, i32, &str, &str, bool)] = &[
+        ("wrong password", "can@rohan: Permission denied (publickey,password).\r\n", 255, "needs_login", "", false),
+        (
+            "unknown host",
+            "ssh: Could not resolve hostname rohan: Name or service not known\r\n",
+            255,
+            "unreachable",
+            ": ssh: Could not resolve hostname rohan: Name or service not known",
+            false,
+        ),
+        (
+            "host key changed",
+            "@ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! @\r\nHost key verification failed.\r\n",
+            255,
+            "unreachable",
+            ": Host key verification failed.",
+            false,
+        ),
+        ("refused, no line end", "Connection refused", 255, "unreachable", ": Connection refused", false),
+        ("not installed", "h0x-core is not installed here\n", 127, "h0x_core_missing", "", false),
+        ("not installed, by the code alone", "", 127, "h0x_core_missing", "", true),
+        ("not installed, by the text alone", "h0x-core is not installed here \r\n", 1, "h0x_core_missing", "", false),
+        (
+            "denied by the shell there",
+            "sh: 1: exec: /home/can/h0x-core: Permission denied\n",
+            126,
+            "unreachable",
+            ": sh: 1: exec: /home/can/h0x-core: Permission denied",
+            true,
+        ),
+        (
+            "a shell on Windows",
+            "'C:\\tools\\new\\sh' is not recognized\r\n\r\n",
+            1,
+            "unreachable",
+            r": 'C:\tools\new\sh' is not recognized",
+            true,
+        ),
+        ("nothing said", "", 0, "unreachable", ": the connection closed", true),
+        ("no line end there", "first\nno space left", 1, "unreachable", ": no space left", true),
+    ];
+
     /// No test of its own: started in place of ssh by the tests below, it does what `STAND_IN` says.
     #[test]
     fn stand_in_for_ssh() {
@@ -854,6 +1145,16 @@ mod tests {
                 code = 3;
             }
             "nothing" => {}
+            "no answer" | "half an answer" => {
+                if does == "half an answer" {
+                    out.write_all(b"\n{\"id\":0,\"result\":{\"hel").unwrap();
+                    // More than a pipe holds: this write ends only once the half answer has been read.
+                    out.write_all(&vec![b'x'; 1 << 20]).unwrap();
+                    out.flush().unwrap();
+                    std::fs::write(half_read(), "").unwrap();
+                }
+                io::copy(&mut io::stdin(), &mut io::sink()).unwrap();
+            }
             "banner" => {
                 out.write_all(b"\n\xff\xfe no text\n{\"id\":2}\n{\"id\"\n").unwrap();
                 for n in 0..5000 {
@@ -861,7 +1162,8 @@ mod tests {
                 }
                 // The longest line there may be.
                 out.write_all(&vec![b'x'; MAX_PAYLOAD - 1]).unwrap();
-                out.write_all(b"\n{\"id\":1,\"result\":{\"version\":\"9\"}}\n").unwrap();
+                out.write_all(b"\n{\"id\":0,\"error\":{\"data\":{\"kind\":\"unknown_method\"}}}\n").unwrap();
+                out.write_all(b"{\"id\":1,\"result\":{\"version\":\"9\"}}\n").unwrap();
             }
             "refusal" => {
                 err.write_all(b"debug\nConnection refused\n").unwrap();
@@ -878,7 +1180,57 @@ mod tests {
                 err.write_all(&vec![b'x'; MAX_PAYLOAD + 1000]).unwrap();
                 code = 255;
             }
-            other => panic!("{other}"),
+            "refusal and a pipe left open" => {
+                #[cfg(windows)]
+                {
+                    use std::os::windows::io::AsRawHandle;
+                    use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
+                    // Only its stderr is to stay open.
+                    assert_ne!(unsafe { SetHandleInformation(out.as_raw_handle(), HANDLE_FLAG_INHERIT, 0) }, 0);
+                }
+                err.write_all(BEFORE_LOGIN.as_bytes()).unwrap();
+                err.write_all(b"Connection refused\n").unwrap();
+                #[allow(clippy::zombie_processes)] // It has to outlive this process.
+                std::process::Command::new(std::env::current_exe().unwrap())
+                    .arg("stand_in_for_ssh")
+                    .env("STAND_IN", "a pipe left open")
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .spawn()
+                    .unwrap();
+                code = 255;
+            }
+            // Ends by itself once nobody reads it.
+            "a pipe left open" => {
+                while err.write_all(b"\n").is_ok() {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+            "many messages" => {
+                let line = format!("debug1: {}\n", "x".repeat(1015));
+                err.write_all(BEFORE_LOGIN.as_bytes()).unwrap();
+                err.write_all(line.repeat(256).as_bytes()).unwrap();
+                out.write_all(b"\n{\"id\":0,\"error\":{\"data\":{\"kind\":\"unknown_method\"}}}\n").unwrap();
+                out.write_all(b"{\"id\":1,\"result\":{\"version\":\"9\"}}\n").unwrap();
+                out.flush().unwrap();
+                err.write_all(line.repeat(1024).as_bytes()).unwrap();
+                out.write_all(b"still here\n").unwrap();
+                out.flush().unwrap();
+                io::copy(&mut io::stdin(), &mut io::sink()).unwrap();
+            }
+            failure => {
+                let (name, added) = failure.strip_suffix(ADDED).map_or((failure, false), |name| (name, true));
+                let failure = FAILURES.iter().find(|f| f.0 == name).unwrap_or_else(|| panic!("{name}"));
+                let (said, status) = (failure.1, failure.2);
+                // 255 is ssh's own failure; with any other code it had logged in.
+                let (before, after) = match (added, status) {
+                    (false, _) => (String::new(), ""),
+                    (true, 255) => (BEFORE_LOGIN.into(), ""),
+                    (true, _) => ([BEFORE_LOGIN, LOGIN].concat(), AT_THE_END),
+                };
+                err.write_all([before.as_str(), said, after].concat().as_bytes()).unwrap();
+                code = status;
+            }
         }
         let _ = out.flush();
         std::process::exit(code);
@@ -905,6 +1257,11 @@ mod tests {
         None
     }
 
+    /// Made by the stand-in once its half an answer has been read.
+    fn half_read() -> std::path::PathBuf {
+        crate::platform::test_scratch().join("h0x-core-half-read")
+    }
+
     const STAND_IN: Reach = Reach { target: "stand_in_for_ssh", via: false };
 
     fn no_paths() -> crate::paths::Paths {
@@ -922,7 +1279,7 @@ mod tests {
         let cases = ["banner", "endless output", "refusal", "errors after its output ends"];
         let test = "a_greeting_may_follow_a_long_banner_but_never_an_endless_line";
         let Some(case) = stand_in_case(test, &cases) else { return };
-        let dialed = dial(&no_paths(), STAND_IN, None, json!({})).await;
+        let dialed = dial(&no_paths(), STAND_IN, None, json!({}), None).await;
         if case == "banner" {
             let hello = dialed.unwrap_or_else(|e| panic!("{}", e.message)).hello;
             assert_eq!(hello, json!({"version": "9"}));
@@ -938,6 +1295,390 @@ mod tests {
             "refusal" => assert!(e.message.ends_with(": Connection refused"), "{}", e.message),
             _ => {}
         }
+    }
+
+    /// Dials the failure that `case` names, and checks what comes of it.
+    async fn fails_as_listed(case: &str) {
+        let name = case.strip_suffix(ADDED).unwrap_or(case);
+        let (.., kind, end, probe) = *FAILURES.iter().find(|f| f.0 == name).unwrap();
+        let mut probe_windows = false;
+        let dialed = dial_once(&no_paths(), STAND_IN, None, json!({}), None, false, &mut probe_windows).await;
+        let e = dialed.err().expect("a failure");
+        assert_eq!((e.kind.as_str(), probe_windows), (kind, probe), "{case}: {}", e.message);
+        assert!(e.message.ends_with(end), "{case}: {}", e.message);
+        for added in ["debug1", "Bytes per second", "Transferred"] {
+            assert!(!e.message.contains(added), "{case}: {}", e.message);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_dial_says_the_same_with_and_without_what_ssh_adds() {
+        let names = FAILURES.iter().map(|f| f.0);
+        let cases: Vec<String> = names.flat_map(|name| [name.to_string(), format!("{name}{ADDED}")]).collect();
+        // The last one has a test of its own.
+        let cases: Vec<&str> = cases[..cases.len() - 1].iter().map(String::as_str).collect();
+        let test = "a_failed_dial_says_the_same_with_and_without_what_ssh_adds";
+        let Some(case) = stand_in_case(test, &cases) else { return };
+        fails_as_listed(&case).await;
+    }
+
+    #[tokio::test]
+    async fn an_unfinished_line_from_there_is_the_reason_without_what_ssh_adds_to_it() {
+        let test = "an_unfinished_line_from_there_is_the_reason_without_what_ssh_adds_to_it";
+        let Some(case) = stand_in_case(test, &["no line end there, with what ssh adds"]) else { return };
+        fails_as_listed(&case).await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_dial_ends_though_something_keeps_its_stderr_open() {
+        let test = "a_failed_dial_ends_though_something_keeps_its_stderr_open";
+        if stand_in_case(test, &["refusal and a pipe left open"]).is_none() {
+            return;
+        }
+        let (paths, start) = (no_paths(), Instant::now());
+        let dialed = dial_once(&paths, STAND_IN, None, json!({}), None, false, &mut false).await;
+        let took = start.elapsed();
+        assert!(took < Duration::from_secs(15), "took {took:?}");
+        let e = dialed.err().expect("refused");
+        assert_eq!(e.kind, "unreachable");
+        assert!(e.message.ends_with(": Connection refused"), "{}", e.message);
+    }
+
+    #[tokio::test]
+    async fn more_messages_than_a_pipe_holds_never_block_the_connection() {
+        let test = "more_messages_than_a_pipe_holds_never_block_the_connection";
+        if stand_in_case(test, &["many messages"]).is_none() {
+            return;
+        }
+        let mut d =
+            dial(&no_paths(), STAND_IN, None, json!({}), None).await.unwrap_or_else(|e| panic!("{}", e.message));
+        assert_eq!(d.ssh_kex.as_deref(), Some("sntrup761x25519-sha512@openssh.com"));
+        let mut line = String::new();
+        let read = tokio::time::timeout(Duration::from_secs(20), d.stdout.read_line(&mut line)).await;
+        assert!(read.is_ok(), "blocked while connected");
+        assert_eq!(line, "still here\n");
+    }
+
+    /// The key exchange and the text kept from these reads of stderr.
+    fn heard(ssh: bool, reads: &[&[u8]]) -> (Option<String>, String) {
+        let mut said = Said { ssh, ..Said::default() };
+        for read in reads {
+            said.hear(read);
+        }
+        let stderr = Stderr { said: Arc::new(Mutex::new(said)), reading: tokio::task::JoinSet::new() };
+        (stderr.kex(), stderr.text())
+    }
+
+    #[test]
+    fn the_last_key_exchange_is_found_however_the_messages_are_split() {
+        let jump = "debug1: kex: algorithm: curve25519-sha256\nAuthenticated to jump using \"publickey\".\n";
+        for name in ["sntrup761x25519-sha512@openssh.com", "mlkem768x25519-sha256"] {
+            for end in ["\n", "\r\n"] {
+                let all = [jump, BEFORE_LOGIN, LOGIN, "remote-err\n", AT_THE_END].concat();
+                let all = all.replace("sntrup761x25519-sha512@openssh.com", name).replace('\n', end).into_bytes();
+                let want = (Some(name.to_string()), format!("remote-err{end}"));
+                for at in 0..=all.len() {
+                    let (first, second) = all.split_at(at);
+                    assert_eq!(heard(true, &[first, second]), want, "split at {at}");
+                }
+                assert_eq!(heard(true, &all.chunks(1).collect::<Vec<_>>()), want);
+                // Not our own ssh: nothing is taken from it and nothing left out.
+                assert_eq!(heard(false, &[&all]), (None, String::from_utf8(all).unwrap()));
+            }
+        }
+        for (last, kept) in [("debug1: chan", ""), ("Bytes per second: sent 7", ""), ("why", "why"), ("", "")] {
+            assert_eq!(heard(true, &[b"first\n", last.as_bytes()]).1, format!("first\n{kept}"));
+        }
+    }
+
+    #[test]
+    fn a_key_exchange_name_that_is_not_one_is_unknown() {
+        let line = |name: &[u8]| [&b"debug1: kex: algorithm: "[..], name, b"\r\n"].concat();
+        let known = line(b"curve25519-sha256");
+        for name in ["a".to_string(), "x".repeat(64), "ecdh-sha2-nistp256".into(), "A_b.c@d-9".into()] {
+            assert_eq!(heard(true, &[&known, &line(name.as_bytes())]), (Some(name), String::new()));
+        }
+        let long = "x".repeat(65);
+        for name in ["", " ", "(no match)", "a b", "a/b", "caf\u{e9}", "\u{1b}[31mx", long.as_str()] {
+            assert_eq!(heard(true, &[&known, &line(name.as_bytes())]), (None, String::new()), "{name:?}");
+        }
+        assert_eq!(heard(true, &[&known, &line(b"a\xff")]), (None, String::new()));
+        assert_eq!(heard(true, &[]), (None, String::new()));
+        assert_eq!(heard(true, &[b"debug1: kex: host key algorithm: ssh-ed25519\n"]), (None, String::new()));
+        let inside = "it said debug1: kex: algorithm: a\n";
+        assert_eq!(heard(true, &[inside.as_bytes()]), (None, "it said \n".into()));
+        assert_eq!(heard(false, &[inside.as_bytes()]), (None, inside.into()));
+    }
+
+    #[test]
+    fn a_key_exchange_named_after_the_last_login_does_not_count() {
+        let later = b"debug1: kex: algorithm: mlkem768x25519-sha256\n";
+        let known = Some("sntrup761x25519-sha512@openssh.com".to_string());
+        assert_eq!(heard(true, &[BEFORE_LOGIN.as_bytes(), LOGIN.as_bytes(), later]).0, known);
+        // Not known at the login: it stays so.
+        assert_eq!(heard(true, &[LOGIN.as_bytes(), later]).0, None);
+        // After a jump host's login the next one counts, once it is logged in too.
+        let jump = b"debug1: kex: algorithm: curve25519-sha256\nAuthenticated to jump using \"publickey\".\n";
+        assert_eq!(heard(true, &[jump, BEFORE_LOGIN.as_bytes(), LOGIN.as_bytes(), later]).0, known);
+    }
+
+    #[test]
+    fn nothing_is_kept_once_the_messages_are_forgotten() {
+        let mut said = Said { ssh: true, ..Said::default() };
+        said.hear([BEFORE_LOGIN, LOGIN, "first\nunfin"].concat().as_bytes());
+        let stderr = Stderr { said: Arc::new(Mutex::new(said)), reading: tokio::task::JoinSet::new() };
+        assert_eq!(stderr.text(), "first\nunfin");
+        stderr.forget();
+        for later in ["", "ished\n", "more\nand mo", "re\n", AT_THE_END] {
+            stderr.said.lock().unwrap().hear(later.as_bytes());
+            assert_eq!(stderr.text(), "", "{later:?}");
+            assert_eq!(stderr.said.lock().unwrap().text.capacity(), 0, "{later:?}");
+        }
+        assert_eq!(stderr.kex().as_deref(), Some("sntrup761x25519-sha512@openssh.com"));
+    }
+
+    #[test]
+    fn no_more_than_the_limit_is_kept_of_what_is_said() {
+        let mut said = Said { ssh: true, ..Said::default() };
+        let chunk = format!("debug1: {}\n", "x".repeat((1 << 16) - 9));
+        for _ in 0..=MAX_PAYLOAD / chunk.len() {
+            said.hear(chunk.as_bytes());
+            assert!(said.text.is_empty());
+        }
+        let chunk = [b'x'; 1 << 16];
+        for _ in 0..=MAX_PAYLOAD / chunk.len() {
+            said.hear(&chunk);
+            assert!(said.text.len() <= MAX_PAYLOAD);
+        }
+        said.hear(b"\ndebug1: kex: algorithm: curve25519-sha256\nmore\n");
+        assert_eq!((said.text.len(), said.kex.as_deref()), (MAX_PAYLOAD, Some("curve25519-sha256")));
+        said.hear(b"debug1: kex: algorithm: mlkem768x25519-sha256\n");
+        assert_eq!((said.text.len(), said.kex.as_deref()), (MAX_PAYLOAD, Some("mlkem768x25519-sha256")));
+    }
+
+    #[test]
+    fn only_ssh_itself_is_asked_for_more_messages() {
+        if fake_ssh().is_some() {
+            return;
+        }
+        for windows in [false, true] {
+            let args = |to| -> Vec<String> {
+                let cmd = pipe(&no_paths(), to, None, windows);
+                cmd.as_std().get_args().map(|a| a.to_string_lossy().into_owned()).collect()
+            };
+            let ssh = args(ROHAN);
+            let at = ssh.iter().position(|a| a == "LogLevel=DEBUG1").expect("asked");
+            assert_eq!(ssh[at - 1], "-o", "{ssh:?}");
+            assert_eq!(ssh[ssh.len() - 4..ssh.len() - 1], ["-T", "--", "rohan"], "{ssh:?}");
+            let via = args(Reach { target: "box", via: true });
+            assert!(!via.iter().any(|a| a.contains("LogLevel")), "{via:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_dial_ends_after_20_seconds_without_a_whole_answer_to_secure() {
+        let test = "a_dial_ends_after_20_seconds_without_a_whole_answer_to_secure";
+        let Some(case) = stand_in_case(test, &["no answer", "half an answer"]) else { return };
+        let paths = no_paths();
+        let _ = std::fs::remove_file(half_read());
+        let late = async {
+            let start = Instant::now();
+            // Never idle meanwhile, so the paused clock stands still.
+            while case == "half an answer" && !half_read().exists() {
+                assert!(start.elapsed() < Duration::from_secs(60), "the half answer is not read");
+                tokio::task::yield_now().await;
+            }
+            tokio::time::advance(Duration::from_secs(21)).await;
+        };
+        // The dial is polled first, so its limit runs before the clock is moved.
+        let (dialed, ()) = tokio::join!(dial(&paths, STAND_IN, None, json!({}), None), late);
+        let e = dialed.err().expect("no whole answer");
+        assert_eq!(e.kind, "unreachable", "{case}");
+        assert!(e.message.ends_with("no answer within 20 s"), "{case}: {}", e.message);
+    }
+
+    /// The reply to hello and the key learnt, or why not.
+    type Outcome = Result<Option<(Value, Option<String>)>, RpcError>;
+
+    /// Opens a line to a far side that sends what `there` makes of the hello in `secure`, then ends.
+    /// Also gives all that was sent after the `secure` line.
+    async fn opened(
+        to: Reach<'_>,
+        session: Option<&str>,
+        pinned: Option<Pinned<'_>>,
+        there: impl FnOnce(&str) -> Vec<u8>,
+    ) -> (Outcome, String) {
+        let (stdin, heard) = tokio::io::duplex(1 << 16);
+        let (mut say, stdout) = tokio::io::duplex(1 << 16);
+        let near = async move {
+            let hello = json!({"id": 1, "method": "hello"});
+            let stdout = BufReader::new(Box::new(stdout) as ReadThere);
+            let opened = open(to, session, false, pinned, hello, Box::new(stdin), stdout).await;
+            opened.map(|opened| opened.map(|(reply, _, _, key)| (reply, key)))
+        };
+        let far = async move {
+            let mut heard = BufReader::new(heard);
+            let mut first = String::new();
+            heard.read_line(&mut first).await.unwrap();
+            let request: Value = serde_json::from_str(&first).unwrap();
+            assert_eq!(request["method"], "secure", "{first}");
+            let answer = there(request["params"]["hello"].as_str().unwrap());
+            say.write_all(&answer).await.unwrap();
+            drop(say);
+            let mut rest = Vec::new();
+            heard.read_to_end(&mut rest).await.unwrap();
+            String::from_utf8_lossy(&rest).into_owned()
+        };
+        tokio::join!(near, far)
+    }
+
+    /// What a core with the layer sends: its answer to `secure`, and its reply to hello in one record.
+    fn with_layer(key: &crate::bridge::web::e2e::ServerKey, hello: &str) -> (Vec<u8>, Vec<u8>) {
+        let (answer, mut channel) = crate::line::accept(hello, key).unwrap();
+        let answer = format!("{}\n", json!({"id": 0, "result": {"hello": answer}}));
+        let sealed = channel.send.seal(b"{\"id\":1,\"result\":{\"version\":\"9\"}}\n").unwrap();
+        let record = [&(sealed.len() as u32).to_be_bytes()[..], &sealed].concat();
+        (answer.into_bytes(), record)
+    }
+
+    const ROHAN: Reach = Reach { target: "rohan", via: false };
+
+    #[tokio::test]
+    async fn a_key_is_learnt_from_a_reply_sealed_with_it_and_never_after_a_changed_byte() {
+        let key = crate::bridge::web::e2e::ServerKey::generate();
+        let fp = key.fp();
+        for pinned in [None, Some(Pinned { name: "box", key: &fp })] {
+            let there = |hello: &str| {
+                let (answer, record) = with_layer(&key, hello);
+                [&b"Welcome to rohan!\n\n{\"id\":1}\n"[..], &answer, &record].concat()
+            };
+            let (got, sent) = opened(ROHAN, None, pinned, there).await;
+            assert_eq!(got.unwrap(), Some((json!({"id": 1, "result": {"version": "9"}}), Some(fp.clone()))));
+            assert!(!sent.contains("method"), "in plain: {sent}");
+        }
+        // Twenty places in the answer's hello, then twenty in the first record, its length included.
+        for n in 0..40 {
+            let there = |hello: &str| {
+                let (answer, record) = with_layer(&key, hello);
+                let start = br#"{"id":0,"result":{"hello":""#.len();
+                assert_eq!(answer[start], b'{');
+                let (from, len) = match n {
+                    ..20 => (start, answer.len() - start - "\"}}\n".len()),
+                    _ => (answer.len(), record.len()),
+                };
+                let mut sent = [answer, record].concat();
+                sent[from + len * (n % 20) / 20] ^= 1;
+                sent
+            };
+            let (got, sent) = opened(ROHAN, None, None, there).await;
+            assert!(!sent.contains("method"), "{n}: in plain: {sent}");
+            if n < 20 {
+                assert!(!matches!(got, Ok(Some(_))), "{n}: opened");
+            } else {
+                let e = got.unwrap_err();
+                assert_eq!(e.kind, "unreachable", "{n}");
+                assert!(e.message.ends_with("the encrypted connection could not be opened"), "{n}: {}", e.message);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stored_key_is_never_given_up_and_nothing_follows_a_refusal() {
+        // Would open in plain if anything went on after a refused `secure`.
+        let reply = "{\"id\":1,\"result\":{\"version\":\"9\"}}\n";
+        let sends = |answer: &str| {
+            let sent = format!("{answer}\n{reply}").into_bytes();
+            move |_: &str| sent
+        };
+        let older = r#"{"id":0,"error":{"message":"unknown method","data":{"kind":"unknown_method"}}}"#;
+        let (got, sent) = opened(ROHAN, None, None, sends(older)).await;
+        assert_eq!(got.unwrap(), Some((json!({"id": 1, "result": {"version": "9"}}), None)));
+        assert_eq!(sent, "{\"id\":1,\"method\":\"hello\"}\n");
+
+        let stored = Some(Pinned { name: "box", key: "the key from before" });
+        let (got, sent) = opened(ROHAN, None, stored, sends(older)).await;
+        let e = got.unwrap_err();
+        assert_eq!(e.kind, "encryption_missing");
+        assert_eq!(e.message, "box runs an older h0x-core without the encryption used before");
+        assert!(e.hint.contains("`h0x-core machine update box`"), "{}", e.hint);
+        assert_eq!(sent, "");
+
+        let port = Reach { target: "ssh://can@rohan:2222", via: false };
+        let via = Reach { target: r"box.cmd 'C:\a b'", via: true };
+        let key = crate::bridge::web::e2e::ServerKey::generate();
+        for (to, session, add) in [
+            (ROHAN, None, "h0x-core machine add rohan --name box"),
+            (port, Some("dev"), "h0x-core machine add ssh://can@rohan:2222 --name box --session dev"),
+            (via, Some("dev"), r"h0x-core machine add --via 'box.cmd '\''C:\a b'\''' --name box --session dev"),
+        ] {
+            let there = |hello: &str| {
+                let (answer, record) = with_layer(&key, hello);
+                [answer, record].concat()
+            };
+            let (got, sent) = opened(to, session, stored, there).await;
+            let e = got.unwrap_err();
+            assert_eq!(e.kind, "other_key");
+            assert_eq!(e.message, "box has another key than before, so it was not connected");
+            assert!(e.hint.contains(&format!("`h0x-core machine rm box`, then `{add}`")), "{}", e.hint);
+            assert_eq!(sent, "");
+        }
+
+        for pinned in [None, stored] {
+            let refused = r#"{"id":0,"error":{"message":"line.key is damaged","data":{"kind":"secure_failed","hint":"fix it there"}}}"#;
+            let (got, sent) = opened(ROHAN, None, pinned, sends(refused)).await;
+            let e = got.unwrap_err();
+            assert_eq!((e.kind.as_str(), e.message.as_str()), ("secure_failed", "rohan: line.key is damaged"));
+            assert_eq!((e.hint.as_str(), sent.as_str()), ("fix it there", ""));
+            for answer in [
+                r#"{"id":0}"#,
+                r#"{"id":0,"result":null}"#,
+                r#"{"id":0,"result":{"hello":null}}"#,
+                r#"{"id":0,"result":{"hello":""}}"#,
+                r#"{"id":0,"result":{"hello":"{}"}}"#,
+                r#"{"id":0,"error":null}"#,
+                r#"{"id":0,"error":{"code":-32601,"message":"no"}}"#,
+            ] {
+                let (got, sent) = opened(ROHAN, None, pinned, sends(answer)).await;
+                assert_eq!(got.unwrap_err().kind, "secure_failed", "{answer}");
+                assert_eq!(sent, "", "{answer}");
+            }
+            for ends in ["", "Welcome to rohan!\n", r#"{"id":0,"result":{"hel"#] {
+                let (got, sent) = opened(ROHAN, None, pinned, |_| ends.into()).await;
+                assert_eq!((got.unwrap(), sent.as_str()), (None, ""), "{ends}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_list_saved_before_keys_loads_and_one_with_a_key_is_read_by_an_older_core() {
+        let before =
+            r#"[{"name":"vps","target":"can@rohan","session":null,"id":"a1","host":"rohan","version":"0.1.36"}]"#;
+        let mut machines: Vec<Machine> = serde_json::from_str(before).unwrap();
+        assert_eq!(machines[0].line_key, None);
+        assert!(!serde_json::to_string(&machines).unwrap().contains("line_key"));
+
+        machines[0].line_key = Some("its key".into());
+        let saved = serde_json::to_string(&machines).unwrap();
+        let again: Vec<Machine> = serde_json::from_str(&saved).unwrap();
+        assert_eq!(again[0].line_key.as_deref(), Some("its key"));
+        /// `Machine` as released before the key.
+        #[derive(Deserialize)]
+        struct Older {
+            name: String,
+            target: String,
+            #[serde(default)]
+            via: bool,
+            #[serde(default)]
+            temporary: bool,
+            session: Option<String>,
+            id: String,
+            host: String,
+            version: String,
+        }
+        let older: Vec<Older> = serde_json::from_str(&saved).unwrap();
+        let m = &older[0];
+        assert_eq!([&m.name, &m.target, &m.id, &m.host, &m.version], ["vps", "can@rohan", "a1", "rohan", "0.1.36"]);
+        assert_eq!((m.via, m.temporary, m.session.as_deref()), (false, false, None));
     }
 
     #[test]

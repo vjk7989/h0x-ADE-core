@@ -191,8 +191,8 @@ pub struct Session {
 pub enum Reply {
     /// It ran: what happened (redacted).
     Done(String),
-    /// Every terminal, live and finished (redacted).
-    Sessions(Vec<Session>),
+    /// Every terminal, live and finished, and the computers that did not answer (redacted).
+    Sessions(Vec<Session>, Vec<String>),
     /// Destructive: `Command::Confirm { token }` from the same account within
     /// 2 minutes runs `what`. Single use.
     NeedsConfirm {
@@ -213,7 +213,7 @@ pub enum Reply {
 impl Reply {
     fn word(&self) -> &'static str {
         match self {
-            Reply::Done(_) | Reply::Sessions(_) => "done",
+            Reply::Done(_) | Reply::Sessions(..) => "done",
             Reply::NeedsConfirm { .. } => "needs_confirm",
             Reply::NotPaired => "not_paired",
             Reply::Locked => "locked",
@@ -436,10 +436,14 @@ impl Bridge {
                 (done(locked), None)
             }
             Command::List => (done(list(call)), None),
-            Command::Sessions => match sessions(call) {
-                Ok(all) => (Reply::Sessions(all), None),
-                Err(e) => (Reply::Failed(redact(&e.message)), None),
-            },
+            Command::Sessions => {
+                let missing = std::cell::Cell::new(Vec::new());
+                let noting = |method: &str, params: Value| call(method, params).inspect(|r| missing.set(away(r)));
+                match sessions(&noting) {
+                    Ok(all) => (Reply::Sessions(all, missing.take()), None),
+                    Err(e) => (Reply::Failed(redact(&e.message)), None),
+                }
+            }
             Command::Read { terminal, lines } => (done(read(call, terminal, *lines)), None),
             Command::Confirm { token } => match self.take(me, locks, token, now) {
                 Some(planned) => {
@@ -480,7 +484,7 @@ impl Bridge {
 
 fn list(call: &impl Fn(&str, Value) -> Result<Value, RpcError>) -> Result<String, RpcError> {
     let r = call("terminal.list", json!({}))?;
-    let rows: Vec<String> = r["terminals"]
+    let mut rows: Vec<String> = r["terminals"]
         .as_array()
         .into_iter()
         .flatten()
@@ -490,7 +494,26 @@ fn list(call: &impl Fn(&str, Value) -> Result<Value, RpcError>) -> Result<String
             format!("{address}{name} · {} · {} · {}", label(t), cwd(t).unwrap_or("?"), status(t).0)
         })
         .collect();
-    Ok(if rows.is_empty() { "no live terminals".into() } else { rows.join("\n") })
+    if rows.is_empty() {
+        rows.push("no live terminals".into());
+    }
+    rows.extend(away(&r));
+    Ok(rows.join("\n"))
+}
+
+/// The computers whose terminals a `terminal.list` answer lacks, as "name is offline".
+fn away(r: &Value) -> Vec<String> {
+    let machines = r["machines"].as_array().into_iter().flatten();
+    machines
+        .filter_map(|m| {
+            let how = match m["state"].as_str() {
+                Some("connected") if m["why"] == "not answering" => "not answering",
+                Some("connected") => return None,
+                _ => "offline",
+            };
+            Some(redact(&format!("{} is {how}", m["name"].as_str()?)))
+        })
+        .collect()
 }
 
 fn sessions(call: &impl Fn(&str, Value) -> Result<Value, RpcError>) -> Result<Vec<Session>, RpcError> {
@@ -1270,6 +1293,73 @@ mod tests {
             let core = |_: &str, _: Value| Ok(json!({"terminals": [t]}));
             assert_eq!(list(&core).unwrap(), format!("m/t2 · {shown} · /srv · blocked"));
             assert_eq!(sessions(&core).unwrap()[0].agent, shown);
+        }
+    }
+
+    #[test]
+    fn computers_that_did_not_answer_are_named_after_the_terminals_and_others_never() {
+        let mut f = fixture(BridgeConfig::default());
+        let terminal = json!({"address": "t9", "name": "web", "state": "live", "argv": ["/usr/bin/npm"],
+                              "cwd": r"C:\work\web", "reported": false});
+        let states = json!([
+            {"name": "ok", "state": "connected"},
+            {"name": "mac", "state": "connected", "why": "not answering"},
+            {"name": "box", "state": "unreachable", "why": "ssh: Connection refused"},
+            {"name": "pi", "state": "connecting"},
+            {"name": "nas", "state": "needs_login", "since_ms": 5},
+            {"name": "old", "state": "needs_update"},
+            {"name": "next", "state": "a state of a newer core"},
+        ]);
+        let named = [
+            "mac is not answering",
+            "box is offline",
+            "pi is offline",
+            "nas is offline",
+            "old is offline",
+            "next is offline",
+        ];
+        let cases: [(Value, &[&str]); 8] = [
+            (Value::Null, &[]),
+            (json!([]), &[]),
+            (json!("mac"), &[]),
+            (json!([{"name": "ok", "state": "connected"}, {"name": "b", "state": "connected", "why": "x"}]), &[]),
+            (json!([null, 5, {}, {"state": "unreachable"}, {"name": null, "state": "unreachable"}]), &[]),
+            (states, &named),
+            (json!([{"name": "büro-ü", "state": "unreachable"}]), &["büro-ü is offline"]),
+            (json!([{"name": "sk-proj-abcdefghijklmnop1234", "state": "x"}]), &["[redacted] is offline"]),
+        ];
+        for (n, (machines, away)) in cases.into_iter().enumerate() {
+            let core = |_: &str, params: Value| {
+                // The bridge asks for finished ones too only for the sessions.
+                let mut r = json!({"terminals": if params["all"] == true { json!([]) } else { json!([terminal]) }});
+                if !machines.is_null() {
+                    r["machines"] = machines.clone();
+                }
+                Ok(r)
+            };
+            let now = T + n as u64 * 60_000;
+            let rows = [&["t9 web · npm · C:\\work\\web · running"][..], away].concat();
+            let list = f.bridge.execute(&core, &me(), Command::List, now);
+            assert_eq!(list, Reply::Done(rows.join("\n")), "{machines}");
+            let away: Vec<String> = away.iter().map(|s| s.to_string()).collect();
+            let sessions = f.bridge.execute(&core, &me(), Command::Sessions, now);
+            assert_eq!(sessions, Reply::Sessions(Vec::new(), away), "{machines}");
+        }
+        let nothing =
+            |_: &str, _: Value| Ok(json!({"terminals": [], "machines": [{"name": "mac", "state": "unreachable"}]}));
+        assert_eq!(list(&nothing).unwrap(), "no live terminals\nmac is offline");
+    }
+
+    #[test]
+    fn a_computer_whose_name_ends_like_a_secrets_keeps_its_state() {
+        let mut f = fixture(BridgeConfig::default());
+        for name in ["monkey", "my-token", "top.secret"] {
+            let core =
+                |_: &str, _: Value| Ok(json!({"terminals": [], "machines": [{"name": name, "state": "unreachable"}]}));
+            let list = f.bridge.execute(&core, &me(), Command::List, T);
+            assert_eq!(list, Reply::Done(format!("no live terminals\n{name} is offline")));
+            let sessions = f.bridge.execute(&core, &me(), Command::Sessions, T);
+            assert_eq!(sessions, Reply::Sessions(Vec::new(), vec![format!("{name} is offline")]));
         }
     }
 

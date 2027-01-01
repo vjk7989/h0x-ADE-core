@@ -10,7 +10,7 @@
 //! the clear: the first frame is the client hello, the answer is the server
 //! hello, and every later frame is one sealed message (ADR-064, `e2e`).
 
-mod e2e;
+pub mod e2e;
 mod http;
 mod sha;
 mod tailscale;
@@ -21,6 +21,7 @@ use super::{Bridge, Command, Key, Kind, Notice, Reply, Sender};
 use crate::paths::Paths;
 use crate::rpc::RpcError;
 use serde_json::{Value, json};
+use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -62,6 +63,8 @@ const MAX_CONNECTIONS: usize = 64;
 const MAX_UNAUTHENTICATED_PER_SOURCE: usize = 8;
 /// How long to wait after a failed `accept`, so a persistent error cannot spin.
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
+/// How long a taken port is tried: a panel that is being replaced may still hold it.
+const PORT_WAIT: Duration = Duration::from_secs(5);
 /// After closing, how long to keep reading so unread data cannot turn the
 /// close into a reset (RFC 6455 7.1.1).
 const LINGER: Duration = Duration::from_secs(1);
@@ -71,6 +74,7 @@ const SCRIPT: &str = include_str!("app.js");
 const STYLE: &str = include_str!("style.css");
 /// The pure-JS crypto for pages without `crypto.subtle`; app.js fetches it only then.
 const NOBLE: &str = include_str!("noble.js");
+const PQ: &str = include_str!("pq.js");
 
 /// The address `--lan` binds: the private IPv4 address this machine reaches
 /// the network from (home, office, or a private overlay like Tailscale's
@@ -107,6 +111,34 @@ fn hosts(ip: Ipv4Addr, port: u16) -> Vec<String> {
         hosts.push(format!("localhost:{port}"));
     }
     hosts
+}
+
+/// Listens on `ip:port`, trying a taken one for [`PORT_WAIT`]. Never another port: a pairing belongs to it.
+fn listen(bridge: &Bridge, ip: Ipv4Addr, port: u16) -> Result<(u16, std::net::TcpListener), RpcError> {
+    let failed =
+        |e: std::io::Error| RpcError::new("bridge", format!("{ip}:{port}: {e}"), "see docs/bridge.md, Web panel");
+    let end = std::time::Instant::now() + PORT_WAIT;
+    loop {
+        match std::net::TcpListener::bind((ip, port)) {
+            Ok(listener) => return Ok((listener.local_addr().map_err(failed)?.port(), listener)),
+            // Windows says "denied" for a port another program holds alone.
+            Err(e) if e.kind() == ErrorKind::AddrInUse || cfg!(windows) && e.kind() == ErrorKind::PermissionDenied => {
+                if std::time::Instant::now() >= end {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(e) => return Err(failed(e)),
+        }
+    }
+    let ours = running_panel(bridge)
+        .is_some_and(|(_, saved)| saved["origin"].as_str().is_some_and(|o| o.ends_with(&format!(":{port}"))));
+    let message = if ours {
+        format!("A phone panel is already running on port {port}.")
+    } else {
+        format!("Port {port} is used by another program. Close it, or choose another with --port.")
+    };
+    Err(RpcError::new("port", message, "see docs/bridge.md, Web panel"))
 }
 
 /// Medium error correction, the level every QR code here uses.
@@ -192,7 +224,7 @@ impl Bridge {
         label: String,
         user: &str,
         token: &str,
-        device: &[u8],
+        (device, quantum_safe): (&[u8], bool),
         now: u64,
         epoch: (u64, u64),
     ) -> Result<super::Identity, RpcError> {
@@ -215,12 +247,20 @@ impl Bridge {
         st.sessions.insert(user.into(), sha::hex(&sha::sha256(token.as_bytes())));
         st.session_times.insert(user.into(), now);
         st.devices.insert(user.into(), e2e::b64(device));
+        note_key_exchange(&mut st, user, quantum_safe);
         self.save(&st)?;
         Ok(identity)
     }
 
     /// Remembers a web device's session token, hashed, and the device key it paired with.
-    fn add_session(&self, user: &str, token: &str, device: &[u8], now: u64) -> Result<(), RpcError> {
+    fn add_session(
+        &self,
+        user: &str,
+        token: &str,
+        device: &[u8],
+        quantum_safe: bool,
+        now: u64,
+    ) -> Result<(), RpcError> {
         let _held = self.exclusive()?;
         let mut st = self.load()?;
         if st.locked {
@@ -232,6 +272,7 @@ impl Bridge {
         st.sessions.insert(user.into(), sha::hex(&sha::sha256(token.as_bytes())));
         st.session_times.insert(user.into(), now);
         st.devices.insert(user.into(), e2e::b64(device));
+        note_key_exchange(&mut st, user, quantum_safe);
         self.save(&st)
     }
 
@@ -241,7 +282,13 @@ impl Bridge {
     /// is compared, each in constant time. A session is good for [`SESSION_MS`]
     /// from the moment it was made: valid until the instant it turns 30 days old.
     /// One from before sessions expired is dated now, the first time it is seen.
-    fn session_user(&self, token: &str, device: &[u8], now: u64) -> Result<Option<String>, RpcError> {
+    fn session_user(
+        &self,
+        token: &str,
+        device: &[u8],
+        quantum_safe: bool,
+        now: u64,
+    ) -> Result<Option<String>, RpcError> {
         let _held = self.exclusive()?;
         let mut st = self.load()?;
         let hash = sha::hex(&sha::sha256(token.as_bytes()));
@@ -262,7 +309,11 @@ impl Bridge {
                 now
             }
         };
-        Ok((now.saturating_sub(made) < SESSION_MS).then_some(user))
+        let live = now.saturating_sub(made) < SESSION_MS;
+        if live && note_key_exchange(&mut st, &user, quantum_safe) {
+            let _ = self.save(&st); // only shown in `bridge ls`: no reason to refuse a good session
+        }
+        Ok(live.then_some(user))
     }
 
     /// Whether `user`'s session still stands at `now`, for a socket that authenticated
@@ -276,6 +327,11 @@ impl Bridge {
             && st.sessions.contains_key(user)
             && st.session_times.get(user).is_none_or(|made| now.saturating_sub(*made) < SESSION_MS)
     }
+}
+
+/// Records which key exchange `user` last connected with: whether that changed anything.
+fn note_key_exchange(st: &mut super::State, user: &str, quantum_safe: bool) -> bool {
+    if quantum_safe { st.quantum_safe.insert(user.into()) } else { st.quantum_safe.remove(user) }
 }
 
 /// The panel's long-term key S, kept in the secret store so the pairing
@@ -296,8 +352,9 @@ fn server_key(bridge: &Bridge) -> Result<e2e::ServerKey, RpcError> {
 
 /// The link a device opens to pair: the one-time code and the fingerprint of
 /// the panel's key, which the page pins before it says anything (ADR-064).
+/// A phone that sees `v=2` never falls back to version 1.
 fn pair_link(base: &str, code: &str, key: &e2e::ServerKey) -> String {
-    format!("{}/#pair={code}&fp={}", base.trim_end_matches('/'), key.fp())
+    format!("{}/#pair={code}&v=2&fp={}", base.trim_end_matches('/'), key.fp())
 }
 
 /// The file in the bridge folder that tells `bridge pair --link` where the running panel is.
@@ -307,8 +364,18 @@ const PANEL: &str = "bridge-web.json";
 /// the `origin` (`ip:port`) it listens on. Never a code or a key.
 /// `mode`: how it is reached: lan, tailscale, tunnel, vps (local: this machine only).
 fn record_panel(bridge: &Bridge, base: &str, origin: &str, mode: &str) {
+    record(bridge, base, origin, mode, None);
+}
+
+/// [`record_panel`], with the error (kind, message) `pair --link` gives while a tunnel should carry a local panel.
+fn record(bridge: &Bridge, base: &str, origin: &str, mode: &str, no_link: Option<(&str, &str)>) {
     let now = crate::runtime::now_ms();
-    let body = json!({"base": base, "origin": origin, "mode": mode, "pid": std::process::id(), "started_ms": now});
+    // `format`: an older panel writes none, and it would not see (and may drop) today's web codes.
+    let mut body = json!({"base": base, "origin": origin, "mode": mode, "pid": std::process::id(), "started_ms": now});
+    body["format"] = json!(1);
+    if let Some(no_link) = no_link {
+        body["no_link"] = json!(no_link);
+    }
     if let Err(e) = bridge.write_private(PANEL, body.to_string().as_bytes()) {
         eprintln!("bridge: could not record the panel address: {}", e.message);
     }
@@ -350,8 +417,8 @@ fn unrecord_tunnel(bridge: &Bridge, fallback: Option<&(String, String)>, origin:
     }
 }
 
-/// The recorded panel, when it is still listening.
-fn running_panel(bridge: &Bridge) -> Option<(String, String)> {
+/// The recorded panel (its base and whole record), when it is still listening.
+fn running_panel(bridge: &Bridge) -> Option<(String, Value)> {
     let saved: Value = serde_json::from_slice(&std::fs::read(bridge.dir.join(PANEL)).ok()?).ok()?;
     let (base, origin) = (saved["base"].as_str()?, saved["origin"].as_str()?);
     let addr: std::net::SocketAddr = origin.parse().ok()?;
@@ -360,7 +427,7 @@ fn running_panel(bridge: &Bridge) -> Option<(String, String)> {
         return None;
     }
     std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(1)).ok()?;
-    Some((base.into(), origin.into()))
+    Some((base.into(), saved))
 }
 
 /// Removes the panel record when the panel stops.
@@ -389,13 +456,27 @@ fn percent_encode(text: &str) -> String {
 /// running panel, with its QR code. Fails when no panel is serving.
 pub fn pair_running(paths: &Paths, now: u64) -> Result<(Value, String), RpcError> {
     let bridge = Bridge::open(paths)?;
-    let Some((base, _)) = running_panel(&bridge) else {
+    let Some((base, saved)) = running_panel(&bridge) else {
         return Err(RpcError::new(
             "bridge",
             "No phone panel is running. Start it with: h0x-core bridge web --lan | --tailscale | --tunnel",
             "see docs/bridge.md, Web panel",
         ));
     };
+    if saved["format"].is_null() {
+        return Err(RpcError::new(
+            "old_panel",
+            "The phone panel is still the old version. Stop it and start it again.",
+            "see docs/bridge.md, Web panel",
+        ));
+    }
+    // LAN, Tailscale and VPS addresses still work without the tunnel. While locked, `pair` says so itself.
+    if saved["mode"] == "local"
+        && let (Some(kind), Some(message)) = (saved["no_link"][0].as_str(), saved["no_link"][1].as_str())
+        && !bridge.locked()?
+    {
+        return Err(RpcError::new(kind, message, "see docs/bridge.md, Access from anywhere"));
+    }
     let key = server_key(&bridge)?;
     let (code, expires_ms) = bridge.pair("web", now)?;
     let link = pair_link(&base, &code, &key);
@@ -602,13 +683,14 @@ impl Drop for Held {
     }
 }
 
-/// One connection's device once it paired or authenticated, the device key from its
-/// hello, whether it came through the Cloudflare tunnel, and its source address
+/// One connection's device once it paired or authenticated, the device key and key exchange
+/// from its hello, whether it came through the Cloudflare tunnel, and its source address
 /// (behind our tunnel the visitor's, from `CF-Connecting-IP`; else the socket's).
 #[derive(Clone, Default)]
 struct Conn {
     device: Option<Sender>,
     device_key: Option<[u8; 65]>,
+    quantum_safe: bool,
     tunnel: bool,
     peer: Option<IpAddr>,
     /// The proxy's headers disagreed ([`tunnel::unverified`]): `peer` says nothing about
@@ -644,7 +726,7 @@ fn refuse_code(code: &str, why: &str, retry_ms: Option<u64>) -> Step {
 fn reply_json(id: &Value, reply: Reply) -> Value {
     let mut data = match reply {
         Reply::Done(text) => json!({"kind": "done", "text": text}),
-        Reply::Sessions(all) => {
+        Reply::Sessions(all, away) => {
             let rows: Vec<Value> = all
                 .into_iter()
                 .map(|s| {
@@ -652,7 +734,12 @@ fn reply_json(id: &Value, reply: Reply) -> Value {
                            "status": s.status, "live": s.live, "kind": s.kind, "msg": s.msg})
                 })
                 .collect();
-            json!({"kind": "done", "sessions": rows})
+            let mut data = json!({"kind": "done", "sessions": rows});
+            // Beside the rows, not in them: a client reads each row as a terminal.
+            if !away.is_empty() {
+                data["machines"] = away.into();
+            }
+            data
         }
         Reply::NeedsConfirm { token, what } => json!({"kind": "needs_confirm", "token": token, "what": what}),
         Reply::NotPaired => json!({"kind": "not_paired"}),
@@ -790,7 +877,7 @@ impl Web {
         let mut secret = [0u8; 32];
         crate::platform::random_bytes(&mut secret);
         let session = sha::hex(&secret);
-        if let Err(e) = bridge.add_session(&user, &session, &device_key, now) {
+        if let Err(e) = bridge.add_session(&user, &session, &device_key, conn.quantum_safe, now) {
             return refuse(&e.message);
         }
         drop(bridge);
@@ -887,7 +974,14 @@ impl Web {
         let mut secret = [0u8; 32];
         crate::platform::random_bytes(&mut secret);
         let session = sha::hex(&secret);
-        let added = self.bridge.lock().unwrap().add_login_session(label, &user, &session, &device_key, now, epoch);
+        let added = self.bridge.lock().unwrap().add_login_session(
+            label,
+            &user,
+            &session,
+            (&device_key, conn.quantum_safe),
+            now,
+            epoch,
+        );
         let me = match added {
             Ok(me) => me,
             Err(e) => return refuse(&e.message),
@@ -909,7 +1003,7 @@ impl Web {
         if self.strikes.refused(peer, now) {
             return refuse("too many failed attempts; try again later");
         }
-        let user = match bridge.session_user(token, &device_key, now) {
+        let user = match bridge.session_user(token, &device_key, conn.quantum_safe, now) {
             Ok(Some(user)) => user,
             Ok(None) => {
                 self.strikes.add(peer, now, AUTH_BLOCK_MS);
@@ -1026,6 +1120,7 @@ async fn connection(mut stream: tokio::net::TcpStream, web: Arc<Web>) {
         "/app.js" => page(SCRIPT, "text/javascript; charset=utf-8"),
         "/style.css" => page(STYLE, "text/css; charset=utf-8"),
         "/noble.js" => page(NOBLE, "text/javascript; charset=utf-8"),
+        "/pq.js" => page(PQ, "text/javascript; charset=utf-8"),
         "/ws" => match http::upgrade(&req) {
             Ok(head) => {
                 let public = web.public.as_deref().or(web.serve.as_deref().map(tailscale::bare));
@@ -1062,8 +1157,8 @@ async fn send(wr: &mut tokio::net::tcp::OwnedWriteHalf, chan: &mut Option<e2e::C
     write(wr, &http::encode(2, &sealed)).await
 }
 
-/// The client hello is about 200 bytes; this is generous and still small.
-const MAX_HELLO: usize = 1024;
+/// A version 2 hello is about 1,875 bytes; this is generous and still small.
+const MAX_HELLO: usize = 2560;
 
 /// The close code for a frame the decoder refused.
 fn close_code(why: &str) -> u16 {
@@ -1126,6 +1221,7 @@ async fn websocket(
                         return;
                     }
                     conn.device_key = Some(accepted.device);
+                    conn.quantum_safe = accepted.quantum_safe;
                     chan = Some(accepted.channel);
                     continue;
                 }
@@ -1247,10 +1343,6 @@ pub fn run(
     };
     let bridge = Bridge::open(paths)?;
     let key = server_key(&bridge)?;
-    let bind = |ip: Ipv4Addr, port: u16| {
-        let listener = std::net::TcpListener::bind((ip, port)).map_err(|e| failed(format!("{ip}:{port}: {e}")))?;
-        Ok::<_, RpcError>((listener.local_addr().map_err(|e| failed(e.to_string()))?.port(), listener))
-    };
     // With the CLI and a MagicDNS name, the panel listens on loopback and `tailscale serve`
     // fronts it with https on the tailnet address. If serve does not come up: plain http there.
     // Dropping `proxy` (every way out of here) kills it.
@@ -1260,7 +1352,7 @@ pub fn run(
     let name = cli.as_deref().and_then(tailscale::machine_name);
     let (port, listener) = match (cli.as_deref(), name) {
         (Some(cli), Some(name)) => {
-            let (port, backend) = bind(Ipv4Addr::LOCALHOST, port)?;
+            let (port, backend) = listen(&bridge, Ipv4Addr::LOCALHOST, port)?;
             match tailscale::Serve::start(cli, tailnet, port, &name) {
                 Ok(started) => {
                     proxy = Some(started);
@@ -1270,11 +1362,11 @@ pub fn run(
                 Err(why) => {
                     drop(backend);
                     https_off = Some(why);
-                    bind(tailnet, port)?
+                    listen(&bridge, tailnet, port)?
                 }
             }
         }
-        _ => bind(tailnet, port)?,
+        _ => listen(&bridge, tailnet, port)?,
     };
     let public = via.as_ref().map(|v| v.public_host.as_str());
     let serve_host = proxy.as_ref().map(|s| s.host.clone());
@@ -1301,7 +1393,7 @@ pub fn run(
     };
     // The base panel is recorded first, always: a tunnel overwrites it while it is up and `manage` puts it back.
     let _live = hold_panel(&bridge, &hosts[0]);
-    record_panel(&bridge, &base, &hosts[0], mode);
+    record(&bridge, &base, &hosts[0], mode, tunnel.map(|_| tunnel::STARTING));
     let _record = PanelRecord(bridge.dir.join(PANEL));
     let mut pair = None;
     if !json {

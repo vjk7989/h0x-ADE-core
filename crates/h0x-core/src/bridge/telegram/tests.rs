@@ -38,6 +38,7 @@ fn fixture() -> Fixture {
             selected: HashMap::new(),
             selected_at_lock: 0,
             refused_pairs: Default::default(),
+            no_wait: false,
         },
         calls: RefCell::default(),
     }
@@ -1594,4 +1595,139 @@ fn five_failed_pairings_a_minute_are_answered_and_a_right_one_always() {
         assert_eq!(pair(user, "AAAAAAAA", T + 60_000).len(), 1, "{user}: a new minute");
     }
     assert!(pair(113, "AAAAAAAA", T + 60_000).is_empty());
+}
+
+/// `user` writes `text` at `now`.
+fn said_at(f: &mut Fixture, user: i64, text: &str, now: u64) -> Vec<Out> {
+    let core = |method: &str, params: Value| fake_core(method, &params);
+    f.front.handle(&core, &said(user, text), now)
+}
+
+#[test]
+fn a_start_link_pairs_like_pair_and_only_in_a_private_chat_with_this_bot() {
+    let mut f = fixture();
+    let (code, _) = f.front.bridge.pair("telegram", T).unwrap();
+    assert!(f.handle(said(7, "/start")).is_empty() && f.handle(said(7, "/start  \n")).is_empty(), "a stranger");
+    assert!(texts(&f.handle(said(ME, "/start")))[0].starts_with("Commands:\n/menu"), "a paired account");
+    let mut group = said(7, &format!("/start {code}"));
+    group["message"]["chat"] = json!({"id": -100, "type": "supergroup"});
+    assert!(f.handle(group).is_empty(), "a group");
+    assert!(f.handle(said(7, &format!("/start@OtherBot {code}"))).is_empty(), "another bot's");
+
+    // None of those used the code up; the right one does.
+    let right = said(7, &format!("/start@H0X_Bot {code}"));
+    assert_eq!(texts(&f.handle(right)), ["Paired as vijay. Send /help for commands."]);
+    let used = said(8, &format!("/start {code}"));
+    assert_eq!(texts(&f.handle(used)), ["Not paired: wrong or expired code"], "used");
+    assert_eq!(texts(&f.handle(said(8, "/start WRONGONE"))), ["Not paired: wrong or expired code"]);
+    let (old, _) = f.front.bridge.pair("telegram", T - 600_000).unwrap();
+    let expired = said(8, &format!("/start {old}"));
+    assert_eq!(texts(&f.handle(expired)), ["Not paired: wrong or expired code"], "expired this very moment");
+    f.front.bridge.set_locked(true).unwrap();
+    assert_eq!(texts(&f.handle(said(8, "/start WRONGONE"))), ["Not paired: remote control is locked"]);
+    assert!(f.acted().is_empty(), "the core never heard of them");
+}
+
+#[test]
+fn start_codes_count_against_the_limits_of_pair() {
+    let mut f = fixture();
+    let (code, _) = f.front.bridge.pair("telegram", T).unwrap();
+    let mut answers = 0;
+    for command in ["/start", "/pair", "/start", "/pair", "/start"] {
+        answers += said_at(&mut f, 666, &format!("{command} AAAAAAAA"), T).len();
+    }
+    // 45 more, at most four from one account: the fiftieth ends the code.
+    for n in 0..45 {
+        answers += said_at(&mut f, 900 + n / 4, "/start AAAAAAAA", T).len();
+    }
+    assert_eq!(answers, 5, "answers in one minute, however many ask");
+    let blocked = said_at(&mut f, 666, &format!("/start {code}"), T + 60_000);
+    assert_eq!(texts(&blocked), ["Not paired: pairing is disabled for 9 more minute(s) after 5 wrong codes"]);
+    let late = said_at(&mut f, 7, &format!("/start {code}"), T + 120_000);
+    assert_eq!(texts(&late), ["Not paired: wrong or expired code"]);
+}
+
+#[test]
+fn a_paired_account_with_a_refused_code_hears_that_it_is_paired_and_stays_so() {
+    const ALREADY: &str = "You are already paired. Send /help for commands.";
+    let mut f = fixture();
+    let (code, _) = f.front.bridge.pair("telegram", T).unwrap();
+    let start = format!("/start {code}");
+    assert_eq!(texts(&said_at(&mut f, ME, &start, T)), ["Paired as vijay. Send /help for commands."]);
+    // The button pressed twice, then wrong codes up to the account's limit.
+    let pair = format!("/pair {code}");
+    for text in [start.as_str(), pair.as_str(), "/start WRONGONE", "/pair WRONGONE", "/start WRONGONE"] {
+        assert_eq!(texts(&said_at(&mut f, ME, text, T)), [ALREADY], "{text}");
+    }
+    let (code, _) = f.front.bridge.pair("telegram", T).unwrap();
+    let start = format!("/start {code}");
+    assert_eq!(texts(&said_at(&mut f, ME, &start, T + 60_000)), [ALREADY], "blocked for wrong guesses");
+    let other = said_at(&mut f, 7, &start, T + 60_000);
+    assert_eq!(texts(&other), ["Paired as vijay. Send /help for commands."], "that code was not used up");
+    let agents = said_at(&mut f, ME, "/agents", T + 60_000);
+    assert_eq!(texts(&agents), ["t2 · claude · /w · blocked"], "still paired, though blocked");
+
+    f.front.bridge.set_locked(true).unwrap();
+    let locked = said_at(&mut f, ME, &start, T + 120_000);
+    assert_eq!(texts(&locked), ["Not paired: remote control is locked"]);
+    let users: Vec<String> = f.front.bridge.identities().unwrap().into_iter().map(|i| i.user_id).collect();
+    assert_eq!(users, ["42", "7"]);
+}
+
+#[test]
+fn only_the_poll_after_a_failure_other_than_a_conflict_does_not_wait() {
+    let counted = AtomicUsize::new(0);
+    let server = stub(move |_, _| match counted.fetch_add(1, Ordering::SeqCst) {
+        2 | 4 => json!({"ok": false, "error_code": 409, "description": "Conflict: other getUpdates request"}),
+        3 => json!({"ok": false, "error_code": 502, "description": "Bad Gateway"}),
+        _ => json!({"ok": true, "result": []}),
+    });
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    let mut f = fixture();
+    let core = |method: &str, params: Value| fake_core(method, &params);
+    let mut offset = 0;
+    assert!(f.front.step(&Api::at(&format!("http://{closed}"), TOKEN), &core, &mut offset).is_err(), "no network");
+    let api = Api::at(&server.url, TOKEN);
+    let worked: Vec<bool> = (0..6).map(|_| f.front.step(&api, &core, &mut offset).is_ok()).collect();
+    assert_eq!(worked, [true, true, false, false, false, true]);
+    let seen = server.seen.lock().unwrap();
+    let waits: Vec<u64> = seen.iter().map(|(_, body)| body["timeout"].as_u64().unwrap()).collect();
+    // After no network, news, news, a conflict, a 502, a conflict.
+    assert_eq!(waits, [0, 50, 50, 50, 0, 50]);
+}
+
+#[test]
+fn computers_that_did_not_answer_come_after_the_agents_and_as_a_second_sessions_or_projects_message() {
+    let mut f = fixture();
+    let mut ask = |text: &str, machines: Value| {
+        let core = |method: &str, params: Value| {
+            let mut r = fake_core(method, &params)?;
+            if method == "terminal.list" && !machines.is_null() {
+                r["machines"] = machines.clone();
+            }
+            Ok(r)
+        };
+        f.front.handle(&core, &said(ME, text), T)
+    };
+    let away = json!([
+        {"name": "mac", "state": "unreachable", "why": "ssh"},
+        {"name": "ok", "state": "connected"},
+        {"name": "a<b>&", "state": "connected", "why": "not answering"},
+    ]);
+    const NAMED: &str = "mac is offline\na&lt;b&gt;&amp; is not answering";
+    let agents = ask("/agents", away.clone());
+    assert_eq!(texts(&agents), [format!("t2 · claude · /w · blocked\n{NAMED}")]);
+    let sessions = ask("/sessions", away.clone());
+    assert_eq!(texts(&sessions), ["Sessions", NAMED]);
+    assert_eq!((keyboard(&sessions, 0).len(), keyboard(&sessions, 1)), (4, Vec::new()), "a line is not a button");
+    let projects = ask("/projects", away);
+    assert_eq!(texts(&projects), ["Projects", NAMED]);
+    assert!(!keyboard(&projects, 0).is_empty() && keyboard(&projects, 1).is_empty());
+
+    for none in [Value::Null, json!([]), json!([{"name": "ok", "state": "connected"}])] {
+        let (agents, sessions) = (ask("/agents", none.clone()), ask("/sessions", none.clone()));
+        assert_eq!(texts(&agents), ["t2 · claude · /w · blocked"], "{none}");
+        assert_eq!((texts(&sessions), keyboard(&sessions, 0).len()), (vec!["Sessions"], 4), "{none}");
+        assert_eq!(texts(&ask("/projects", none.clone())), ["Projects"], "{none}");
+    }
 }

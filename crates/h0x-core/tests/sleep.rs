@@ -417,6 +417,32 @@ fn a_terminal_still_starting_is_left_awake() {
 }
 
 #[test]
+fn sleeping_everything_leaves_bridges_running_until_named_or_unlabelled() {
+    let s = session();
+    let start = |label: &str| run(&s, &["--label", label, "sleep", "100"]);
+    let bridges = ["h0x-bridge=web", "h0x-bridge=telegram"].map(start);
+    let near_misses = ["h0x-bridge2=web", "role=h0x-bridge"].map(start);
+    let pids = [pid(&s, &bridges[0]), pid(&s, &bridges[1])];
+    // The second time only the bridges are awake.
+    for (params, slept) in [(json!({}), json!(near_misses)), (json!({"terminals": null}), json!([]))] {
+        let r = ask(&s, "terminal.sleep", params);
+        assert_eq!(r["result"], json!({"slept": slept, "left": []}), "{r}");
+        for (t, old) in bridges.iter().zip(pids) {
+            let r = get(&s, t);
+            assert!(r["asleep"].is_null() && r["pid"] == old && pid_alive(old), "{r}");
+        }
+    }
+    near_misses.iter().for_each(|t| assert_asleep(&s, t));
+
+    sleep(&s, &[&bridges[1]]);
+    assert_asleep(&s, &bridges[1]);
+    // An empty value removes the label.
+    s.json(&["label", &bridges[0], "h0x-bridge="]);
+    let r = ask(&s, "terminal.sleep", json!({}));
+    assert_eq!(r["result"], json!({"slept": [bridges[0]], "left": []}), "{r}");
+}
+
+#[test]
 fn a_failed_wake_stays_asleep_and_the_next_one_still_resumes() {
     let s = with_agents();
     let t = run(&s, &[]);
