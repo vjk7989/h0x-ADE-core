@@ -386,7 +386,9 @@ fn claude_neither_gets_nor_follows_what_only_codex_loads() {
     );
 
     let names = launch::off(&look(&t.places(), &t.at("state"), None));
-    assert_eq!((names.skills, names.servers), (vec!["same".into()], vec![]), "an allowed one of Codex hides nothing");
+    // A `.mcp.json` above the test's folder can add servers of its own.
+    let db = names.servers.iter().any(|entry| entry.to_string().contains("\"db\""));
+    assert_eq!((names.skills, db), (vec!["same".into()], false), "an allowed one of Codex hides nothing");
     let passes = |tool: &str, input: Value| {
         let event = json!({"hook_event_name": "PreToolUse", "tool_name": tool, "tool_input": input});
         check(&t.places(), &t.at("state"), &event).unwrap().is_none()

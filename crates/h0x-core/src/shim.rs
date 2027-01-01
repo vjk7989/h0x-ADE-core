@@ -153,6 +153,52 @@ pub(crate) fn option_values(args: &[OsString], short: &str, long: &str) -> Vec<S
     values
 }
 
+/// Where the hold's flags go: before the first `-c` / `--config` of the deepest subcommand that has
+/// one, before any `--`; without one, the front.
+fn hold_position(args: &[OsString]) -> usize {
+    // One missing here makes its value look like a subcommand: ours then go later, still held.
+    const TAKE_A_VALUE: &[&str] = &[
+        "-c",
+        "--config",
+        "-m",
+        "--model",
+        "-p",
+        "--profile",
+        "-C",
+        "--cd",
+        "-s",
+        "--sandbox",
+        "-a",
+        "--ask-for-approval",
+        "-i",
+        "--image",
+        "-o",
+        "--output-last-message",
+        "--add-dir",
+        "--enable",
+        "--disable",
+        "--color",
+        "--output-schema",
+        "--local-provider",
+    ];
+    let mut words = args.iter().map(|a| a.to_string_lossy()).take_while(|a| a != "--").enumerate();
+    let (mut at, mut found) = (0, false);
+    while let Some((i, word)) = words.next() {
+        // Any other word may name a subcommand.
+        if !word.starts_with('-') {
+            found = false;
+            continue;
+        }
+        if !found && (word.starts_with("-c") || word == "--config" || word.starts_with("--config=")) {
+            (at, found) = (i, true);
+        }
+        if TAKE_A_VALUE.contains(&&*word) {
+            words.next();
+        }
+    }
+    at
+}
+
 /// Whether a `-c` / `--config` of the command line sets `key`, or a part of it (`key.name=`), also
 /// for a profile (`profiles.<name>.key=`).
 fn sets(args: &[OsString], key: &str) -> bool {
@@ -349,8 +395,11 @@ pub fn run(name: &str, mut args: Vec<OsString>) -> i32 {
                     return 1;
                 }
             };
-            // Before the person's own: a later `-c mcp_servers={…}` would replace theirs.
-            args.splice(0..0, flags.iter().chain(&off).cloned());
+            // Codex keeps only the `-c` of the deepest subcommand that has one, so what is on hold goes
+            // there, before the person's: a later table replaces ours. Ours are not in `args` yet.
+            let at = hold_position(&args);
+            args.splice(at..at, off.iter().cloned());
+            args.splice(0..0, flags.iter().cloned());
             // Windows limits the whole line: the hint is what goes when it does not fit.
             if cfg!(windows) && flags.len() > ours && !fits_command_line(&real, &args) {
                 args.drain(ours..flags.len());
@@ -1253,6 +1302,47 @@ mod tests {
                 "{config:?}"
             );
             let _ = std::fs::remove_dir_all(home);
+        }
+    }
+
+    #[test]
+    fn the_first_config_of_the_deepest_place_is_found_in_every_spelling_and_only_before_a_double_dash() {
+        let rows: [(&[&str], usize); 25] = [
+            (&[], 0),
+            (&[""], 0),
+            (&["exec", "hi"], 0),
+            (&["exec", "-c", "a=1"], 1),
+            (&["exec", "-ca=1"], 1),
+            (&["exec", "-c=a=1"], 1),
+            (&["exec", "--config", "a=1"], 1),
+            (&["exec", "--config=a=1"], 1),
+            (&["-c", "a=1", "exec", "--config=b=2", "resume", "-c", "c=3"], 5),
+            (&["-c", "a=1", "-c", r#"b="C:\x y\""#, "exec"], 0),
+            // A value that looks like the flag.
+            (&["exec", "--config", "-c", "hi"], 1),
+            (&["exec", "-c", "--config=a=1"], 1),
+            (&["exec", "-c"], 1),
+            (&["-c", "a=1", "exec", "--config"], 3),
+            (&["exec", "-c", "a=1", "--", "-c", "b=2"], 1),
+            (&["--", "-c", "a=1"], 0),
+            (&["--configs=a", "--config-x", "-C", r"C:\a b", "--cd", "x", "c"], 0),
+            (&["-c", "a=1", "-c", "b=2"], 0),
+            (&["exec", "-c", "a=1", "--json", "-c", "b=2", "hi"], 1),
+            (&["-c", "a=1", "exec", "-m", "x", "-c", "b=2", "-c", "c=3"], 5),
+            (&["exec", "hi", "-c", "a=1", "-c", "b=2"], 2),
+            // The prompt from the input.
+            (&["exec", "-c", "a=1", "-", "-c", "b=2"], 1),
+            // A flag that is not known may be one without a value.
+            (&["exec", "-c", "a=1", "--new-one", "v", "-c", "b=2"], 5),
+            (&["-c", "a=1", "--new-one=v", "-mx", "--model=exec", "-c", "b=2"], 0),
+            (&["-c", "a=1", "exec", "-c", "b=2", "resume", "--last"], 3),
+        ];
+        for (args, at) in rows {
+            assert_eq!(hold_position(&os(args)), at, "{args:?}");
+        }
+        for flag in ["-m", "--model", "-p", "--profile", "-C", "--cd", "-s", "-a", "-i", "-o", "--add-dir"] {
+            let args = ["-c", "a=1", flag, "exec", "-c", "b=2"];
+            assert_eq!(hold_position(&os(&args)), 0, "{flag} takes the next word");
         }
     }
 

@@ -1224,7 +1224,7 @@ fn after_ours(start: &Start) -> &[String] {
 }
 
 #[test]
-fn codex_starts_with_what_is_on_hold_off_before_the_persons_words() {
+fn codex_starts_with_what_is_on_hold_off_and_every_word_of_the_person() {
     let rig = with_codex(HOLD);
     rig.first_run();
     let args = ["exec", "-c", "model=\"o\"", "a \"b\" 50%", "", "C:\\x y\\"];
@@ -1234,7 +1234,8 @@ fn codex_starts_with_what_is_on_hold_off_before_the_persons_words() {
     let off = new_for_codex(&rig);
     let start = rig.codex(&args);
     assert_eq!(start.code, Some(0), "{}", start.err);
-    assert_eq!(after_ours(&start), [&off[..], &args.map(String::from)].concat());
+    // Beside the person's own `-c`, not before `exec`.
+    assert_eq!(after_ours(&start), [&to_words(&args[..1])[..], &off, &to_words(&args[1..])].concat());
     for name in ["skill \"fresh\" (new)", "MCP server \"db\" (new)"] {
         assert!(start.err.contains(name), "{}", start.err);
     }
@@ -1247,12 +1248,92 @@ fn codex_starts_with_what_is_on_hold_off_before_the_persons_words() {
     assert_eq!((start.err.as_str(), after_ours(&start)), ("", &args.map(String::from)[..]));
 }
 
+/// Codex keeps only the `-c` of the deepest subcommand that has one, and there a later table replaces
+/// what an earlier `-c` set in it.
+#[test]
+fn what_is_on_hold_for_codex_goes_in_front_of_the_persons_own_config_of_the_deepest_place() {
+    let rig = with_codex(HOLD);
+    rig.first_run();
+    let off = new_for_codex(&rig);
+    rig.codex(&["hi"]);
+    // The words, and how many of them come before ours.
+    let rows: [(&[&str], usize); 16] = [
+        // The person's other server comes after ours, so it stays.
+        (&["-c", "mcp_servers.other.command=\"x\"", "-c", "model=\"o\""], 0),
+        (&["exec", "-c", "a=1", "--json", "-c", "b=2", "hi"], 1),
+        (&["-c", "a=1", "exec", "-m", "x", "-c", "b=2", "-c", "c=3"], 5),
+        (&["-c", "a=1", "-m", "exec", "-c", "b=2"], 0),
+        // Not known to take a value, so `v` may be a subcommand.
+        (&["exec", "-c", "a=1", "--new-one", "v", "-c", "b=2"], 5),
+        (&["exec", "hi", "-c", "a=1", "-c", "b=2"], 2),
+        (&["exec", "-c", "a=1", "hi"], 1),
+        (&["exec", "-ca=1", "hi"], 1),
+        (&["exec", "--config", "a=1", "hi"], 1),
+        (&["exec", "--config=a=1", "hi"], 1),
+        (&["-c", "a=1", "exec", "-c", "b=2", "resume", "--config=c=3", "--last"], 6),
+        (&["-p", "x", "-c", "a=1", "exec", "hi"], 2),
+        (&["exec", "-c", "a=1", "--", "-c", "b=2"], 1),
+        (&["exec", "--", "-c", "a=1"], 0),
+        (&["exec", "hi"], 0),
+        (&["exec", "-c"], 1),
+    ];
+    for (args, at) in rows {
+        let start = rig.codex(args);
+        assert_eq!((start.code, start.err.as_str()), (Some(0), ""), "{args:?}");
+        let wanted = [&to_words(&args[..at])[..], &off, &to_words(&args[at..])].concat();
+        assert_eq!(with_slashes(after_ours(&start)), with_slashes(&wanted), "{args:?}");
+    }
+}
+
+/// The hint goes first, then `notify`; what is on hold stays, or Codex is not started.
+#[cfg(windows)]
+#[test]
+fn on_windows_a_long_line_of_codex_never_loses_what_is_on_hold() {
+    let rig = with_codex(HOLD);
+    rig.first_run();
+    let off = new_for_codex(&rig);
+    let whole = rig.codex(&["exec", "-c", "a=1", ""]).words.unwrap();
+    // As `Command` writes a word: a space, two quotes, and a `\` more for each `"` and each `\` before one.
+    let length = |words: &[String]| -> usize {
+        let word = |word: &String| {
+            let (mut length, mut backslashes) = (3, 0);
+            for c in word.chars() {
+                length += c.len_utf16() + if c == '"' { backslashes + 1 } else { 0 };
+                backslashes = if c == '\\' { backslashes + 1 } else { 0 };
+            }
+            length + backslashes
+        };
+        words.iter().map(word).sum()
+    };
+    let (notify, hint) = (length(&whole[..2]), length(&whole[2..4]));
+    let program = length(&[text(&rig.at("real").join(CODEX))]);
+    // What the person can add until the whole line is full.
+    let room = 32_767 - 256 - program - length(&whole);
+    let start = |room: usize| rig.codex(&["exec", "-c", "a=1", &"x".repeat(room)]);
+    for (room, kept) in [(room - 20, 4), (room + hint / 2, 2), (room + hint + notify / 2, 0)] {
+        let start = start(room);
+        assert_eq!((start.code, start.err.as_str()), (Some(0), ""), "{kept}");
+        let rest = to_words(&["-c", "a=1", &"x".repeat(room)]);
+        let wanted = [&whole[..kept], &to_words(&["exec"]), &off, &rest].concat();
+        // Not printed: 32,000 characters.
+        assert!(with_slashes(&start.words.unwrap()) == with_slashes(&wanted), "{kept}");
+    }
+    let refused = start(room + hint + notify + 20);
+    assert_eq!((refused.code, refused.words.is_some()), (Some(1), false));
+    assert!(refused.err.contains("the command line would be too long"), "{}", refused.err);
+}
+
 #[test]
 fn with_the_setting_off_codex_gets_only_what_it_always_got() {
     for config in ["", "extension_hold = false\n"] {
         let rig = with_codex(config);
         new_for_codex(&rig);
-        for args in [&["a b", "", "--", "-c", "skills.config=[]"][..], &["-c", "mcp_servers={}"], &["login"]] {
+        for args in [
+            &["a b", "", "--", "-c", "skills.config=[]"][..],
+            &["-c", "mcp_servers={}"],
+            &["-c", "a=1", "exec", "-cb=2", "hi"],
+            &["login"],
+        ] {
             let start = rig.codex(args);
             assert_eq!((start.code, start.err.as_str()), (Some(0), ""), "{config:?}");
             assert_eq!(after_ours(&start), args, "{config:?}");
@@ -1722,6 +1803,11 @@ fn project_files(rig: &Rig) -> Vec<(PathBuf, std::time::SystemTime, Option<Vec<u
     all.map(|(path, data)| (path.clone(), path.metadata().unwrap().modified().unwrap(), data)).collect()
 }
 
+/// The words of a start, folders written alike on every system.
+fn with_slashes(words: &[String]) -> Vec<String> {
+    words.iter().map(|word| word.replace('\\', "/")).collect()
+}
+
 #[test]
 fn claude_starts_without_a_projects_settings_until_they_are_allowed() {
     let rig = Rig::new(HOLD);
@@ -1735,8 +1821,9 @@ fn claude_starts_without_a_projects_settings_until_they_are_allowed() {
     for args in [&["hi"][..], &["--resume", "abc"], &["-c"]] {
         let start = rig.launch(args, &[]);
         let words = start.words.as_ref().unwrap_or_else(|| panic!("{}", start.err));
-        let folder = text(&rig.project);
-        assert_eq!(words[2..], [&["--add-dir", &folder, "--setting-sources", "user"], args].concat(), "{args:?}");
+        let folder = slashed(&rig.project);
+        let wanted = [&["--add-dir", &folder, "--setting-sources", "user"], args].concat();
+        assert_eq!(with_slashes(&words[2..]), wanted, "{args:?}");
         assert!(start.env.contains(&(MEMORY.into(), "1".into())), "{args:?}");
         let rules = &handed_over(words)["permissions"];
         assert_eq!(*rules, json!({"deny": ["Bash(rm:*)"], "ask": ["WebFetch"]}), "{args:?}");
@@ -1780,9 +1867,9 @@ fn every_start_that_makes_a_worktree_says_once_what_is_left_out() {
                 assert!(start.err.contains(part), "{what} {args:?}: {}", start.err);
             }
             assert!(has(&start, MEMORY), "{what} {args:?}");
-            let folder = text(&rig.project);
+            let folder = slashed(&rig.project);
             let wanted = [&["--add-dir", &folder, "--setting-sources", "user"], args].concat();
-            assert_eq!(start.words.unwrap()[2..], wanted, "{what} {args:?}");
+            assert_eq!(with_slashes(&start.words.unwrap()[2..]), wanted, "{what} {args:?}");
         }
     };
     check("no settings");
@@ -1888,7 +1975,8 @@ fn the_first_check_keeps_known_projects_and_holds_risky_ones_or_all() {
     assert!(rig.held("app").is_empty() && rig.held("late").is_empty() && rig.held("unknown").is_empty());
     assert_eq!(read_json(&rig.decisions())["version"], 3);
     let start = rig.launch(&["hi"], &[]);
-    assert_eq!((start.err.as_str(), has(&start, MEMORY)), ("", false), "a known project goes on as before");
+    // A `.mcp.json` above the test's folder can add a line about its servers.
+    assert!(!start.err.contains("project") && !has(&start, MEMORY), "a known project goes on as before: {}", start.err);
 
     std::fs::write(rig.decisions(), "{").unwrap();
     let note = "The earlier list couldn't be read, so everything is on hold until you allow it.";
