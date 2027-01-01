@@ -15,6 +15,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
+use crate::datetime;
+
 /// Maximum log file size before rotation (1MB).
 const MAX_LOG_SIZE: u64 = 1_048_576;
 
@@ -67,7 +69,7 @@ impl CommandLog {
         }
 
         let cmd_display = truncate_cmd(command);
-        let ts = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let ts = datetime::utc_or_now(datetime::now()).iso8601();
         let entry = serde_json::json!({
             "ts": ts,
             "wt": self.wt_command,

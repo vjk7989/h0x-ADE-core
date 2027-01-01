@@ -21,6 +21,7 @@ use std::io::{self, IsTerminal, Read};
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result};
+use h0x_wt::datetime::{self, DateTime, local_offset};
 use h0x_wt::git::{Repository, WorkingTree, WorktreeId};
 use h0x_wt::styling::{
     ColorChoice, fix_dim_after_color_reset, println, terminal_width_for_statusline,
@@ -547,18 +548,15 @@ fn detect_clock_format() -> ClockFormat {
 
 /// Format a `DateTime` as a clock time only.
 ///
-/// 12h: `3pm`, `5:45pm` (`:00` elided — chrono can't do that conditionally in
-/// one format string). 24h: `15:00`, `09:45` (always show minutes,
-/// zero-padded hour).
-fn format_clock<Tz: chrono::TimeZone>(dt: &chrono::DateTime<Tz>, fmt: ClockFormat) -> String
-where
-    Tz::Offset: std::fmt::Display,
-{
-    use chrono::Timelike as _;
+/// 12h: `3pm`, `5:45pm` (`:00` elided). 24h: `15:00`, `09:45` (always show
+/// minutes, zero-padded hour).
+fn format_clock(time: &DateTime, fmt: ClockFormat) -> String {
+    let hour = (time.hour + 11) % 12 + 1;
+    let half = if time.hour < 12 { "am" } else { "pm" };
     match fmt {
-        ClockFormat::H12 if dt.minute() == 0 => dt.format("%-I%P").to_string(),
-        ClockFormat::H12 => dt.format("%-I:%M%P").to_string(),
-        ClockFormat::H24 => dt.format("%H:%M").to_string(),
+        ClockFormat::H12 if time.minute == 0 => format!("{hour}{half}"),
+        ClockFormat::H12 => format!("{hour}:{:02}{half}", time.minute),
+        ClockFormat::H24 => format!("{:02}:{:02}", time.hour, time.minute),
     }
 }
 
@@ -570,39 +568,35 @@ where
 /// uses the weekday on both ends (they're equal for a true 7-day rolling
 /// window) and the clock time only on the end, which is the reset.
 ///
-/// Weekday is English (`%a`) regardless of locale — chrono's localized
-/// weekday names require the `unstable-locales` feature; clock format is the
-/// part of the follow-up that mattered.
+/// Weekday is English regardless of locale; clock format is the part of the
+/// follow-up that mattered.
 ///
-/// Generic over `TimeZone` so unit tests can pass `&chrono::Utc` directly
-/// without mutating the process-global `TZ`; production passes
-/// `&chrono::Local`.
-fn format_window_bounds<Tz: chrono::TimeZone>(
+/// `offset` gives the seconds to add to a Unix time, so unit tests can pick a
+/// zone without mutating the process-global `TZ`; production passes
+/// [`local_offset`].
+fn format_window_bounds(
     resets_at: i64,
     window_secs: i64,
-    tz: &Tz,
+    offset: impl Fn(i64) -> i64,
     fmt: ClockFormat,
-) -> String
-where
-    Tz::Offset: std::fmt::Display,
-{
-    let to_tz = |unix| {
-        chrono::DateTime::from_timestamp(unix, 0)
-            .map(|t| t.with_timezone(tz))
-            .unwrap_or_else(|| chrono::Utc::now().with_timezone(tz))
+) -> String {
+    let local = |unix| {
+        let unix = datetime::utc(unix).map_or_else(datetime::now, |_| unix);
+        datetime::utc_or_now(unix + offset(unix))
     };
-    let start = to_tz(resets_at - window_secs);
-    let end = to_tz(resets_at);
+    let start = local(resets_at - window_secs);
+    let end = local(resets_at);
     // En-dash (U+2013) is the typographically correct separator for a
     // numeric range and stays visually distinct from the ASCII hyphens
     // used elsewhere in the statusline (e.g. `-3` for line deletions).
     if window_secs <= 12 * 3600 {
         format!("{}–{}", format_clock(&start, fmt), format_clock(&end, fmt))
     } else {
+        const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
         format!(
             "{}–{} {}",
-            start.format("%a"),
-            end.format("%a"),
+            DAYS[usize::from(start.weekday)],
+            DAYS[usize::from(end.weekday)],
             format_clock(&end, fmt)
         )
     }
@@ -615,7 +609,7 @@ where
 /// already crowded — the user gets the binding constraint, not a list.
 ///
 /// Split out from rendering so the selection logic stays testable without
-/// dragging in `chrono::Local`.
+/// dragging in the local time zone.
 fn select_binding_window(
     readings: &[RateLimitReading],
     now_unix: i64,
@@ -672,7 +666,7 @@ fn format_rate_limit_segment(readings: &[RateLimitReading], now_unix: i64) -> Op
     let bounds = format_window_bounds(
         r.resets_at,
         r.window_secs,
-        &chrono::Local,
+        local_offset,
         detect_clock_format(),
     );
     // The whole segment is coloured because its appearance *is* the warning —
@@ -1490,8 +1484,7 @@ mod tests {
 
     #[test]
     fn test_format_clock_renders_12h_and_elides_zero_minutes() {
-        use chrono::TimeZone;
-        let cases: &[(u32, u32, &str)] = &[
+        let cases: &[(i64, i64, &str)] = &[
             (15, 0, "3pm"),
             (17, 45, "5:45pm"),
             (0, 0, "12am"),
@@ -1500,18 +1493,17 @@ mod tests {
             (23, 59, "11:59pm"),
         ];
         for &(h, m, expected) in cases {
-            let d = chrono::Utc.with_ymd_and_hms(2026, 5, 23, h, m, 0).unwrap();
+            let d = datetime::utc(SATURDAY + h * 3_600 + m * 60).unwrap();
             assert_eq!(format_clock(&d, ClockFormat::H12), expected, "h={h} m={m}");
         }
     }
 
     #[test]
     fn test_format_clock_renders_24h_always_with_minutes_and_zero_pad() {
-        use chrono::TimeZone;
         // 24h never elides minutes (`15:00`, not `15`) and zero-pads the hour
         // (`09:00`, not `9:00`) so the digit count stays constant — both are
         // the everyday written form in 24h locales.
-        let cases: &[(u32, u32, &str)] = &[
+        let cases: &[(i64, i64, &str)] = &[
             (15, 0, "15:00"),
             (17, 45, "17:45"),
             (0, 0, "00:00"),
@@ -1519,7 +1511,7 @@ mod tests {
             (23, 59, "23:59"),
         ];
         for &(h, m, expected) in cases {
-            let d = chrono::Utc.with_ymd_and_hms(2026, 5, 23, h, m, 0).unwrap();
+            let d = datetime::utc(SATURDAY + h * 3_600 + m * 60).unwrap();
             assert_eq!(format_clock(&d, ClockFormat::H24), expected, "h={h} m={m}");
         }
     }
@@ -1555,37 +1547,29 @@ mod tests {
 
     #[test]
     fn test_format_window_bounds_five_hour_is_clock_only() {
-        use chrono::TimeZone;
         // resets_at = 2026-05-23 15:00 UTC, window = 5h → start = 10:00 UTC.
-        let resets_at = chrono::Utc
-            .with_ymd_and_hms(2026, 5, 23, 15, 0, 0)
-            .unwrap()
-            .timestamp();
+        let resets_at = SATURDAY + 15 * 3_600;
         assert_eq!(
-            format_window_bounds(resets_at, FIVE_HOUR_SECS, &chrono::Utc, ClockFormat::H12),
+            format_window_bounds(resets_at, FIVE_HOUR_SECS, |_| 0, ClockFormat::H12),
             "10am\u{2013}3pm"
         );
         assert_eq!(
-            format_window_bounds(resets_at, FIVE_HOUR_SECS, &chrono::Utc, ClockFormat::H24),
+            format_window_bounds(resets_at, FIVE_HOUR_SECS, |_| 0, ClockFormat::H24),
             "10:00\u{2013}15:00"
         );
     }
 
     #[test]
     fn test_format_window_bounds_seven_day_is_weekday_with_end_time() {
-        use chrono::TimeZone;
         // 2026-01-05 is a Monday; resets Mon 15:00 UTC, window 7d → start
         // prev Mon 15:00 UTC. Both endpoints are Monday.
-        let resets_at = chrono::Utc
-            .with_ymd_and_hms(2026, 1, 5, 15, 0, 0)
-            .unwrap()
-            .timestamp();
+        let resets_at = 1_767_625_200;
         assert_eq!(
-            format_window_bounds(resets_at, SEVEN_DAY_SECS, &chrono::Utc, ClockFormat::H12),
+            format_window_bounds(resets_at, SEVEN_DAY_SECS, |_| 0, ClockFormat::H12),
             "Mon\u{2013}Mon 3pm"
         );
         assert_eq!(
-            format_window_bounds(resets_at, SEVEN_DAY_SECS, &chrono::Utc, ClockFormat::H24),
+            format_window_bounds(resets_at, SEVEN_DAY_SECS, |_| 0, ClockFormat::H24),
             "Mon\u{2013}Mon 15:00"
         );
     }
@@ -1905,39 +1889,24 @@ mod tests {
     /// Window bounds at a fixed offset from UTC. With the next helper, the only
     /// place of the tests below that knows the date library.
     fn bounds_at(resets_at: i64, window: i64, offset_secs: i32, fmt: ClockFormat) -> String {
-        let zone = chrono::FixedOffset::east_opt(offset_secs).unwrap();
-        format_window_bounds(resets_at, window, &zone, fmt)
+        format_window_bounds(resets_at, window, |_| offset_secs.into(), fmt)
     }
 
     /// Window bounds in Berlin in 2026: one hour ahead of UTC, two in summer.
     fn bounds_in_berlin(resets_at: i64, window: i64, fmt: ClockFormat) -> String {
-        use chrono::{FixedOffset, MappedLocalTime, NaiveDate, NaiveDateTime};
-
-        #[derive(Clone)]
-        struct Berlin;
-        impl chrono::TimeZone for Berlin {
-            type Offset = FixedOffset;
-            fn from_offset(_: &FixedOffset) -> Self {
-                Self
-            }
-            fn offset_from_local_date(&self, _: &NaiveDate) -> MappedLocalTime<FixedOffset> {
-                unimplemented!()
-            }
-            fn offset_from_local_datetime(
-                &self,
-                _: &NaiveDateTime,
-            ) -> MappedLocalTime<FixedOffset> {
-                unimplemented!()
-            }
-            fn offset_from_utc_date(&self, _: &NaiveDate) -> FixedOffset {
-                unimplemented!()
-            }
-            fn offset_from_utc_datetime(&self, utc: &NaiveDateTime) -> FixedOffset {
-                let summer = (SUMMER_2026..WINTER_2026).contains(&utc.and_utc().timestamp());
-                FixedOffset::east_opt(if summer { 7_200 } else { 3_600 }).unwrap()
-            }
-        }
-        format_window_bounds(resets_at, window, &Berlin, fmt)
+        let offset = |unix| {
+            let time = datetime::utc(unix).unwrap();
+            // The clocks change at 01:00 UTC on the last Sunday of March and October
+            let changed = i32::from(time.day) - i32::from(time.weekday) >= 25
+                && (time.weekday > 0 || time.hour >= 1);
+            let summer = match time.month {
+                3 => changed,
+                10 => !changed,
+                month => (4..=9).contains(&month),
+            };
+            if summer { 7_200 } else { 3_600 }
+        };
+        format_window_bounds(resets_at, window, offset, fmt)
     }
 
     /// 2026-03-29 and 2026-10-25, 01:00 UTC: the clocks change in Berlin.

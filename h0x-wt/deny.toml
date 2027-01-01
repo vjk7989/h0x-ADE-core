@@ -8,9 +8,7 @@ all-features = true
 # Unmaintained crates warn; known vulnerabilities and withdrawn versions fail.
 unmaintained = "workspace"
 yanked = "deny"
-ignore = [
-    { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained, with no known flaw; dates are used throughout" },
-]
+ignore = []
 
 [licenses]
 allow = [

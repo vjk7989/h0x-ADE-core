@@ -143,9 +143,16 @@ fn back_up_clobbered_path(blocking_path: &Path, base_suffix: &str) -> anyhow::Re
 /// path the blocking directory was moved to.
 pub(crate) fn back_up_clobbered_path_now(blocking_path: &Path) -> anyhow::Result<PathBuf> {
     let timestamp_secs = h0x_wt::utils::epoch_now() as i64;
-    let datetime =
-        chrono::DateTime::from_timestamp(timestamp_secs, 0).unwrap_or_else(chrono::Utc::now);
-    let base_suffix = datetime.format("%Y%m%d-%H%M%S").to_string();
+    let time = h0x_wt::datetime::utc_or_now(timestamp_secs);
+    let base_suffix = format!(
+        "{}{:02}{:02}-{:02}{:02}{:02}",
+        time.year_text(),
+        time.month,
+        time.day,
+        time.hour,
+        time.minute,
+        time.second
+    );
     back_up_clobbered_path(blocking_path, &base_suffix)
 }
 

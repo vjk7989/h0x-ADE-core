@@ -66,10 +66,6 @@ anstream = "1.0"
 anstyle = "1.0.13"
 color-print = "0.3.7"
 askama = { version = "0.16", default-features = false, features = ["derive", "std"] }
-# Floor is 0.4.31, not 0.4: `DateTime::from_timestamp` (utils.rs, statusline.rs,
-# backup.rs) landed in chrono 0.4.31. `-Z minimal-versions` otherwise resolves
-# 0.4.0 and our own lib fails to compile.
-chrono = "0.4.31"
 # `unstable-markdown` renders our `///` doc-comments as styled help (bold inline
 # code, literal `[experimental]`).
 clap = { version = "4.6", features = ["derive", "unstable-ext", "wrap_help", "unstable-markdown"], optional = true }
@@ -178,8 +174,8 @@ reflink-copy = "0.1"
 [target.'cfg(windows)'.dependencies]
 # The localized Documents folder that holds PowerShell profiles.
 dirs = "7.0"
-# `MoveFileExW` without the replace flag, for `--clobber` backups.
-windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
+# `MoveFileExW` without the replace flag, for `--clobber` backups, and the local time zone.
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_System_Time"] }
 
 [dev-dependencies]
 insta = { version = "1.47.2", features = ["yaml", "filters"] }
