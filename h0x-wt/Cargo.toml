@@ -138,10 +138,6 @@ termimad = { version = "0.35.1", optional = true }
 gix-url = "0.40"
 regex = "1.12.3"
 ignore = "0.4"
-# Atomic, no-overwrite rename (renameat2 / renamex_np / MoveFileExW) for
-# `--clobber` backups — closes the check-then-rename TOCTOU. Keeps the FFI
-# (and its `unsafe`) out of this crate.
-renamore = "0.3"
 dashmap = "6.2.1"
 schemars = { version = "1.2.1", features = ["derive"] }
 # SHA-256 is used for persistent cache keys (e.g., summary diff hashes in
@@ -183,6 +179,8 @@ reflink-copy = "0.1"
 [target.'cfg(windows)'.dependencies]
 # The localized Documents folder that holds PowerShell profiles.
 dirs = "7.0"
+# `MoveFileExW` without the replace flag, for `--clobber` backups.
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
 insta = { version = "1.47.2", features = ["yaml", "filters"] }
