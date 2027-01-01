@@ -145,7 +145,6 @@ ignore = "0.4"
 renamore = "0.3"
 dashmap = "6.2.1"
 fs2 = "0.4.3"
-sanitize-filename = "0.6.0"
 schemars = { version = "1.2.1", features = ["derive"] }
 # SHA-256 is used for persistent cache keys (e.g., summary diff hashes in
 # `.git/wt/cache/summary/`). stdlib's `DefaultHasher` is not guaranteed

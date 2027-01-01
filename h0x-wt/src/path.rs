@@ -3,8 +3,6 @@ use shell_escape::unix::escape;
 use std::borrow::Cow;
 use std::path::{Component, Path, PathBuf};
 
-use sanitize_filename::{Options as SanitizeOptions, sanitize_with_options};
-
 use crate::config::short_hash;
 #[cfg(windows)]
 use crate::shell_exec::{Cmd, ShellConfig};
@@ -308,8 +306,8 @@ pub fn paths_match(a: &Path, b: &Path) -> bool {
 
 /// Sanitize a string for use as a filename on all platforms.
 ///
-/// Uses `sanitize-filename` crate to handle invalid characters, control characters,
-/// Windows reserved names (CON, PRN, etc.), and trailing dots/spaces.
+/// Handles invalid characters, control characters, Windows reserved names
+/// (CON, PRN, etc.), and trailing dots/spaces.
 ///
 /// If the input is already a safe filename, it is returned unchanged. Otherwise
 /// a 3-character hash suffix (computed from the original input) is appended so
@@ -317,14 +315,7 @@ pub fn paths_match(a: &Path, b: &Path) -> bool {
 /// `origin/feature` → `origin-feature-<hash>` does not collide with the
 /// already-safe `origin-feature`).
 pub fn sanitize_for_filename(value: &str) -> String {
-    let sanitized = sanitize_with_options(
-        value,
-        SanitizeOptions {
-            windows: true,
-            truncate: false,
-            replacement: "-",
-        },
-    );
+    let sanitized = replace_unsafe_name_parts(value);
 
     if sanitized == value && !value.is_empty() {
         return sanitized;
@@ -340,6 +331,34 @@ pub fn sanitize_for_filename(value: &str) -> String {
     }
     result.push_str(&short_hash(value));
     result
+}
+
+/// `value` with `-` for everything Windows refuses in a file name.
+fn replace_unsafe_name_parts(value: &str) -> String {
+    let name: String = value
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | '?' | '<' | '>' | ':' | '*' | '|' | '"' => '-',
+            c if c.is_control() && c != '\x7f' => '-',
+            c => c,
+        })
+        .collect();
+    let stem = name.split('.').next().unwrap_or_default();
+    let stem = stem.to_ascii_lowercase();
+    let reserved = match stem.as_bytes() {
+        b"con" | b"prn" | b"aux" | b"nul" => true,
+        [b'c', b'o', b'm', n] | [b'l', b'p', b't', n] => n.is_ascii_digit(),
+        _ => false,
+    };
+    if reserved {
+        return "-".to_string();
+    }
+    let trimmed = name.trim_end_matches(['.', ' ']);
+    if trimmed.len() < name.len() {
+        format!("{trimmed}-")
+    } else {
+        name
+    }
 }
 
 /// The command name a path to an executable names: its file name with the
