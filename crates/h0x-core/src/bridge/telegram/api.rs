@@ -117,6 +117,11 @@ impl Api {
     }
 }
 
+/// Whether an [`Api::call`] error is Telegram's own answer that it does not know the token.
+pub(super) fn refused(error: &str) -> bool {
+    matches!(error.split_once(": "), Some((_, "Unauthorized" | "Not Found")))
+}
+
 /// Why curl failed: its exit code and its own message (which may name the URL;
 /// [`Api::call`] scrubs the token out of every error).
 fn failure(code: Option<i32>, stderr: &str) -> String {
@@ -211,6 +216,26 @@ mod tests {
         let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
         let err = Api::at(&format!("http://{closed}"), TOKEN).call("getMe", &json!({}), 5).unwrap_err();
         assert!(err.starts_with("getMe: no answer (curl exit ") && !err.contains(TOKEN), "{err}");
+    }
+
+    #[test]
+    fn only_telegrams_own_answer_refuses_the_token() {
+        for error in ["getMe: Unauthorized", "getUpdates: Unauthorized", "getMe: Not Found"] {
+            assert!(refused(error), "{error}");
+        }
+        for error in [
+            "",
+            "getMe: ",
+            "getMe: refused",
+            "getMe: not a Bot API answer",
+            "getMe: Bad Gateway",
+            "getMe: Too Many Requests: retry after 5",
+            "getUpdates: Conflict: terminated by other getUpdates request",
+            "getMe: no answer (curl exit 6: curl: (6) Could not resolve host: Not Found)",
+            "getMe: can't run curl: Not Found",
+        ] {
+            assert!(!refused(error), "{error:?}");
+        }
     }
 
     #[test]

@@ -708,6 +708,13 @@ function render(rows) {
   agents = rows.map(parse).filter(Boolean)
     .sort((a, b) => ORDER[a.kind] - ORDER[b.kind] || a.address.localeCompare(b.address, undefined, { numeric: true }));
   const list = $('agents');
+  // A computer that did not answer has a line of its own, without the parts of an agent's.
+  const away = rows.filter((row) => /^[^·]+ is (offline|not answering)$/.test(row)).map((row) => {
+    const li = document.createElement('li');
+    li.className = 'muted';
+    li.textContent = row;
+    return li;
+  });
   list.replaceChildren(...agents.map((a) => {
     const li = document.createElement('li');
     const btn = document.createElement('button');
@@ -730,7 +737,7 @@ function render(rows) {
     btn.addEventListener('click', () => openAgent(a.address));
     li.append(btn);
     return li;
-  }));
+  }), ...away);
   $('empty').hidden = agents.length > 0;
   if (current) {
     meta();

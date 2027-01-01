@@ -2951,12 +2951,12 @@
       "paramStructure": "by-name",
       "params": [
         {
-          "description": "The terminals to put to sleep; every live one on this computer when absent.",
+          "description": "The terminals to put to sleep; when absent, every live one on this computer without an `h0x-bridge` label.",
           "name": "terminals",
           "required": false,
           "schema": {
             "default": null,
-            "description": "The terminals to put to sleep; every live one on this computer when absent.",
+            "description": "The terminals to put to sleep; when absent, every live one on this computer without an `h0x-bridge` label.",
             "items": {
               "type": "string"
             },

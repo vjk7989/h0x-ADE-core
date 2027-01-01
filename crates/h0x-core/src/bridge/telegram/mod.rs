@@ -75,26 +75,62 @@ impl Bridge {
     /// Stores the bot token from @BotFather (OS secret store). It must look like one:
     /// digits, a colon, then letters, digits, `_` and `-`.
     pub fn set_telegram_token(&self, token: &str) -> Result<(), RpcError> {
-        let token = token.trim();
-        let valid = token.split_once(':').is_some_and(|(id, secret)| {
-            !id.is_empty()
-                && id.bytes().all(|c| c.is_ascii_digit())
-                && secret.len() >= 20
-                && secret.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
-        });
-        if !valid {
-            return Err(RpcError::new(
-                "invalid_params",
-                "that is not a bot token",
-                "copy the token @BotFather gave you, like 123456789:AA...",
-            ));
-        }
-        self.secret_put(TOKEN, token.as_bytes()).map_err(super::failed)
+        self.secret_put(TOKEN, shaped(token)?.as_bytes()).map_err(super::failed)
+    }
+
+    /// Whether the token [`Bridge::telegram_token`] just read is in the owner-only file, not the OS store.
+    pub fn telegram_token_in_file(&self) -> bool {
+        self.dir.join(TOKEN).exists()
+    }
+
+    fn stored_token(&self) -> Result<String, RpcError> {
+        self.telegram_token()?
+            .ok_or_else(|| RpcError::new("bridge", "no bot token", "store one first: h0x-core bridge telegram token"))
+    }
+
+    /// The stored token's bot, asked of Telegram: its username.
+    pub fn telegram_bot(&self) -> Result<String, RpcError> {
+        bot_name(&self.stored_token()?)
     }
 
     /// Removes the bot token: whether there was one.
     pub fn clear_telegram_token(&self) -> Result<bool, RpcError> {
         self.secret_del(TOKEN).map_err(super::failed)
+    }
+}
+
+/// `token` without surrounding blanks, if it looks like a bot token.
+fn shaped(token: &str) -> Result<&str, RpcError> {
+    let token = token.trim();
+    let valid = token.split_once(':').is_some_and(|(id, secret)| {
+        !id.is_empty()
+            && id.bytes().all(|c| c.is_ascii_digit())
+            && secret.len() >= 20
+            && secret.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
+    });
+    if !valid {
+        return Err(RpcError::new(
+            "invalid_params",
+            "that is not a bot token",
+            "copy the token @BotFather gave you, like 123456789:AA...",
+        ));
+    }
+    Ok(token)
+}
+
+fn bad_token() -> RpcError {
+    RpcError::new("bad_token", "Telegram refused the bot token", "copy it again from @BotFather")
+}
+
+/// Asks Telegram, once, whose `token` is: the bot's username. Nothing is stored.
+pub fn bot_name(token: &str) -> Result<String, RpcError> {
+    match Api::new(shaped(token)?.into())?.call("getMe", &json!({}), 10) {
+        Ok(me) => me["username"]
+            .as_str()
+            .map(str::to_string)
+            .ok_or_else(|| RpcError::new("bridge", "getMe: no username", "check the bot token")),
+        Err(e) if api::refused(&e) => Err(bad_token()),
+        Err(e) => Err(RpcError::new("unavailable", "Telegram could not be reached", e)),
     }
 }
 
@@ -122,11 +158,12 @@ fn parse(text: &str) -> Option<Ask> {
         if first.is_empty() || !more.is_empty() { Ask::Usage(usage) } else { Ask::Do(make(terminal())) }
     };
     Some(match word.as_str() {
+        // A t.me/<bot>?start=CODE link arrives as `/start CODE`.
+        "pair" | "start" if !args.is_empty() => Ask::Pair(args.into()),
         "start" | "help" => Ask::Help,
         "menu" => Ask::Menu,
         "sessions" => Ask::Sessions,
         "projects" | "folders" => Ask::Projects,
-        "pair" if !args.is_empty() => Ask::Pair(args.into()),
         "pair" => Ask::Usage("/pair CODE (from `h0x-core bridge pair` on the machine)"),
         "agents" => Ask::Do(Command::List),
         "lock" => Ask::Do(Command::Lock),
@@ -256,7 +293,7 @@ fn replied(chat: i64, reply: Reply, pre: bool) -> Vec<Out> {
             about: None,
         }],
         // Only a listing asks for these, and it takes them apart itself.
-        Reply::NotPaired | Reply::Sessions(_) => Vec::new(),
+        Reply::NotPaired | Reply::Sessions(..) => Vec::new(),
         Reply::Locked => say("Remote control is locked. Unlock it at the machine: h0x-core bridge unlock".into()),
         Reply::RateLimited { retry_secs } => say(format!("Too many commands; try again in {retry_secs} s.")),
         Reply::Failed(message) => say(format!("Failed: {message}")),
@@ -324,6 +361,15 @@ fn normal(path: &str) -> String {
 fn within(path: &str, folder: &str) -> bool {
     let (path, folder) = (normal(path), normal(folder));
     path == folder || path.strip_prefix(&folder).is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// `list`, then a message naming the computers that did not answer, if any.
+fn with_away(chat: i64, list: Out, away: &[String]) -> Vec<Out> {
+    let mut out = vec![list];
+    if !away.is_empty() {
+        out.push(text(chat, escape(&away.join("\n"))));
+    }
+    out
 }
 
 /// The sessions as a message with one button each (`folder`: the ones in it).
@@ -452,6 +498,8 @@ struct Frontend {
     selected_at_lock: u64,
     /// When the last failed `/pair`s were answered.
     refused_pairs: VecDeque<u64>,
+    /// The last poll failed: the next one does not wait, so recovery shows at once.
+    no_wait: bool,
 }
 
 type Core<'a> = &'a dyn Fn(&str, Value) -> Result<Value, RpcError>;
@@ -473,13 +521,19 @@ impl Frontend {
             .retain(|user, _| !locked && !moved && ids.iter().any(|i| i.transport == "telegram" && &i.user_id == user));
     }
 
-    /// Every terminal, through the bridge's gates; else what to tell the account instead.
-    /// A selected terminal that is no longer live is forgotten.
-    fn sessions(&mut self, core: Core, from: &Sender, chat: i64, now: u64) -> Result<Vec<Session>, Vec<Out>> {
+    /// Every terminal and the computers that did not answer, through the bridge's gates; else
+    /// what to tell the account instead. A selected terminal that is no longer live is forgotten.
+    fn sessions(
+        &mut self,
+        core: Core,
+        from: &Sender,
+        chat: i64,
+        now: u64,
+    ) -> Result<(Vec<Session>, Vec<String>), Vec<Out>> {
         match self.bridge.execute(&core, from, Command::Sessions, now) {
-            Reply::Sessions(all) => {
+            Reply::Sessions(all, away) => {
                 self.selected.retain(|_, t| all.iter().any(|s| s.live && &s.address == t));
-                Ok(all)
+                Ok((all, away))
             }
             other => Err(replied(chat, other, false)),
         }
@@ -488,10 +542,10 @@ impl Frontend {
     /// The sessions (those in `folder`, if given) as buttons.
     fn sessions_view(&mut self, core: Core, from: &Sender, chat: i64, now: u64, folder: Option<&str>) -> Vec<Out> {
         match self.sessions(core, from, chat, now) {
-            Ok(all) => {
+            Ok((all, away)) => {
                 let shown: Vec<Session> =
                     all.into_iter().filter(|s| folder.is_none_or(|f| within(&s.folder, f))).collect();
-                vec![sessions_out(chat, folder, &shown)]
+                with_away(chat, sessions_out(chat, folder, &shown), &away)
             }
             Err(said) => said,
         }
@@ -499,7 +553,7 @@ impl Frontend {
 
     fn projects_view(&mut self, core: Core, from: &Sender, chat: i64, now: u64) -> Vec<Out> {
         match self.sessions(core, from, chat, now) {
-            Ok(all) => vec![projects_out(chat, self.bridge.spaces(), &all)],
+            Ok((all, away)) => with_away(chat, projects_out(chat, self.bridge.spaces(), &all), &away),
             Err(said) => said,
         }
     }
@@ -507,7 +561,7 @@ impl Frontend {
     /// A tap on a session: it becomes what this account's plain text goes to.
     fn select(&mut self, core: Core, from: &Sender, chat: i64, now: u64, address: &str) -> Vec<Out> {
         let all = match self.sessions(core, from, chat, now) {
-            Ok(all) => all,
+            Ok((all, _)) => all,
             Err(said) => return said,
         };
         let say = |line: String| vec![text(chat, escape(&line))];
@@ -560,7 +614,12 @@ impl Frontend {
                         return Vec::new();
                     }
                     self.refused_pairs.push_back(now);
-                    format!("Not paired: {}", e.message)
+                    // A Start button is easily pressed twice.
+                    if self.paired(&user) && self.bridge.locked().is_ok_and(|locked| !locked) {
+                        "You are already paired. Send /help for commands.".into()
+                    } else {
+                        format!("Not paired: {}", e.message)
+                    }
                 }
             };
             return vec![text(chat, escape(&said))];
@@ -719,8 +778,13 @@ fn deliver(api: &Api, replies: &Mutex<Replies>, out: Out) -> Result<(), String> 
 impl Frontend {
     /// One long poll: handles what came and moves `offset` past it.
     fn step(&mut self, api: &Api, core: Core, offset: &mut i64) -> Result<(), String> {
-        let ask = json!({"offset": *offset, "timeout": POLL, "allowed_updates": ["message", "callback_query"]});
-        let updates = api.call("getUpdates", &ask, POLL + 15)?;
+        let wait = if self.no_wait { 0 } else { POLL };
+        let ask = json!({"offset": *offset, "timeout": wait, "allowed_updates": ["message", "callback_query"]});
+        // Not after a conflict: a poll that does not wait would win it and hide the other bot.
+        let updates = api
+            .call("getUpdates", &ask, POLL + 15)
+            .inspect_err(|e| self.no_wait = !e.starts_with("getUpdates: Conflict"))?;
+        self.no_wait = false;
         for update in updates.as_array().into_iter().flatten() {
             if let Some(id) = update["update_id"].as_i64() {
                 *offset = (*offset).max(id + 1);
@@ -771,9 +835,7 @@ fn set_menu(api: &Api) {
 /// `h0x-core bridge run`: the bot, until the process is stopped.
 pub fn run(paths: &Paths) -> Result<(), RpcError> {
     let bridge = Bridge::open(paths)?;
-    let token = bridge
-        .telegram_token()?
-        .ok_or_else(|| RpcError::new("bridge", "no bot token", "store one first: h0x-core bridge telegram token"))?;
+    let token = bridge.stored_token()?;
     if Bridge::secrets_in_file() {
         eprintln!("bridge: no usable OS secret store; the bot token is in an owner-only file");
     }
@@ -784,6 +846,7 @@ pub fn run(paths: &Paths) -> Result<(), RpcError> {
         match api.call("getMe", &json!({}), 30) {
             Ok(me) if me["username"].is_string() => break me["username"].as_str().unwrap_or_default().to_string(),
             Ok(_) => return Err(RpcError::new("bridge", "getMe: no username", "check the bot token")),
+            Err(e) if api::refused(&e) => return Err(bad_token()),
             Err(e) => {
                 failures += 1;
                 let wait = backoff(failures);
@@ -811,12 +874,19 @@ pub fn run(paths: &Paths) -> Result<(), RpcError> {
         selected: HashMap::new(),
         selected_at_lock: 0,
         refused_pairs: VecDeque::new(),
+        no_wait: false,
     };
     let (mut offset, mut failures) = (0, 0u32);
     eprintln!("bridge: running; stop it with ctrl+c (or kill its terminal)");
     loop {
         match front.step(&api, &core, &mut offset) {
-            Ok(()) => failures = 0,
+            Ok(()) => {
+                if failures > 0 {
+                    eprintln!("bridge: connected again");
+                }
+                failures = 0;
+            }
+            Err(e) if api::refused(&e) => return Err(bad_token()),
             Err(e) => {
                 failures += 1;
                 let wait = backoff(failures);

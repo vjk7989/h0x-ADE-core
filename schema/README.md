@@ -175,7 +175,8 @@ Waits end on `lost` as on `finished`: they follow the program, not the kept reco
 `asleep: true`, no `pid` and `reason: "asleep"`, until `terminal.wake
 {terminal}` gives one a new shell as recovery does. send, keys, interrupt,
 attach, put and restart_agent return `asleep`; read shows the last screen; kill
-and rm close it. A core restart leaves it asleep.
+and rm close it. A core restart leaves it asleep. Without `terminals` it
+takes every live one here except those labelled `h0x-bridge`.
 
 An initial spawn that times out remains claimed with `reason: "spawn_pending"`;
 input/attach are unavailable until the holder answers. It may already be running,

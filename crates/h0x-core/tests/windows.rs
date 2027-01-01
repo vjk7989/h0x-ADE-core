@@ -1573,6 +1573,24 @@ fn wakes_at_once_start_one_shell_and_a_sleep_right_after_ends_it() {
     assert_eq!(s.json(&["kill", &t])["reason"], "killed");
 }
 
+#[test]
+fn sleeping_everything_leaves_a_bridge_running_until_it_is_named() {
+    let s = Session::new();
+    let bridge = s.bg(&["--label", "h0x-bridge=web", "cmd.exe"]);
+    let near_miss = s.bg(&["--label", "h0x-bridge2=web", "cmd.exe"]);
+    let pid = s.json(&["get", &bridge])["pid"].as_u64().unwrap();
+    // The second time only the bridge is awake.
+    for (params, slept) in [(json!({}), json!([near_miss])), (json!({"terminals": null}), json!([]))] {
+        let r = ask(&s, "terminal.sleep", params);
+        assert_eq!(r["result"], json!({"slept": slept, "left": []}), "{r}");
+        let r = s.json(&["get", &bridge]);
+        assert!(r["asleep"].is_null() && r["pid"] == pid && alive(pid), "{r}");
+    }
+    assert_asleep(&s, &near_miss);
+    sleep(&s, &[&bridge]);
+    assert_asleep(&s, &bridge);
+}
+
 /// The shell defines `claude` itself and loads no profile: a function wins over every
 /// program of that name, so the typed resume line never reaches a real one.
 #[test]

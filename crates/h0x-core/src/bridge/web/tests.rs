@@ -2527,7 +2527,8 @@ fn record_panel_writes_exactly_base_origin_mode_pid_and_start_and_no_secret() {
     let text = std::fs::read_to_string(h.record()).unwrap();
     let saved: Value = serde_json::from_str(&text).unwrap();
     let keys: Vec<&str> = saved.as_object().unwrap().keys().map(String::as_str).collect();
-    assert_eq!(keys.len(), 5, "{text}");
+    assert_eq!(keys.len(), 6, "{text}");
+    assert_eq!(saved["format"], 1, "{text}");
     for key in ["base", "origin", "mode", "pid", "started_ms"] {
         assert!(keys.contains(&key), "{key}: {text}");
     }
@@ -3905,4 +3906,166 @@ fn a_panel_that_starts_while_a_link_is_made_still_holds_its_record() {
     std::thread::sleep(Duration::from_millis(150));
     drop(looking);
     assert!(panel.join().unwrap());
+}
+
+#[test]
+fn only_a_well_formed_no_link_of_a_local_panel_holds_its_link_back() {
+    let root = std::env::temp_dir().join(format!("h0x-core-Ünï cfg-{}", crate::platform::random_hex()));
+    let paths = Paths {
+        socket: root.join("s"),
+        holder_socket: root.join("h"),
+        state: root.join("state"),
+        config: root.join("config.toml"),
+    };
+    let bridge = Bridge::open(&paths).unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = listener.local_addr().unwrap().to_string();
+    let _live = hold_panel(&bridge, &origin).unwrap();
+    let base = format!("http://{origin}");
+    let linked = |mode: &str, no_link: Option<&Value>| {
+        let mut saved = json!({"base": base, "origin": origin, "mode": mode, "pid": 1, "started_ms": 1, "format": 1});
+        if let Some(no_link) = no_link {
+            saved["no_link"] = no_link.clone();
+        }
+        bridge.write_private(super::PANEL, saved.to_string().as_bytes()).unwrap();
+        pair_running(&paths, T).map(|(out, _)| out["link"].as_str().unwrap().starts_with(&format!("{base}/#pair=")))
+    };
+    let held = [json!(["starting", "The tunnel is still starting."]), json!(["tunnel", "It failed. Trying again."])];
+    for no_link in &held {
+        let refused = linked("local", Some(no_link)).unwrap_err();
+        assert_eq!(json!([refused.kind, refused.message]), *no_link);
+        for mode in ["lan", "tailscale", "vps", "tunnel"] {
+            assert_eq!(linked(mode, Some(no_link)), Ok(true), "{mode} works without the tunnel");
+        }
+    }
+    // Anything odd counts as none.
+    assert_eq!(linked("local", None), Ok(true));
+    for odd in [json!(null), json!("starting"), json!([]), json!(["starting"]), json!([1, 2]), json!({"0": "a"})] {
+        assert_eq!(linked("local", Some(&odd)), Ok(true), "{odd}");
+    }
+    bridge.set_locked(true).unwrap();
+    let refused = linked("local", Some(&held[0])).unwrap_err();
+    assert_eq!(refused.message, "remote control is locked", "the lock is what to undo first");
+    let _ = bridge.secret_del("web.key");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_panel_from_before_the_update_gives_no_link_and_leaves_the_live_codes_alone() {
+    let h = link_home();
+    let b = h.bridge();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = listener.local_addr().unwrap().to_string();
+    let _panel = hold_panel(&b, &origin);
+    let (web, _) = b.pair("web", T).unwrap();
+    let (chat, _) = b.pair("telegram", T).unwrap();
+    let state = std::fs::read(b.dir.join("state.json")).unwrap();
+    for mode in ["local", "lan", "tailscale", "tunnel", "vps"] {
+        h.write_record(
+            &json!({"base": format!("http://{origin}"), "origin": origin, "mode": mode, "pid": 1, "started_ms": 1})
+                .to_string(),
+        );
+        let refused = pair_running(&h.paths, T).unwrap_err();
+        assert_eq!(
+            (refused.kind.as_str(), refused.message.as_str()),
+            ("old_panel", "The phone panel is still the old version. Stop it and start it again."),
+            "{mode}"
+        );
+    }
+    assert_eq!(std::fs::read(b.dir.join("state.json")).unwrap(), state, "no code made, none dropped");
+    assert!(b.pair_verify("web", "phone", "", &web, T).is_ok());
+    assert!(b.pair_verify("telegram", "42", "", &chat, T).is_ok());
+
+    // Started again, it links.
+    record_panel(&b, &format!("http://{origin}"), &origin, "local");
+    assert!(pair_running(&h.paths, T).is_ok());
+}
+
+#[test]
+fn a_taken_port_is_waited_for_then_named_and_never_swapped_for_another() {
+    let held = || {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        (listener, port)
+    };
+    let timed = |bridge: &Bridge, ip: Ipv4Addr, port: u16| {
+        let began = std::time::Instant::now();
+        (listen(bridge, ip, port).map(|(port, _)| port), began.elapsed())
+    };
+    // Side by side: each refusal takes the whole 5 s.
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let bridge = crate::bridge::scratch();
+            let (listener, port) = held();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(400));
+                drop(listener);
+            });
+            let (got, took) = timed(&bridge, Ipv4Addr::LOCALHOST, port);
+            assert_eq!(got, Ok(port), "taken over once it is free");
+            assert!(took >= Duration::from_millis(300) && took < PORT_WAIT, "{took:?}");
+        });
+        // Ours and running; ours but gone, so another program has the port now; never ours.
+        for (recorded, running) in [(true, true), (true, false), (false, false)] {
+            scope.spawn(move || {
+                let bridge = crate::bridge::scratch();
+                let (_listener, port) = held();
+                let origin = format!("127.0.0.1:{port}");
+                let _live = running.then(|| hold_panel(&bridge, &origin).unwrap());
+                if recorded {
+                    // Its base is a tunnel's now; the port is in the origin.
+                    record_panel(&bridge, "https://a-b.trycloudflare.com", &origin, "tunnel");
+                }
+                let (got, took) = timed(&bridge, Ipv4Addr::LOCALHOST, port);
+                let refused = got.unwrap_err();
+                let message = if running {
+                    format!("A phone panel is already running on port {port}.")
+                } else {
+                    format!("Port {port} is used by another program. Close it, or choose another with --port.")
+                };
+                assert_eq!((refused.kind.as_str(), refused.message), ("port", message));
+                assert!(took >= Duration::from_millis(4500), "tried for about 5 s: {took:?}");
+                let _ = std::fs::remove_dir_all(&bridge.dir);
+            });
+        }
+        scope.spawn(|| {
+            let bridge = crate::bridge::scratch();
+            // Not an address of this machine (TEST-NET-1).
+            let (got, took) = timed(&bridge, Ipv4Addr::new(192, 0, 2, 1), 8377);
+            let refused = got.unwrap_err();
+            assert_eq!(refused.kind, "bridge");
+            assert!(refused.message.starts_with("192.0.2.1:8377: "), "{}", refused.message);
+            assert!(took < Duration::from_secs(3), "at once: {took:?}");
+        });
+    });
+}
+
+#[test]
+fn computers_that_did_not_answer_are_in_the_machines_field_and_the_snapshot_lines() {
+    let answer = |machines: Value| {
+        let f = fixture_core(move |_, _| {
+            let t = json!({"address": "t1", "argv": ["claude"], "cwd": r"C:\w", "state": "live", "status": null});
+            let mut list = json!({"terminals": [t]});
+            if !machines.is_null() {
+                list["machines"] = machines.clone();
+            }
+            Ok(list)
+        });
+        let (mut conn, _) = f.paired();
+        let sessions = f.say(&mut conn, "command", json!({"cmd": "sessions", "id": 1}), T).out[0]["data"].clone();
+        let snapshot = f.say(&mut conn, "snapshot", Value::Null, T).out[0]["data"]["lines"].clone();
+        (sessions, snapshot)
+    };
+    let (mut before, lines) = answer(Value::Null);
+    assert_eq!(lines.as_array().unwrap().len(), 1, "{lines}");
+    assert!(before.get("machines").is_none(), "{before}");
+    let up = json!({"name": "ok", "state": "connected"});
+    assert_eq!(answer(json!([up])), (before.clone(), lines.clone()), "all answered: as without computers");
+    assert_eq!(answer(json!([])), (before.clone(), lines.clone()));
+
+    let silent = json!({"name": "mac", "state": "connected", "why": "not answering"});
+    let (sessions, snapshot) = answer(json!([silent, up, {"name": "box", "state": "unreachable", "why": "x"}]));
+    before["machines"] = json!(["mac is not answering", "box is offline"]);
+    assert_eq!(sessions, before, "beside the rows, not among them");
+    assert_eq!(snapshot, json!([lines[0], "mac is not answering", "box is offline"]));
 }

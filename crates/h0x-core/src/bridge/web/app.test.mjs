@@ -1632,3 +1632,25 @@ test('the quantum-safe line shows only while a sealed session is up', async () =
     assert.equal(hidden(), true, 'a refusal is no session');
   }
 });
+
+test('a computer that did not answer is a line of its own after the agents and never counted as one', async () => {
+  const w = await connected();
+  const agents = [
+    't1 x is offline · claude · ~/a · working',
+    't2 · mac is offline · C:\\work\\box is offline · blocked',
+  ];
+  const texts = () => w.$('agents').children.map((li) => li.textContent);
+  await w.ws().msg('snapshot', { lines: [...agents, 'mac is offline', 'box.2_a-b is not answering', 'nas is online', ' is offline', 'mac: offline'] });
+  assert.deepEqual(w.value('agents.map((a) => a.address)'), ['t2', 't1']);
+  assert.equal(w.$('agents').children.length, 4);
+  assert.deepEqual(texts().slice(2), ['mac is offline', 'box.2_a-b is not answering']);
+  assert.equal(w.$('agents').children[2].className, 'muted');
+  assert.equal(w.$('agents').children[2].children.length, 0, 'nothing to tap');
+  assert.equal(w.$('empty').hidden, true);
+
+  await w.ws().msg('snapshot', { lines: ['no live terminals', 'mac is offline'] });
+  assert.deepEqual(texts(), ['mac is offline']);
+  assert.equal(w.$('empty').hidden, false, 'no agents, said beside the computer');
+  await w.ws().msg('snapshot', { lines: agents });
+  assert.equal(w.$('agents').children.length, 2, 'gone once it answers');
+});

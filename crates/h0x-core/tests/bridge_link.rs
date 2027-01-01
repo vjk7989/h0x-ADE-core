@@ -1,13 +1,14 @@
-//! `bridge pair --transport web --link` and the running panel's record, through the CLI.
+//! `bridge pair --link` (web and Telegram), the running panel's record and the Telegram
+//! token's check, through the CLI.
 //! Every run has its own H0X_CORE_SESSION, HOME and XDG dirs; the panel's notice feed
 //! starts a core in that session, stopped again on drop.
 
 use serde_json::{Value, json};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 const BIN: &str = env!("CARGO_BIN_EXE_h0x-core");
@@ -17,6 +18,8 @@ struct Home {
     name: String,
     root: PathBuf,
     path_prefix: Option<PathBuf>,
+    /// Where the Bot API is: nothing listens until a test sets it, and never the real one.
+    telegram: String,
     /// A panel ran: its notice feed starts this session's core.
     served: std::cell::Cell<bool>,
 }
@@ -36,7 +39,7 @@ impl Home {
         for dir in ["run", "state", "config", "home"] {
             std::fs::create_dir_all(root.join(dir)).unwrap();
         }
-        Home { name, root, path_prefix: None, served: Default::default() }
+        Home { name, root, path_prefix: None, telegram: nobody(), served: Default::default() }
     }
 
     fn cmd(&self) -> Command {
@@ -49,6 +52,7 @@ impl Home {
             .env("XDG_STATE_HOME", self.root.join("state"))
             .env("XDG_CONFIG_HOME", self.root.join("config"))
             .env("H0X_CORE_SETTLE_MS", "0")
+            .env("H0X_CORE_TELEGRAM_URL", &self.telegram)
             .env_remove("H0X_TERMINAL_ID")
             .env_remove("H0X_CORE_SOCKET")
             .env_remove("SSH_CONNECTION")
@@ -87,6 +91,18 @@ impl Home {
         let last = stderr.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("");
         let err = serde_json::from_str(last).unwrap_or_else(|e| panic!("{args:?}: bad json error ({e}): {stderr}"));
         (out.status.code().unwrap_or(-1), err)
+    }
+
+    /// `bridge telegram token <args>` with `input` on stdin: whether it worked, and all it said.
+    fn token(&self, args: &[&str], input: &str) -> (bool, String) {
+        let mut cmd = self.cmd();
+        cmd.args(["--json", "bridge", "telegram", "token"]).args(args).stdin(Stdio::piped());
+        let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        // With --file it may be gone before it is fed.
+        let _ = child.stdin.take().unwrap().write_all(input.as_bytes());
+        let out = child.wait_with_output().unwrap();
+        let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        (out.status.success(), said)
     }
 
     /// `bridge web --json <args>` in the background, and its first stdout line (None when
@@ -239,14 +255,14 @@ fn assert_link_works(home: &Home, base: &str) -> Value {
 }
 
 #[test]
-fn link_needs_the_web_transport_and_plain_pair_is_unchanged() {
+fn a_telegram_link_needs_a_bot_token_and_plain_pair_is_unchanged() {
     let home = Home::new();
     for args in [&["bridge", "pair", "--link"][..], &["bridge", "pair", "--transport", "telegram", "--link"]] {
         let (code, err) = home.err(args);
-        assert_eq!(code, 6, "{args:?}: {err}");
+        assert_eq!(code, 1, "{args:?}: {err}");
         assert_eq!(
             (&err["error"]["kind"], &err["error"]["message"]),
-            (&json!("invalid_params"), &json!("--link needs --transport web")),
+            (&json!("bridge"), &json!("no bot token")),
             "{args:?}"
         );
     }
@@ -352,4 +368,432 @@ fn the_record_lives_under_a_config_home_with_spaces() {
     home.stop_core();
     home.served.set(false);
     home.root = old;
+}
+
+/// Stored without a check; Telegram accepts it.
+const OLD: &str = "1001:SECRET-old-ABCDEFGHIJKL";
+/// Telegram accepts this one too.
+const NEW: &str = "1002:SECRET-new-ABCDEFGHIJKL";
+const UNAUTHORIZED: &str = "2001:SECRET-revoked-ABCDEFGH";
+const NOT_FOUND: &str = "2002:SECRET-unknown-ABCDEFGH";
+
+/// An address of this machine where nothing listens.
+fn nobody() -> String {
+    format!("http://{}", std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap())
+}
+
+/// A loopback Bot API: `answer(path, n)` is the status and body of the n-th request (from 1)
+/// for that path. Its URL, and the paths asked for.
+fn bot_api(answer: impl Fn(&str, usize) -> (u16, String) + Send + 'static) -> (String, Arc<Mutex<Vec<String>>>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = seen.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut first = String::new();
+            let _ = reader.read_line(&mut first);
+            let path = first.split_whitespace().nth(1).unwrap_or_default().to_string();
+            let mut length = 0;
+            loop {
+                let mut header = String::new();
+                if reader.read_line(&mut header).unwrap_or(0) == 0 || header == "\r\n" {
+                    break;
+                }
+                if let Some(value) = header.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = value.trim().parse().unwrap();
+                }
+            }
+            let mut body = vec![0; length];
+            let _ = reader.read_exact(&mut body);
+            let nth = {
+                let mut log = log.lock().unwrap();
+                log.push(path.clone());
+                log.iter().filter(|p| **p == path).count()
+            };
+            let (status, body) = answer(&path, nth);
+            let head = format!("HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+            let _ = stream.write_all(format!("{head}{body}").as_bytes());
+        }
+    });
+    (url, seen)
+}
+
+/// Telegram's way to say no.
+fn refusal(status: u16, description: &str) -> (u16, String) {
+    (status, json!({"ok": false, "error_code": status, "description": description}).to_string())
+}
+
+fn accepted(result: Value) -> (u16, String) {
+    (200, json!({"ok": true, "result": result}).to_string())
+}
+
+/// getMe for each token of these tests, by its bot id.
+fn get_me(path: &str) -> (u16, String) {
+    match path.strip_prefix("/bot").and_then(|p| p.split(':').next()) {
+        Some("1001" | "1002") => accepted(json!({"is_bot": true, "username": "h0x_bot"})),
+        Some("2001") => refusal(401, "Unauthorized"),
+        Some("2002") => refusal(404, "Not Found"),
+        Some("2003") => refusal(502, "Bad Gateway"),
+        Some("2004") => refusal(429, "Too Many Requests: retry after 5"),
+        _ => (502, "<html>502 Bad Gateway</html>".into()),
+    }
+}
+
+#[test]
+fn a_checked_token_replaces_the_stored_one_only_when_telegram_accepts_it() {
+    let mut home = Home::new();
+    let (url, seen) = bot_api(|path, _| get_me(path));
+    home.telegram = url.clone();
+    let (ok, said) = home.token(&[], OLD);
+    assert!(ok, "{said}");
+    assert_eq!(serde_json::from_str::<Value>(&said).unwrap(), json!({"telegram_token": "set"}));
+    assert!(seen.lock().unwrap().is_empty(), "without --check nobody is asked");
+    let ls = home.json(&["bridge", "ls"]);
+    let in_file = home.bridge_dir().join("telegram.token").exists();
+    assert_eq!((&ls["telegram_token"], &ls["telegram_token_in_file"]), (&json!("set"), &json!(in_file)));
+    assert!(!(cfg!(windows) && in_file), "Windows always has its store");
+
+    let refused = [
+        (UNAUTHORIZED, "bad_token", true),
+        (NOT_FOUND, "bad_token", true),
+        ("2003:SECRET-gateway-ABCDEFGH", "unavailable", true),
+        ("2004:SECRET-flooded-ABCDEFGH", "unavailable", true),
+        ("2005:SECRET-not-json-ABCDEFGH", "unavailable", true),
+        (NEW, "unavailable", false),
+        ("2006:SECRET", "invalid_params", true),
+        ("", "invalid_params", true),
+    ];
+    for (token, kind, reachable) in refused {
+        home.telegram = if reachable { url.clone() } else { nobody() };
+        seen.lock().unwrap().clear();
+        let (ok, said) = home.token(&["--check"], token);
+        assert!(!ok && said.contains(&format!(r#""kind":"{kind}""#)), "{token:?}: {said}");
+        assert!(!said.contains("SECRET"), "{token:?}: {said}");
+        let asked = usize::from(reachable && kind != "invalid_params");
+        assert_eq!(seen.lock().unwrap().len(), asked, "{token:?}: asked once, and never about a wrong shape");
+        // Whose link it is shows which token is stored.
+        home.telegram = url.clone();
+        home.json(&["bridge", "pair", "--link"]);
+        assert_eq!(seen.lock().unwrap().last().unwrap(), &format!("/bot{OLD}/getMe"), "{token:?}: the old one stays");
+    }
+
+    let file = home.root.join("my tokens").join("bot token.txt");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, format!("{NEW}\r\n")).unwrap();
+    let (ok, said) = home.token(&["--check", "--file", file.to_str().unwrap()], "");
+    assert!(ok, "{said}");
+    assert_eq!(serde_json::from_str::<Value>(&said).unwrap(), json!({"telegram_token": "set", "bot": "h0x_bot"}));
+    home.json(&["bridge", "pair", "--link"]);
+    assert_eq!(seen.lock().unwrap().last().unwrap(), &format!("/bot{NEW}/getMe"), "stored");
+    assert!(home.token(&["--clear"], "").0);
+    let ls = home.json(&["bridge", "ls"]);
+    assert_eq!((&ls["telegram_token"], &ls["telegram_token_in_file"]), (&json!("unset"), &json!(false)));
+}
+
+#[test]
+fn a_telegram_link_is_made_only_for_a_bot_that_answers_and_its_code_pairs_once() {
+    use h0x_core::{bridge::Bridge, runtime::now_ms};
+    let mut home = Home::new();
+    let (url, _) = bot_api(|path, _| get_me(path));
+    let bridge = Bridge::at(home.bridge_dir(), Default::default());
+    let pairs = |user: &str, code: &str| bridge.pair_verify("telegram", user, "", code, now_ms()).is_ok();
+    let earlier = home.json(&["bridge", "pair"]);
+    for (token, at, exit, kind) in [
+        (UNAUTHORIZED, url.clone(), 1, "bad_token"),
+        (NOT_FOUND, url.clone(), 1, "bad_token"),
+        (OLD, nobody(), 5, "unavailable"),
+    ] {
+        assert!(home.token(&[], token).0);
+        home.telegram = at;
+        let (code, err) = home.err(&["bridge", "pair", "--link"]);
+        assert_eq!((code, &err["error"]["kind"]), (exit, &json!(kind)), "{token}: {err}");
+        assert!(!err.to_string().contains("SECRET"), "{err}");
+    }
+    assert!(pairs("41", earlier["code"].as_str().unwrap()), "the earlier code was not replaced");
+
+    home.telegram = url;
+    let out = home.json(&["bridge", "pair", "--transport", "telegram", "--link"]);
+    let mut keys: Vec<&str> = out.as_object().unwrap().keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(keys, ["bot", "code", "expires_ms", "link", "qr", "transport"], "{out}");
+    let link = out["link"].as_str().unwrap();
+    let code = link.strip_prefix("https://t.me/h0x_bot?start=").unwrap();
+    assert_eq!((&out["code"], &out["bot"], &out["transport"]), (&json!(code), &json!("h0x_bot"), &json!("telegram")));
+    assert!(out["expires_ms"].as_u64().unwrap() > now_ms());
+    assert_eq!(out["qr"], home.json(&["bridge", "qr", link]), "the QR code is of the link");
+    assert!(pairs("42", code) && !pairs("43", code), "it pairs, once");
+    assert!(home.token(&["--clear"], "").0);
+}
+
+#[test]
+fn bridge_run_ends_on_a_refused_token_and_outlives_other_failures() {
+    let mut home = Home::new();
+    let log = home.root.join("run.log");
+    // Its exit and what it said; into a file, so a core it started can't hold a pipe open.
+    let run = |home: &Home| {
+        let mut cmd = home.cmd();
+        cmd.args(["--json", "bridge", "run"]).stdout(Stdio::null()).stderr(std::fs::File::create(&log).unwrap());
+        let mut bot = Panel { child: cmd.spawn().unwrap() };
+        let mut ended = None;
+        wait_for("bridge run to end", || {
+            ended = bot.child.try_wait().unwrap();
+            ended.is_some()
+        });
+        let said = std::fs::read_to_string(&log).unwrap();
+        assert!(!ended.unwrap().success() && said.contains(r#""kind":"bad_token""#), "{said}");
+        assert!(!said.contains("SECRET"), "{said}");
+        said
+    };
+    assert!(home.token(&[], NOT_FOUND).0);
+    home.telegram = bot_api(|path, _| get_me(path)).0;
+    let said = run(&home);
+    assert!(!said.contains("trying again") && !said.contains("bridge: running"), "refused at the start: {said}");
+
+    assert!(home.token(&[], OLD).0);
+    home.served.set(true);
+    let (url, seen) = bot_api(|path, nth| match (path.rsplit('/').next().unwrap_or_default(), nth) {
+        ("getMe", 1) => (502, "<html>502 Bad Gateway</html>".into()),
+        ("getMe", _) => get_me(path),
+        ("getUpdates", 1) => refusal(502, "Bad Gateway"),
+        ("getUpdates", 2) => refusal(429, "Too Many Requests: retry after 5"),
+        ("getUpdates", 5) => refusal(409, "Conflict: terminated by other getUpdates request"),
+        ("getUpdates", 7..) => refusal(401, "Unauthorized"),
+        ("getUpdates", _) => accepted(json!([])),
+        _ => accepted(json!(true)),
+    });
+    home.telegram = url;
+    let said = run(&home);
+    let polls = seen.lock().unwrap().iter().filter(|p| p.ends_with("/getUpdates")).count();
+    assert_eq!(polls, 7, "{said}");
+    assert_eq!(said.matches("trying again in").count(), 4, "{said}");
+    assert_eq!(said.matches("bridge: connected again").count(), 2, "once after each run of failures: {said}");
+    assert!(home.token(&["--clear"], "").0);
+}
+
+/// A stand-in cloudflared that follows the file `mode` beside it: `up` prints an address (another
+/// one each run), `end` exits, else it is silent. It notes each start, and that it is alive.
+const CLOUDFLARED: &str = r#"
+use std::{fs, io::Write, time::Duration};
+fn main() {
+    let dir = std::env::current_exe().unwrap().parent().unwrap().to_path_buf();
+    let note = |name: &str| {
+        let mut file = fs::OpenOptions::new().create(true).append(true).open(dir.join(name)).unwrap();
+        file.write_all(b".").unwrap();
+    };
+    note("starts");
+    let run = fs::read(dir.join("starts")).unwrap().len();
+    let mut said = false;
+    for _ in 0..1200 {
+        note("alive");
+        match fs::read_to_string(dir.join("mode")).unwrap_or_default().as_str() {
+            "up" if !said => {
+                eprintln!("INF |  https://fake-words-{run}.trycloudflare.com  |");
+                said = true;
+            }
+            "end" => std::process::exit(1),
+            _ => {}
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+"#;
+
+struct Cloudflared(PathBuf);
+
+impl Cloudflared {
+    /// First on PATH for everything `home` runs.
+    fn new(home: &mut Home) -> Cloudflared {
+        let dir = home.root.join("fakebin");
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = home.root.join("cloudflared.rs");
+        std::fs::write(&source, CLOUDFLARED).unwrap();
+        let exe = dir.join(format!("cloudflared{}", std::env::consts::EXE_SUFFIX));
+        let built = Command::new("rustc").args(["--edition", "2021", "-o"]).arg(&exe).arg(&source).output().unwrap();
+        assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+        home.path_prefix = Some(dir.clone());
+        Cloudflared(dir)
+    }
+
+    fn mode(&self, mode: &str) {
+        std::fs::write(self.0.join("mode"), mode).unwrap();
+    }
+
+    fn count(&self, name: &str) -> usize {
+        std::fs::read(self.0.join(name)).map_or(0, |b| b.len())
+    }
+
+    fn wait_gone(&self) {
+        wait_for("cloudflared to be gone", || {
+            let seen = self.count("alive");
+            std::thread::sleep(Duration::from_millis(400));
+            self.count("alive") == seen
+        });
+    }
+}
+
+/// `bridge web --json <args>` in the background, and its stdout lines as they come.
+fn serve(home: &Home, args: &[&str]) -> (Panel, mpsc::Receiver<Value>) {
+    home.served.set(true);
+    let mut cmd = home.cmd();
+    cmd.args(["--json", "bridge", "web", "--port", "0"]).args(args);
+    let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+    let stdout = BufReader::new(child.stdout.take().unwrap());
+    let (tx, lines) = mpsc::channel();
+    std::thread::spawn(move || {
+        for line in stdout.lines().map_while(Result::ok) {
+            let _ = tx.send(serde_json::from_str(&line).unwrap_or(Value::String(line)));
+        }
+    });
+    (Panel { child }, lines)
+}
+
+/// What `bridge pair --transport web --link` gives now: the address in its link, else kind and message.
+fn link(home: &Home) -> Result<String, (String, String)> {
+    let out = home.cmd().args(["--json", "bridge", "pair", "--transport", "web", "--link"]).output().unwrap();
+    if out.status.success() {
+        let out: Value = serde_json::from_slice(&out.stdout).unwrap();
+        return Ok(out["link"].as_str().unwrap().split_once("/#pair=").unwrap().0.into());
+    }
+    let said = String::from_utf8_lossy(&out.stderr);
+    let err: Value = serde_json::from_str(said.lines().last().unwrap()).unwrap();
+    let text = |key: &str| err["error"][key].as_str().unwrap().to_string();
+    Err((text("kind"), text("message")))
+}
+
+fn no_link(kind: &str, message: &str) -> Result<String, (String, String)> {
+    Err((kind.into(), message.into()))
+}
+
+const READY: Duration = Duration::from_secs(30);
+
+#[test]
+fn a_panel_started_for_its_tunnel_links_locally_only_after_tunnel_off() {
+    let mut home = Home::new();
+    let cloud = Cloudflared::new(&mut home);
+    let starting = no_link("starting", "The tunnel is still starting.");
+    let (_panel, lines) = serve(&home, &["--tunnel"]);
+    wait_for("cloudflared to start", || cloud.count("starts") == 1);
+    assert_eq!(link(&home), starting, "the first start");
+    assert!(lines.try_recv().is_err(), "nothing said before the tunnel has an answer");
+
+    cloud.mode("up");
+    let ready = lines.recv_timeout(READY).unwrap();
+    let local = ready["url"].as_str().unwrap().trim_end_matches('/').to_string();
+    let first = "https://fake-words-1.trycloudflare.com".to_string();
+    assert_eq!((&ready["tunnel"], &ready["mode"]), (&json!(format!("{first}/")), &json!("tunnel")), "{ready}");
+    assert!(ready["pair"].as_str().unwrap().starts_with(&format!("{first}/#pair=")), "{ready}");
+    assert!(ready.get("tunnel_error").is_none(), "{ready}");
+    assert_eq!(link(&home), Ok(first.clone()));
+
+    // The core goes and comes back: not the tunnel's business.
+    home.stop_core();
+    assert_eq!((link(&home), cloud.count("starts")), (Ok(first), 1), "after a core restart");
+
+    // cloudflared ends by itself, and so do the next two.
+    cloud.mode("end");
+    wait_for("the end to be noticed", || link(&home) == starting);
+    wait_for("two more starts", || cloud.count("starts") >= 3);
+    assert_eq!(link(&home), starting, "a failed restart of a tunnel that was up");
+    cloud.mode("up");
+    wait_for("another address", || link(&home).is_ok());
+    let starts = cloud.count("starts");
+    assert_eq!(link(&home), Ok(format!("https://fake-words-{starts}.trycloudflare.com")));
+
+    home.json(&["bridge", "lock"]);
+    cloud.wait_gone();
+    let locked = link(&home).unwrap_err();
+    assert!(locked.1.contains("locked"), "{locked:?}");
+    home.json(&["bridge", "unlock"]);
+    let stopped = no_link("tunnel", "The tunnel is not running: remote control is locked");
+    wait_for("the reason", || link(&home) == stopped);
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!((link(&home), cloud.count("starts")), (stopped, starts), "unlocking restarts nothing");
+
+    let on = home.json(&["bridge", "tunnel", "on"]);
+    let again = format!("https://fake-words-{}.trycloudflare.com", starts + 1);
+    assert_eq!(on["url"], format!("{again}/"), "{on}");
+    wait_for("the link through it", || link(&home) == Ok(again.clone()));
+    home.json(&["bridge", "tunnel", "off"]);
+    cloud.wait_gone();
+    wait_for("the local link", || link(&home) == Ok(local.clone()));
+    assert_eq!(cloud.count("starts"), starts + 1, "off is off");
+    assert!(lines.try_recv().is_err(), "one ready line, whatever came after");
+}
+
+#[test]
+fn a_plain_panel_links_locally_again_as_soon_as_its_tunnel_is_over() {
+    let mut home = Home::new();
+    let cloud = Cloudflared::new(&mut home);
+    let (_panel, lines) = serve(&home, &[]);
+    let ready = lines.recv_timeout(READY).unwrap();
+    assert!(ready.get("tunnel_error").is_none() && ready["tunnel"].is_null(), "{ready}");
+    let local = ready["url"].as_str().unwrap().trim_end_matches('/').to_string();
+    assert_eq!(link(&home), Ok(local.clone()));
+    // `bridge tunnel on` without its wait for the answer; the panel may still be dropping old requests.
+    let request = home.bridge_dir().join("tunnel.request");
+    wait_for("a start", || {
+        if !request.exists() {
+            let asked = json!({"minutes": 60, "at_ms": h0x_core::runtime::now_ms()});
+            let whole = home.root.join("request");
+            std::fs::write(&whole, asked.to_string()).unwrap();
+            std::fs::rename(&whole, &request).unwrap();
+        }
+        cloud.count("starts") > 0
+    });
+    assert_eq!(link(&home), no_link("starting", "The tunnel is still starting."));
+
+    cloud.mode("end");
+    wait_for("the failure", || link(&home).is_err_and(|e| e.0 == "tunnel"));
+    let (_, why) = link(&home).unwrap_err();
+    assert!(why.starts_with("The tunnel is not running: ") && why.ends_with(". Trying again."), "{why}");
+    cloud.mode("up");
+    wait_for("the tunnel", || link(&home).is_ok_and(|base| base.starts_with("https://fake-words-")));
+
+    home.json(&["bridge", "lock"]);
+    cloud.wait_gone();
+    home.json(&["bridge", "unlock"]);
+    wait_for("the local link", || link(&home) == Ok(local.clone()));
+    assert!(lines.try_recv().is_err(), "its one line was the first");
+}
+
+#[test]
+fn a_lock_while_cloudflared_starts_ends_it_even_when_unlocked_right_after() {
+    let mut home = Home::new();
+    let cloud = Cloudflared::new(&mut home);
+    let (_panel, lines) = serve(&home, &["--tunnel"]);
+    wait_for("cloudflared to start", || cloud.count("starts") == 1);
+    home.json(&["bridge", "lock"]);
+    let ready = lines.recv_timeout(READY).unwrap();
+    home.json(&["bridge", "unlock"]);
+    let why = ready["tunnel_error"].as_str().unwrap();
+    assert!(why.contains("locked") && !why.contains("trying"), "{ready}");
+    cloud.wait_gone();
+    std::thread::sleep(Duration::from_millis(1500));
+    let (kind, message) = link(&home).unwrap_err();
+    assert!(kind == "tunnel" && message.contains("locked") && !message.contains("rying"), "{message}");
+    assert_eq!(cloud.count("starts"), 1, "unlocking restarts nothing");
+    assert!(lines.try_recv().is_err(), "one ready line");
+}
+
+#[test]
+fn a_tunnel_asked_for_while_locked_says_so_once_and_starts_only_when_asked_again() {
+    let mut home = Home::new();
+    let cloud = Cloudflared::new(&mut home);
+    cloud.mode("up");
+    home.json(&["bridge", "lock"]);
+    let (_panel, lines) = serve(&home, &["--tunnel"]);
+    let ready = lines.recv_timeout(READY).unwrap();
+    let why = ready["tunnel_error"].as_str().unwrap();
+    assert!(why.contains("locked") && !why.contains("trying"), "{ready}");
+    assert_eq!((&ready["tunnel"], &ready["pair"], &ready["mode"]), (&Value::Null, &Value::Null, &json!("local")));
+    home.json(&["bridge", "unlock"]);
+    let refused = link(&home).unwrap_err();
+    assert!(refused.0 == "tunnel" && refused.1.contains("locked"), "{refused:?}");
+    assert_eq!(cloud.count("starts"), 0, "never started");
+    home.json(&["bridge", "tunnel", "on"]);
+    wait_for("the link through it", || link(&home) == Ok("https://fake-words-1.trycloudflare.com".into()));
+    assert!(lines.try_recv().is_err(), "one ready line");
 }

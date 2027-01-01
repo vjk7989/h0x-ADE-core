@@ -4,7 +4,7 @@
 //! who may do what, and remembers it. See docs/bridge.md for the threat model.
 //!
 //! Everything lives in `<config dir>/h0x-core/bridge/` (a private folder):
-//! `state.json` (paired accounts, the pending code, the lock; 0600) and
+//! `state.json` (paired accounts, the pending codes, the lock; 0600) and
 //! `audit.jsonl` (append-only, 0600). Limits are `[bridge]` in config.toml.
 
 mod command;
@@ -89,8 +89,12 @@ struct State {
     identities: Vec<Identity>,
     #[serde(default)]
     last_id: u32,
+    /// The live chat code.
     #[serde(default)]
     pending: Option<Pending>,
+    /// The live web code, apart so that neither ends the other.
+    #[serde(default)]
+    pending_web: Option<Pending>,
     /// Wrong chat codes since the live code was made.
     #[serde(default)]
     failures: u32,
@@ -125,12 +129,18 @@ struct State {
     login: Option<login::LoginState>,
 }
 
-/// The one live pairing code.
+/// A live pairing code.
 #[derive(Serialize, Deserialize)]
 struct Pending {
     code: String,
     transport: String,
     expires_ms: u64,
+}
+
+impl State {
+    fn slot(&mut self, transport: &str) -> &mut Option<Pending> {
+        if transport == "web" { &mut self.pending_web } else { &mut self.pending }
+    }
 }
 
 pub struct Bridge {
@@ -264,7 +274,7 @@ impl Bridge {
         secret::del(self, name)
     }
 
-    /// A new single-use code for `transport`, valid 10 minutes; replaces any earlier one.
+    /// A new single-use code for `transport`, valid 10 minutes; replaces its earlier one.
     pub fn pair(&self, transport: &str, now: u64) -> Result<(String, u64), RpcError> {
         if !TRANSPORTS.contains(&transport) {
             return Err(failed(format!("unknown transport {transport:?}; one of: {}", TRANSPORTS.join(", "))));
@@ -279,7 +289,7 @@ impl Bridge {
         }
         let code = code();
         let expires_ms = now + code_ms(transport);
-        st.pending = Some(Pending { code: code.clone(), transport: transport.into(), expires_ms });
+        *st.slot(transport) = Some(Pending { code: code.clone(), transport: transport.into(), expires_ms });
         self.save(&st)?;
         Ok((code, expires_ms))
     }
@@ -397,6 +407,7 @@ impl Bridge {
         st.locked = locked;
         if locked {
             st.pending = None;
+            st.pending_web = None;
             st.locks += 1;
         }
         self.save(&st)
@@ -538,10 +549,11 @@ fn verify(
     }
     // Typed on a phone: any case, spaces and dashes are fine.
     let typed: String = code.chars().filter(|c| !matches!(c, ' ' | '-')).collect::<String>().to_ascii_uppercase();
-    let live = st.pending.take().filter(|p| now < p.expires_ms);
+    let slot = st.slot(transport);
+    let live = slot.take().filter(|p| now < p.expires_ms);
     let good = live.as_ref().is_some_and(|p| p.transport == transport && same(typed.as_bytes(), p.code.as_bytes()));
     if !good {
-        st.pending = live;
+        *slot = live;
         if transport != "web" {
             if !st.strikes.contains_key(&account) && st.strikes.len() >= ACCOUNTS {
                 st.strikes.retain(|_, s| now < s.1);
@@ -695,7 +707,16 @@ mod tests {
     fn a_corrupt_or_truncated_state_file_pairs_no_one() {
         let b = scratch();
         std::fs::create_dir_all(&b.dir).unwrap();
-        for bad in ["", "{", r#"{"identities": ["#, "null", "\0\0\0\0", r#"{"identities": [{"id": 1}]}"#] {
+        for bad in [
+            "",
+            "{",
+            r#"{"identities": ["#,
+            "null",
+            "\0\0\0\0",
+            r#"{"identities": [{"id": 1}]}"#,
+            r#"{"pending_web": "ABCDEFGH"}"#,
+            r#"{"pending_web": {"code": "ABCDEFGH", "transport": "web"}}"#,
+        ] {
             std::fs::write(b.dir.join("state.json"), bad).unwrap();
             assert!(b.identities().is_err(), "{bad:?}");
             assert!(b.locked().is_err(), "{bad:?}");
@@ -1142,6 +1163,49 @@ mod state_and_guess_tests {
         assert!(err.message.contains("disabled for 10 more minute"), "{}", err.message);
         assert_eq!(b.load().unwrap().strikes.len(), 1);
         std::fs::remove_dir_all(&b.dir).unwrap();
+    }
+
+    #[test]
+    fn a_chat_code_and_a_web_code_live_side_by_side_until_a_lock() {
+        let b = scratch();
+        let new = |transport: &str| b.pair(transport, T).unwrap().0;
+        let pairs = |transport: &str, user: &str, code: &str| b.pair_verify(transport, user, "", code, T).is_ok();
+        let (old_web, old_chat, web, chat) = (new("web"), new("telegram"), new("web"), new("telegram"));
+        assert!(!pairs("telegram", "1", &old_chat) && !pairs("web", "a", &old_web), "a new one replaces its own kind");
+        assert!(!pairs("telegram", "1", &web) && !pairs("web", "a", &chat), "neither opens the other's door");
+        assert!(pairs("web", "a", &web) && pairs("telegram", "1", &chat));
+
+        let (web, chat) = (new("web"), new("telegram"));
+        wrong(&b, 50, T);
+        assert!(!pairs("telegram", "2", &chat), "fifty wrong chat codes end the chat code");
+        assert!(pairs("web", "b", &web), "and not the web code");
+
+        let (web, chat) = (new("web"), new("telegram"));
+        b.set_locked(true).unwrap();
+        b.set_locked(false).unwrap();
+        assert!(!pairs("telegram", "2", &chat) && !pairs("web", "c", &web), "a lock clears both");
+        assert_eq!(b.identities().unwrap().len(), 3);
+        std::fs::remove_dir_all(&b.dir).unwrap();
+    }
+
+    #[test]
+    fn the_state_of_an_older_core_keeps_its_pairings_whichever_code_was_live() {
+        for transport in ["telegram", "web"] {
+            let b = scratch();
+            std::fs::create_dir_all(&b.dir).unwrap();
+            let me = json!({"id": 3, "transport": "telegram", "user_id": "42", "label": "vijay", "paired_at_ms": 5});
+            let live = json!({"code": "ABCDEFGH", "transport": transport, "expires_ms": T + 1});
+            let state = json!({"identities": [me], "last_id": 3, "pending": live});
+            std::fs::write(b.dir.join("state.json"), state.to_string()).unwrap();
+            assert_eq!(b.identities().unwrap()[0].user_id, "42", "{transport}");
+            let paired = b.pair_verify("telegram", "7", "", "ABCDEFGH", T);
+            assert_eq!(paired.is_ok(), transport == "telegram", "a web code never pairs a chat account");
+            let (code, _) = b.pair(transport, T).unwrap();
+            b.pair_verify(transport, "8", "", &code, T).unwrap();
+            let users: Vec<String> = b.identities().unwrap().into_iter().map(|i| i.user_id).collect();
+            assert_eq!((users[0].as_str(), users.last().unwrap().as_str()), ("42", "8"), "{transport}");
+            std::fs::remove_dir_all(&b.dir).unwrap();
+        }
     }
 
     #[test]

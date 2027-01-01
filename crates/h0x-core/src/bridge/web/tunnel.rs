@@ -5,12 +5,13 @@
 //! address from its log, and answers that Host (and only an https Origin of
 //! it) while the tunnel is up. The tunnel stops when its time is up, when the
 //! bridge is locked, on `h0x-core bridge tunnel off`, and with the panel;
-//! dropping a [`Tunnel`] kills cloudflared on every OS.
+//! dropping a [`Tunnel`] kills cloudflared on every OS. A cloudflared that ends
+//! by itself is started again.
 //!
 //! `bridge tunnel on|off` talks to a running panel through two files in the
 //! bridge folder (0700, this user only): `tunnel.request`, which the panel
-//! takes within a second, and `tunnel.json`, the panel's answer while a
-//! tunnel is up.
+//! takes within a second, and `tunnel.json`, the panel's answer: the tunnel
+//! while one is up, or why there is none.
 
 use super::super::Bridge;
 use super::{http, sha};
@@ -22,6 +23,7 @@ use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::time::Duration;
 use tokio::io::AsyncBufReadExt;
+use tokio::time::Instant;
 
 /// How long a tunnel stays up when no `--for` is given.
 pub const MINUTES: u64 = 60;
@@ -33,6 +35,10 @@ const URL_WAIT: Duration = Duration::from_secs(45);
 const TAKEN_WAIT: Duration = Duration::from_secs(3);
 /// A request older than this (or this far ahead) is ignored.
 const REQUEST_TTL_MS: u64 = 10_000;
+/// A tunnel that stayed up this long starts the waits between restarts over.
+const STAYED: Duration = Duration::from_secs(60);
+/// What `pair --link` answers on a local panel while its tunnel starts.
+pub const STARTING: (&str, &str) = ("starting", "The tunnel is still starting.");
 const LOCKED: &str = "remote control is locked; `h0x-core bridge unlock` here first";
 const REQUEST: &str = "tunnel.request";
 const STATUS: &str = "tunnel.json";
@@ -253,6 +259,7 @@ impl Tunnel {
         #[cfg(windows)]
         let _job = child.raw_handle().and_then(super::tailscale::kill_on_close);
         let mut lines = tokio::io::BufReader::new(child.stderr.take().expect("piped")).lines();
+        let mut saw_lock = false;
         let found = tokio::time::timeout(URL_WAIT, async {
             let mut tick = tokio::time::interval(Duration::from_secs(1));
             loop {
@@ -267,6 +274,7 @@ impl Tunnel {
                     },
                     _ = tick.tick() => {
                         if locked() {
+                            saw_lock = true;
                             return None;
                         }
                     }
@@ -274,7 +282,7 @@ impl Tunnel {
             }
         })
         .await;
-        if locked() {
+        if saw_lock || locked() {
             let _ = child.kill().await;
             return Err(LOCKED.into());
         }
@@ -488,19 +496,22 @@ fn say(json: bool, text: &str) {
 }
 
 /// `bridge web --json`'s one line, once the first tunnel start has an answer
-/// (its address, or none when it failed). `ready`: the panel's url, `via` and warning.
-fn ready_once(ready: &mut Option<Ready>, status: Option<&Value>) {
+/// (`status`: its address, or why there is none). `ready`: the panel's url, `via` and warning.
+fn ready_once(ready: &mut Option<Ready>, status: &Value) {
     if let Some((url, via, warning, mode)) = ready.take() {
-        let tunnel = status.and_then(|s| s["url"].as_str());
-        let pair = status.and_then(|s| s["pair"].as_str());
-        super::emit(&super::ready_line(
+        let tunnel = status["url"].as_str();
+        let mut line = super::ready_line(
             &url,
-            pair,
+            status["pair"].as_str(),
             tunnel,
             via.as_deref(),
             warning.as_deref(),
             if tunnel.is_some() { "tunnel" } else { mode },
-        ));
+        );
+        if let Some(why) = status["error"].as_str() {
+            line["tunnel_error"] = why.into();
+        }
+        super::emit(&line);
     }
 }
 
@@ -522,9 +533,52 @@ fn opened(bridge: &Bridge, host: &str, minutes: u64, until_ms: u64, now: u64, js
     status
 }
 
+/// What [`open`] gives; on failure why, and whether another try may work.
+type Started = Result<Tunnel, (String, bool)>;
+/// A start in progress.
+type Start<'a> = std::pin::Pin<Box<dyn Future<Output = Started> + 'a>>;
+
+/// Locked now, or since the counter read `locks`: a lock is final even when lifted before anyone looked.
+fn locked_since(bridge: &Bridge, locks: u64) -> bool {
+    bridge.locked().unwrap_or(true) || !bridge.locks().is_ok_and(|now| now == locks)
+}
+
+/// Waits `wait`, then starts the cloudflared found here.
+async fn open(bridge: &Bridge, origin: &str, wait: Duration, locks: u64) -> Started {
+    tokio::time::sleep(wait).await;
+    let found = install_dir()
+        .ok()
+        .and_then(|dir| find(std::env::var_os("PATH").as_deref(), &dir).map(|program| (program, dir)));
+    let Some((program, dir)) = found else {
+        return Err(("no cloudflared; `h0x-core bridge tunnel on` downloads it".into(), false));
+    };
+    trusted(&program, &dir, asset(std::env::consts::OS, std::env::consts::ARCH)).map_err(|why| (why, false))?;
+    Tunnel::start(&program, origin, &|| locked_since(bridge, locks)).await.map_err(|why| (why, true))
+}
+
+/// Writes the answer `bridge tunnel on` waits for when there is no tunnel.
+fn answer(bridge: &Bridge, why: &str) -> Value {
+    let status = json!({"error": why});
+    let _ = bridge.write_private(STATUS, status.to_string().as_bytes());
+    status
+}
+
+/// The panel is without a tunnel; `no_link`: why `pair --link` must not hand out its local address.
+fn down(bridge: &Bridge, fallback: Option<&(String, String)>, origin: &str, no_link: Option<(&str, &str)>) {
+    match (fallback, no_link) {
+        (Some((base, mode)), Some(_)) => super::record(bridge, base, origin, mode, no_link),
+        _ => super::unrecord_tunnel(bridge, fallback, origin),
+    }
+}
+
+fn not_running(why: &str) -> String {
+    format!("The tunnel is not running: {why}")
+}
+
 /// The tunnel side of a running panel at `origin` (`ip:port`): opens one
 /// now when `first` says for how long, then each second takes `bridge
 /// tunnel on|off` requests and stops the tunnel when [`must_stop`] says so.
+/// A start that fails, or a cloudflared that ends, is tried again until the time is up.
 /// The tunnel ends with this future.
 pub async fn manage(bridge: Bridge, origin: String, first: Option<u64>, json: bool, mut ready: Option<Ready>) {
     // Whatever was asked before this panel started is nobody's request now.
@@ -532,72 +586,139 @@ pub async fn manage(bridge: Bridge, origin: String, first: Option<u64>, json: bo
     let _ = std::fs::remove_file(bridge.dir.join(REQUEST));
     // Where the panel is reachable without a tunnel, to go back to when it ends.
     let fallback = super::recorded(&bridge);
-    let mut up: Option<(Tunnel, u64)> = None;
+    // Started for the tunnel: without it no local link is handed out.
+    let keeps = first.is_some();
+    // The running tunnel and since when; else the start that is waiting or in progress.
+    let mut up: Option<(Tunnel, Instant)> = None;
+    let mut starting: Option<Start> = None;
+    // Above 0 once cloudflared ended by itself: how often in a row, for the wait.
+    let mut endings = 0;
+    let mut until_ms = 0u64;
+    // The lock counter when the tunnel was last asked for.
+    let mut locks = 0u64;
     let mut pending = first.map(Some);
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     loop {
-        tick.tick().await;
+        // The start runs beside the requests and the lock, never in their way.
+        let started = tokio::select! {
+            _ = tick.tick() => None,
+            started = async {
+                match starting.as_mut() {
+                    Some(start) => start.await,
+                    None => std::future::pending().await,
+                }
+            } => Some(started),
+        };
         let now = crate::runtime::now_ms();
-        match pending.take().or_else(|| take(&bridge, now)) {
-            Some(Some(minutes)) => {
-                let locked = bridge.locked().unwrap_or(true);
-                if let Some((tunnel, until_ms)) = up.as_mut().filter(|_| !locked) {
-                    *until_ms = until(now, minutes);
-                    opened(&bridge, &tunnel.host, minutes, *until_ms, now, json);
+        if let Some(started) = started {
+            starting = None;
+            match started {
+                Ok(tunnel) => {
+                    let minutes = until_ms.saturating_sub(now).div_ceil(60_000);
+                    let status = opened(&bridge, &tunnel.host, minutes, until_ms, now, json);
                     super::record_panel(&bridge, &format!("https://{}", tunnel.host), &origin, "tunnel");
-                } else if locked {
-                    let why = LOCKED;
-                    let _ = bridge.write_private(STATUS, json!({"error": why}).to_string().as_bytes());
+                    ready_once(&mut ready, &status);
+                    up = Some((tunnel, Instant::now()));
+                }
+                Err((why, again)) => {
                     eprintln!("tunnel: {why}");
-                    ready_once(&mut ready, None);
-                } else {
-                    let found = install_dir()
-                        .ok()
-                        .and_then(|dir| find(std::env::var_os("PATH").as_deref(), &dir).map(|program| (program, dir)));
-                    let started = match found {
-                        Some((program, dir)) => {
-                            match trusted(&program, &dir, asset(std::env::consts::OS, std::env::consts::ARCH)) {
-                                Ok(()) => Tunnel::start(&program, &origin, &|| bridge.locked().unwrap_or(true)).await,
-                                Err(why) => Err(why),
-                            }
+                    // A lock is final, whether it stopped this start or came just after it failed.
+                    let again = again && why != LOCKED && !locked_since(&bridge, locks);
+                    let said = if again { format!("{why}. The panel keeps trying.") } else { why.clone() };
+                    let status = answer(&bridge, &said);
+                    if again {
+                        // A later failure leaves the record as the first one, or the restart, wrote it.
+                        if endings == 0 {
+                            let refusal = format!("{}. Trying again.", not_running(&why));
+                            down(&bridge, fallback.as_ref(), &origin, Some(("tunnel", &refusal)));
                         }
-                        None => Err("no cloudflared; `h0x-core bridge tunnel on` downloads it".into()),
-                    };
-                    match started {
-                        Ok(tunnel) => {
-                            let until_ms = until(now, minutes);
-                            let status = opened(&bridge, &tunnel.host, minutes, until_ms, now, json);
-                            super::record_panel(&bridge, &format!("https://{}", tunnel.host), &origin, "tunnel");
-                            ready_once(&mut ready, Some(&status));
-                            up = Some((tunnel, until_ms));
-                        }
-                        Err(why) => {
-                            let _ = bridge.write_private(STATUS, json!({"error": why}).to_string().as_bytes());
-                            eprintln!("tunnel: {why}");
-                            ready_once(&mut ready, None);
-                        }
+                        endings += 1;
+                        let wait = super::super::telegram::backoff(endings);
+                        starting = Some(Box::pin(open(&bridge, &origin, wait, locks)));
+                    } else {
+                        endings = 0;
+                        down(
+                            &bridge,
+                            fallback.as_ref(),
+                            &origin,
+                            keeps.then_some(("tunnel", not_running(&why).as_str())),
+                        );
                     }
+                    ready_once(&mut ready, &status);
                 }
             }
-            Some(None) => {
-                if let Some((tunnel, _)) = up.take() {
-                    tunnel.stop().await;
-                    say(json, "tunnel stopped: turned off");
-                }
-                let _ = std::fs::remove_file(bridge.dir.join(STATUS));
-                super::unrecord_tunnel(&bridge, fallback.as_ref(), &origin);
-            }
-            None => {}
         }
-        if let Some((tunnel, until_ms)) = up.as_mut()
-            && let Some(why) = must_stop(now, *until_ms, bridge.locked().unwrap_or(true), tunnel.exited())
+        // A lock or the time limit ends it for good, whether it is up, starting or waiting.
+        if (up.is_some() || starting.is_some())
+            && let Some(why) = must_stop(now, until_ms, locked_since(&bridge, locks), false)
         {
             if let Some((tunnel, _)) = up.take() {
                 tunnel.stop().await;
             }
-            let _ = std::fs::remove_file(bridge.dir.join(STATUS));
-            super::unrecord_tunnel(&bridge, fallback.as_ref(), &origin);
+            if starting.take().is_some() {
+                ready_once(&mut ready, &answer(&bridge, why));
+            } else {
+                let _ = std::fs::remove_file(bridge.dir.join(STATUS));
+            }
+            endings = 0;
+            down(&bridge, fallback.as_ref(), &origin, keeps.then_some(("tunnel", not_running(why).as_str())));
             say(json, &format!("tunnel stopped: {why}"));
+        } else if up.as_mut().is_some_and(|(tunnel, _)| tunnel.exited())
+            && let Some((tunnel, since)) = up.take()
+        {
+            endings = if since.elapsed() >= STAYED { 1 } else { endings + 1 };
+            let wait = super::super::telegram::backoff(endings);
+            tunnel.stop().await;
+            let _ = std::fs::remove_file(bridge.dir.join(STATUS));
+            down(&bridge, fallback.as_ref(), &origin, Some(STARTING));
+            starting = Some(Box::pin(open(&bridge, &origin, wait, locks)));
+            say(json, &format!("tunnel: cloudflared ended; starting it again in {} s", wait.as_secs()));
+        }
+        match pending.take().or_else(|| take(&bridge, now)) {
+            Some(Some(minutes)) => {
+                let asked_at = bridge.locks().unwrap_or(u64::MAX);
+                if locked_since(&bridge, asked_at) {
+                    eprintln!("tunnel: {LOCKED}");
+                    let status = answer(&bridge, LOCKED);
+                    down(
+                        &bridge,
+                        fallback.as_ref(),
+                        &origin,
+                        keeps.then_some(("tunnel", not_running(LOCKED).as_str())),
+                    );
+                    ready_once(&mut ready, &status);
+                } else {
+                    until_ms = until(now, minutes);
+                    locks = asked_at;
+                    if let Some((tunnel, _)) = &up {
+                        opened(&bridge, &tunnel.host, minutes, until_ms, now, json);
+                        super::record_panel(&bridge, &format!("https://{}", tunnel.host), &origin, "tunnel");
+                    } else if starting.is_none() || endings > 0 {
+                        // Asked for now: not after the rest of a wait.
+                        if starting.is_none() {
+                            down(&bridge, fallback.as_ref(), &origin, Some(STARTING));
+                        }
+                        starting = Some(Box::pin(open(&bridge, &origin, Duration::ZERO, locks)));
+                    }
+                }
+            }
+            Some(None) => {
+                let (was_up, was_starting) = (up.take(), starting.take().is_some());
+                if was_up.is_some() || was_starting {
+                    say(json, "tunnel stopped: turned off");
+                }
+                if let Some((tunnel, _)) = was_up {
+                    tunnel.stop().await;
+                }
+                if was_starting {
+                    ready_once(&mut ready, &answer(&bridge, "the tunnel was turned off"));
+                } else {
+                    let _ = std::fs::remove_file(bridge.dir.join(STATUS));
+                }
+                endings = 0;
+                super::unrecord_tunnel(&bridge, fallback.as_ref(), &origin);
+            }
+            None => {}
         }
     }
 }
@@ -1296,6 +1417,250 @@ mod tests {
             assert_eq!(host(), None, "nothing listed");
         });
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    const CHILD: &str = "H0X_TEST_TUNNEL_CHILD";
+
+    fn child() -> bool {
+        std::env::var_os(CHILD).is_some()
+    }
+
+    /// Runs the test `name` again as `exe`, with only `path` on PATH, so that it can never start
+    /// the cloudflared of this machine. The JSON lines it printed.
+    fn rerun(name: &str, exe: &Path, path: &Path) -> Vec<Value> {
+        let out = Command::new(exe)
+            .args(["--exact", &format!("bridge::web::tunnel::tests::{name}"), "--test-threads", "1", "--nocapture"])
+            .env(CHILD, "1")
+            .env("PATH", path)
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && said.contains("1 passed"), "{said}\n{}", String::from_utf8_lossy(&out.stderr));
+        // libtest leaves its own "test ... " in front of the first one.
+        said.lines()
+            .filter_map(|line| line.find("{\"").map(|at| serde_json::from_str(&line[at..]).expect(line)))
+            .collect()
+    }
+
+    /// The tunnel side of a local panel while `user` acts. The clock is paused: waits cost nothing.
+    fn beside_panel(first: Option<u64>, user: impl AsyncFnOnce(&Bridge)) {
+        let bridge = crate::bridge::scratch();
+        super::super::record_panel(&bridge, "http://127.0.0.1:9", "127.0.0.1:9", "local");
+        let panel = Bridge::at(bridge.dir.clone(), crate::config::BridgeConfig::default());
+        let ready = first.map(|_| ("http://127.0.0.1:9/".to_string(), None, None, "local"));
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().start_paused(true).build().unwrap();
+        runtime.block_on(async {
+            tokio::select! {
+                () = manage(panel, "127.0.0.1:9".into(), first, true, ready) => {}
+                () = user(&bridge) => {}
+            }
+        });
+        let _ = std::fs::remove_dir_all(&bridge.dir);
+    }
+
+    /// The panel's next answer without a tunnel, and the seconds until it came; None in ten minutes.
+    async fn answered(bridge: &Bridge) -> Option<(String, u64)> {
+        let asked = Instant::now();
+        while asked.elapsed() < Duration::from_secs(600) {
+            if let Ok(bytes) = std::fs::read(bridge.dir.join(STATUS)) {
+                std::fs::remove_file(bridge.dir.join(STATUS)).unwrap();
+                let status: Value = serde_json::from_slice(&bytes).unwrap();
+                return Some((status["error"].as_str().unwrap().into(), asked.elapsed().as_secs_f64().round() as u64));
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        None
+    }
+
+    /// Why the recorded panel gives no link: kind and message.
+    fn no_link(bridge: &Bridge) -> Option<(String, String)> {
+        let saved: Value = serde_json::from_slice(&std::fs::read(bridge.dir.join("bridge-web.json")).unwrap()).unwrap();
+        assert_eq!((&saved["base"], &saved["mode"]), (&json!("http://127.0.0.1:9"), &json!("local")), "{saved}");
+        let part = |n: usize| saved["no_link"][n].as_str().map(String::from);
+        part(0).zip(part(1))
+    }
+
+    /// Turns the tunnel on at a panel started without one; not before the panel has dropped old requests.
+    async fn turn_on(bridge: &Bridge) {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        put(bridge, "60");
+    }
+
+    // On macOS cloudflared runs under a shell, whose real time the paused clock does not count.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn a_failing_start_is_tried_after_1_2_4_up_to_60_s_and_only_the_first_makes_the_ready_line() {
+        if !child() {
+            let dir = scratch("broken");
+            // Found, yet no program: each start fails at once.
+            std::fs::write(dir.join(exe_name()), "").unwrap();
+            let name = "a_failing_start_is_tried_after_1_2_4_up_to_60_s_and_only_the_first_makes_the_ready_line";
+            let lines = rerun(name, &std::env::current_exe().unwrap(), &dir);
+            assert_eq!(lines.len(), 1, "one ready line in nine starts: {lines:?}");
+            let ready = &lines[0];
+            assert!(ready["tunnel_error"].as_str().unwrap().starts_with("cannot start "), "{ready}");
+            assert_eq!(
+                (&ready["tunnel"], &ready["pair"], &ready["mode"]),
+                (&Value::Null, &Value::Null, &json!("local"))
+            );
+            assert_eq!(ready.as_object().unwrap().len(), 7, "{ready}");
+            assert!(!ready.to_string().contains("pair="), "{ready}");
+            let _ = std::fs::remove_dir_all(dir);
+            return;
+        }
+        beside_panel(Some(MAX_MINUTES), async |bridge| {
+            let mut waits = Vec::new();
+            for _ in 0..9 {
+                let (why, secs) = answered(bridge).await.expect("it keeps trying");
+                assert!(why.starts_with("cannot start ") && why.ends_with(". The panel keeps trying."), "{why}");
+                waits.push(secs);
+                let (kind, message) = no_link(bridge).expect("no local link");
+                assert_eq!(kind, "tunnel");
+                assert!(message.starts_with("The tunnel is not running: cannot start "), "{message}");
+                assert!(message.ends_with(". Trying again."), "{message}");
+            }
+            assert_eq!(waits, [0, 1, 2, 4, 8, 16, 32, 60, 60]);
+        });
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn off_on_a_lock_and_the_time_limit_act_at_once_while_a_start_waits() {
+        if !child() {
+            let dir = scratch("waiting");
+            std::fs::write(dir.join(exe_name()), "").unwrap();
+            let name = "off_on_a_lock_and_the_time_limit_act_at_once_while_a_start_waits";
+            rerun(name, &std::env::current_exe().unwrap(), &dir);
+            let _ = std::fs::remove_dir_all(dir);
+            return;
+        }
+        for first in [Some(60), None] {
+            for act in ["off", "lock", "on"] {
+                let case = format!("{act}, first {first:?}");
+                beside_panel(first, async |bridge| {
+                    if first.is_none() {
+                        turn_on(bridge).await;
+                    }
+                    // Now 32 s until the next start.
+                    for _ in 0..6 {
+                        answered(bridge).await.expect("it keeps trying");
+                    }
+                    match act {
+                        "off" => put(bridge, "null"),
+                        "lock" => bridge.set_locked(true).unwrap(),
+                        _ => put(bridge, "60"),
+                    }
+                    let (why, secs) = answered(bridge).await.expect("an answer");
+                    assert!(secs <= 1, "{case}: after {secs} s");
+                    if act == "on" {
+                        return assert!(why.starts_with("cannot start "), "{case}: a start at once: {why}");
+                    }
+                    let locked = act == "lock";
+                    let reason = if locked { "remote control is locked" } else { "the tunnel was turned off" };
+                    assert_eq!(why, reason, "{case}");
+                    let refusal =
+                        ("tunnel".to_string(), "The tunnel is not running: remote control is locked".to_string());
+                    assert_eq!(no_link(bridge), (locked && first.is_some()).then_some(refusal), "{case}");
+                    bridge.set_locked(false).unwrap();
+                    assert_eq!(answered(bridge).await, None, "{case}: nothing starts by itself again");
+                });
+            }
+        }
+        // No minutes left when the start fails.
+        beside_panel(Some(0), async |bridge| {
+            assert_eq!(answered(bridge).await, Some(("its time is up".into(), 0)));
+            let refusal = ("tunnel".to_string(), "The tunnel is not running: its time is up".to_string());
+            assert_eq!(no_link(bridge), Some(refusal));
+            assert_eq!(answered(bridge).await, None, "over is over");
+        });
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn a_lock_at_the_moment_a_start_ends_is_final_whichever_comes_first() {
+        if !child() {
+            let dir = scratch("lock");
+            std::fs::write(dir.join(exe_name()), "").unwrap();
+            let name = "a_lock_at_the_moment_a_start_ends_is_final_whichever_comes_first";
+            for ready in rerun(name, &std::env::current_exe().unwrap(), &dir) {
+                assert!(ready["tunnel_error"].is_string(), "{ready}");
+            }
+            let _ = std::fs::remove_dir_all(dir);
+            return;
+        }
+        // The second start fails in the same millisecond as the look at the lock: either may be
+        // first, so often enough for both.
+        for round in 0..20 {
+            beside_panel(Some(60), async |bridge| {
+                answered(bridge).await.expect("the first failure");
+                bridge.set_locked(true).unwrap();
+                let (why, _) = answered(bridge).await.expect("an answer");
+                bridge.set_locked(false).unwrap();
+                assert!(!why.contains("keeps trying"), "round {round}: {why}");
+                let refusal = ("tunnel".to_string(), format!("The tunnel is not running: {why}"));
+                assert_eq!(no_link(bridge), Some(refusal), "round {round}");
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                assert!(!bridge.dir.join(STATUS).exists(), "round {round}: unlocking starts nothing");
+            });
+        }
+    }
+
+    /// `manage` ends a start for good only by this very answer.
+    #[test]
+    fn a_start_that_saw_a_lock_says_locked_even_when_unlocked_a_moment_later() {
+        let dir = scratch("seen");
+        let slow = fake(&dir, "INF Requesting new quick Tunnel on trycloudflare.com...", true);
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        for still_locked in [true, false] {
+            let seen = std::cell::Cell::new(false);
+            let locked = || !seen.replace(true) || still_locked;
+            let err = runtime.block_on(Tunnel::start(&slow, "127.0.0.1:9", &locked)).err().unwrap();
+            assert_eq!(err, LOCKED, "still locked: {still_locked}");
+        }
+        drop(runtime);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_missing_or_untrusted_cloudflared_is_not_tried_again() {
+        if !child() {
+            let empty = scratch("empty");
+            let name = "a_missing_or_untrusted_cloudflared_is_not_tried_again";
+            let exe = std::env::current_exe().unwrap();
+            let missing = rerun(name, &exe, &empty);
+            assert_eq!(missing.len(), 1, "{missing:?}");
+            assert_eq!(missing[0]["tunnel_error"], "no cloudflared; `h0x-core bridge tunnel on` downloads it");
+            // Beside the program is where a download goes. A macOS download is pinned as its archive only.
+            if !cfg!(target_os = "macos") {
+                let install = exe.parent().unwrap().join(format!("tunnel-test-{}", crate::platform::random_hex()));
+                std::fs::create_dir(&install).unwrap();
+                let beside = install.join(exe.file_name().unwrap());
+                std::fs::hard_link(&exe, &beside).unwrap();
+                std::fs::write(install.join(exe_name()), "swapped").unwrap();
+                let untrusted = rerun(name, &beside, &empty);
+                assert_eq!(untrusted.len(), 1, "{untrusted:?}");
+                assert!(untrusted[0]["tunnel_error"].as_str().unwrap().starts_with("refusing "), "{untrusted:?}");
+                let _ = std::fs::remove_dir_all(install);
+            }
+            let _ = std::fs::remove_dir_all(empty);
+            return;
+        }
+        for first in [Some(60), None] {
+            beside_panel(first, async |bridge| {
+                if first.is_none() {
+                    turn_on(bridge).await;
+                }
+                let (why, _) = answered(bridge).await.expect("an answer");
+                assert!(why.starts_with("no cloudflared") || why.starts_with("refusing "), "{why}");
+                assert!(!why.contains("keeps trying"), "{why}");
+                let refusal = ("tunnel".to_string(), format!("The tunnel is not running: {why}"));
+                assert_eq!(no_link(bridge), first.is_some().then_some(refusal), "first {first:?}");
+                assert_eq!(answered(bridge).await, None, "not tried again");
+                put(bridge, "null");
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                assert_eq!(no_link(bridge), None, "after `off` it links locally");
+            });
+        }
     }
 }
 
