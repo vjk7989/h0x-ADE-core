@@ -664,15 +664,27 @@ pub enum ShellEscapeMode {
 pub fn shell_escape_for(mode: ShellEscapeMode, s: &str) -> String {
     match mode {
         ShellEscapeMode::Literal => s.to_string(),
-        ShellEscapeMode::Posix => {
-            shell_escape::unix::escape(std::borrow::Cow::Borrowed(s)).into_owned()
-        }
+        ShellEscapeMode::Posix => escape(std::borrow::Cow::Borrowed(s)).into_owned(),
     }
 }
 
 /// Quote `s` for a POSIX shell; text that needs no quotes comes back borrowed.
 pub fn escape(s: std::borrow::Cow<'_, str>) -> std::borrow::Cow<'_, str> {
-    shell_escape::unix::escape(s)
+    let plain = |c: char| c.is_ascii_alphanumeric() || "-_=/,.+".contains(c);
+    if !s.is_empty() && s.chars().all(plain) {
+        return s;
+    }
+    let mut quoted = String::from("'");
+    for c in s.chars() {
+        // `!` leaves the quotes like `'`, for shells with history expansion.
+        if matches!(c, '\'' | '!') {
+            quoted.extend(['\'', '\\', c, '\'']);
+        } else {
+            quoted.push(c);
+        }
+    }
+    quoted.push('\'');
+    quoted.into()
 }
 
 /// Maximum lines of the bounded subprocess preview per stream. Exceeded

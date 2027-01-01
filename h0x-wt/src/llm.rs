@@ -1,5 +1,5 @@
 use anyhow::Context;
-use shell_escape::unix::escape;
+use h0x_wt::shell_exec::escape;
 use std::borrow::Cow;
 use std::fmt;
 use std::path::Path;

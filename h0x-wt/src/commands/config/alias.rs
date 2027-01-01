@@ -224,7 +224,7 @@ fn format_routing_summary(opts: &AliasOptions) -> Option<String> {
         let bound = opts
             .vars
             .iter()
-            .map(|(k, v)| format!("{k}={}", shell_escape::unix::escape(v.into())))
+            .map(|(k, v)| format!("{k}={}", h0x_wt::shell_exec::escape(v.into())))
             .collect::<Vec<_>>()
             .join(", ");
         lines.push_str(&format!("# bound: {bound}\n"));
@@ -233,7 +233,7 @@ fn format_routing_summary(opts: &AliasOptions) -> Option<String> {
         let args = opts
             .positional_args
             .iter()
-            .map(|a| shell_escape::unix::escape(a.into()).into_owned())
+            .map(|a| h0x_wt::shell_exec::escape(a.into()).into_owned())
             .collect::<Vec<_>>()
             .join(" ");
         lines.push_str(&format!("# args: {args}\n"));

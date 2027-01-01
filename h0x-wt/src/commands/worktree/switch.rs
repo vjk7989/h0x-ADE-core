@@ -2146,11 +2146,11 @@ fn run_switch(
     // Dropping `--path` would point `--clobber` at the template's path instead.
     let mut extra_flags = Vec::new();
     if let Some(path) = path {
-        let escaped = shell_escape::unix::escape(path.to_string_lossy());
+        let escaped = h0x_wt::shell_exec::escape(path.to_string_lossy());
         extra_flags.push(format!("--path={escaped}"));
     }
     if let Some(exec) = execute {
-        let escaped = shell_escape::unix::escape(exec.into());
+        let escaped = h0x_wt::shell_exec::escape(exec.into());
         extra_flags.push(format!("--execute={escaped}"));
     }
     let suggestion_ctx = (!extra_flags.is_empty()).then(|| SwitchSuggestionCtx {

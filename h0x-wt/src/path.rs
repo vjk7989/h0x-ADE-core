@@ -1,5 +1,5 @@
+use crate::shell_exec::escape;
 use dunce::canonicalize;
-use shell_escape::unix::escape;
 use std::borrow::Cow;
 use std::path::{Component, Path, PathBuf};
 

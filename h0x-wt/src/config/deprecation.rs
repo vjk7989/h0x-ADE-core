@@ -30,9 +30,9 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex, OnceLock};
 
+use crate::shell_exec::escape;
 use anyhow::Context;
 use color_print::cformat;
-use shell_escape::unix::escape;
 
 use super::template_analysis::TemplateVars;
 use crate::config::WorktrunkConfig;

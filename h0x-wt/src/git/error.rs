@@ -26,8 +26,8 @@ use std::borrow::Cow;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
+use crate::shell_exec::escape;
 use color_print::cformat;
-use shell_escape::unix::escape;
 
 use super::{HookType, InProgressOperation, StaleWorktreeWork};
 use crate::path::format_path_for_display;
