@@ -1610,7 +1610,15 @@ fn a_wake_types_the_resume_line_once_and_not_for_an_agent_that_had_ended() {
     let shell = json!(["powershell.exe", "-NoProfile", "-NoExit", "-Command", define]);
     std::fs::write(&config, format!("shell = {shell}\n")).unwrap();
 
-    let ts = [s.bg(&["--keep"]), s.bg(&["--keep"])];
+    // A Claude store of its own that holds the conversation: one that was never saved starts fresh.
+    let store = s.root.join("claude");
+    std::fs::create_dir_all(store.join("projects/p")).unwrap();
+    std::fs::write(store.join(format!("projects/p/{}.jsonl", IDS[0])), "{}\n").unwrap();
+    let ts = [(); 2].map(|()| {
+        let run = json!({"argv": [], "keep": true, "no_parent": true, "env": {"CLAUDE_CONFIG_DIR": store}});
+        let started = ask(&s, "terminal.run", run);
+        started["result"]["address"].as_str().unwrap_or_else(|| panic!("{started}")).to_string()
+    });
     let recorded = |t: &str| {
         let file = s.root.join("state").join("h0x-core").join(&s.name).join("terminals.json");
         let raw = std::fs::read_to_string(file).unwrap_or_default();
