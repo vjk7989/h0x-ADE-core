@@ -2691,7 +2691,7 @@ fn only_a_zero_switches_the_hint_off_and_the_token_saver_text_never_depends_on_i
                 out("codex").display(),
                 out("done").display()
             );
-            let mut env = serde_json::json!({"CODEX_HOME": home});
+            let mut env = serde_json::json!({"CODEX_HOME": home, "CLAUDE_CONFIG_DIR": home});
             if let Some(value) = value {
                 env["H0X_SESSIONS_HINT"] = value.into();
             }
@@ -2712,8 +2712,10 @@ fn only_a_zero_switches_the_hint_off_and_the_token_saver_text_never_depends_on_i
                 std::fs::read_to_string(out(name)).unwrap().lines().map(str::to_owned).collect()
             };
             for (name, saver) in [("claude0", false), ("claude1", true)] {
-                let mut want =
-                    vec!["[--settings]".to_owned(), format!("[{}]", claude_settings(saver)), "[hi]".to_owned()];
+                // Nobody made a choice about the full-screen view here.
+                let mut settings: serde_json::Value = serde_json::from_str(&claude_settings(saver)).unwrap();
+                settings["tui"] = "fullscreen".into();
+                let mut want = vec!["[--settings]".to_owned(), format!("[{settings}]"), "[hi]".to_owned()];
                 want.extend(hint.then(|| told.to_string()));
                 assert_eq!(read(name), want, "{what}, Token Saver: {saver}");
             }
