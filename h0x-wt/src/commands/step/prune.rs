@@ -971,7 +971,99 @@ fn unapproved_for_hook(
 }
 
 fn parse_min_age(min_age: &str) -> anyhow::Result<Duration> {
-    humantime::parse_duration(min_age).context("Invalid --min-age duration")
+    parse_duration(min_age).context("Invalid --min-age duration")
+}
+
+/// Number-and-unit groups such as `1h 30m` or `1.5d`.
+fn parse_duration(text: &str) -> anyhow::Result<Duration> {
+    const TOO_LARGE: &str = "number is too large or cannot be represented without a lack of \
+                             precision (values below 1ns are not supported)";
+    if text == "0" {
+        return Ok(Duration::ZERO);
+    }
+    anyhow::ensure!(!text.trim().is_empty(), "value was empty");
+    let is_unit = |c: char| c.is_ascii_alphabetic() || c == 'µ';
+    let push = |n: u64, digit: u32| n.checked_mul(10)?.checked_add(digit.into());
+    let mut chars = text.char_indices().peekable();
+    let mut total = Duration::ZERO;
+    loop {
+        while chars.next_if(|(_, c)| c.is_whitespace()).is_some() {}
+        let Some((at, first)) = chars.next() else {
+            return Ok(total);
+        };
+        let first = first.to_digit(10);
+        let mut number = u64::from(first.with_context(|| format!("expected number at {at}"))?);
+        // A denominator of 0 means there is no decimal point.
+        let (mut fraction, mut denominator, mut dot) = (0u64, 0u64, None);
+        // Right after the point, errors name the point itself.
+        let blame = |at: usize, dot: Option<usize>| dot.filter(|dot| dot + 1 == at).unwrap_or(at);
+        while let Some((at, c)) = chars.next_if(|&(_, c)| !is_unit(c)) {
+            match c.to_digit(10) {
+                Some(d) if denominator == 0 => number = push(number, d).context(TOO_LARGE)?,
+                Some(d) => {
+                    fraction = push(fraction, d).context(TOO_LARGE)?;
+                    denominator = denominator.checked_mul(10).context(TOO_LARGE)?;
+                }
+                None if c == '.' && denominator == 0 => (denominator, dot) = (1, Some(at)),
+                None if c.is_whitespace() => {}
+                None => anyhow::bail!("invalid character at {}", blame(at, dot)),
+            }
+        }
+        let start = chars.peek().map_or(text.len(), |&(at, _)| at);
+        anyhow::ensure!(
+            denominator != 1,
+            "invalid character at {}",
+            blame(start, dot)
+        );
+        while chars.next_if(|&(_, c)| is_unit(c)).is_some() {}
+        let end = chars.peek().map_or(text.len(), |&(at, _)| at);
+        if let Some(&(at, c)) = chars.peek() {
+            let ends_unit = c.is_ascii_digit() || c.is_whitespace();
+            anyhow::ensure!(ends_unit, "invalid character at {at}");
+        }
+        let (secs, nanos): (u64, u64) = match &text[start..end] {
+            "nanos" | "nsec" | "ns" => (0, 1),
+            "usec" | "us" | "µs" => (0, 1_000),
+            "millis" | "msec" | "ms" => (0, 1_000_000),
+            "seconds" | "second" | "secs" | "sec" | "s" => (1, 0),
+            "minutes" | "minute" | "min" | "mins" | "m" => (60, 0),
+            "hours" | "hour" | "hr" | "hrs" | "h" => (3_600, 0),
+            "days" | "day" | "d" => (86_400, 0),
+            "weeks" | "week" | "wk" | "wks" | "w" => (604_800, 0),
+            "months" | "month" | "M" => (2_630_016, 0),
+            "years" | "year" | "yr" | "yrs" | "y" => (31_557_600, 0),
+            "" => anyhow::bail!("time unit needed, for example {number}sec or {number}ms"),
+            unit => anyhow::bail!(
+                "unknown time unit {unit:?}, supported units: ns, us/µs, ms, sec, min, hours, \
+                 days, weeks, months, years (and few variations)"
+            ),
+        };
+        let whole_secs = number.checked_mul(secs).context(TOO_LARGE)?;
+        let whole_nanos = number.checked_mul(nanos).context(TOO_LARGE)?;
+        let mut part = Duration::ZERO;
+        if denominator > 0 {
+            anyhow::ensure!(nanos != 1, TOO_LARGE);
+            // Up to minutes a fraction is exact to 1ns, from hours on to 1s.
+            let fine = secs < 3_600;
+            let scale = if fine {
+                secs * 1_000_000_000 + nanos
+            } else {
+                secs
+            };
+            let value = fraction.checked_mul(scale).filter(|v| v % denominator == 0);
+            let value = value.context(TOO_LARGE)? / denominator;
+            part = if fine {
+                Duration::from_nanos(value)
+            } else {
+                Duration::from_secs(value)
+            };
+        }
+        total = total
+            .checked_add(Duration::from_secs(whole_secs))
+            .and_then(|t| t.checked_add(Duration::from_nanos(whole_nanos)))
+            .and_then(|t| t.checked_add(part))
+            .context(TOO_LARGE)?;
+    }
 }
 
 /// Remove worktrees and branches integrated into the default branch.

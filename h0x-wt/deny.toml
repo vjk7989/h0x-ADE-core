@@ -10,7 +10,6 @@ unmaintained = "workspace"
 yanked = "deny"
 ignore = [
     { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained, with no known flaw; dates are used throughout" },
-    { id = "RUSTSEC-2026-0542", reason = "humantime is unmaintained, with no known flaw; reads --min-age only" },
 ]
 
 [licenses]
