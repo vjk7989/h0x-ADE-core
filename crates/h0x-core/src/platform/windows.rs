@@ -1226,11 +1226,13 @@ struct PseudoConsole(std::sync::Mutex<Option<usize>>);
 
 impl PseudoConsole {
     fn close(&self) {
-        if let Some(hpc) = self.0.lock().unwrap_or_else(|p| p.into_inner()).take() {
-            // A console exists only if ConPTY loaded.
-            if let Ok(api) = conpty() {
-                unsafe { (api.close)(hpc as HPCON) };
-            }
+        // Not under the lock: Windows may hold the call until the output is read.
+        let hpc = self.0.lock().unwrap_or_else(|p| p.into_inner()).take();
+        // A console exists only if ConPTY loaded.
+        if let Some(hpc) = hpc
+            && let Ok(api) = conpty()
+        {
+            unsafe { (api.close)(hpc as HPCON) };
         }
     }
 }
@@ -1534,18 +1536,25 @@ impl Pty {
         super::windows_foreground::in_front(self.job.as_raw_handle() as HANDLE, self.pid) as i32
     }
 
-    /// Ctrl+C through the console for an interrupt; anything harder ends the
-    /// whole job (Windows has no hangup or terminate to ask with).
-    pub fn signal(&self, _pid: u32, signal: i32) {
-        if signal == super::signal::INT {
-            let _ = (&self.input).write_all(b"\x03");
-        } else {
-            unsafe { TerminateJobObject(self.job.as_raw_handle() as HANDLE, 1) };
+    /// Ctrl+C through the console for an interrupt, its close for a hangup;
+    /// anything harder ends the whole job.
+    pub fn signal(&self, pid: u32, signal: i32) {
+        match signal {
+            super::signal::INT => {
+                let _ = (&self.input).write_all(b"\x03");
+            }
+            super::signal::HUP => self.hang_up(pid),
+            _ => {
+                unsafe { TerminateJobObject(self.job.as_raw_handle() as HANDLE, 1) };
+            }
         }
     }
 
+    /// Closing the console sends every program attached to it CTRL_CLOSE_EVENT.
     pub fn hang_up(&self, _pid: u32) {
-        unsafe { TerminateJobObject(self.job.as_raw_handle() as HANDLE, 1) };
+        let console = self.console.clone();
+        // The close may wait until the output is read, and the reader may wait for the caller.
+        std::thread::spawn(move || console.close());
     }
 }
 
@@ -2382,5 +2391,182 @@ mod tests {
             run(&["/c", "exit", &code.to_string()]).unwrap();
         }
         run(&["/c", "ping", "-n", "2", "127.0.0.1"]).unwrap();
+    }
+
+    /// No test by itself: a terminal of the tests below runs it. It notes in `H0X_TEST_END` that it is
+    /// up and that it was asked to close.
+    #[test]
+    fn a_program_that_is_asked_to_close() {
+        use std::sync::OnceLock;
+        static DIR: OnceLock<PathBuf> = OnceLock::new();
+        static DEAF: OnceLock<bool> = OnceLock::new();
+        unsafe extern "system" fn asked(event: u32) -> super::BOOL {
+            if event != super::CTRL_CLOSE_EVENT {
+                return 0;
+            }
+            let _ = std::fs::write(DIR.get().unwrap().join("closed"), "");
+            if *DEAF.get().unwrap() {
+                std::thread::sleep(Duration::from_secs(60));
+            }
+            println!("LAST WORDS");
+            std::process::exit(7)
+        }
+        let Some(dir) = std::env::var_os("H0X_TEST_END").map(PathBuf::from) else { return };
+        let loud = std::env::var_os("H0X_TEST_LOUD").is_some();
+        DEAF.set(std::env::var_os("H0X_TEST_DEAF").is_some()).unwrap();
+        DIR.set(dir.clone()).unwrap();
+        unsafe { super::SetConsoleCtrlHandler(Some(asked), 1) };
+        std::fs::write(dir.join("up"), "").unwrap();
+        if loud {
+            // More than any pipe holds: unread, it stops here.
+            (0..40_000).for_each(|n| println!("line {n} of what nobody reads"));
+        }
+        std::thread::sleep(Duration::from_secs(60));
+    }
+
+    /// The program above on a pseudo console of its own.
+    struct Asked {
+        dir: PathBuf,
+        pty: std::sync::Arc<super::Pty>,
+        ended: std::sync::mpsc::Receiver<Option<i32>>,
+    }
+
+    impl Asked {
+        fn start(how: &[&str]) -> Asked {
+            let dir = std::env::temp_dir().join(format!("h0x-core-end-{}", crate::platform::random_hex()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let at = dir.to_str().unwrap().to_owned();
+            let mut env: std::collections::BTreeMap<String, String> = std::env::vars().collect();
+            env.extend(["HOME", "USERPROFILE", "H0X_TEST_END"].map(|name| (name.to_owned(), at.clone())));
+            env.extend(how.iter().map(|name| ((*name).to_owned(), "1".to_owned())));
+            let me = std::env::current_exe().unwrap().to_str().unwrap().to_owned();
+            let name = "platform::windows::tests::a_program_that_is_asked_to_close";
+            let argv = [&me, name, "--exact", "--nocapture"].map(str::to_owned);
+            let (pty, mut child) = super::spawn_pty(&argv, &env, &at, 80, 24).unwrap();
+            let (send, ended) = std::sync::mpsc::channel();
+            std::thread::spawn(move || send.send(super::wait(&mut child).unwrap().0));
+            Asked { dir, pty: std::sync::Arc::new(pty), ended }
+        }
+
+        fn there(&self, note: &str) -> bool {
+            let limit = std::time::Instant::now() + Duration::from_secs(20);
+            while !self.dir.join(note).exists() && std::time::Instant::now() < limit {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            self.dir.join(note).exists()
+        }
+
+        /// All its output from now on, once the terminal is closed.
+        fn output(&self) -> std::sync::mpsc::Receiver<String> {
+            let (mut reader, (send, all)) = (self.pty.reader().unwrap(), std::sync::mpsc::channel());
+            std::thread::spawn(move || {
+                let (mut text, mut buf) = (Vec::new(), [0; 4096]);
+                while let Ok(n @ 1..) = reader.read(&mut buf) {
+                    text.extend_from_slice(&buf[..n]);
+                }
+                send.send(String::from_utf8_lossy(&text).into_owned())
+            });
+            all
+        }
+
+        fn end(&self) -> Option<i32> {
+            self.ended.recv_timeout(Duration::from_secs(20)).expect("the program ended")
+        }
+    }
+
+    impl Drop for Asked {
+        fn drop(&mut self) {
+            self.pty.signal(0, crate::platform::signal::KILL);
+            let _ = self.ended.recv_timeout(Duration::from_secs(5));
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[test]
+    fn a_hangup_asks_the_program_whose_last_words_and_exit_code_arrive() {
+        for by_signal in [true, false] {
+            let t = Asked::start(&[]);
+            let output = t.output();
+            assert!(t.there("up"));
+            if by_signal {
+                t.pty.signal(0, crate::platform::signal::HUP);
+            } else {
+                t.pty.hang_up(0);
+            }
+            assert_eq!(t.end(), Some(7), "its own exit code");
+            assert!(t.there("closed"));
+            let text = output.recv_timeout(Duration::from_secs(10)).expect("the reader ends");
+            assert!(text.contains("LAST WORDS"), "signal: {by_signal}: {text:?}");
+        }
+    }
+
+    #[test]
+    fn terminate_and_kill_end_the_program_without_asking() {
+        for signal in [crate::platform::signal::TERM, crate::platform::signal::KILL] {
+            let t = Asked::start(&[]);
+            let output = t.output();
+            assert!(t.there("up"));
+            t.pty.signal(0, signal);
+            assert_eq!(t.end(), Some(1), "{signal}");
+            assert!(!t.dir.join("closed").exists(), "{signal}");
+            output.recv_timeout(Duration::from_secs(10)).expect("the reader ends");
+        }
+    }
+
+    /// The holder hangs up under its one lock, which the reader of the output takes too.
+    #[test]
+    fn a_hangup_returns_at_once_while_nobody_reads_the_output() {
+        let t = Asked::start(&["H0X_TEST_LOUD", "H0X_TEST_DEAF"]);
+        assert!(t.there("up"));
+        let (send, hung_up) = std::sync::mpsc::channel();
+        let pty = t.pty.clone();
+        std::thread::spawn(move || {
+            pty.signal(0, crate::platform::signal::HUP);
+            pty.resize(100, 30);
+            pty.hang_up(0);
+            send.send(())
+        });
+        hung_up.recv_timeout(Duration::from_secs(5)).expect("neither a hangup nor a size waits for the reader");
+        assert!(t.ended.try_recv().is_err(), "a deaf program is still there");
+        t.pty.signal(0, crate::platform::signal::KILL);
+        let output = t.output();
+        assert_eq!(t.end(), Some(1));
+        output.recv_timeout(Duration::from_secs(10)).expect("the reader ends");
+    }
+
+    #[test]
+    fn hangups_and_sizes_at_the_same_moment_end_the_program_once() {
+        let t = Asked::start(&[]);
+        let output = t.output();
+        assert!(t.there("up"));
+        let gate = std::sync::Barrier::new(6);
+        std::thread::scope(|s| {
+            for n in 0..6u16 {
+                let (pty, gate) = (&t.pty, &gate);
+                s.spawn(move || {
+                    gate.wait();
+                    for step in 0..50 {
+                        if n < 3 { pty.resize(40 + step, 10 + n) } else { pty.hang_up(0) }
+                    }
+                });
+            }
+        });
+        assert_eq!(t.end(), Some(7));
+        t.pty.resize(80, 24);
+        output.recv_timeout(Duration::from_secs(10)).expect("the reader ends");
+    }
+
+    #[test]
+    fn a_program_hung_up_before_it_is_up_is_gone_after_the_escalation() {
+        for _ in 0..5 {
+            let t = Asked::start(&["H0X_TEST_DEAF"]);
+            let output = t.output();
+            t.pty.signal(0, crate::platform::signal::HUP);
+            if t.ended.recv_timeout(Duration::from_millis(500)).is_err() {
+                t.pty.signal(0, crate::platform::signal::TERM);
+                t.end();
+            }
+            output.recv_timeout(Duration::from_secs(10)).expect("the reader ends");
+        }
     }
 }

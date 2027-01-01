@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+## [0.1.37] - 2027-01-01
+
+An edited message in Claude Code no longer leaves the old one on the screen.
+
+### Fixed
+
+- Editing an earlier message in Claude Code no longer shows the conversation twice. Claude starts in its full-screen view, unless you chose a view yourself (`/tui`, its settings or its variables) or Claude turned the view off on this computer. To go back: `/tui classic`, from the next start on.
+- On Windows, closing a terminal first asks its programs to end, as on macOS and Linux, and ends them by force only after that. Claude Code no longer counts such a close as a failed start, and programs can save.
+
 ## [0.1.36] - 2026-12-31
 
 Closing the app can free the memory its terminals use.

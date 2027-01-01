@@ -9,7 +9,8 @@
 //! session hook). Claude's `--settings` of ours also gets Pavii Memory's hooks when the terminal's
 //! environment asks for them. With the `guard` setting on or watch,
 //! Claude's `--settings` also gets the security guard's hook; the first Claude launch after that
-//! setting was switched off says so once. Anywhere else it runs the agent unchanged.
+//! setting was switched off says so once. Claude's `--settings` also asks for its full-screen view
+//! when the person made no choice about it. Anywhere else it runs the agent unchanged.
 
 use crate::paths::Paths;
 use serde_json::{Map, Value, json};
@@ -298,6 +299,7 @@ pub fn run(name: &str, mut args: Vec<OsString>) -> i32 {
     if crate::client::vouched() {
         fire_skill_scan();
         if name == "claude" {
+            let fullscreen = fullscreen_unchosen(&args);
             let token_saver = std::env::var_os("H0X_TOKEN_SAVER").is_none_or(|v| v != "0");
             let theirs = has_settings(&args);
             if !theirs {
@@ -306,6 +308,10 @@ pub fn run(name: &str, mut args: Vec<OsString>) -> i32 {
             add_hooks(&mut args, &real, theirs.then_some(token_saver), depth);
             if !theirs && pavii_memory() {
                 add_memory(&mut args, &real);
+            }
+            // Last: when the line is full, it is what goes.
+            if fullscreen {
+                add_fullscreen(&mut args, &real);
             }
             guard = guard_for_claude();
         } else if name == "codex" {
@@ -334,6 +340,71 @@ pub fn run(name: &str, mut args: Vec<OsString>) -> i32 {
         Guard::Off => {}
     }
     launch(name, &real, cmd)
+}
+
+/// Whether the person made no choice about Claude Code's full-screen view: neither of its variables
+/// is set, no `tui` in their user, folder or `--settings` settings, and Claude has not switched the
+/// view off itself. A file that can't be read counts as a choice.
+fn fullscreen_unchosen(args: &[OsString]) -> bool {
+    let set = |name| std::env::var_os(name).is_some();
+    if set("CLAUDE_CODE_NO_FLICKER") || set("CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN") {
+        return false;
+    }
+    let dir = |name| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
+    // Claude's config folder and the folder of its state file, which is beside the config folder
+    // unless that was moved. Claude on Windows takes `USERPROFILE` as home, whatever `HOME` says.
+    let homes: Vec<(PathBuf, PathBuf)> = match dir("CLAUDE_CONFIG_DIR") {
+        Some(moved) => vec![(moved.clone(), moved)],
+        None => [crate::skillscan::home_dir(), dir("USERPROFILE")]
+            .into_iter()
+            .flatten()
+            .map(|home| (home.join(".claude"), home))
+            .collect(),
+    };
+    let Ok(cwd) = std::env::current_dir() else { return false };
+    let folder = cwd.join(".claude");
+    !homes.is_empty()
+        && [folder.join("settings.json"), folder.join("settings.local.json")].iter().all(|f| file_lacks(f, "tui"))
+        && option_values(args, "--settings", "--settings").iter().all(|value| {
+            let value = value.trim();
+            if value.starts_with('{') && value.ends_with('}') {
+                json_lacks(value, "tui")
+            } else {
+                file_lacks(Path::new(value), "tui")
+            }
+        })
+        && homes.iter().all(|(config, state)| {
+            file_lacks(&config.join("settings.json"), "tui")
+                && file_lacks(&state.join(".claude.json"), "fullscreenAutoDisabled")
+        })
+}
+
+/// Add `"tui":"fullscreen"` to the `--settings` Claude reads. The setting, not the variable: with it
+/// Claude still gives the view up by itself where it fails. What can't take it stays as it is.
+fn add_fullscreen(args: &mut [OsString], real: &Path) {
+    let Ok(paths) = Paths::from_env() else { return };
+    let Some((at, prefix, inline, mut settings)) = last_settings(args) else { return };
+    // In a file of ours such a rule would name another place.
+    if !inline && settings.values().any(anchored_at_the_file) {
+        return;
+    }
+    settings.insert("tui".into(), "fullscreen".into());
+    let _ = put_settings(args, at, prefix, inline, &Value::Object(settings).to_string(), real, &paths.state);
+}
+
+/// Whether the file at `path` surely holds no `key`: it isn't there, or it is a JSON object without it.
+fn file_lacks(path: &Path, key: &str) -> bool {
+    match std::fs::metadata(path) {
+        // Never a pipe: reading would take it away from Claude.
+        Ok(m) => m.is_file() && std::fs::read_to_string(path).is_ok_and(|text| json_lacks(&text, key)),
+        Err(e) => e.kind() == io::ErrorKind::NotFound,
+    }
+}
+
+/// Only the top keys are kept: Claude's state file can be megabytes.
+fn json_lacks(text: &str, key: &str) -> bool {
+    serde_json::from_str::<BTreeMap<String, serde::de::IgnoredAny>>(text.trim_start_matches('\u{feff}'))
+        .is_ok_and(|object| !object.contains_key(key))
 }
 
 /// The oldest Claude Code that gets the guard's hook, and the oldest that knows `PreSkillShellCommand`.
@@ -433,24 +504,7 @@ fn hook_settings(
             return Err(reason);
         }
     }
-    // Where the value of the last `--settings` is, and what stands before it in that argument.
-    let mut last = None;
-    let mut i = 0;
-    while i < end {
-        if args[i] == "--settings" {
-            i += 1;
-            last = Some((i, ""));
-        } else if args[i].as_encoded_bytes().starts_with(b"--settings=") {
-            last = Some((i, "--settings="));
-        }
-        i += 1;
-    }
-    let (at, prefix) = last.filter(|(at, _)| *at < end).ok_or(UNREADABLE)?;
-    let value = args[at].to_str().and_then(|a| a.strip_prefix(prefix)).ok_or(UNREADABLE)?.trim();
-    // As Claude takes it: braces are inline JSON, anything else a file.
-    let inline = value.starts_with('{') && value.ends_with('}');
-    let mut settings =
-        if inline { serde_json::from_str(value).ok() } else { settings_file(Path::new(value)) }.ok_or(UNREADABLE)?;
+    let (at, prefix, inline, mut settings) = last_settings(args).ok_or(UNREADABLE)?;
     if off(&settings) {
         return Err(switched_off);
     }
@@ -494,6 +548,29 @@ fn hook_settings(
         Ok(())
     };
     unguarded.map_or(put, Err)
+}
+
+/// The last `--settings` before `--`, the one Claude reads: where its value is, what stands before
+/// it in that argument, whether it is inline JSON, and the object. None when there is none to read.
+fn last_settings(args: &[OsString]) -> Option<(usize, &'static str, bool, Map<String, Value>)> {
+    let end = args.iter().position(|a| a == "--").unwrap_or(args.len());
+    let mut last = None;
+    let mut i = 0;
+    while i < end {
+        if args[i] == "--settings" {
+            i += 1;
+            last = Some((i, ""));
+        } else if args[i].as_encoded_bytes().starts_with(b"--settings=") {
+            last = Some((i, "--settings="));
+        }
+        i += 1;
+    }
+    let (at, prefix) = last.filter(|(at, _)| *at < end)?;
+    let value = args[at].to_str().and_then(|a| a.strip_prefix(prefix))?.trim();
+    // As Claude takes it: braces are inline JSON, anything else a file.
+    let inline = value.starts_with('{') && value.ends_with('}');
+    let settings = if inline { serde_json::from_str(value).ok() } else { settings_file(Path::new(value)) }?;
+    Some((at, prefix, inline, settings))
 }
 
 /// The guard's hook entry and the events this Claude Code takes it on, or why it can't have it.
@@ -2381,5 +2458,67 @@ mod tests {
         let l = Launch::new("hint-link");
         std::os::unix::fs::symlink(l.root.join("other/deep/er"), l.root.join("proj/sub/link")).unwrap();
         assert!(!l.hinted_with("other/.codex/config.toml", b"developer_instructions = \"mine\"\n", &["--cd", "link"]));
+    }
+
+    #[test]
+    fn a_file_lacks_a_key_only_when_it_is_gone_or_an_object_without_it() {
+        let dir = std::env::temp_dir().join(format!("h0x-shim-lacks-{}", crate::platform::random_hex()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("Zo\u{eb} settings.json");
+        assert!(file_lacks(&file, "tui") && file_lacks(&dir.join("gone").join("s.json"), "tui"), "not there");
+        assert!(!file_lacks(&dir, "tui"), "a folder");
+        let rows: [(&[u8], bool); 19] = [
+            (b"{}", true),
+            (b" \r\n{ \"a\": 1 }\r\n", true),
+            (b"\xef\xbb\xbf{}", true),
+            (b"{\"TUI\": 1, \"tui \": 1, \"a\": {\"tui\": 1}}", true),
+            (b"{\"a\": \"\\\"tui\\\": 1\"}", true),
+            (b"{\"a\": 1, \"a\": 2}", true),
+            (b"{\"tui\": \"default\"}", false),
+            (b"{\"tui\": null}", false),
+            (b"{\"t\\u0075i\": 1}", false),
+            (b"\xef\xbb\xbf{\"tui\": 1}", false),
+            (b"", false),
+            (b"\xef\xbb\xbf", false),
+            (b"  ", false),
+            (b"{", false),
+            (b"{} {}", false),
+            (b"{\"a\": 1,}", false),
+            (b"// note\n{}", false),
+            (b"[\"a\"]", false),
+            (b"{\"a\": \"\xff\"}", false),
+        ];
+        for (text, want) in rows {
+            std::fs::write(&file, text).unwrap();
+            assert_eq!(file_lacks(&file, "tui"), want, "{}", String::from_utf8_lossy(text));
+        }
+        // UTF-16, as PowerShell 5 writes it.
+        let wide: Vec<u8> = "\u{feff}{}".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        std::fs::write(&file, wide).unwrap();
+        assert!(!file_lacks(&file, "tui"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_last_settings_before_the_double_dash_are_the_ones_read() {
+        let found =
+            |args: &[&str]| last_settings(&os(args)).map(|(at, prefix, inline, s)| (at, prefix, inline, s.len()));
+        assert_eq!(found(&["--settings", "{\"a\":1}"]), Some((1, "", true, 1)));
+        assert_eq!(found(&["--settings={}", "--settings", " {\"a\":1,\"b\":2} "]), Some((2, "", true, 2)));
+        assert_eq!(found(&["--settings", "{}", "--settings={\"a\":1}"]), Some((2, "--settings=", true, 1)));
+        assert_eq!(found(&["--settings", "{}", "--", "--settings", "{\"a\":1}"]), Some((1, "", true, 0)));
+        for args in [
+            &[][..],
+            &["x"],
+            &["--settings"],
+            &["--settings="],
+            &["--settings", "--", "{}"],
+            &["--", "--settings", "{}"],
+            &["--settings", "{}", "--settings", "{broken}"],
+            &["--settings", "[]"],
+            &["--settings-file", "{}"],
+        ] {
+            assert_eq!(found(args), None, "{args:?}");
+        }
     }
 }
