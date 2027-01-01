@@ -667,6 +667,28 @@ mod tests {
     }
 
     #[test]
+    fn an_identity_or_key_that_cannot_be_saved_is_an_error_keeps_the_old_file_and_heals() {
+        let dir = std::env::temp_dir().join(format!("h0x-core-identity-{}", platform::random_hex()));
+        std::fs::create_dir_all(dir.join("core.tmp")).unwrap();
+        std::fs::create_dir(dir.join("line.key.tmp")).unwrap();
+        // From before machine ids: the start wants to write it anew.
+        let old = r#"{"id":"old","name":"x"}"#;
+        std::fs::write(dir.join("core.json"), old).unwrap();
+        for _ in 0..2 {
+            assert!(load_identity(&dir, Some("a".into())).is_err(), "not saved, and not told");
+            assert_eq!(std::fs::read_to_string(dir.join("core.json")).unwrap(), old);
+            let error = crate::line::key(&dir).err().expect("not saved, and not told").to_string();
+            assert!(error.contains("line.key") && !dir.join("line.key").exists(), "{error}");
+        }
+        std::fs::remove_dir(dir.join("core.tmp")).unwrap();
+        std::fs::remove_dir(dir.join("line.key.tmp")).unwrap();
+        assert_eq!(load_identity(&dir, Some("a".into())).unwrap().id, "old");
+        let key = crate::line::key(&dir).unwrap().fp();
+        assert_eq!(crate::line::key(&dir).unwrap().fp(), key);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn only_sends_and_waits_are_cancelled_by_their_own_id_and_all_when_the_connection_goes() {
         use serde_json::json;
         use std::sync::atomic::Ordering::Relaxed;

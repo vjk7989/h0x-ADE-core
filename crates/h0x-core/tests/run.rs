@@ -390,3 +390,30 @@ fn a_background_task_asks_for_a_report_only_to_a_live_session_here_that_reported
     std::fs::write(root.join("config/h0x-core/config.toml"), "notes = false\n").unwrap();
     assert_eq!(start(json!({"argv": argv, "caller": parent}))["argv"], argv, "notes = false");
 }
+
+/// A lease on the program's file makes the system hold its start, as a dead network drive does.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_program_that_does_not_get_started_leaves_the_other_terminals_answering() {
+    use std::os::fd::AsRawFd;
+    let s = Session::new();
+    let other = run(&s, &["cat"]);
+    let slow = executable(&s, "#!/bin/sh\nexec sleep 100\n");
+    let lease = std::fs::File::open(&slow).unwrap();
+    // The system says with SIGIO that somebody wants the file, which would end this process.
+    unsafe { libc::signal(libc::SIGIO, libc::SIG_IGN) };
+    wait_until("the lease on the program", || unsafe {
+        libc::fcntl(lease.as_raw_fd(), libc::F_SETLEASE, libc::F_WRLCK) == 0
+    });
+    let mut start = s.cmd().args(["run", "--bg", &slow]).stdout(std::process::Stdio::null()).spawn().unwrap();
+    wait_until("the start is asked for", || s.core(&["--json", "get", "t2"]).status.success());
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    s.json(&["send", &other, "still-here"]);
+    wait_until_for("the other one answers", std::time::Duration::from_secs(3), || {
+        text(&s, &other).contains("still-here")
+    });
+    assert!(start.try_wait().unwrap().is_none(), "it was held all the time");
+    drop(lease);
+    assert!(start.wait().unwrap().success());
+    assert_eq!(get(&s, "t2")["state"], "live");
+}

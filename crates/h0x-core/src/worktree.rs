@@ -623,7 +623,8 @@ fn unpushed_submodules(dir: &Path) -> Vec<String> {
     names
 }
 
-fn remove_located(wt: &Worktree, main: &str, force: bool, merged: bool) -> Result<Removed, Error> {
+/// The refusals core makes itself, before the tool is asked.
+fn refuse(wt: &Worktree, force: bool) -> Result<(), Error> {
     if wt.main {
         return Err(Error::MainCheckout);
     }
@@ -633,6 +634,25 @@ fn remove_located(wt: &Worktree, main: &str, force: bool, merged: bool) -> Resul
             return Err(Error::Unpushed(names));
         }
     }
+    Ok(())
+}
+
+/// What [`remove`] would refuse, with nothing changed; the tool's own refusals are a lock and changes.
+pub fn check(path: &str, force: bool) -> Result<Removed, Error> {
+    let (wt, ..) = locate(path)?;
+    refuse(&wt, force)?;
+    let dir = Path::new(&wt.path);
+    if git(dir, &["rev-parse", "--git-path", "locked"]).is_some_and(|o| dir.join(o.stdout.trim()).is_file()) {
+        return Err(Error::Failed("the worktree is locked".into()));
+    }
+    if wt.dirty && !force {
+        return Err(Error::Dirty("the worktree has uncommitted changes".into()));
+    }
+    Ok(Removed { path: wt.path, branch: wt.branch, branch_deleted: false, integrated: wt.integrated })
+}
+
+fn remove_located(wt: &Worktree, main: &str, force: bool, merged: bool) -> Result<Removed, Error> {
+    refuse(wt, force)?;
     let mut argv = remove_args(&wt.path, force);
     if merged {
         // Like `h0x-wt merge` itself: the branch is in the target now, whichever branch that is.

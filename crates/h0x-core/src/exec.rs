@@ -444,4 +444,27 @@ mod launch_dir_tests {
         let absolute = if cfg!(windows) { r"C:\elsewhere" } else { "/elsewhere" };
         assert_eq!(super::folder(Some(absolute), false), absolute, "an absolute cwd ignores the launch folder");
     }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_look_at_a_folder_that_never_answers_ends_after_its_limit() {
+        let (release, blocked) = std::sync::mpsc::channel::<()>();
+        let start = tokio::time::Instant::now();
+        assert_eq!(super::look(move || blocked.recv().is_ok()).await, None);
+        assert_eq!(start.elapsed().as_secs(), super::FOLDER_WAIT.as_secs());
+        drop(release);
+    }
+
+    #[tokio::test]
+    async fn a_look_at_a_slow_folder_holds_up_nothing_else() {
+        let (release, blocked) = std::sync::mpsc::channel::<()>();
+        let slow = tokio::spawn(super::look(move || blocked.recv().is_ok()));
+        tokio::task::yield_now().await;
+        let here = std::env::temp_dir();
+        let other = tokio::time::timeout(std::time::Duration::from_secs(3), super::look(move || here.is_dir()));
+        assert_eq!(other.await.expect("the other folder answers"), Some(true));
+        assert!(!slow.is_finished());
+        release.send(()).unwrap();
+        let slow = tokio::time::timeout(std::time::Duration::from_secs(3), slow).await.unwrap();
+        assert_eq!(slow.unwrap(), Some(true), "slow is not dead");
+    }
 }

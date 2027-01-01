@@ -263,3 +263,16 @@ fn a_helper_that_is_not_executable_is_reported_and_no_block_is_claimed() {
     assert!(!held(&s), "nothing keeps the machine awake");
     stop(&s, core);
 }
+
+#[test]
+fn server_status_names_the_missing_helper_only_while_the_setting_is_on() {
+    let s = Session::new();
+    config(&s, "keep_awake = true");
+    let core = serve(&s, &without_inhibit(&s));
+    agent(&s, "go");
+    let named = || s.json(&["server", "status"]).to_string().contains("systemd-inhibit");
+    wait_until_for("the reason is told", Duration::from_secs(6), named);
+    config(&s, "keep_awake = false");
+    wait_until_for("nothing to tell once it is off", Duration::from_secs(6), || !named());
+    stop(&s, core);
+}

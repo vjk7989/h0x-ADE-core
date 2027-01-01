@@ -3052,7 +3052,7 @@ fn with_memory(word: &str) -> String {
         ("Stop", "stop"),
         ("SessionEnd", "sessionend"),
     ] {
-        let command = format!("node \"$H0X_PAVII_MEMORY_DIR/src/hook.mjs\" {phase}");
+        let command = format!("f=\"$H0X_PAVII_MEMORY_DIR/src/hook.mjs\"; [ ! -f \"$f\" ] || node \"$f\" {phase}");
         let entry = serde_json::json!({"hooks": [{"type": "command", "command": command, "timeout": 30}]});
         let list = settings["hooks"].as_object_mut().unwrap().entry(event).or_insert_with(|| serde_json::json!([]));
         list.as_array_mut().unwrap().push(entry);
@@ -3269,4 +3269,42 @@ fn a_codex_gets_the_same_words_with_memory_on() {
             assert_eq!(h.run(args, &env), off, "batch: {batch}");
         }
     }
+}
+
+/// Memory was removed while Claude runs: its hooks stay in the settings it started with.
+#[cfg(unix)]
+#[test]
+fn memory_hooks_run_while_their_file_is_there_and_end_quietly_once_it_is_gone() {
+    let h = Native::new("memory-removed", None, false);
+    let dir = memory_in(&h, "my memory");
+    let (got, _) = h.run(&["hi"], &memory_on(&dir));
+    let settings: serde_json::Value = serde_json::from_str(&got[1]).unwrap();
+    let commands: Vec<&str> = ["SessionStart", "UserPromptSubmit", "Stop", "SessionEnd"]
+        .iter()
+        .map(|event| {
+            let hooks = settings["hooks"][event].as_array().unwrap();
+            hooks.last().unwrap()["hooks"][0]["command"].as_str().unwrap()
+        })
+        .collect();
+    let bin = h.rig.root.join("node bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let node = "#!/bin/sh\n[ -f \"$1\" ] || { echo \"Cannot find module '$1'\" >&2; exit 1; }\necho \"$2\"\n";
+    write_fake(&bin.join("node"), node);
+    let run_all = || -> Vec<(Option<i32>, String, String)> {
+        let path = format!("{}:/usr/bin:/bin", bin.display());
+        commands
+            .iter()
+            .map(|command| {
+                let mut sh = Command::new("/bin/sh");
+                sh.args(["-c", *command]).env_clear().env("PATH", &path).env("H0X_PAVII_MEMORY_DIR", &dir);
+                let out = sh.output().unwrap();
+                let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).trim().to_owned();
+                (out.status.code(), text(&out.stdout), text(&out.stderr))
+            })
+            .collect()
+    };
+    let phases = ["sessionstart", "prompt", "stop", "sessionend"];
+    assert_eq!(run_all(), phases.map(|phase| (Some(0), phase.to_owned(), String::new())));
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(run_all(), phases.map(|_| (Some(0), String::new(), String::new())));
 }
