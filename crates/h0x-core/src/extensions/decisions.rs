@@ -174,8 +174,8 @@ pub fn verdict(loaded: &Loaded, item: &Item, digest: &Result<Digest, String>) ->
         return Verdict::Held(Reason::Unchecked);
     };
     // Another folder of the same repository may have decided about these contents.
-    if let (Kind::Project, Loaded::Ready(store)) = (item.kind, loaded)
-        && let Some(verdict) = project::sibling(store, item, &digest.value)
+    if let Loaded::Ready(store) = loaded
+        && let Some((verdict, _)) = project::sibling(store, item.kind, &item.place, &digest.value)
     {
         return verdict;
     }
@@ -197,6 +197,16 @@ pub fn verdict(loaded: &Loaded, item: &Item, digest: &Result<Digest, String>) ->
     }
 }
 
+/// What another folder of its repository decided about the contents a project's entry records, and
+/// which folder that is.
+pub(super) fn elsewhere<'a>(store: &'a Store, entry: &Entry) -> Option<(Verdict, &'a str)> {
+    let digest = match &entry.held {
+        Some(held) => held.digest.as_deref(),
+        None => entry.allowed.as_deref(),
+    };
+    project::sibling(store, entry.kind, &entry.place, digest?)
+}
+
 /// Records what is held, and ends the hold of items (`back`) that have their allowed contents again.
 /// Returns the keys of the versions that were not held before.
 pub fn hold(
@@ -207,7 +217,7 @@ pub fn hold(
 ) -> Result<Vec<String>, String> {
     change(state, |store| {
         for key in back {
-            if let Some(entry) = store.entries.get_mut(key) {
+            if let Some(entry) = store.entries.get_mut(key).filter(|e| !e.blocked) {
                 entry.held = None;
             }
         }
@@ -220,6 +230,32 @@ pub fn hold(
         }
         Ok(new)
     })
+}
+
+/// `follow_in` for the items of a start.
+pub fn follow(state: &Path, items: &[(&Item, &Result<Digest, String>)], now: u64) -> Result<(), String> {
+    change(state, |store| {
+        for (item, digest) in items {
+            follow_in(store, item, digest, now);
+        }
+        Ok(())
+    })
+}
+
+/// Records these contents of a project, which another folder has decided about, as on hold: the list
+/// looks that decision up by them. Nothing is counted, and no permission is copied.
+fn follow_in(store: &mut Store, item: &Item, digest: &Result<Digest, String>, now: u64) {
+    let Some(entry) = store.entries.get_mut(&item.key()).filter(|e| !e.blocked) else { return };
+    let now_is = digest.as_ref().ok().map(|d| &d.value);
+    if now_is.is_some() && entry.allowed.as_ref() == now_is {
+        // Its own allowed contents are back, so a hold on others ends.
+        if entry.held.as_ref().is_some_and(|h| h.digest.as_ref() != now_is) {
+            entry.held = None;
+        }
+        return;
+    }
+    let reason = if entry.allowed.is_some() { Reason::Changed } else { Reason::New };
+    record(store, item, digest, reason, None, now);
 }
 
 /// Each entry in `found` is loaded by that agent too.
@@ -315,7 +351,8 @@ fn tool_name(name: &str) -> bool {
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
 }
 
-/// The first run. `items` carry why an item looks red, if it does.
+/// The first check, which allows what it finds, and each later one, which holds what is new. `items`
+/// carry why an item looks red, if it does.
 pub fn start(
     state: &Path,
     items: &[(Item, Result<Digest, String>, Option<String>)],
@@ -324,7 +361,7 @@ pub fn start(
     start_with(state, items, false, now)
 }
 
-/// `start`; with `hold_all`, what has no decision yet goes on hold too.
+/// `start`; with `hold_all`, the first check holds what it finds too.
 pub fn start_with(
     state: &Path,
     items: &[(Item, Result<Digest, String>, Option<String>)],
@@ -333,13 +370,15 @@ pub fn start_with(
 ) -> Result<Summary, String> {
     let _lock = lock(state)?;
     let path = state.join(FILE);
-    let mut store = match read(&path) {
-        Ok(store) => store.unwrap_or_else(empty),
+    // Only where there was no list at all: one that can't be used is not a first check.
+    let (mut store, first) = match read(&path) {
+        Ok(Some(store)) => (store, false),
+        Ok(None) => (empty(), true),
         // Setting it aside would forget what was blocked and listed.
         Err(why) if why.ends_with(NEWER) => return Err(why),
         Err(_) => {
             set_aside(&path, now)?;
-            empty()
+            (empty(), false)
         }
     };
     let mut summary = Summary::default();
@@ -356,15 +395,38 @@ pub fn start_with(
         if let Some(entry) = store.entries.get_mut(&key) {
             entry.agent = entry.agent.with(item.agent());
         }
-        // Its allowed contents are back.
+        // Its allowed contents are back. A blocked entry keeps its hold: it says what the block means.
         if let Some(entry) = store.entries.get_mut(&key)
+            && !entry.blocked
             && let Ok(digest) = digest
             && entry.allowed.as_ref() == Some(&digest.value)
             && entry.held.as_ref().is_some_and(|h| h.digest.as_ref() != Some(&digest.value))
         {
             entry.held = None;
         }
-        if store.entries.get(&key).is_some_and(|e| e.blocked || e.held.is_some()) {
+        if store.entries.get(&key).is_some_and(|e| e.blocked) {
+            summary.held += 1;
+            continue;
+        }
+        // As `verdict` has it, or the list and the next start would not agree. The first check gives each
+        // folder an entry of its own, which outlives the other folder.
+        if !first
+            && let Ok(read) = digest
+            && let Some((verdict, _)) = project::sibling(&store, item.kind, &item.place, &read.value)
+        {
+            // A hold of its own stays, or is made: the list has only what the entry records.
+            follow_in(&mut store, item, digest, now);
+            if verdict == Verdict::Allowed {
+                summary.on += 1;
+            } else {
+                summary.held += 1;
+            }
+            continue;
+        }
+        // The list judges a project by the recorded contents, so a check brings them up to date.
+        let waits =
+            |h: &Held| item.kind != Kind::Project || h.digest.as_ref() == digest.as_ref().ok().map(|d| &d.value);
+        if store.entries.get(&key).is_some_and(|e| e.held.as_ref().is_some_and(waits)) {
             summary.held += 1;
             continue;
         }
@@ -375,7 +437,7 @@ pub fn start_with(
         let red = red.as_deref().filter(|_| !(same && known.is_some_and(|e| e.reviewed)));
         match (red, digest) {
             (None, Ok(_)) if same => summary.on += 1,
-            (None, Ok(digest)) if !hold_all && allowed.is_none() && !digest.is_partial() => {
+            (None, Ok(digest)) if first && !hold_all && !digest.is_partial() => {
                 let entry = store.entries.entry(key).or_insert_with(|| fresh(item));
                 entry.allowed = Some(digest.value.clone());
                 entry.files = kept(&digest.files);
@@ -468,6 +530,12 @@ pub fn allow_copy(state: &Path, item: &Item, digest: &Result<Digest, String>, no
 }
 
 fn allow_in(store: &mut Store, key: &str, digest: &str, now: u64) -> Result<(), String> {
+    // It would stay off: another folder's block counts here too.
+    if let Some(entry) = store.entries.get(key).filter(|e| !e.blocked)
+        && let Some((Verdict::Blocked, place)) = elsewhere(store, entry)
+    {
+        return Err(format!("This project is blocked in {place}. Allow it there."));
+    }
     let Some(entry) = store.entries.get_mut(key) else {
         return Err(unknown(key));
     };

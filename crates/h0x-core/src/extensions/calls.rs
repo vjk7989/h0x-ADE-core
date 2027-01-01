@@ -1,6 +1,6 @@
 //! What the `extensions.*` methods do with the decisions.
 
-use super::decisions::{self, Action, Entry, Loaded, Reason};
+use super::decisions::{self, Action, Entry, Loaded, Reason, Verdict};
 use super::plugins::{self, is_there, read_start};
 use super::{Found, Item, Kind, Places, Source, codex, digest, launch, mcp, place_of, project};
 use crate::skillscan::Finding;
@@ -155,7 +155,7 @@ pub struct ExtensionStartResult {
 
 #[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
 pub struct ExtensionStartParams {
-    /// New items go on hold too, instead of being allowed as they are.
+    /// On the first check, new items go on hold too, instead of being allowed as they are.
     #[arg(long)]
     #[serde(default)]
     pub hold_all: bool,
@@ -207,7 +207,7 @@ pub fn list(state: &Path, config: &Path) -> ExtensionList {
         log: Vec::new(),
         recent: Vec::new(),
     };
-    let store = match decisions::load(state) {
+    let mut store = match decisions::load(state) {
         Loaded::Ready(store) => store,
         Loaded::Missing => {
             list.state = "missing".into();
@@ -221,8 +221,7 @@ pub fn list(state: &Path, config: &Path) -> ExtensionList {
         }
     };
     list.blocks = Some(store.blocks);
-    list.log = store
-        .log
+    list.log = std::mem::take(&mut store.log)
         .into_iter()
         .rev()
         .map(|line| ExtensionLine {
@@ -248,8 +247,15 @@ pub fn list(state: &Path, config: &Path) -> ExtensionList {
                 undo: true,
             });
         }
+        let there = if entry.blocked { None } else { decisions::elsewhere(&store, entry) };
         if entry.blocked {
             list.blocked.push(row(key, entry, entry.decided));
+        } else if let Some((Verdict::Blocked, place)) = there {
+            let detail = format!("Blocked in {place}.");
+            // Nothing of its own to undo.
+            list.blocked.push(ExtensionItem { detail, undo: false, ..row(key, entry, entry.decided) });
+        } else if entry.held.is_some() && matches!(there, Some((Verdict::Allowed, _))) {
+            list.allowed.projects += 1;
         } else if let Some(held) = &entry.held {
             if (entry.kind == Kind::Mcp && !stood_in(&store.entries, entry))
                 || (entry.kind != Kind::Mcp && is_there(Path::new(&entry.place)))
@@ -328,7 +334,7 @@ pub fn start(state: &Path) -> Result<ExtensionStartResult, String> {
 
 pub fn start_with(state: &Path, hold_all: bool) -> Result<ExtensionStartResult, String> {
     let mut found = find_all(&personal_places()?);
-    // What was blocked in it is not known any more.
+    // Said here; `decisions::start_with` holds everything then.
     let lost = matches!(decisions::load(state), Loaded::Broken(_));
     if lost {
         found.notes.insert(0, "The earlier list couldn't be read, so everything is on hold until you allow it.".into());
@@ -352,7 +358,7 @@ pub fn start_with(state: &Path, hold_all: bool) -> Result<ExtensionStartResult, 
         .collect();
     let agents = items.iter().filter(|(item, ..)| item.kind == Kind::Agent && !item.project).count();
     let projects = items.iter().filter(|(item, ..)| item.kind == Kind::Project).count();
-    let summary = decisions::start_with(state, &items, hold_all || lost, now())?;
+    let summary = decisions::start_with(state, &items, hold_all, now())?;
     Ok(ExtensionStartResult {
         skills: summary.skills,
         plugins: summary.plugins,

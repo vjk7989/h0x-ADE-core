@@ -103,7 +103,7 @@ methods! { Ctx<'_>;
         "The skill and MCP blocker on this machine: what is on hold, what the person blocked, the block log and the last decisions. Local only.",
         errors ["refused"];
     "extensions.start" => extensions_start, calls::ExtensionStartParams => calls::ExtensionStartResult,
-        "Look at every skill, agent file, plugin and MCP server (the first run, and checking again): new ones are allowed as they are, changed or risky ones go on hold; with `hold_all`, new ones go on hold too. The Hyper-0x app only, not from a terminal. Local only.",
+        "Look at every skill, agent file, plugin and MCP server (the first check, and checking again): the first check allows what it finds, or with `hold_all` holds it; after that what is new or changed goes on hold. Risky ones go on hold in both. The Hyper-0x app only, not from a terminal. Local only.",
         errors ["refused"];
     "extensions.allow" => extensions_allow, calls::ExtensionAllowParams => Empty,
         "Allow items on hold with exactly the contents that were shown; all or none. The Hyper-0x app only, not from a terminal. Local only.",

@@ -181,7 +181,13 @@ fn run(file: &str, what: &str, value: &Value, lines: &mut Vec<String>, commands:
         Value::String(command) => own.push(command.clone()),
         // Codex's `notify` is a program and its arguments.
         Value::Array(words) if words.iter().all(Value::is_string) => {
-            own.push(words.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" "));
+            // A word with a blank in it stays one word for the shell.
+            let quoted = words.iter().filter_map(Value::as_str).map(|word| match word.contains(char::is_whitespace) {
+                true if word.contains('"') => format!("'{word}'"),
+                true => format!(r#""{word}""#),
+                false => word.to_owned(),
+            });
+            own.push(quoted.collect::<Vec<_>>().join(" "));
         }
         _ => commands_in(value, &mut own),
     }
@@ -316,19 +322,25 @@ fn listed(source: &Source, what: &str) -> Vec<String> {
 
 /// What another folder of the same repository decided about these contents: a worktree is not asked
 /// about again, and what is blocked there is blocked here.
-pub(super) fn sibling(store: &Store, item: &Item, digest: &str) -> Option<Verdict> {
+pub(super) fn sibling<'a>(store: &'a Store, kind: Kind, place: &str, digest: &str) -> Option<(Verdict, &'a str)> {
+    if kind != Kind::Project {
+        return None;
+    }
     let repo = |place: &str| repo_root(Path::new(place)).map(|root| place_of(&root));
-    let own = repo(&item.place)?;
-    let same: Vec<&Entry> = (store.entries.values())
-        .filter(|e| e.kind == Kind::Project && e.place != item.place && repo(&e.place).as_ref() == Some(&own))
-        .collect();
+    let own = repo(place)?;
     let is = |version: Option<&String>| version.is_some_and(|v| v == digest);
     let held = |e: &Entry| e.held.as_ref().is_some_and(|h| is(h.digest.as_ref()));
-    if same.iter().any(|e| e.blocked && (is(e.allowed.as_ref()) || held(e))) {
-        Some(Verdict::Blocked)
+    // The disk is asked last: a check does this for every project.
+    let same: Vec<&Entry> = (store.entries.values())
+        .filter(|e| e.kind == Kind::Project && e.place != place && (is(e.allowed.as_ref()) || held(e)))
+        .filter(|e| repo(&e.place).as_ref() == Some(&own))
+        .collect();
+    if let Some(there) = same.iter().find(|e| e.blocked) {
+        Some((Verdict::Blocked, &there.place))
     } else {
         let flagged = |e: &Entry| held(e) && e.held.as_ref().is_some_and(|h| h.reason == Reason::Flagged);
-        same.iter().any(|e| !e.blocked && is(e.allowed.as_ref()) && !flagged(e)).then_some(Verdict::Allowed)
+        let there = same.iter().find(|e| is(e.allowed.as_ref()) && !flagged(e))?;
+        Some((Verdict::Allowed, &there.place))
     }
 }
 

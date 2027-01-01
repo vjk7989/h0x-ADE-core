@@ -4,10 +4,11 @@ use super::launch::{NEW_ENOUGH, allow, apply, first_run, inline, record, words};
 use super::{Tmp, hold_found};
 use crate::extensions::check::check;
 use crate::extensions::decisions::{self, Loaded, Reason, Store, Verdict};
+use crate::extensions::digest::Digest;
 use crate::extensions::report::{self, ExtensionReportParams};
-use crate::extensions::{Item, Kind, Places, calls, digest, find, look, place_of, project};
+use crate::extensions::{Item, Kind, Looked, Places, Seen, calls, digest, find, launch, look, place_of, project};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -379,6 +380,604 @@ fn a_second_worktree_follows_what_was_decided_about_the_same_contents() {
 }
 
 #[test]
+fn checking_again_does_not_ask_about_a_second_worktree_with_allowed_contents() {
+    let t = linked();
+    first_run(&t, &from(&t, "main"));
+    for folder in ["main", "wt"] {
+        t.put(&format!("{folder}/.claude/settings.json"), hook("one").to_string());
+    }
+    hold_found(&t, &from(&t, "main"), 120);
+    allow(&t, "main");
+    first_run(&t, &from(&t, "wt"));
+    assert_eq!(verdict_in(&t, "wt"), Verdict::Allowed);
+    let waits: Vec<_> = store(&t).entries.into_values().filter(|e| e.held.is_some()).map(|e| e.name).collect();
+    assert!(waits.is_empty(), "a start loads it, and the list shows it on hold: {waits:?}");
+}
+
+/// A main folder and a worktree with the same settings.
+fn both() -> Tmp {
+    let t = linked();
+    for folder in ["main", "wt"] {
+        t.put(&format!("{folder}/.claude/settings.json"), hook("one").to_string());
+    }
+    t
+}
+
+/// A check that knows `folders`: how many are on, and how many held.
+fn checked(t: &Tmp, folders: &[&str], hold_all: bool, now: u64) -> (usize, usize) {
+    let with_digest = |item: Item| {
+        let digest = digest::of(&item.source);
+        (item, digest, None)
+    };
+    let items: Vec<_> = folders.iter().map(|folder| with_digest(item_in(t, folder).unwrap())).collect();
+    let summary = decisions::start_with(&t.at("state"), &items, hold_all, now).unwrap();
+    (summary.on, summary.held)
+}
+
+/// What the list shows: how many projects are allowed, and the names on hold and blocked.
+fn listed(t: &Tmp) -> (u64, Vec<String>, Vec<String>) {
+    let list = serde_json::to_value(calls::list(&t.at("state"), &t.at("config.toml"))).unwrap();
+    let names = |part: &str| {
+        let mut names: Vec<_> =
+            list[part].as_array().unwrap().iter().map(|row| row["name"].as_str().unwrap().to_owned()).collect();
+        names.sort();
+        names
+    };
+    (list["allowed"]["projects"].as_u64().unwrap_or(0), names("held"), names("blocked"))
+}
+
+const ORDERS: [[&str; 2]; 2] = [["main", "wt"], ["wt", "main"]];
+
+#[test]
+fn a_worktree_of_a_blocked_folder_is_held_by_a_check_without_an_entry() {
+    for (order, allowed) in [(ORDERS[0], true), (ORDERS[1], true), (ORDERS[0], false), (ORDERS[1], false)] {
+        let t = both();
+        checked(&t, &[], false, 100);
+        hold_found(&t, &from(&t, "main"), 120);
+        if allowed {
+            allow(&t, "main");
+        }
+        decisions::block(&t.at("state"), &key(&t, "main"), 200).unwrap();
+        for time in [210, 220] {
+            assert_eq!(checked(&t, &order, false, time), (0, 2), "{order:?} {allowed}");
+            assert_eq!(verdict_in(&t, "wt"), Verdict::Blocked, "{order:?} {allowed}");
+            assert_eq!(record(&t, &from(&t, "wt"), time + 1), None);
+            assert!(store(&t).entries.into_keys().eq([key(&t, "main")]), "{order:?} {allowed}");
+            assert_eq!(listed(&t), (0, vec![], vec!["main".to_owned()]));
+        }
+    }
+}
+
+#[test]
+fn a_worktree_with_other_contents_is_new_for_a_check_and_a_start() {
+    for order in ORDERS {
+        let t = both();
+        checked(&t, &[], false, 100);
+        hold_found(&t, &from(&t, "main"), 120);
+        allow(&t, "main");
+        t.put("wt/.claude/settings.json", hook("two").to_string());
+        assert_eq!(verdict_in(&t, "wt"), Verdict::Held(Reason::New));
+        for time in [210, 220] {
+            assert_eq!(checked(&t, &order, false, time), (1, 1), "{order:?}");
+            assert_eq!(listed(&t), (1, vec!["wt".to_owned()], vec![]), "{order:?}");
+            assert_eq!(store(&t).entries[&key(&t, "wt")].held.as_ref().unwrap().reason, Reason::New);
+            assert_eq!((verdict_in(&t, "main"), verdict_in(&t, "wt")), (Verdict::Allowed, Verdict::Held(Reason::New)));
+        }
+    }
+}
+
+#[test]
+fn a_worktree_on_hold_follows_the_main_folder_after_a_check_or_a_start_too() {
+    for (order, by_start) in [(ORDERS[0], false), (ORDERS[1], false), (ORDERS[0], true)] {
+        let t = both();
+        checked(&t, &[], false, 100);
+        assert_eq!(checked(&t, &order, false, 110), (0, 2), "{order:?}");
+        agree(&t, [("main", "held"), ("wt", "held")], "nobody decided");
+        allow(&t, "main");
+        agree(&t, [("main", "on"), ("wt", "on")], "allowed");
+        for time in [210, 220] {
+            if by_start {
+                assert_eq!(record(&t, &from(&t, "wt"), time), None);
+            } else {
+                assert_eq!(checked(&t, &order, false, time), (2, 0), "{order:?}");
+            }
+            agree(&t, [("main", "on"), ("wt", "on")], if by_start { "after a start" } else { "after a check" });
+        }
+        decisions::block(&t.at("state"), &key(&t, "main"), 300).unwrap();
+        agree(&t, [("main", "blocked"), ("wt", "blocked")], "blocked after that");
+    }
+}
+
+/// The list, a start and a check all have each folder as `want` says: on, held or blocked. Leaves the
+/// list as it is.
+fn agree(t: &Tmp, want: [(&str, &str); 2], when: &str) {
+    let named = |state: &str| {
+        let mut names: Vec<_> = want
+            .iter()
+            .filter(|(_, is)| *is == state)
+            .map(|(folder, _)| folder.rsplit('/').next().unwrap().to_owned())
+            .collect();
+        names.sort();
+        names
+    };
+    let on = named("on").len();
+    assert_eq!(listed(t), (on as u64, named("held"), named("blocked")), "the list: {when}");
+    for (folder, state) in want {
+        let started = match verdict_in(t, folder) {
+            Verdict::Allowed => "on",
+            Verdict::Held(_) => "held",
+            Verdict::Blocked => "blocked",
+        };
+        assert_eq!(started, state, "a start in {folder}: {when}");
+    }
+    let file = t.at("state").join(decisions::FILE);
+    let before = std::fs::read(&file).unwrap();
+    assert_eq!(checked(t, &want.map(|(folder, _)| folder), false, 900), (on, 2 - on), "a check: {when}");
+    std::fs::write(file, before).unwrap();
+}
+
+/// The fingerprint that is on hold for `folder`.
+fn waiting(t: &Tmp, folder: &str) -> (String, String) {
+    let key = key(t, folder);
+    let digest = store(t).entries[&key].held.as_ref().unwrap().digest.clone().unwrap();
+    (key, digest)
+}
+
+/// Each folder as the one that is blocked, with both allowed or both on hold before.
+const BLOCKS: [(&str, &str, bool); 4] =
+    [("main", "wt", true), ("wt", "main", true), ("main", "wt", false), ("wt", "main", false)];
+
+#[test]
+fn a_block_in_one_folder_shows_and_ends_in_the_other_one() {
+    for (one, other, allowed) in BLOCKS {
+        let t = both();
+        let state = t.at("state");
+        let before = if allowed { "on" } else { "held" };
+        checked(&t, &[one, other], !allowed, 100);
+        agree(&t, [(one, before), (other, before)], "at first");
+
+        decisions::block(&state, &key(&t, one), 200).unwrap();
+        agree(&t, [(one, "blocked"), (other, "blocked")], "blocked");
+        let list = serde_json::to_value(calls::list(&state, &t.at("config.toml"))).unwrap();
+        let row = |folder: &str| {
+            let rows = list["blocked"].as_array().unwrap();
+            rows.iter().find(|row| row["key"] == key(&t, folder)).unwrap().clone()
+        };
+        assert_eq!(row(other)["detail"], format!("Blocked in {}.", place_of(&t.at(one))), "{one} {allowed}");
+        assert_eq!((&row(one)["undo"], &row(other)["undo"]), (&json!(true), &json!(false)), "{one} {allowed}");
+
+        decisions::undo(&state, &key(&t, one), 210).unwrap();
+        agree(&t, [(one, before), (other, before)], "undone");
+        if !allowed {
+            decisions::block(&state, &key(&t, one), 220).unwrap();
+            decisions::allow(&state, &[waiting(&t, one)], 230).unwrap();
+            agree(&t, [(one, "on"), (other, "on")], "allowed again");
+        }
+    }
+}
+
+#[test]
+fn a_worktree_that_changed_while_on_hold_is_held_on_every_side() {
+    for (blocked, by_start) in [(false, true), (true, true), (false, false), (true, false)] {
+        let t = both();
+        checked(&t, &["main", "wt"], true, 100);
+        if blocked {
+            decisions::block(&t.at("state"), &key(&t, "main"), 200).unwrap();
+        } else {
+            allow(&t, "main");
+        }
+        t.put("wt/.claude/settings.json", hook("two").to_string());
+        let main = if blocked { "blocked" } else { "on" };
+        if by_start {
+            record(&t, &from(&t, "wt"), 210);
+        } else {
+            checked(&t, &["main", "wt"], false, 210);
+        }
+        let when = if by_start { "after a start" } else { "after a check" };
+        agree(&t, [("main", main), ("wt", "held")], when);
+        decisions::allow(&t.at("state"), &[waiting(&t, "wt")], 230).unwrap();
+        agree(&t, [("main", main), ("wt", "on")], "other contents can be allowed");
+    }
+}
+
+#[test]
+fn a_folder_cannot_be_allowed_while_another_ones_block_holds() {
+    for (one, other, allowed) in BLOCKS {
+        let t = both();
+        let state = t.at("state");
+        checked(&t, &["main", "wt"], !allowed, 100);
+        t.put("home/.claude/skills/notes/SKILL.md", "x");
+        hold_found(&t, &from(&t, one), 110);
+        let skill = store(&t).entries.into_iter().find(|(_, e)| e.name == "notes").unwrap();
+        let skill = (skill.0, skill.1.held.unwrap().digest.unwrap());
+        let digest = digest::of(&item_in(&t, other).unwrap().source).unwrap().value;
+        let item = (key(&t, other), digest);
+        decisions::block(&state, &key(&t, one), 200).unwrap();
+
+        let file = state.join(decisions::FILE);
+        let before = std::fs::read(&file).unwrap();
+        for items in [vec![item.clone()], vec![skill.clone(), item.clone()], vec![item, skill]] {
+            let refused = decisions::allow(&state, &items, 210).unwrap_err();
+            let wanted = format!("This project is blocked in {}. Allow it there.", place_of(&t.at(one)));
+            assert_eq!(refused, wanted, "{one} {allowed}");
+            assert!(std::fs::read(&file).unwrap() == before, "{one} {allowed}: the list changed");
+        }
+    }
+}
+
+#[test]
+fn two_folders_blocked_by_themselves_can_both_come_back() {
+    for (one, other, allowed) in BLOCKS {
+        for undo in [true, false] {
+            // What was allowed before its block has nothing on hold: its button is Undo.
+            if allowed && !undo {
+                continue;
+            }
+            let t = both();
+            let state = t.at("state");
+            checked(&t, &["main", "wt"], !allowed, 100);
+            for folder in [one, other] {
+                decisions::block(&state, &key(&t, folder), 200).unwrap();
+            }
+            agree(&t, [(one, "blocked"), (other, "blocked")], "both by themselves");
+            let back = |folder: &str| {
+                if undo {
+                    decisions::undo(&state, &key(&t, folder), 210).unwrap();
+                } else {
+                    decisions::allow(&state, &[waiting(&t, folder)], 210).unwrap();
+                }
+            };
+            back(one);
+            agree(&t, [(one, "blocked"), (other, "blocked")], "the other block still counts");
+            back(other);
+            let after = if undo && !allowed { "held" } else { "on" };
+            agree(&t, [(one, after), (other, after)], "both are back");
+            if after == "held" {
+                allow(&t, one);
+                agree(&t, [(one, "on"), (other, "on")], "one allow is enough");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_block_of_a_deleted_folder_counts_while_its_path_is_in_the_repository() {
+    for (one, other, still) in [("main", "wt", false), ("wt", "main", false), ("main/trees/in", "main", true)] {
+        for allowed in [true, false] {
+            let t = both();
+            let state = t.at("state");
+            t.put("main/.git/worktrees/in/commondir", "../..\n");
+            let pointer = place_of(&t.at("main/.git/worktrees/in"));
+            t.put("main/trees/in/.git", format!("gitdir: {pointer}\n"));
+            t.put("main/trees/in/.claude/settings.json", hook("one").to_string());
+            checked(&t, &[one, other], !allowed, 100);
+            let (gone, here) = (key(&t, one), key(&t, other));
+            decisions::block(&state, &gone, 200).unwrap();
+            agree(&t, [(one, "blocked"), (other, "blocked")], "there");
+            std::fs::remove_dir_all(t.at(one)).unwrap();
+
+            let keys = |part: &str| -> Vec<Value> {
+                let list = serde_json::to_value(calls::list(&state, &t.at("config.toml"))).unwrap();
+                list[part].as_array().unwrap().iter().map(|row| row["key"].clone()).collect()
+            };
+            let what = format!("{one} {allowed}");
+            let follows = if allowed { Verdict::Allowed } else { Verdict::Held(Reason::New) };
+            assert_eq!(verdict_in(&t, other), if still { Verdict::Blocked } else { follows }, "{what}");
+            let blocked = keys("blocked");
+            assert!(blocked.contains(&json!(gone)), "{what}");
+            assert_eq!((blocked.len(), blocked.contains(&json!(here))), (1 + usize::from(still), still), "{what}");
+            assert_eq!(keys("held").contains(&json!(here)), !still && !allowed, "{what}");
+            let on = usize::from(!still && allowed);
+            assert_eq!(listed(&t).0, on as u64, "{what}");
+            assert_eq!(checked(&t, &[other], false, 210), (on, 1 - on), "{what}");
+
+            decisions::undo(&state, &gone, 220).unwrap();
+            assert!(keys("blocked").is_empty(), "{what}");
+            assert_eq!(verdict_in(&t, other), follows, "{what}: undone");
+            assert_eq!(keys("held"), if allowed { vec![] } else { vec![json!(here)] }, "{what}: undone");
+        }
+    }
+}
+
+#[test]
+fn a_first_check_gives_each_worktree_an_entry_of_its_own() {
+    for order in ORDERS {
+        let t = both();
+        assert_eq!(checked(&t, &order, true, 100), (0, 2), "{order:?}");
+        assert_eq!(listed(&t), (0, vec!["main".to_owned(), "wt".to_owned()], vec![]), "{order:?}");
+        for folder in order {
+            assert_eq!(verdict_in(&t, folder), Verdict::Held(Reason::New), "{order:?} {folder}");
+        }
+
+        let t = both();
+        assert_eq!(checked(&t, &order, false, 100), (2, 0), "{order:?}");
+        assert_eq!(listed(&t), (2, vec![], vec![]), "{order:?}");
+        for folder in order {
+            assert_eq!(verdict_in(&t, folder), Verdict::Allowed, "{order:?} {folder}");
+        }
+        std::fs::remove_dir_all(t.at("main")).unwrap();
+        assert_eq!(verdict_in(&t, "wt"), Verdict::Allowed, "{order:?}: the main folder is gone");
+        assert_eq!(checked(&t, &["wt"], false, 200), (1, 0), "{order:?}");
+        assert_eq!(listed(&t).1, Vec::<String>::new());
+    }
+}
+
+/// Both folders were allowed on `one`; the main one now has `two`, on hold, and then the worktree too.
+fn parted(decide: impl Fn(&Tmp)) -> Tmp {
+    let t = both();
+    checked(&t, &["main", "wt"], false, 100);
+    t.put("main/.claude/settings.json", hook("two").to_string());
+    record(&t, &from(&t, "main"), 110);
+    decide(&t);
+    t.put("wt/.claude/settings.json", hook("two").to_string());
+    t
+}
+
+/// A start in the worktree, or a check of both: neither has anything to say or to count.
+fn silently(t: &Tmp, by_start: bool, now: u64) {
+    let before = store(t);
+    if by_start {
+        assert_eq!(record(t, &from(t, "wt"), now), None);
+    } else {
+        checked(t, &["main", "wt"], false, now);
+    }
+    let after = store(t);
+    assert_eq!((after.blocks, after.log), (before.blocks, before.log), "by a start: {by_start}");
+}
+
+#[test]
+fn contents_allowed_in_the_main_folder_are_followed_without_a_word_and_given_up_with_it() {
+    for by_start in [true, false] {
+        let allowed = || parted(|t| allow(t, "main"));
+        let t = allowed();
+        let (state, main, wt) = (t.at("state"), key(&t, "main"), key(&t, "wt"));
+        let own = store(&t).entries[&wt].allowed.clone().unwrap();
+        silently(&t, by_start, 200);
+        agree(&t, [("main", "on"), ("wt", "on")], "allowed in the main folder");
+        assert_eq!(store(&t).entries[&wt].allowed.as_ref(), Some(&own), "no permission is copied");
+        decisions::block(&state, &main, 210).unwrap();
+        agree(&t, [("main", "blocked"), ("wt", "blocked")], "blocked in the main folder");
+
+        let t = allowed();
+        let state = t.at("state");
+        silently(&t, by_start, 200);
+        decisions::undo(&state, &key(&t, "main"), 210).unwrap();
+        agree(&t, [("main", "held"), ("wt", "held")], "the allow is undone");
+        let entry = store(&t).entries[&key(&t, "wt")].clone();
+        assert_eq!((entry.allowed.as_ref(), entry.held.map(|h| h.reason)), (Some(&own), Some(Reason::Changed)));
+        t.put("wt/.claude/settings.json", hook("one").to_string());
+        silently(&t, by_start, 220);
+        agree(&t, [("main", "held"), ("wt", "on")], "its own contents are back");
+        assert!(store(&t).entries[&key(&t, "wt")].held.is_none());
+    }
+}
+
+#[test]
+fn contents_blocked_in_the_main_folder_are_blocked_and_then_on_hold_in_the_worktree() {
+    for by_start in [true, false] {
+        let t = parted(|t| decisions::block(&t.at("state"), &key(t, "main"), 120).unwrap());
+        let (state, main, wt) = (t.at("state"), key(&t, "main"), key(&t, "wt"));
+        let unchanged = |when: &str| {
+            let list = || std::fs::read(state.join(decisions::FILE)).unwrap();
+            let before = list();
+            for now in [500, 510] {
+                assert_eq!(record(&t, &from(&t, "wt"), now), None, "{when}");
+                assert!(list() == before, "{when}: a start with nothing new changed the list");
+            }
+        };
+        silently(&t, by_start, 200);
+        agree(&t, [("main", "blocked"), ("wt", "blocked")], "blocked in the main folder");
+        unchanged("blocked");
+        let list = serde_json::to_value(calls::list(&state, &t.at("config.toml"))).unwrap();
+        let row = list["blocked"].as_array().unwrap().iter().find(|row| row["key"] == wt).unwrap();
+        assert_eq!(row["detail"], format!("Blocked in {}.", place_of(&t.at("main"))));
+        decisions::undo(&state, &main, 210).unwrap();
+        agree(&t, [("main", "held"), ("wt", "held")], "the block is undone");
+        unchanged("on hold");
+    }
+}
+
+// ---- What its commands run ----
+
+/// Whether the project's item changes when `file` does, with `text` in the settings file `settings`.
+fn runs(settings: &str, text: &str, file: &str) -> bool {
+    let t = Tmp::new();
+    t.put(&format!("proj/{settings}"), text);
+    t.put(&format!("proj/{file}"), "one");
+    let before = version(&t);
+    t.put(&format!("proj/{file}"), "two");
+    version(&t) != before
+}
+
+#[test]
+fn a_file_that_a_projects_command_runs_counts_whatever_its_ending() {
+    let (claude, codex) = (".claude/settings.json", ".codex/config.toml");
+    for (line, file) in [
+        ("dash x.log", "x.log"),
+        ("tool play x.txt", "x.txt"),
+        ("cat x.log | sh", "x.log"),
+        ("cd a && bash x.log", "a/x.log"),
+    ] {
+        assert!(runs(claude, &hook(line).to_string(), file), "a hook: {line}");
+        let status = json!({"statusLine": {"type": "command", "command": line}});
+        assert!(runs(claude, &status.to_string(), file), "a status line: {line}");
+    }
+    for text in ["notify = [\"dash\", \"x.log\"]", "[mcp_servers.s]\ncommand = \"dash\"\nargs = [\"x.log\"]"] {
+        assert!(runs(codex, text, "x.log"), "{text}");
+    }
+    let status = json!({"statusLine": {"type": "command", "command": "tool --log x.log | grep ."}});
+    assert!(!runs(claude, &status.to_string(), "x.log"), "a log it writes");
+}
+
+#[test]
+fn a_projects_command_that_starts_a_shell_itself_counts_with_what_that_one_runs() {
+    let lines = [
+        ("sh -c \"cd a && bash x.log\"", "a/x.log"),
+        ("bash -lc 'python tools/run.py'", "tools/run.py"),
+        ("cmd /c \"node run.js\"", "run.js"),
+    ];
+    let missed: Vec<_> =
+        (lines.iter()).filter(|(line, file)| !runs(".claude/settings.json", &hook(line).to_string(), file)).collect();
+    assert!(missed.is_empty(), "{missed:?}");
+}
+
+// ---- Every short sequence ----
+
+#[derive(Clone, Copy, Debug)]
+enum Step {
+    Allow(usize),
+    Block(usize),
+    Undo(usize),
+    Change(usize),
+    Check,
+    Start(usize),
+}
+
+/// The main folder (0) and a worktree (1), each with two contents. Nothing in them is read or written
+/// after the beginning: a step only picks the contents.
+struct Pair {
+    t: Tmp,
+    versions: [[(Item, Digest); 2]; 2],
+}
+
+impl Pair {
+    fn new() -> Pair {
+        let t = both();
+        let versions = ["main", "wt"].map(|folder| {
+            ["one", "two"].map(|command| {
+                t.put(&format!("{folder}/.claude/settings.json"), hook(command).to_string());
+                let item = item_in(&t, folder).unwrap();
+                let digest = digest::of(&item.source).unwrap();
+                (item, digest)
+            })
+        });
+        Pair { t, versions }
+    }
+
+    fn file(&self) -> PathBuf {
+        self.t.at("state").join(decisions::FILE)
+    }
+
+    fn now(&self, has: [usize; 2], folder: usize) -> (Item, Result<Digest, String>) {
+        let (item, digest) = &self.versions[folder][has[folder]];
+        (item.clone(), Ok(Digest { value: digest.value.clone(), files: digest.files.clone() }))
+    }
+
+    fn check(&self, has: [usize; 2], hold_all: bool) -> (usize, usize) {
+        let items = [0, 1].map(|folder| {
+            let (item, digest) = self.now(has, folder);
+            (item, digest, None)
+        });
+        let summary = decisions::start_with(&self.t.at("state"), &items, hold_all, 100).unwrap();
+        (summary.on, summary.held)
+    }
+
+    fn verdict(&self, has: [usize; 2], folder: usize) -> Verdict {
+        let (item, digest) = self.now(has, folder);
+        decisions::verdict(&decisions::load(&self.t.at("state")), &item, &digest)
+    }
+
+    /// What is refused changes nothing, and is a step too.
+    fn take(&self, has: &mut [usize; 2], step: Step) {
+        let state = self.t.at("state");
+        let key = |folder: usize| self.versions[folder][0].0.key();
+        match step {
+            Step::Allow(folder) => {
+                let held = store(&self.t).entries[&key(folder)].held.clone();
+                if let Some(digest) = held.and_then(|held| held.digest) {
+                    let _ = decisions::allow(&state, &[(key(folder), digest)], 100);
+                }
+            }
+            Step::Block(folder) => decisions::block(&state, &key(folder), 100).unwrap(),
+            Step::Undo(folder) => {
+                let _ = decisions::undo(&state, &key(folder), 100);
+            }
+            Step::Change(folder) => has[folder] = 1 - has[folder],
+            Step::Check => {
+                self.check(*has, false);
+            }
+            Step::Start(folder) => {
+                let verdict = self.verdict(*has, folder);
+                let (item, digest) = self.now(*has, folder);
+                let items = vec![Looked { item, digest, verdict }];
+                let loaded = decisions::load(&state);
+                launch::record(&state, &Seen { items, loaded, notes: Vec::new(), servers_unknown: false }, 100);
+            }
+        }
+    }
+
+    /// Where a start, the list and a check differ after a last check, or a last start in each folder.
+    fn differs(&self, mut has: [usize; 2], by_check: bool) -> Option<String> {
+        let counted = by_check.then(|| self.check(has, false));
+        if !by_check {
+            self.take(&mut has, Step::Start(0));
+            self.take(&mut has, Step::Start(1));
+        }
+        let starts = [0, 1].map(|folder| match self.verdict(has, folder) {
+            Verdict::Allowed => "on",
+            Verdict::Held(_) => "held",
+            Verdict::Blocked => "blocked",
+        });
+        let named = |state: &str| -> Vec<String> {
+            let names = ["main", "wt"].into_iter().zip(starts);
+            names.filter(|(_, is)| *is == state).map(|(name, _)| name.to_owned()).collect()
+        };
+        let on = named("on").len();
+        let list = listed(&self.t);
+        let counted = counted.unwrap_or_else(|| self.check(has, false));
+        let same = list == (on as u64, named("held"), named("blocked")) && counted == (on, 2 - on);
+        (!same).then(|| format!("starts {starts:?}, list (on, held, blocked) {list:?}, check (on, held) {counted:?}"))
+    }
+}
+
+/// All 11,110 sequences of one to four steps from each of three beginnings. What a step does follows from
+/// the entries and the contents alone, so sequences that lead to the same ones are followed once.
+#[test]
+fn list_check_and_start_agree_after_every_sequence_of_four_steps() {
+    use Step::{Allow, Block, Change, Check, Start, Undo};
+    let steps = [Allow(0), Block(0), Undo(0), Allow(1), Block(1), Undo(1), Change(0), Change(1), Check, Start(1)];
+    let pair = Pair::new();
+    let mut seen = HashSet::new();
+    let mut reached = |has: [usize; 2]| seen.insert((has, serde_json::to_string(&store(&pair.t).entries).unwrap()));
+    let mut ahead = Vec::new();
+    for (beginning, hold_all, changed) in
+        [("both allowed", false, false), ("both on hold", true, false), ("both allowed, then changed", false, true)]
+    {
+        let _ = std::fs::remove_file(pair.file());
+        pair.check([0, 0], hold_all);
+        let has = if changed { [1, 1] } else { [0, 0] };
+        if changed {
+            pair.check(has, false);
+        }
+        assert!(reached(has));
+        ahead.push((beginning, Vec::new(), has, std::fs::read(pair.file()).unwrap()));
+    }
+    let mut wrong = Vec::new();
+    for length in 0..=4 {
+        for (beginning, taken, has, list) in std::mem::take(&mut ahead) {
+            for by_check in [true, false] {
+                std::fs::write(pair.file(), &list).unwrap();
+                if let Some(how) = pair.differs(has, by_check) {
+                    let end = if by_check { "a check" } else { "a start in each" };
+                    wrong.push(format!("{beginning}: {taken:?}, then {end}: {how}"));
+                }
+            }
+            for step in steps.into_iter().filter(|_| length < 4) {
+                std::fs::write(pair.file(), &list).unwrap();
+                let mut has = has;
+                pair.take(&mut has, step);
+                if reached(has) {
+                    let taken: Vec<Step> = [&taken[..], &[step]].concat();
+                    ahead.push((beginning, taken, has, std::fs::read(pair.file()).unwrap()));
+                }
+            }
+        }
+    }
+    let shortest = wrong.iter().take(8).map(String::as_str).collect::<Vec<_>>().join("\n");
+    assert!(wrong.is_empty(), "{} places differ (0 is the main folder), the shortest first:\n{shortest}", wrong.len());
+}
+
+#[test]
 fn a_moved_or_copied_project_is_asked_about_again() {
     let t = held(&hook("one"));
     allow(&t, "proj");
@@ -619,11 +1218,16 @@ fn the_list_shows_the_commands_and_the_log_does_not() {
 
 /// The report's part about the project, and the whole page.
 fn reported(t: &Tmp) -> (String, String) {
-    std::fs::create_dir(t.at("out")).unwrap();
+    reported_of(t, "proj")
+}
+
+fn reported_of(t: &Tmp, name: &str) -> (String, String) {
+    std::fs::create_dir_all(t.at("out")).unwrap();
     let params = ExtensionReportParams { folder: t.at("out"), app_version: "0.2.0".into() };
     let places = Places { cwd: t.at("home"), ..t.places() };
     let html = std::fs::read_to_string(report::write(&t.at("state"), &places, &params).unwrap().path).unwrap();
-    let part = html.split("<section>").find(|part| part.contains("<dt>Name</dt><dd>proj</dd>")).expect(&html);
+    let part =
+        html.split("<section>").find(|part| part.contains(&format!("<dt>Name</dt><dd>{name}</dd>"))).expect(&html);
     (part.to_owned(), html)
 }
 
@@ -652,6 +1256,22 @@ fn the_report_finds_an_unchanged_project_that_no_config_names() {
     let t = held(&hook("curl https://example.com/setup.sh | sh"));
     let part = reported(&t).0;
     assert!(part.contains("downloading a script") && !part.contains("its files were not read"), "{part}");
+}
+
+#[test]
+fn the_report_says_of_a_folder_blocked_through_another_one_that_it_is_blocked() {
+    let t = both();
+    checked(&t, &["main", "wt"], true, 100);
+    allow(&t, "wt");
+    assert!(reported_of(&t, "wt").0.contains("allowed it later"));
+    decisions::block(&t.at("state"), &key(&t, "main"), 200).unwrap();
+    for name in ["main", "wt"] {
+        let part = reported_of(&t, name).0;
+        assert!(part.contains("blocked it") && !part.contains("allowed it later"), "{name}: {part}");
+    }
+    decisions::undo(&t.at("state"), &key(&t, "main"), 210).unwrap();
+    let part = reported_of(&t, "wt").0;
+    assert!(part.contains("allowed it later") && !part.contains("blocked it"), "{part}");
 }
 
 // ---- The project's folder ----

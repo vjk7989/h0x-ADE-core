@@ -168,6 +168,8 @@ pub fn record(state: &Path, seen: &Seen, now: u64) -> Option<String> {
         Loaded::Ready(store) => store,
     };
     let (mut held, mut back, mut late) = (Vec::new(), Vec::new(), Vec::new());
+    // Projects that another folder decides, with other contents than their entry records.
+    let mut moved = Vec::new();
     // Allowed entries that another agent turns out to load too.
     let mut wider = Vec::new();
     for looked in &seen.items {
@@ -178,21 +180,33 @@ pub fn record(state: &Path, seen: &Seen, now: u64) -> Option<String> {
         }
         match looked.verdict {
             Verdict::Held(reason) => held.push((&looked.item, &looked.digest, reason)),
-            Verdict::Allowed => {
+            verdict => {
                 let key = looked.item.key();
                 let Some(entry) = store.entries.get(&key) else { continue };
-                if entry.agent.with(looked.item.agent()) != entry.agent {
+                if verdict == Verdict::Allowed && entry.agent.with(looked.item.agent()) != entry.agent {
                     wider.push((key.clone(), looked.item.agent()));
                 }
-                if entry.held.is_some() {
-                    back.push(key);
+                let now_is = looked.digest.as_ref().ok().map(|d| &d.value);
+                // Its own allowed contents are back; another folder's leave the hold.
+                if verdict == Verdict::Allowed && entry.allowed.as_ref() == now_is {
+                    if entry.held.is_some() {
+                        back.push(key);
+                    }
+                } else if looked.item.kind == Kind::Project && now_is.is_some() {
+                    let recorded = entry.held.as_ref().map_or(entry.allowed.as_ref(), |h| h.digest.as_ref());
+                    if recorded != now_is {
+                        moved.push((&looked.item, &looked.digest));
+                    }
                 }
             }
-            Verdict::Blocked => {}
         }
     }
     let allowed: Vec<&Item> = seen.items.iter().filter(|l| l.verdict == Verdict::Allowed).map(|l| &l.item).collect();
     let mut said = None;
+    // Silent, and only when there is something new to record.
+    if !moved.is_empty() {
+        let _ = decisions::follow(state, &moved, now);
+    }
     if !held.is_empty() || !back.is_empty() {
         said = match decisions::hold(state, &held, &back, now) {
             Ok(new) => {

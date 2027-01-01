@@ -548,7 +548,7 @@ Look at everything now; what changed or looks risky goes on hold
 Usage: h0x-core extensions start [OPTIONS]
 
 Options:
-      --hold-all  New items go on hold too, instead of being allowed as they are
+      --hold-all  On the first check, new items go on hold too, instead of being allowed as they are
       --json      JSON output even in a terminal
   -h, --help      Print help
 ```

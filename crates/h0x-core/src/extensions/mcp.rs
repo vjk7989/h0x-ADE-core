@@ -316,9 +316,12 @@ pub(super) fn fingerprint_text(entry: &Map<String, Value>) -> String {
 /// Programs whose first plain word says what they run.
 const RUNNERS: &[&str] = &[
     "node",
+    "nodejs",
     "bun",
     "deno",
     "py",
+    "pyw",
+    "pythonw",
     "uv",
     "uvx",
     "npx",
@@ -339,6 +342,25 @@ const RUNNERS: &[&str] = &[
     "env",
     "tsx",
     "ts-node",
+    "python",
+    "pypy",
+    "dash",
+    "ash",
+    "ksh",
+    "fish",
+    "csh",
+    "tcsh",
+    "osascript",
+    "cscript",
+    "wscript",
+    "Rscript",
+    "rscript",
+    "julia",
+    "tclsh",
+    "luajit",
+    "groovy",
+    "elixir",
+    "dotnet",
 ];
 const SUBCOMMANDS: &[&str] = &["run", "exec", "dlx", "x", "tool", "start", "/c", "/s", "/d"];
 /// Flags whose value is a folder the program runs from.
@@ -356,7 +378,10 @@ const VALUE_FLAGS: &[&str] = &[
     "-cp",
     "-classpath",
 ];
-const DATA: &[&str] = &["db", "db3", "sqlite", "sqlite3", "duckdb", "log", "csv", "tsv", "parquet", "md", "txt", "pdf"];
+const DATA: &[&str] = &["db", "db3", "sqlite", "sqlite3", "duckdb", "log", "csv", "tsv", "parquet", "pdf"];
+
+/// Each is a word by itself when a line is cut.
+const OPERATORS: &str = ";&|<>()`\n";
 
 /// What a word may name and still count as the server's contents.
 #[derive(Clone, Copy, PartialEq)]
@@ -365,18 +390,27 @@ enum Takes {
     Path,
     /// A file or a folder.
     Any,
-    /// A file that is not data the server works on.
+    /// A file.
     Code,
 }
 
+/// A version at the end of the name does not matter.
 fn runner(word: &str) -> bool {
     let name = Path::new(word).file_name().and_then(|name| name.to_str()).unwrap_or_default();
     let mut name = if cfg!(windows) { name.to_ascii_lowercase() } else { name.to_owned() };
     if let Some(bare) = name.strip_suffix(".exe").or_else(|| name.strip_suffix(".cmd")) {
         name = bare.to_owned();
     }
-    let python = name.strip_prefix("python").is_some_and(|v| v.chars().all(|c| c.is_ascii_digit() || c == '.'));
-    python || RUNNERS.contains(&name.as_str())
+    RUNNERS.contains(&name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.'))
+}
+
+/// Whether the line hands a file to a runner, with `<` or a pipe.
+fn fed(line: &str) -> bool {
+    let piped = line.split('|').skip(1).any(|after| {
+        let after = after.split([';', '&']).next().unwrap_or_default();
+        words(after).iter().any(|word| runner(word))
+    });
+    piped || line.contains('<')
 }
 
 fn data(path: &Path) -> bool {
@@ -394,16 +428,16 @@ fn line_words(places: &Places, cwd: &Path, entry: &Map<String, Value>, key: &str
 
 /// The words of `command` and `args` after the program, and what each may name. A runner's words
 /// count whatever they are, up to and including the one that says what it runs.
-fn arguments<'a>(program: &str, rest: &'a [String]) -> Vec<(&'a str, Takes)> {
+fn arguments<'a>(program: &str, rest: &[&'a str]) -> Vec<(&'a str, Takes)> {
     let mut named = Vec::new();
     let mut open = runner(program);
     let mut env = Path::new(program).file_stem().is_some_and(|name| name.eq_ignore_ascii_case("env"));
     let mut before = program;
-    for word in rest {
+    for &word in rest {
         let flag = word.starts_with('-');
         let (name, value) = match word.split_once('=') {
             Some((name, value)) if flag => (name, Some(value)),
-            _ => (word.as_str(), None),
+            _ => (word, None),
         };
         let folder = FOLDER_FLAGS.contains(&before);
         if !open {
@@ -440,20 +474,25 @@ fn arguments<'a>(program: &str, rest: &'a [String]) -> Vec<(&'a str, Takes)> {
 fn files(places: &Places, cwd: &Path, entry: &Map<String, Value>) -> (Vec<PathBuf>, bool) {
     // The paths are part of the fingerprint: the same through a link.
     let cwd = &PathBuf::from(place_of(cwd));
-    let mut run: Vec<String> = Vec::new();
-    for word in line_words(places, cwd, entry, "command").into_iter().chain(args(entry).map(str::to_owned)) {
-        let line = run.last().is_some_and(|flag| {
-            matches!(flag.as_str(), "-c" | "-lc")
-                || flag.eq_ignore_ascii_case("/c")
-                || flag.eq_ignore_ascii_case("-command")
-        });
-        if line { run.extend(shell_line(&word, places, cwd)) } else { run.push(word) }
+    let mut line = line_words(places, cwd, entry, "command");
+    line.extend(args(entry).map(str::to_owned));
+    let words = pieces(line, places, cwd);
+    let ran = ran(&words);
+    let mut run: Vec<&str> = Vec::new();
+    for (at, (word, _)) in words.iter().enumerate() {
+        // What the line only writes to changes with every run.
+        let written = at > 0 && words[at - 1].0 == ">";
+        if !written && !OPERATORS.contains(word.as_str()) {
+            run.push(word);
+        }
     }
     let helper = line_words(places, cwd, entry, "headersHelper");
+    let command = entry.get("command").and_then(Value::as_str);
+    let fed = fed(&command.into_iter().chain(args(entry)).collect::<Vec<_>>().join(" "));
 
     // Each word, what it may name, and whether it is the program to run.
     let mut candidates: Vec<(&str, Takes, bool)> = Vec::new();
-    if let Some((program, rest)) = run.split_first() {
+    if let Some((&program, rest)) = run.split_first() {
         candidates.push((program, Takes::Path, true));
         candidates.extend(arguments(program, rest).into_iter().map(|(word, takes)| (word, takes, false)));
     }
@@ -477,7 +516,7 @@ fn files(places: &Places, cwd: &Path, entry: &Map<String, Value>) -> (Vec<PathBu
         }
         let path = Path::new(&word);
         let full = if path.is_absolute() { path.to_path_buf() } else { cwd.join(path) };
-        let code = takes != Takes::Code || !data(&full);
+        let code = fed || takes == Takes::Path || ran.contains(raw) || !data(&full);
         let named = match std::fs::metadata(&full) {
             Ok(meta) if meta.is_file() => code,
             Ok(meta) => {
@@ -501,37 +540,67 @@ fn files(places: &Places, cwd: &Path, entry: &Map<String, Value>) -> (Vec<PathBu
     (files.into_iter().collect(), from_cwd)
 }
 
-/// The words of the one argument that holds a shell's command line. A file named after `cd` is
-/// looked for in that folder; with no such file the folder itself counts.
-fn shell_line(line: &str, places: &Places, cwd: &Path) -> Vec<String> {
-    let mut folder: Option<String> = None;
-    let mut out: Vec<String> = Vec::new();
-    let mut found = false;
-    for word in split(line, |c| c.is_whitespace() || matches!(c, ';' | '&' | '|')) {
+/// Every word of the line, and whether it is the first one of the text it was cut out of. A word
+/// that names nothing is cut again, for shells inside shells. A file named after `cd` is looked for
+/// in that folder; with no such file the folder itself counts.
+fn pieces(line: Vec<String>, places: &Places, cwd: &Path) -> Vec<(String, bool)> {
+    let there = |word: &str| cwd.join(expand(word, &places.home, cwd));
+    let mut left: Vec<(String, bool)> = line.into_iter().enumerate().map(|(at, word)| (word, at == 0)).rev().collect();
+    let mut out: Vec<(String, bool)> = Vec::new();
+    let (mut folder, mut found) = (None::<String>, false);
+    while let Some((word, first)) = left.pop() {
         let moved = folder.as_ref().map(|folder| format!("{folder}/{word}"));
-        let there = moved
-            .filter(|moved| !Path::new(&word).is_absolute() && cwd.join(expand(moved, &places.home, cwd)).is_file());
-        if out.last().is_some_and(|before| before == "cd") {
+        let moved = moved.filter(|moved| !Path::new(&word).is_absolute() && there(moved).is_file());
+        let path = word.split_once('=').filter(|_| word.starts_with('-')).map_or(word.as_str(), |(_, value)| value);
+        if moved.is_none() && !there(path).exists() {
+            let cut = split(&word, OPERATORS);
+            if cut != [word.as_str()] {
+                left.extend(cut.into_iter().enumerate().map(|(at, word)| (word, at == 0)).rev());
+                continue;
+            }
+        }
+        if out.last().is_some_and(|(before, _)| before == "cd") {
             if word.eq_ignore_ascii_case("/d") {
                 continue;
             }
             folder = Some(word.clone());
         }
-        found |= there.is_some();
-        out.push(there.unwrap_or(word));
+        found |= moved.is_some();
+        out.push((moved.unwrap_or(word), first));
     }
     if let Some(folder) = folder.filter(|_| !found) {
-        out.extend(["--cwd".to_owned(), folder]);
+        out.extend([("--cwd".to_owned(), false), (folder, false)]);
     }
     out
 }
 
-/// The words of a command line, quotes taken off. Backslashes stay: they are Windows paths.
-fn words(line: &str) -> Vec<String> {
-    split(line, char::is_whitespace)
+/// The words that something on the line runs: where a command starts, or after a runner.
+fn ran(words: &[(String, bool)]) -> BTreeSet<&str> {
+    let mut ran = BTreeSet::new();
+    let (mut before, mut runs) = ("", false);
+    for (word, first) in words {
+        let start = *first || matches!(before, ";" | "&" | "|" | "(" | ")" | "`" | "\n");
+        if start || runs {
+            ran.insert(word.as_str());
+            ran.extend(word.split_once('=').map(|(_, value)| value));
+        }
+        if !word.starts_with('-') {
+            // `--lang python` names no program; `.` and `source` are the shell's own.
+            let value = !start && before.len() > 2 && before.starts_with("--");
+            runs = runner(word) && !value || start && matches!(word.as_str(), "." | "source");
+        }
+        before = word;
+    }
+    ran
 }
 
-fn split(line: &str, ends: impl Fn(char) -> bool) -> Vec<String> {
+/// The words of a command line, quotes taken off. Backslashes stay: they are Windows paths.
+fn words(line: &str) -> Vec<String> {
+    split(line, "")
+}
+
+/// Words end at blanks; each character of `alone` is a word by itself.
+fn split(line: &str, alone: &str) -> Vec<String> {
     let mut words = Vec::new();
     let mut word = String::new();
     let mut quote = None;
@@ -539,9 +608,12 @@ fn split(line: &str, ends: impl Fn(char) -> bool) -> Vec<String> {
         match quote {
             Some(open) if c == open => quote = None,
             None if c == '"' || c == '\'' => quote = Some(c),
-            None if ends(c) => {
+            None if c.is_whitespace() || alone.contains(c) => {
                 if !word.is_empty() {
                     words.push(std::mem::take(&mut word));
+                }
+                if alone.contains(c) {
+                    words.push(c.to_string());
                 }
             }
             _ => word.push(c),

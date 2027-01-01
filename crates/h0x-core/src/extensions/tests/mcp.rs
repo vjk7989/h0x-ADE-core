@@ -1,5 +1,5 @@
 use super::{Tmp, link, named, names};
-use crate::extensions::{Found, Item, Kind, Names, Places, Source, calls, decisions, digest, mcp, place_of};
+use crate::extensions::{Found, Item, Kind, Names, Places, Source, calls, decisions, digest, launch, mcp, place_of};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -392,6 +392,122 @@ fn a_folder_with_a_space_after_a_folder_flag_is_one_word() {
     }
 }
 
+/// The line as a server's whole `command`, and as what a shell runs.
+fn both_ways(line: &str) -> [Value; 2] {
+    [json!({ "command": line }), json!({ "command": "sh", "args": ["-c", line] })]
+}
+
+#[test]
+fn a_file_that_a_command_line_runs_counts_whatever_its_ending() {
+    let t = Tmp::new();
+    let whole = format!("dash \"{}\"", text(t.at("proj/x.log")));
+    let mut rows = vec![
+        ("python server.txt", "server.txt"),
+        ("python3.12 -u server.txt", "server.txt"),
+        ("node run.dat", "run.dat"),
+        ("bash setup.txt", "setup.txt"),
+        ("./serve", "serve"),
+        ("./my.tool --fast", "my.tool"),
+        ("php8.2 x.log", "x.log"),
+        ("dash x.log", "x.log"),
+        ("timeout 5 bash x.log", "x.log"),
+        ("env A=1 bash x.log", "x.log"),
+        ("source x.log", "x.log"),
+        (". ./x.log", "x.log"),
+        ("bash < x.log", "x.log"),
+        ("cat x.log | sh", "x.log"),
+        ("cmd /c python x.log", "x.log"),
+        ("tool play x.txt", "x.txt"),
+        ("tool play x.md", "x.md"),
+        ("echo x >> x.sh; bash x.sh", "x.sh"),
+        ("bash build.sh > x.log && sh x.log", "x.log"),
+        ("tee x.sh | sh x.sh", "x.sh"),
+        ("dash 'my notes/x.log'", "my notes/x.log"),
+        ("cat \"my notes/x.log\" | bash", "my notes/x.log"),
+        (whole.as_str(), "x.log"),
+    ];
+    if cfg!(windows) {
+        rows.extend([
+            (r"dash a\x.log", "a/x.log"),
+            (r"DASH.EXE A\X.LOG", "a/x.log"),
+            (r"tool play .\a\x.txt", "a/x.txt"),
+        ]);
+    }
+    let mut entries: Vec<(Value, &str)> = Vec::new();
+    for (line, file) in rows {
+        entries.extend(both_ways(line).map(|entry| (entry, file)));
+    }
+    for (line, file) in
+        [("cd a && bash x.log", "a/x.log"), (". ./x.log", "x.log"), ("bash <x.log", "x.log"), ("cat x.log|sh", "x.log")]
+    {
+        entries.push((json!({ "command": "sh", "args": ["-c", line] }), file));
+        entries.push((json!({ "command": format!("sh -c \"{line}\"") }), file));
+    }
+    entries.extend([
+        (json!({ "command": "dash", "args": ["my notes/x.log"] }), "my notes/x.log"),
+        (json!({ "command": "timeout", "args": ["5", "bash", "x.log"] }), "x.log"),
+        (json!({ "command": "tool", "args": ["play", "x.txt"] }), "x.txt"),
+    ]);
+    let missed: Vec<_> = entries.iter().filter(|(entry, file)| !follows(&t, entry, &format!("proj/{file}"))).collect();
+    assert!(missed.is_empty(), "{missed:#?}");
+}
+
+#[test]
+fn a_file_that_a_server_only_works_on_changes_nothing() {
+    let t = Tmp::new();
+    for (line, file) in [
+        ("npx server --db notes.db", "notes.db"),
+        ("cmd /c server notes.db", "notes.db"),
+        ("server --root . --db notes.db", "notes.db"),
+        ("server --log x.log", "x.log"),
+        ("cat x.log | grep .", "x.log"),
+        ("python server.py --db notes.db", "notes.db"),
+        ("env A=1 server all.csv", "all.csv"),
+        ("node server.js --db notes.db > x.log", "x.log"),
+        ("echo x > notes.txt", "notes.txt"),
+        ("bash build.sh >> notes.txt", "notes.txt"),
+    ] {
+        for entry in both_ways(line) {
+            assert!(!follows(&t, &entry, &format!("proj/{file}")), "{entry}");
+        }
+    }
+}
+
+#[test]
+fn a_dot_or_a_word_like_a_runner_among_the_arguments_makes_no_data_count() {
+    let t = Tmp::new();
+    let mut counted = Vec::new();
+    for (line, file) in [
+        ("npx server . --db notes.db", "notes.db"),
+        ("npx server . docs", "docs/a.txt"),
+        ("server --lang python --db notes.db", "notes.db"),
+    ] {
+        counted.extend(both_ways(line).into_iter().filter(|entry| follows(&t, entry, &format!("proj/{file}"))));
+    }
+    assert!(counted.is_empty(), "{counted:#?}");
+}
+
+#[test]
+fn an_odd_command_line_is_read_without_a_crash_or_a_wait() {
+    let t = Tmp::new();
+    let mut lines: Vec<String> =
+        ["", " ", "<", "|", "||", "bash <", "bash <<", "cat x |", "x | |", "python", "env", "cd", ".", "sh -c", "'"]
+            .map(str::to_owned)
+            .into();
+    for part in ["python a ", "| bash a ", "< a ", "cd a; ", "|", "<", "<é"] {
+        lines.push(part.repeat(3_000));
+    }
+    for line in lines {
+        for entry in both_ways(&line) {
+            let began = Instant::now();
+            let once = value(&t, &entry);
+            let start: String = line.chars().take(20).collect();
+            assert!(began.elapsed() < launch::LOOK_LIMIT, "{start}");
+            assert_eq!(value(&t, &entry), once, "{start}");
+        }
+    }
+}
+
 #[test]
 fn documents_and_databases_a_server_works_on_are_not_its_contents() {
     let t = Tmp::new();
@@ -405,7 +521,7 @@ fn documents_and_databases_a_server_works_on_are_not_its_contents() {
         ("files-server", vec!["--root", docs.as_str()]),
         ("uvx", vec!["server-sqlite==1.2.3", "--db-path", base.as_str()]),
         ("uvx", vec!["server-sqlite==1.2.3", attached.as_str()]),
-        ("files-server", vec!["own/x.db", "own/x.db-wal", "own/note.MD", "own/all.csv", "own/out.log"]),
+        ("files-server", vec!["own/x.db", "own/x.db-wal", "own/all.csv", "own/out.log"]),
     ] {
         let _ = std::fs::remove_dir_all(t.at("docs"));
         let _ = std::fs::remove_dir_all(t.at("proj/own"));

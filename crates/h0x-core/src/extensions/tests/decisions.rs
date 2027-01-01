@@ -140,11 +140,17 @@ fn a_second_start_keeps_decisions_and_holds_what_changed() {
         (skill("later"), version("1"), None),
     ];
     let summary = start(&state, &second, 3).unwrap();
-    assert_eq!(summary, Summary { skills: 5, on: 3, held: 2, ..Summary::default() });
+    assert_eq!(summary, Summary { skills: 5, on: 2, held: 3, ..Summary::default() });
     let verdicts: Vec<Verdict> = second.iter().map(|(item, contents, _)| now(&state, item, contents)).collect();
     assert_eq!(
         verdicts,
-        [Verdict::Allowed, Verdict::Held(Reason::Changed), Verdict::Blocked, Verdict::Allowed, Verdict::Allowed]
+        [
+            Verdict::Allowed,
+            Verdict::Held(Reason::Changed),
+            Verdict::Blocked,
+            Verdict::Allowed,
+            Verdict::Held(Reason::New)
+        ]
     );
     let held = entry(&state, &second[1].0).held.unwrap();
     assert_eq!((held.reason, held.changed.as_slice()), (Reason::Changed, &["SKILL.md".to_owned()][..]));
@@ -417,7 +423,6 @@ fn the_log_has_no_command_value_or_finding_text() {
 #[test]
 fn a_long_file_list_is_not_kept_and_few_changed_names_are() {
     let t = Tmp::new();
-    let state = t.at("state");
     let names: Vec<String> = (0..201).map(|n| format!("f{n:03}")).collect();
     let all = |hash: &str, count: usize| {
         let files: Vec<(&str, &str)> = names[..count].iter().map(|name| (name.as_str(), hash)).collect();
@@ -425,6 +430,7 @@ fn a_long_file_list_is_not_kept_and_few_changed_names_are() {
     };
     for (name, count, kept, changed) in [("most", 200, 200, 20), ("over", 201, 0, 0)] {
         let item = skill(name);
+        let state = t.at(name);
         start(&state, &[(skill(name), all("1", count), None)], 1).unwrap();
         assert_eq!(entry(&state, &item).files.len(), kept);
         assert_eq!(now(&state, &item, &all("1", count)), Verdict::Allowed);
@@ -488,9 +494,12 @@ fn a_file_that_cannot_be_used_allows_nothing_and_is_kept() {
             );
             continue;
         }
-        // Switching on starts afresh beside it.
-        start(state, &[(skill("a"), version("1"), None)], 5).unwrap();
-        assert_eq!(now(state, &a, &version("1")), Verdict::Allowed, "{name}");
+        // A new list is made beside it, and what was decided in the lost one is not known any more.
+        for time in [5, 6] {
+            let summary = start(state, &[(skill("a"), version("1"), None)], time).unwrap();
+            assert_eq!((summary.on, summary.held), (0, 1), "{name}");
+            assert_eq!(now(state, &a, &version("1")), Verdict::Held(Reason::New), "{name}");
+        }
         assert!(fs::read(state.join(format!("{FILE}.broken-5"))).unwrap() == bytes, "{name}");
     }
 }
@@ -724,6 +733,45 @@ fn every_item_read_at_the_same_time_keeps_its_own_digest() {
             "{}",
             looked.item.name
         );
+    }
+}
+
+#[test]
+fn after_a_first_check_that_found_nothing_all_that_comes_waits() {
+    for hold_all in [false, true] {
+        let t = Tmp::new();
+        let state = t.at("state");
+        assert_eq!(start_with(&state, &[], hold_all, 1).unwrap(), Summary::default());
+        let mut brought = skill("brought");
+        brought.project = true;
+        let items = [
+            (skill("new"), version("1"), None),
+            (item(Kind::Plugin, "new"), version("1"), None),
+            (item(Kind::Mcp, "new"), version("1"), None),
+            (item(Kind::Agent, "new"), version("1"), None),
+            (item(Kind::Project, "new"), version("1"), None),
+            (skill("red"), version("1"), Some("looks red".to_owned())),
+            (skill("unread"), unread(), None),
+            (skill("too big"), sizes("1"), None),
+            (brought, version("1"), None),
+        ];
+        let [new, red, unchecked] = [Reason::New, Reason::Flagged, Reason::Unchecked];
+        let reasons = [new, new, new, new, new, red, unchecked, unchecked];
+        for time in [2, 3] {
+            let summary = start(&state, &items, time).unwrap();
+            assert_eq!(summary, Summary { skills: 4, plugins: 1, servers: 1, on: 0, held: 8 });
+            for ((item, contents, _), reason) in items.iter().zip(reasons) {
+                let entry = entry(&state, item);
+                assert_eq!(now(&state, item, contents), Verdict::Held(reason), "{}", item.key());
+                assert_eq!((entry.allowed, entry.held.map(|h| (h.reason, h.time))), (None, Some((reason, 2))));
+            }
+            assert_eq!(ready(&state).entries.len(), 8, "what a project brought waits for its start");
+        }
+
+        // Taken off hold without a decision, it is still new.
+        hold(&state, &[], &[items[0].0.key()], 4).unwrap();
+        assert_eq!(start(&state, &items, 5).unwrap().held, 8);
+        assert_eq!(now(&state, &items[0].0, &items[0].1), Verdict::Held(Reason::New));
     }
 }
 

@@ -1,6 +1,6 @@
 //! The report of blocked items: one HTML file, made from the block log. Sends nothing.
 
-use super::decisions::{self, Action, Line, Loaded, Reason, Store};
+use super::decisions::{self, Action, Line, Loaded, Reason, Store, Verdict};
 use super::plugins::read_start;
 use super::{Item, Kind, Places, Source, UNSEEN, calls, codex, digest, key_of, launch, mcp, project};
 use crate::bridge::redact;
@@ -666,7 +666,8 @@ fn html(places: &Places, store: Option<&Store>, app_version: &str) -> String {
         }
         if let Some(entry) = entry {
             let on_hold = entry.held.as_ref().is_some_and(|h| h.digest.as_deref() == *logged);
-            if entry.blocked {
+            let there = store.and_then(|s| decisions::elsewhere(s, entry));
+            if entry.blocked || matches!(there, Some((Verdict::Blocked, _))) {
                 did.push("blocked it".to_owned());
             } else if lines.iter().any(|l| l.reason != Reason::Tool)
                 && entry.reviewed
