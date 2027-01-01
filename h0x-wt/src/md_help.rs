@@ -662,7 +662,7 @@ mod tests {
     fn test_render_markdown_in_help_console_strips_dollar() {
         // Console blocks strip `$ ` for copy-paste; web docs keep it
         let result = render_markdown_in_help("```console\n$ h0x-wt step deploy\n$ h0x-wt list\n```");
-        let stripped = ansi_str::AnsiStr::ansi_strip(&result);
+        let stripped = h0x_wt::styling::AnsiStrip::ansi_strip(&*result);
         assert!(
             !stripped.contains("$ "),
             "terminal output should not contain '$ ' prompt: {stripped}"

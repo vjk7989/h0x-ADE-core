@@ -934,7 +934,7 @@ fn load_project_aliases_silent(repo: &Repository) -> Option<BTreeMap<String, Com
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ansi_str::AnsiStr;
+    use h0x_wt::styling::AnsiStrip;
 
     /// Parse with an explicit `referenced_vars` set. Tests build the set
     /// directly to exercise routing without needing a full template fixture.

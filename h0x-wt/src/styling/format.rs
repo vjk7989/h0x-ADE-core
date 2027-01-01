@@ -749,7 +749,7 @@ mod tests {
     #[test]
     #[cfg(feature = "syntax-highlighting")]
     fn test_template_vars_inside_quotes_restored() {
-        use ansi_str::AnsiStr;
+        use crate::styling::AnsiStrip;
 
         let cmd = r#"if [ "{{ target }}" = "main" ]; then git pull && git push; fi"#;
         let result = format_bash_with_gutter_at_width(cmd, 120, LineFit::Wrap);
@@ -805,7 +805,7 @@ mod tests {
     #[test]
     #[cfg(feature = "syntax-highlighting")]
     fn test_content_containing_placeholder_substring_is_preserved() {
-        use ansi_str::AnsiStr;
+        use crate::styling::AnsiStrip;
 
         // Path with `WTC` embedded (the actual failure shape seen on Windows CI).
         let path = r"D:\tmp\.tmpOuiWTC\repo/../repo.feature";

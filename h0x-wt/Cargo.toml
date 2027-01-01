@@ -64,7 +64,6 @@ required-features = ["cli"]
 anyhow = "1.0.102"
 anstream = "1.0"
 anstyle = "1.0.13"
-ansi-str = "0.9"
 color-print = "0.3.7"
 askama = { version = "0.16", default-features = false, features = ["derive", "std"] }
 # Floor is 0.4.31, not 0.4: `DateTime::from_timestamp` (utils.rs, statusline.rs,

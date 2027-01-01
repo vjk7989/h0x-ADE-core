@@ -665,7 +665,7 @@ mod tests {
     use super::super::model::PositionMask;
     use super::*;
     use crate::commands::list::layout::DiffDisplayConfig;
-    use ansi_str::AnsiStr;
+    use h0x_wt::styling::AnsiStrip;
     use insta::assert_snapshot;
     use std::path::PathBuf;
     use h0x_wt::styling::{ADDITION, DELETION};

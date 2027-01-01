@@ -2064,7 +2064,7 @@ pub fn with_scope_note(message: String, other_description: &str, key: &str) -> S
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ansi_str::AnsiStr;
+    use crate::styling::AnsiStrip;
     use insta::assert_snapshot;
 
     /// `USER_ONLY_COMMIT_GENERATION_PATHS` must stay in sync with

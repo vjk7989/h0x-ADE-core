@@ -373,7 +373,7 @@ fn format_entry_with_routing(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ansi_str::AnsiStr;
+    use h0x_wt::styling::AnsiStrip;
 
     fn cfg_from_toml(toml_str: &str) -> CommandConfig {
         #[derive(serde::Deserialize)]

@@ -149,7 +149,12 @@ pub trait AnsiStrip {
 
 impl AnsiStrip for str {
     fn ansi_strip(&self) -> Cow<'_, str> {
-        ansi_str::AnsiStr::ansi_strip(self)
+        let mut parts = anstream::adapter::strip_str(self);
+        match parts.next() {
+            None => Cow::Borrowed(""),
+            Some(first) if first.len() == self.len() => Cow::Borrowed(self),
+            Some(first) => Cow::Owned(std::iter::once(first).chain(parts).collect()),
+        }
     }
 }
 

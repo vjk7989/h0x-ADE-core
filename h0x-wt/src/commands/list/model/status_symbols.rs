@@ -967,7 +967,7 @@ mod tests {
     /// position pads to its allocated width in either state.
     #[test]
     fn test_full_mask_total_width_matches_rendered_cell() {
-        use ansi_str::AnsiStr;
+        use h0x_wt::styling::AnsiStrip;
         use unicode_width::UnicodeWidthStr;
 
         let visible_width = |rendered: &str| UnicodeWidthStr::width(rendered.ansi_strip().as_ref());

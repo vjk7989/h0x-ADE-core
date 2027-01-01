@@ -796,7 +796,7 @@ impl GitError {
     ///
     /// Single source of truth: [`Diagnostic::render`] uses this directly
     /// for the header; the [`std::fmt::Display`] impl strips ANSI codes
-    /// (via [`ansi_str::AnsiStr::ansi_strip`]) for embedding into other
+    /// (via [`crate::styling::AnsiStrip::ansi_strip`]) for embedding into other
     /// error messages or non-terminal sinks like JSON.
     fn title(&self) -> String {
         match self {
@@ -1782,7 +1782,7 @@ impl std::fmt::Display for GitError {
         // rendering. For embedding in another error's message field or
         // any non-terminal sink (JSON, log files, snapshots), strip the
         // ANSI codes so consumers see plain text.
-        f.write_str(&ansi_str::AnsiStr::ansi_strip(&self.title()))
+        f.write_str(&crate::styling::AnsiStrip::ansi_strip(&*self.title()))
     }
 }
 
@@ -2630,7 +2630,7 @@ mod tests {
             error: anyhow::anyhow!("setup failed"),
         };
         // Shell decoration varies by feature; this snapshot covers error composition.
-        assert_snapshot!(ansi_str::AnsiStr::ansi_strip(&err.render()), @"
+        assert_snapshot!(crate::styling::AnsiStrip::ansi_strip(&*err.render()), @"
         ✗ pre-start user hook failed
           echo test
           setup failed

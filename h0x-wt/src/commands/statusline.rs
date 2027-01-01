@@ -1074,7 +1074,7 @@ fn git_status_segments(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ansi_str::AnsiStr;
+    use h0x_wt::styling::AnsiStrip;
 
     #[test]
     fn test_format_directory_fish_style() {

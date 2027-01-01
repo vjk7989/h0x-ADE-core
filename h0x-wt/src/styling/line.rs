@@ -2,7 +2,7 @@
 //!
 //! Provides types for building complex styled output with proper width calculation.
 
-use ansi_str::AnsiStr;
+use crate::styling::AnsiStrip;
 use anstyle::Style;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
@@ -15,7 +15,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 ///
 /// A cut ends the kept prefix with "…", after trimming the trailing whitespace
 /// the cut exposed so no space hangs before the marker. Trimming is
-/// best-effort: `ansi_cut` closes any style still open at the cut, and that
+/// best-effort: any style still open at the cut is closed there, and that
 /// trailing escape blocks it.
 ///
 /// A cut that keeps any escape also appends a reset, so a style opened before
@@ -57,12 +57,73 @@ fn truncate_visible_with_ellipsis(rendered: &str, max_width: usize, ellipsis: &s
         cut_at = i + ch.len_utf8();
     }
 
-    let mut out = rendered.ansi_cut(..cut_at).into_owned();
+    let mut out = cut_styled(rendered, cut_at);
     out.truncate(out.trim_end().len());
     let carries_style = out.contains('\u{1b}');
     out.push_str(ellipsis);
     if carries_style {
         out.push_str(&anstyle::Reset.to_string());
+    }
+    out
+}
+
+/// The first `cut_at` visible bytes with their escapes, then the codes closing the open styles.
+fn cut_styled(rendered: &str, cut_at: usize) -> String {
+    let mut seen = 0;
+    let mut end = rendered.len();
+    for part in anstream::adapter::strip_str(rendered) {
+        if seen + part.len() > cut_at {
+            end = part.as_ptr() as usize - rendered.as_ptr() as usize + (cut_at - seen);
+            break;
+        }
+        seen += part.len();
+    }
+    let mut out = rendered[..end].to_owned();
+
+    // 0 stands for any code we do not know
+    const CLOSERS: [u8; 11] = [22, 23, 24, 25, 27, 28, 29, 39, 49, 59, 0];
+    let mut open = [false; CLOSERS.len()];
+    for sequence in out.split("\u{1b}[").skip(1) {
+        let Some(end) = sequence.find(|c| matches!(c, '@'..='~')) else {
+            continue;
+        };
+        if !sequence[end..].starts_with('m') {
+            continue;
+        }
+        let mut params = sequence[..end].split(';');
+        while let Some(param) = params.next() {
+            let code = param.split(':').next().unwrap_or_default().parse::<u8>();
+            let (closer, on) = match code {
+                Ok(0) => {
+                    open = [false; CLOSERS.len()];
+                    continue;
+                }
+                Ok(off @ (22..=25 | 27..=29 | 39 | 49 | 59)) => (off, false),
+                Ok(1 | 2) => (22, true),
+                Ok(3) => (23, true),
+                Ok(4 | 21) => (24, true),
+                Ok(5 | 6) => (25, true),
+                Ok(on @ 7..=9) => (on + 20, true),
+                Ok(30..=38 | 90..=97) => (39, true),
+                Ok(40..=48 | 100..=107) => (49, true),
+                Ok(58) => (59, true),
+                _ => (0, true),
+            };
+            // The numbers of an extended colour are not codes of their own
+            if matches!(param, "38" | "48" | "58") {
+                match params.next() {
+                    Some("2") => _ = params.nth(2),
+                    Some("5") => _ = params.next(),
+                    _ => continue,
+                }
+            }
+            if let Some(i) = CLOSERS.iter().position(|&c| c == closer) {
+                open[i] = on;
+            }
+        }
+    }
+    for (closer, _) in CLOSERS.iter().zip(open).filter(|(_, open)| *open) {
+        out.push_str(&format!("\u{1b}[{closer}m"));
     }
     out
 }
@@ -242,7 +303,7 @@ mod tests {
     /// escapes as zero-width and wide characters as their display width.
     #[test]
     fn test_truncate_visible() {
-        use ansi_str::AnsiStr;
+        use crate::styling::AnsiStrip;
 
         let visible_width = |s: &str| UnicodeWidthStr::width(s.ansi_strip().as_ref());
 

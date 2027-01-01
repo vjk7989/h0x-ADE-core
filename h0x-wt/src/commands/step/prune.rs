@@ -1696,7 +1696,7 @@ mod tests {
         // Strip ANSI so the snapshot stays readable; the underline-styling
         // contract is pinned separately by
         // `approval_hint_headline_uses_underline_for_command_suggestion`.
-        use ansi_str::AnsiStr;
+        use h0x_wt::styling::AnsiStrip;
         let rendered: Vec<String> = blocks
             .iter()
             .map(|b| format!("[{}]\n{}", b.headline.ansi_strip(), b.body))

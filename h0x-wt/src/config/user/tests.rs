@@ -1777,7 +1777,7 @@ fn test_mutation_invalid_toml() {
 
     let error = anyhow::Error::new(result.unwrap_err());
     let rendered = crate::git::ErrorExt::render_diagnostic(&error).unwrap();
-    let rendered = ansi_str::AnsiStr::ansi_strip(&rendered).replace(
+    let rendered = crate::styling::AnsiStrip::ansi_strip(&*rendered).replace(
         &crate::path::format_path_for_display(&config_path),
         "[CONFIG]",
     );
@@ -2668,7 +2668,9 @@ fn test_edit_takes_the_migrations_when_one_lands_on_its_path() {
     // `[commit.generation]` has no `height`, so the migration drops it. Every
     // change is reported, which is what the caller's warning prints.
     insta::assert_snapshot!(
-        ansi_str::AnsiStr::ansi_strip(&crate::config::deprecation::format_applied_lines(&changes)),
+        crate::styling::AnsiStrip::ansi_strip(&*crate::config::deprecation::format_applied_lines(
+            &changes
+        )),
         @r"
     ▲ Moved [commit-generation] to [commit.generation]
     ▲ Removed [commit-generation] height, which its replacement has no field for
