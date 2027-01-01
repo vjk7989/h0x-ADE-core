@@ -502,7 +502,7 @@ fn list(call: &impl Fn(&str, Value) -> Result<Value, RpcError>) -> Result<String
 }
 
 /// The computers whose terminals a `terminal.list` answer lacks, as "name is offline".
-fn away(r: &Value) -> Vec<String> {
+pub(super) fn away(r: &Value) -> Vec<String> {
     let machines = r["machines"].as_array().into_iter().flatten();
     machines
         .filter_map(|m| {

@@ -36,10 +36,14 @@ const TAKEN_WAIT: Duration = Duration::from_secs(3);
 /// A request older than this (or this far ahead) is ignored.
 const REQUEST_TTL_MS: u64 = 10_000;
 /// A tunnel that stayed up this long starts the waits between restarts over.
-const STAYED: Duration = Duration::from_secs(60);
+pub(super) const STAYED: Duration = Duration::from_secs(60);
 /// What `pair --link` answers on a local panel while its tunnel starts.
 pub const STARTING: (&str, &str) = ("starting", "The tunnel is still starting.");
 const LOCKED: &str = "remote control is locked; `h0x-core bridge unlock` here first";
+const LOCK_ENDS: &str = "remote control is locked";
+/// `pair --link` after a lock ended the tunnel; by then the lock may be lifted.
+const STOPPED_BY_LOCK: &str = "The tunnel is not running: a lock stopped it. Unlock if needed, then start it again. \
+                               (`h0x-core bridge tunnel on`)";
 const REQUEST: &str = "tunnel.request";
 const STATUS: &str = "tunnel.json";
 
@@ -223,7 +227,7 @@ pub fn must_stop(now_ms: u64, until_ms: u64, locked: bool, exited: bool) -> Opti
     if exited {
         Some("cloudflared ended")
     } else if locked {
-        Some("remote control is locked")
+        Some(LOCK_ENDS)
     } else if now_ms >= until_ms {
         Some("its time is up")
     } else {
@@ -511,6 +515,9 @@ fn ready_once(ready: &mut Option<Ready>, status: &Value) {
         if let Some(why) = status["error"].as_str() {
             line["tunnel_error"] = why.into();
         }
+        if let Some(ends) = status.get("expires_ms") {
+            line["expires_ms"] = ends.clone();
+        }
         super::emit(&line);
     }
 }
@@ -522,12 +529,12 @@ pub type Ready = (String, Option<String>, Option<String>, &'static str);
 /// tunnel on`, and the panel's own printout.
 fn opened(bridge: &Bridge, host: &str, minutes: u64, until_ms: u64, now: u64, json: bool) -> Value {
     let key = super::server_key(bridge);
-    let pair = bridge
-        .pair("web", now)
-        .ok()
-        .zip(key.ok())
-        .map(|((code, _), key)| super::pair_link(&format!("https://{host}"), &code, &key));
-    let status = json!({"url": format!("https://{host}/"), "minutes": minutes, "until_ms": until_ms, "pair": pair});
+    let code = bridge.pair("web", now).ok().zip(key.ok());
+    let mut status = json!({"url": format!("https://{host}/"), "minutes": minutes, "until_ms": until_ms, "pair": null});
+    if let Some(((code, expires_ms), key)) = code {
+        status["pair"] = super::pair_link(&format!("https://{host}"), &code, &key).into();
+        status["expires_ms"] = expires_ms.into();
+    }
     let _ = bridge.write_private(STATUS, status.to_string().as_bytes());
     say(json, &announce(&status));
     status
@@ -572,6 +579,9 @@ fn down(bridge: &Bridge, fallback: Option<&(String, String)>, origin: &str, no_l
 }
 
 fn not_running(why: &str) -> String {
+    if why == LOCKED || why == LOCK_ENDS {
+        return STOPPED_BY_LOCK.into();
+    }
     format!("The tunnel is not running: {why}")
 }
 
@@ -627,11 +637,8 @@ pub async fn manage(bridge: Bridge, origin: String, first: Option<u64>, json: bo
                     let said = if again { format!("{why}. The panel keeps trying.") } else { why.clone() };
                     let status = answer(&bridge, &said);
                     if again {
-                        // A later failure leaves the record as the first one, or the restart, wrote it.
-                        if endings == 0 {
-                            let refusal = format!("{}. Trying again.", not_running(&why));
-                            down(&bridge, fallback.as_ref(), &origin, Some(("tunnel", &refusal)));
-                        }
+                        let refusal = format!("{}. Trying again.", not_running(&why));
+                        down(&bridge, fallback.as_ref(), &origin, Some(("tunnel", &refusal)));
                         endings += 1;
                         let wait = super::super::telegram::backoff(endings);
                         starting = Some(Box::pin(open(&bridge, &origin, wait, locks)));
@@ -1480,6 +1487,17 @@ mod tests {
         part(0).zip(part(1))
     }
 
+    /// The link's refusal once a lock ended the tunnel: still true after the unlock, and how to go on.
+    #[cfg(not(target_os = "macos"))]
+    fn ended_by_a_lock(no_link: &Option<(String, String)>) -> bool {
+        matches!(no_link, Some((kind, message)) if kind == "tunnel"
+            && message.starts_with("The tunnel is not running: ")
+            && message.contains("lock")
+            && !message.contains("is locked")
+            && !message.contains("rying")
+            && message.to_lowercase().contains("start it"))
+    }
+
     /// Turns the tunnel on at a panel started without one; not before the panel has dropped old requests.
     async fn turn_on(bridge: &Bridge) {
         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -1558,9 +1576,12 @@ mod tests {
                     let locked = act == "lock";
                     let reason = if locked { "remote control is locked" } else { "the tunnel was turned off" };
                     assert_eq!(why, reason, "{case}");
-                    let refusal =
-                        ("tunnel".to_string(), "The tunnel is not running: remote control is locked".to_string());
-                    assert_eq!(no_link(bridge), (locked && first.is_some()).then_some(refusal), "{case}");
+                    let refusal = no_link(bridge);
+                    if locked && first.is_some() {
+                        assert!(ended_by_a_lock(&refusal), "{case}: {refusal:?}");
+                    } else {
+                        assert_eq!(refusal, None, "{case}");
+                    }
                     bridge.set_locked(false).unwrap();
                     assert_eq!(answered(bridge).await, None, "{case}: nothing starts by itself again");
                 });
@@ -1597,8 +1618,13 @@ mod tests {
                 let (why, _) = answered(bridge).await.expect("an answer");
                 bridge.set_locked(false).unwrap();
                 assert!(!why.contains("keeps trying"), "round {round}: {why}");
-                let refusal = ("tunnel".to_string(), format!("The tunnel is not running: {why}"));
-                assert_eq!(no_link(bridge), Some(refusal), "round {round}");
+                let refusal = no_link(bridge);
+                if why.contains("is locked") {
+                    assert!(ended_by_a_lock(&refusal), "round {round}: {refusal:?}");
+                } else {
+                    let other = ("tunnel".to_string(), format!("The tunnel is not running: {why}"));
+                    assert_eq!(refusal, Some(other), "round {round}");
+                }
                 tokio::time::sleep(Duration::from_secs(10)).await;
                 assert!(!bridge.dir.join(STATUS).exists(), "round {round}: unlocking starts nothing");
             });

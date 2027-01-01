@@ -131,8 +131,9 @@ fn listen(bridge: &Bridge, ip: Ipv4Addr, port: u16) -> Result<(u16, std::net::Tc
             Err(e) => return Err(failed(e)),
         }
     }
-    let ours = running_panel(bridge)
-        .is_some_and(|(_, saved)| saved["origin"].as_str().is_some_and(|o| o.ends_with(&format!(":{port}"))));
+    let ours = running_panel(bridge).is_some_and(|(_, saved, answers)| {
+        answers && saved["origin"].as_str().is_some_and(|o| o.ends_with(&format!(":{port}")))
+    });
     let message = if ours {
         format!("A phone panel is already running on port {port}.")
     } else {
@@ -417,8 +418,8 @@ fn unrecord_tunnel(bridge: &Bridge, fallback: Option<&(String, String)>, origin:
     }
 }
 
-/// The recorded panel (its base and whole record), when it is still listening.
-fn running_panel(bridge: &Bridge) -> Option<(String, Value)> {
+/// The recorded panel (its base, whole record, and whether its address answers), while it runs.
+fn running_panel(bridge: &Bridge) -> Option<(String, Value, bool)> {
     let saved: Value = serde_json::from_slice(&std::fs::read(bridge.dir.join(PANEL)).ok()?).ok()?;
     let (base, origin) = (saved["base"].as_str()?, saved["origin"].as_str()?);
     let addr: std::net::SocketAddr = origin.parse().ok()?;
@@ -426,8 +427,43 @@ fn running_panel(bridge: &Bridge) -> Option<(String, Value)> {
     if crate::platform::try_lock(&panel_lock(bridge, origin)?) {
         return None;
     }
-    std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(1)).ok()?;
-    Some((base.into(), saved))
+    let answers = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(1)).is_ok();
+    Some((base.into(), saved, answers))
+}
+
+/// `pair --link`'s error while a tailnet panel's `tailscale serve` is down.
+const SERVE_DOWN: (&str, &str) =
+    ("tailscale", "The Tailscale link is not running: `tailscale serve` ended. Trying again.");
+
+/// Puts [`SERVE_DOWN`] in a tailnet panel's record while serve is down, and takes it out again.
+fn note_serve(bridge: &Bridge, up: bool) {
+    let Ok(bytes) = std::fs::read(bridge.dir.join(PANEL)) else {
+        return;
+    };
+    let Ok(mut saved) = serde_json::from_slice::<Value>(&bytes) else {
+        return;
+    };
+    let told = saved["no_link"][0] == SERVE_DOWN.0;
+    // Another mode has its own address (a tunnel, a vps); otherwise the record may already be right.
+    if saved["mode"] != "tailscale" || told != up {
+        return;
+    }
+    saved["no_link"] = if up { Value::Null } else { json!(SERVE_DOWN) };
+    if let Err(e) = bridge.write_private(PANEL, saved.to_string().as_bytes()) {
+        eprintln!("bridge: could not record the panel address: {}", e.message);
+    }
+}
+
+/// Looks at `serve` each second: a tunnel that ends writes the record anew.
+async fn follow_serve(bridge: Bridge, serve: Option<&tailscale::Serve>) {
+    let Some(serve) = serve else {
+        return std::future::pending().await;
+    };
+    let mut tick = tokio::time::interval(Duration::from_secs(1));
+    loop {
+        tick.tick().await;
+        note_serve(&bridge, serve.up());
+    }
 }
 
 /// Removes the panel record when the panel stops.
@@ -456,13 +492,20 @@ fn percent_encode(text: &str) -> String {
 /// running panel, with its QR code. Fails when no panel is serving.
 pub fn pair_running(paths: &Paths, now: u64) -> Result<(Value, String), RpcError> {
     let bridge = Bridge::open(paths)?;
-    let Some((base, saved)) = running_panel(&bridge) else {
+    let Some((base, saved, answers)) = running_panel(&bridge) else {
         return Err(RpcError::new(
             "bridge",
             "No phone panel is running. Start it with: h0x-core bridge web --lan | --tailscale | --tunnel",
             "see docs/bridge.md, Web panel",
         ));
     };
+    if !answers {
+        return Err(RpcError::new(
+            "panel_moved",
+            "This computer's address changed since the phone panel started. Restart the panel.",
+            "see docs/bridge.md, Web panel",
+        ));
+    }
     if saved["format"].is_null() {
         return Err(RpcError::new(
             "old_panel",
@@ -471,8 +514,8 @@ pub fn pair_running(paths: &Paths, now: u64) -> Result<(Value, String), RpcError
         ));
     }
     // LAN, Tailscale and VPS addresses still work without the tunnel. While locked, `pair` says so itself.
-    if saved["mode"] == "local"
-        && let (Some(kind), Some(message)) = (saved["no_link"][0].as_str(), saved["no_link"][1].as_str())
+    if let (Some(kind), Some(message)) = (saved["no_link"][0].as_str(), saved["no_link"][1].as_str())
+        && (saved["mode"] == "local" || saved["mode"] == "tailscale" && kind == SERVE_DOWN.0)
         && !bridge.locked()?
     {
         return Err(RpcError::new(kind, message, "see docs/bridge.md, Access from anywhere"));
@@ -1408,18 +1451,23 @@ pub fn run(
             println!("starting a Cloudflare tunnel; its pairing link follows");
         }
     } else {
-        let (code, _) = bridge.pair("web", crate::runtime::now_ms())?;
+        let (code, expires_ms) = bridge.pair("web", crate::runtime::now_ms())?;
         let link = pair_link(&base, &code, &key);
         if !json {
             println!("pair a device within 5 minutes (once): {link}\n{}", qr(&link));
         }
-        pair = Some(link);
+        pair = Some((link, expires_ms));
     }
     let url = format!("{local}/");
     let warning = integrity_warning(lan, tunnel.is_some(), via.is_some()).or(https_off.clone());
     let ready = (json && tunnel.is_some()).then(|| (url.clone(), public.map(String::from), warning.clone(), mode));
     if json && tunnel.is_none() {
-        emit(&ready_line(&url, pair.as_deref(), None, public, warning.as_deref(), mode));
+        let link = pair.as_ref().map(|(link, _)| link.as_str());
+        let mut line = ready_line(&url, link, None, public, warning.as_deref(), mode);
+        if let Some((_, expires_ms)) = pair {
+            line["expires_ms"] = expires_ms.into();
+        }
+        emit(&line);
     }
     // A tunnel prints its own warning when it opens.
     if !json && let Some(why) = integrity_warning(lan, false, via.is_some()).or(https_off) {
@@ -1456,6 +1504,7 @@ pub fn run(
         crate::client::call(&stream, method, params).map_err(|e| crate::client::explain_closed(&paths, e))
     };
     let manager = tunnel::manage(Bridge::open(paths)?, hosts[0].clone(), tunnel, json, ready);
+    let serve_watch = follow_serve(Bridge::open(paths)?, proxy.as_ref());
     let web = Arc::new(Web {
         bridge: Mutex::new(bridge),
         core: Box::new(core),
@@ -1479,6 +1528,7 @@ pub fn run(
             tokio::select! {
                 () = serve(listener, web) => {}
                 () = manager => {}
+                () = serve_watch => {}
                 () = stopped() => {}
             }
             Ok(())

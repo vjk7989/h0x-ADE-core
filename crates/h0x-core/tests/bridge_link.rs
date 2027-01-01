@@ -667,6 +667,22 @@ fn no_link(kind: &str, message: &str) -> Result<String, (String, String)> {
     Err((kind.into(), message.into()))
 }
 
+/// The tunnel failed, and why; it is tried again.
+fn failing(link: &Result<String, (String, String)>) -> bool {
+    let why = |m: &str| m.strip_prefix("The tunnel is not running: ")?.strip_suffix(". Trying again.").map(str::len);
+    matches!(link, Err((kind, message)) if kind == "tunnel" && why(message).is_some_and(|len| len > 0))
+}
+
+/// After the unlock: a lock ended the tunnel or kept it from starting, and only a new start brings it back.
+fn ended_by_a_lock(link: &Result<String, (String, String)>) -> bool {
+    matches!(link, Err((kind, message)) if kind == "tunnel"
+        && message.starts_with("The tunnel is not running: ")
+        && message.contains("lock")
+        && !message.contains("is locked")
+        && !message.contains("rying")
+        && message.to_lowercase().contains("start it"))
+}
+
 const READY: Duration = Duration::from_secs(30);
 
 #[test]
@@ -694,9 +710,17 @@ fn a_panel_started_for_its_tunnel_links_locally_only_after_tunnel_off() {
 
     // cloudflared ends by itself, and so do the next two.
     cloud.mode("end");
-    wait_for("the end to be noticed", || link(&home) == starting);
+    wait_for("the end to be noticed", || {
+        let now = link(&home);
+        now == starting || failing(&now)
+    });
     wait_for("two more starts", || cloud.count("starts") >= 3);
-    assert_eq!(link(&home), starting, "a failed restart of a tunnel that was up");
+    let mut last = starting;
+    let told = within(5, || {
+        last = link(&home);
+        failing(&last)
+    });
+    assert!(told, "a failed restart of a tunnel that was up: {last:?}");
     cloud.mode("up");
     wait_for("another address", || link(&home).is_ok());
     let starts = cloud.count("starts");
@@ -707,8 +731,12 @@ fn a_panel_started_for_its_tunnel_links_locally_only_after_tunnel_off() {
     let locked = link(&home).unwrap_err();
     assert!(locked.1.contains("locked"), "{locked:?}");
     home.json(&["bridge", "unlock"]);
-    let stopped = no_link("tunnel", "The tunnel is not running: remote control is locked");
-    wait_for("the reason", || link(&home) == stopped);
+    let mut stopped = link(&home);
+    within(5, || {
+        stopped = link(&home);
+        ended_by_a_lock(&stopped)
+    });
+    assert!(ended_by_a_lock(&stopped), "{stopped:?}");
     std::thread::sleep(Duration::from_millis(1500));
     assert_eq!((link(&home), cloud.count("starts")), (stopped, starts), "unlocking restarts nothing");
 
@@ -772,8 +800,8 @@ fn a_lock_while_cloudflared_starts_ends_it_even_when_unlocked_right_after() {
     assert!(why.contains("locked") && !why.contains("trying"), "{ready}");
     cloud.wait_gone();
     std::thread::sleep(Duration::from_millis(1500));
-    let (kind, message) = link(&home).unwrap_err();
-    assert!(kind == "tunnel" && message.contains("locked") && !message.contains("rying"), "{message}");
+    let stopped = link(&home);
+    assert!(ended_by_a_lock(&stopped), "{stopped:?}");
     assert_eq!(cloud.count("starts"), 1, "unlocking restarts nothing");
     assert!(lines.try_recv().is_err(), "one ready line");
 }
@@ -790,10 +818,269 @@ fn a_tunnel_asked_for_while_locked_says_so_once_and_starts_only_when_asked_again
     assert!(why.contains("locked") && !why.contains("trying"), "{ready}");
     assert_eq!((&ready["tunnel"], &ready["pair"], &ready["mode"]), (&Value::Null, &Value::Null, &json!("local")));
     home.json(&["bridge", "unlock"]);
-    let refused = link(&home).unwrap_err();
-    assert!(refused.0 == "tunnel" && refused.1.contains("locked"), "{refused:?}");
+    let refused = link(&home);
+    assert!(ended_by_a_lock(&refused), "{refused:?}");
     assert_eq!(cloud.count("starts"), 0, "never started");
     home.json(&["bridge", "tunnel", "on"]);
     wait_for("the link through it", || link(&home) == Ok("https://fake-words-1.trycloudflare.com".into()));
     assert!(lines.try_recv().is_err(), "one ready line");
+}
+
+/// Waits at most `secs` seconds for `ok`; whether it came true.
+fn within(secs: u64, mut ok: impl FnMut() -> bool) -> bool {
+    let until = Instant::now() + Duration::from_secs(secs);
+    while !ok() {
+        if Instant::now() > until {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    true
+}
+
+/// A stand-in core with one agent, `mac/t7`, at work. Each subscriber hears every status given to `says`.
+#[derive(Clone)]
+struct FakeCore {
+    socket: PathBuf,
+    /// State and message, oldest first.
+    told: Arc<Mutex<Vec<(&'static str, &'static str)>>>,
+}
+
+impl FakeCore {
+    fn new(home: &Home) -> FakeCore {
+        let socket = if cfg!(windows) {
+            PathBuf::from(format!(r"\\.\pipe\h0x-core-fake-{}", home.name))
+        } else {
+            home.root.join("run").join("c.sock")
+        };
+        let core = FakeCore { socket, told: Arc::new(Mutex::new(vec![("working", "")])) };
+        let listener = h0x_core::platform::listen(&core.socket).unwrap();
+        let served = core.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().map_while(Result::ok) {
+                let core = served.clone();
+                std::thread::spawn(move || core.answer(stream));
+            }
+        });
+        core
+    }
+
+    fn says(&self, state: &'static str, msg: &'static str) {
+        self.told.lock().unwrap().push((state, msg));
+    }
+
+    fn answer(&self, mut stream: h0x_core::platform::Stream) {
+        let mut line = String::new();
+        let _ = BufReader::new(&stream).read_line(&mut line);
+        let asked: Value = serde_json::from_str(&line).unwrap_or_default();
+        let (mut heard, last) = {
+            let told = self.told.lock().unwrap();
+            (told.len(), *told.last().unwrap())
+        };
+        let status = |(state, msg): (&str, &str)| json!({"state": state, "app": "claude-code", "msg": msg});
+        let record = json!({"address": "mac/t7", "argv": ["claude"], "cwd": "/srv/api", "state": "live",
+            "reported": true, "status": status(last)});
+        let result = match asked["method"].as_str() {
+            Some("terminal.get") => record,
+            _ => json!({"terminals": [record]}),
+        };
+        let reply = json!({"jsonrpc": "2.0", "id": asked["id"], "result": result});
+        let mut sent = stream.write_all(format!("{reply}\n").as_bytes()).is_ok();
+        while sent && asked["method"] == "events.subscribe" {
+            let next = self.told.lock().unwrap().get(heard).copied();
+            let Some(next) = next else {
+                std::thread::sleep(Duration::from_millis(20));
+                continue;
+            };
+            heard += 1;
+            let event = json!({"jsonrpc": "2.0", "method": "event", "params": {"type": "status", "terminal": "mac/t7",
+                "seq": heard, "data": {"status": status(next), "records": {}, "reported": true}}});
+            sent = stream.write_all(format!("{event}\n").as_bytes()).is_ok();
+        }
+        // Open until the other side has read it and leaves.
+        let _ = stream.read(&mut [0]);
+    }
+}
+
+/// What a Bot API says to a bot that only polls: nothing new, five times a second.
+fn polled(path: &str) -> (u16, String) {
+    match path.rsplit('/').next() {
+        Some("getMe") => get_me(path),
+        Some("getUpdates") => {
+            std::thread::sleep(Duration::from_millis(200));
+            accepted(json!([]))
+        }
+        _ => accepted(json!({"message_id": 7})),
+    }
+}
+
+/// `bridge run` beside `core` with the token [`OLD`], once it polls and hears the events.
+fn bot(home: &Home, core: &FakeCore, seen: &Mutex<Vec<String>>) -> Panel {
+    assert!(home.token(&[], OLD).0);
+    let mut cmd = home.cmd();
+    cmd.args(["bridge", "run"]).env("H0X_CORE_SOCKET", &core.socket).stdout(Stdio::null()).stderr(Stdio::null());
+    let bot = Panel { child: cmd.spawn().unwrap() };
+    assert!(within(20, || asked(seen, "/getUpdates") > 0), "the bot polls");
+    // Its subscription has no sign of its own.
+    std::thread::sleep(Duration::from_millis(1000));
+    bot
+}
+
+fn asked(seen: &Mutex<Vec<String>>, path: &str) -> usize {
+    seen.lock().unwrap().iter().filter(|p| p.ends_with(path)).count()
+}
+
+fn pair_chats(home: &Home, users: &[&str]) {
+    let bridge = h0x_core::bridge::Bridge::at(home.bridge_dir(), Default::default());
+    for user in users {
+        let now = h0x_core::runtime::now_ms();
+        let (code, _) = bridge.pair("telegram", now).unwrap();
+        bridge.pair_verify("telegram", user, "", &code, now).unwrap();
+    }
+}
+
+#[test]
+fn a_notice_telegram_did_not_take_reaches_each_chat_exactly_once() {
+    let mut home = Home::new();
+    let core = FakeCore::new(&home);
+    pair_chats(&home, &["42", "43"]);
+    // One chat's first two tries fail; the other chat's only one is taken.
+    let (url, seen) = bot_api(|path, nth| match nth {
+        1 | 3 if path.ends_with("/sendMessage") => refusal(502, "Bad Gateway"),
+        _ => polled(path),
+    });
+    home.telegram = url;
+    let _bot = bot(&home, &core, &seen);
+    core.says("blocked", "Run the tests?");
+    let sent = || asked(&seen, "/sendMessage");
+    assert!(within(10, || sent() >= 4), "tried {} time(s): one chat never heard of it", sent());
+    std::thread::sleep(Duration::from_secs(4));
+    assert_eq!(sent(), 4, "once it is taken nobody hears it again");
+    assert!(home.token(&["--clear"], "").0);
+}
+
+#[test]
+fn a_notice_waiting_for_another_try_is_dropped_once_it_no_longer_counts() {
+    for case in ["locked", "unpaired", "answered", "asked anew"] {
+        let mut home = Home::new();
+        std::fs::create_dir_all(home.root.join("config/h0x-core")).unwrap();
+        std::fs::write(home.root.join("config/h0x-core/config.toml"), "[bridge]\nnotice_quiet = 0.0\n").unwrap();
+        let core = FakeCore::new(&home);
+        pair_chats(&home, &["42"]);
+        let (said, dir) = (core.clone(), home.bridge_dir());
+        let (url, seen) = bot_api(move |path, nth| {
+            if nth != 1 || !path.ends_with("/sendMessage") {
+                return polled(path);
+            }
+            let bridge = h0x_core::bridge::Bridge::at(dir.clone(), Default::default());
+            match case {
+                "locked" => bridge.set_locked(true).unwrap(),
+                "unpaired" => _ = bridge.unpair(None).unwrap(),
+                "answered" => said.says("working", ""),
+                _ => {
+                    said.says("working", "");
+                    said.says("blocked", "And push it?");
+                }
+            }
+            refusal(502, "Bad Gateway")
+        });
+        home.telegram = url;
+        let _bot = bot(&home, &core, &seen);
+        core.says("blocked", "Run the tests?");
+        let sent = || asked(&seen, "/sendMessage");
+        assert!(within(5, || sent() > 0), "{case}: the first try");
+        // Past the first retries.
+        std::thread::sleep(Duration::from_secs(4));
+        assert_eq!(sent(), if case == "asked anew" { 2 } else { 1 }, "{case}: only the newest, if any");
+        assert!(home.token(&["--clear"], "").0);
+    }
+}
+
+#[test]
+fn bridge_run_ends_when_its_token_is_removed() {
+    let mut home = Home::new();
+    let core = FakeCore::new(&home);
+    let (url, seen) = bot_api(|path, _| polled(path));
+    home.telegram = url;
+    let mut bot = bot(&home, &core, &seen);
+    assert!(home.token(&["--clear"], "").0);
+    assert!(within(8, || bot.child.try_wait().unwrap().is_some()), "it still answers for a token that is gone");
+}
+
+#[test]
+fn a_replaced_token_is_not_used_any_longer() {
+    let mut home = Home::new();
+    let core = FakeCore::new(&home);
+    let (url, seen) = bot_api(|path, _| polled(path));
+    home.telegram = url;
+    let _bot = bot(&home, &core, &seen);
+    assert!(home.token(&[], NEW).0);
+    let old = format!("/bot{OLD}/getUpdates");
+    let quiet = within(8, || {
+        let before = asked(&seen, &old);
+        std::thread::sleep(Duration::from_millis(1500));
+        asked(&seen, &old) == before
+    });
+    assert!(quiet, "the old bot still polls");
+    assert!(home.token(&["--clear"], "").0);
+}
+
+#[test]
+fn a_token_that_cannot_be_read_for_a_while_does_not_end_the_bot() {
+    let mut home = Home::new();
+    let core = FakeCore::new(&home);
+    let (url, seen) = bot_api(|path, _| polled(path));
+    home.telegram = url;
+    let mut bot = bot(&home, &core, &seen);
+    let blocked = home.bridge_dir().join(if cfg!(windows) { "telegram.token.dpapi" } else { "telegram.token" });
+    let kept = std::fs::read(&blocked).ok();
+    if cfg!(windows) {
+        std::fs::write(&blocked, "no such blob").unwrap();
+    } else {
+        // A folder in the file's place: reading it is an error, not "no token".
+        let _ = std::fs::remove_file(&blocked);
+        std::fs::create_dir(&blocked).unwrap();
+    }
+    let before = asked(&seen, "/getUpdates");
+    assert!(within(8, || asked(&seen, "/getUpdates") >= before + 5), "it goes on polling");
+    assert!(bot.child.try_wait().unwrap().is_none());
+    if !cfg!(windows) {
+        std::fs::remove_dir(&blocked).unwrap();
+    }
+    if let Some(kept) = kept {
+        std::fs::write(&blocked, kept).unwrap();
+    }
+    assert!(home.token(&["--clear"], "").0);
+}
+
+#[test]
+fn the_ready_line_and_tunnel_on_say_when_their_code_ends() {
+    let five_minutes = |line: &Value, before: u64| {
+        let ends = line["expires_ms"].as_u64().unwrap_or_else(|| panic!("no end time: {line}"));
+        let after = h0x_core::runtime::now_ms();
+        assert!((before + 300_000..=after + 300_000).contains(&ends), "{ends}: {line}");
+    };
+    let mut home = Home::new();
+    let cloud = Cloudflared::new(&mut home);
+    cloud.mode("up");
+    for args in [&[][..], &["--tunnel"]] {
+        let before = h0x_core::runtime::now_ms();
+        let (_panel, lines) = serve(&home, args);
+        let ready = lines.recv_timeout(READY).unwrap();
+        assert!(ready["pair"].is_string(), "{args:?}: {ready}");
+        five_minutes(&ready, before);
+        if !args.is_empty() {
+            let before = h0x_core::runtime::now_ms();
+            five_minutes(&home.json(&["bridge", "tunnel", "on"]), before);
+        }
+    }
+}
+
+#[test]
+fn a_ready_line_without_a_code_has_no_end_time() {
+    let home = Home::new();
+    home.json(&["bridge", "lock"]);
+    let (_panel, lines) = serve(&home, &[]);
+    let ready = lines.recv_timeout(READY).unwrap();
+    assert!(ready["pair"].is_null() && ready["expires_ms"].is_null(), "{ready}");
 }
