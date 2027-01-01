@@ -378,7 +378,7 @@ fn a_damaged_or_newer_file_lets_no_tool_pass_and_stays() {
     servers(&t, "a", &["helper"]);
     let key = limited(&t, "helper", &["read"]);
     let good = fs::read_to_string(t.at(LIST)).unwrap();
-    let newer = good.replacen("\"version\":2", "\"version\":3", 1);
+    let newer = good.replacen("\"version\":2", "\"version\":4", 1);
     assert_ne!(newer, good);
     for text in [newer.as_str(), &good[..good.len() - 1], ""] {
         t.put(LIST, text);

@@ -1,7 +1,7 @@
 //! What the person allowed, blocked and has on hold, kept in `<state>/extensions.json`.
 
 use super::digest::{self, Digest};
-use super::{Agent, Item, Kind, UNSEEN};
+use super::{Agent, Item, Kind, UNSEEN, project};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, TryLockError};
@@ -15,6 +15,8 @@ const LOCK_WAIT: Duration = Duration::from_secs(2);
 const VERSION: u32 = 1;
 /// A file with tool lists: a core that doesn't know them must not read it, or it would allow every tool.
 const LIMITS: u32 = 2;
+/// A file with a project's settings in it.
+const PROJECTS: u32 = 3;
 const NEWER: &str = "this list was written by a newer Hyper-0x";
 const MAX_ASKED: usize = 50;
 const MAX_TOOLS: usize = 500;
@@ -171,6 +173,12 @@ pub fn verdict(loaded: &Loaded, item: &Item, digest: &Result<Digest, String>) ->
     let Ok(digest) = digest else {
         return Verdict::Held(Reason::Unchecked);
     };
+    // Another folder of the same repository may have decided about these contents.
+    if let (Kind::Project, Loaded::Ready(store)) = (item.kind, loaded)
+        && let Some(verdict) = project::sibling(store, item, &digest.value)
+    {
+        return verdict;
+    }
     let Some(entry) = entry else {
         return Verdict::Held(if digest.is_partial() { Reason::Unchecked } else { Reason::New });
     };
@@ -335,13 +343,14 @@ pub fn start_with(
         }
     };
     let mut summary = Summary::default();
-    for (item, digest, red) in items.iter().filter(|(item, ..)| !item.project) {
+    let known = |item: &Item| !item.project || item.kind == Kind::Project;
+    for (item, digest, red) in items.iter().filter(|(item, ..)| known(item)) {
         match item.kind {
             Kind::Skill => summary.skills += 1,
             Kind::Plugin => summary.plugins += 1,
             Kind::Mcp => summary.servers += 1,
             // Counted by the caller.
-            Kind::Agent => {}
+            Kind::Agent | Kind::Project => {}
         }
         let key = item.key();
         if let Some(entry) = store.entries.get_mut(&key) {
@@ -555,7 +564,11 @@ fn record(
         Ok(_) => (item.place == UNSEEN).then_some(BY_NAME),
         Err(why) => Some(why.as_str()),
     };
-    let detail = why.or(note).unwrap_or_default().to_owned();
+    let mut detail = why.or(note).unwrap_or_default().to_owned();
+    if item.kind == Kind::Project {
+        let lines = project::lines(&item.source);
+        detail = std::iter::once(detail).filter(|d| !d.is_empty()).chain(lines).collect::<Vec<_>>().join("\n");
+    }
     let files = digest.as_ref().map(|d| kept(&d.files)).unwrap_or_default();
     entry.held = Some(Held { digest: version.cloned(), files, reason, detail, changed, time: now, stops: 0 });
     true
@@ -628,11 +641,11 @@ fn read(path: &Path) -> Result<Option<Store>, String> {
     struct Head {
         version: u32,
     }
-    if serde_json::from_slice::<Head>(&bytes).is_ok_and(|head| head.version > LIMITS) {
+    if serde_json::from_slice::<Head>(&bytes).is_ok_and(|head| head.version > PROJECTS) {
         return Err(failed(NEWER.into()));
     }
     let store: Store = serde_json::from_slice(&bytes).map_err(|e| failed(e.to_string()))?;
-    if !matches!(store.version, VERSION | LIMITS) {
+    if !matches!(store.version, VERSION | LIMITS | PROJECTS) {
         return Err(failed(format!("version {} is not known here", store.version)));
     }
     Ok(Some(store))
@@ -677,7 +690,14 @@ fn save(path: &Path, store: &mut Store) -> Result<(), String> {
     let limits =
         store.entries.values().any(|e| e.tools.is_some() || e.before.as_ref().is_some_and(|b| b.tools.is_some()))
             || store.log.iter().any(|line| line.reason == Reason::Tool);
-    store.version = if limits { LIMITS } else { VERSION };
+    // An older core can't read a project's entry, so it has to leave the file alone.
+    let projects = store.entries.values().any(|e| e.kind == Kind::Project)
+        || store.log.iter().any(|line| line.kind == Kind::Project);
+    store.version = match (projects, limits) {
+        (true, _) => PROJECTS,
+        (false, true) => LIMITS,
+        (false, false) => VERSION,
+    };
     let bytes = serde_json::to_vec(store).map_err(|e| failed(e.to_string()))?;
     // A larger file would be read as broken.
     if bytes.len() as u64 > MAX_BYTES {

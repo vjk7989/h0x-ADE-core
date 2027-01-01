@@ -245,7 +245,7 @@ fn make(state: &Path, places: &Places, key: &str) -> Result<Made, String> {
     if entry.name.chars().any(hidden) {
         return Err("the skill's name has hidden characters".to_owned());
     }
-    let original = find_again(places, std::iter::once(entry.place.as_str()))
+    let original = find_again(places, std::iter::once(entry.place.as_str()), std::iter::empty())
         .into_iter()
         .filter(|item| item.key() == key)
         .find_map(|item| match item.source {

@@ -1,7 +1,7 @@
 //! The skills and MCP servers Codex would load, and the `-c` flags that switch them off for one start.
 
 use super::plugins::read_start;
-use super::{Found, Item, Kind, Names, Seen, Source, decisions, digest, launch, mcp, place_of, skills};
+use super::{Found, Item, Kind, Names, Seen, Source, decisions, digest, launch, mcp, place_of, project, skills};
 use crate::shim::{fits_command_line, option_values, system_codex_config, without_controls};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::OsString;
@@ -34,6 +34,8 @@ pub enum Off {
     /// `own` is the `command` or `url` of a project's server: Codex wants one for a project it does
     /// not trust.
     Server { name: String, own: Option<(&'static str, String)> },
+    /// A project's settings: the folders Codex is told not to trust, as the system writes them.
+    Project(Vec<String>),
 }
 
 /// Where one start of Codex looks.
@@ -59,7 +61,7 @@ fn places(home: &Path, cwd: &Path, args: &[OsString]) -> Places {
 }
 
 /// `real` as Codex can be given it: no `\\?\` on Windows.
-fn plain(path: &Path) -> PathBuf {
+pub(super) fn plain(path: &Path) -> PathBuf {
     if cfg!(windows) { PathBuf::from(place_of(path)) } else { real(path) }
 }
 
@@ -91,7 +93,7 @@ fn config(path: &Path, found: &mut Found) -> Option<toml::Table> {
 }
 
 /// From the project root down to `cwd`; without a root, `cwd` alone.
-fn project_folders(cwd: &Path, own: Option<&toml::Table>) -> Vec<PathBuf> {
+pub(super) fn project_folders(cwd: &Path, own: Option<&toml::Table>) -> Vec<PathBuf> {
     let markers: Vec<&str> = match own.and_then(|t| t.get("project_root_markers")).and_then(toml::Value::as_array) {
         Some(list) => list.iter().filter_map(toml::Value::as_str).collect(),
         None => vec![".git"],
@@ -338,9 +340,11 @@ pub fn hold(args: &[OsString], state: &Path) -> Result<Vec<OsString>, String> {
     let deadline = Instant::now() + launch::LOOK_LIMIT;
     // Claude Code's skills first: a folder both load keeps the name, and so the decision, it has there.
     let mut found = Found::default();
-    skills::find(&super::Places { cwd: places.cwd.clone(), ..claude }, &mut found);
+    let there = super::Places { cwd: places.cwd.clone(), ..claude };
+    skills::find(&there, &mut found);
     found.notes.clear();
     let unread = add(&places, &mut found);
+    project::find(&there, &mut found);
     found.items.retain(|item| item.names.codex.is_some());
     mcp::settle(&mut found.items, deadline);
     let seen = super::judge(found, state, Some(launch::LOOK_LIMIT));
@@ -354,13 +358,21 @@ pub fn hold(args: &[OsString], state: &Path) -> Result<Vec<OsString>, String> {
     if seen.servers_unknown {
         return Err(refused(seen.notes.join(" ").trim_end_matches('.').to_owned()));
     }
-    flags(args, &seen).map_err(refused)
+    let flags = flags(args, &seen).map_err(refused)?;
+    if seen.items.iter().any(|l| l.item.kind == Kind::Project && l.verdict != decisions::Verdict::Allowed) {
+        eprintln!(
+            "Hyper-0x: this project's settings are on hold, so Codex starts without them. Allow them in Settings, \
+             0x Modes."
+        );
+    }
+    Ok(flags)
 }
 
 /// The `-c` flags that switch off what is not allowed. Err says why they would not hold.
 fn flags(args: &[OsString], seen: &Seen) -> Result<Vec<OsString>, String> {
     let mut skills = BTreeSet::new();
     let mut servers: BTreeMap<&str, Option<&(&str, String)>> = BTreeMap::new();
+    let mut projects = BTreeSet::new();
     let mut count = 0;
     for looked in seen.items.iter().filter(|l| l.verdict != decisions::Verdict::Allowed) {
         let Some(loads) = &looked.item.names.codex else { continue };
@@ -371,18 +383,23 @@ fn flags(args: &[OsString], seen: &Seen) -> Result<Vec<OsString>, String> {
                 let slot = servers.entry(name).or_default();
                 *slot = slot.or(own.as_ref());
             }
+            Off::Project(folders) => projects.extend(folders.iter().map(String::as_str)),
         }
     }
     if count == 0 {
         return Ok(Vec::new());
     }
-    let cannot = |why: &str| format!("{count} skills or MCP servers are on hold and could not be switched off ({why})");
+    let what = if projects.is_empty() { "skills or MCP servers" } else { "skills, MCP servers or project settings" };
+    let cannot = |why: &str| format!("{count} {what} are on hold and could not be switched off ({why})");
     for value in option_values(args, "-c", "--config") {
         let path = value.split('=').next().unwrap_or_default();
         let mut parts = path.split('.').map(|p| p.trim().trim_matches(['"', '\'']));
         let mut key = parts.next();
         if key == Some("profiles") {
             key = parts.nth(1);
+        }
+        if key == Some("projects") && !projects.is_empty() {
+            return Err(cannot("your own -c sets projects"));
         }
         if key == Some("skills") && !skills.is_empty() {
             return Err(cannot("your own -c sets skills"));
@@ -424,6 +441,11 @@ fn flags(args: &[OsString], seen: &Seen) -> Result<Vec<OsString>, String> {
             })
             .collect();
         flags.extend(["-c".into(), OsString::from(format!("mcp_servers={{{}}}", list.join(",")))]);
+    }
+    if !projects.is_empty() {
+        let list: Vec<_> =
+            projects.iter().map(|folder| format!("{}={{trust_level=\"untrusted\"}}", quoted(folder))).collect();
+        flags.extend(["-c".into(), OsString::from(format!("projects={{{}}}", list.join(",")))]);
     }
     if !cfg!(windows) && flags.iter().any(|flag| flag.len() >= ARGUMENT_BYTES) {
         return Err(cannot(crate::shim::TOO_LONG));

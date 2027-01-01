@@ -2,7 +2,7 @@
 
 use super::decisions::{self, Action, Line, Loaded, Reason, Store};
 use super::plugins::read_start;
-use super::{Item, Kind, Places, Source, UNSEEN, calls, codex, digest, key_of, launch, mcp};
+use super::{Item, Kind, Places, Source, UNSEEN, calls, codex, digest, key_of, launch, mcp, project};
 use crate::bridge::redact;
 use crate::skillscan::checks::{check_one, check_skill, pipes_remote_script};
 use crate::skillscan::utc_stamp;
@@ -80,8 +80,12 @@ pub(super) fn below(root: &Path) -> Result<Vec<Below>, String> {
 }
 
 /// The items Claude Code or Codex would load now, from this person's setup and the project folders in `places`.
-pub(super) fn find_again<'a>(person: &Places, places: impl Iterator<Item = &'a str>) -> Vec<Item> {
-    let folders: BTreeSet<&str> = places
+pub(super) fn find_again<'a>(
+    person: &Places,
+    places: impl Iterator<Item = &'a str>,
+    projects: impl Iterator<Item = &'a str>,
+) -> Vec<Item> {
+    let mut folders: BTreeSet<&str> = places
         .filter_map(|place| {
             // `<file> from <folder>` is a server whose files depend on where it is started.
             place
@@ -101,6 +105,8 @@ pub(super) fn find_again<'a>(person: &Places, places: impl Iterator<Item = &'a s
                 })
         })
         .collect();
+    // A project's settings are at their folder itself.
+    folders.extend(projects);
     let mut found = calls::ask_all(person);
     for folder in folders {
         found.items.extend(super::ask(&Places { cwd: folder.into(), ..person.clone() }).items);
@@ -171,6 +177,7 @@ fn kind_name(kind: Kind) -> &'static str {
         Kind::Plugin => "plugin",
         Kind::Mcp => "MCP server",
         Kind::Agent => "agent",
+        Kind::Project => "project settings",
     }
 }
 
@@ -439,7 +446,7 @@ fn read_folder(folder: &Path, contents: &mut Contents) {
 fn read_source(kind: Kind, source: &Source) -> Contents {
     let mut contents = Contents::default();
     match source {
-        Source::Waiting(_) => {}
+        Source::Waiting(_) | Source::Unread(_) => {}
         Source::Folder(folder) => {
             read_folder(folder, &mut contents);
             contents.findings = check_skill(folder)
@@ -464,10 +471,13 @@ fn read_source(kind: Kind, source: &Source) -> Contents {
             // Only what is run or contacted: never `env` or `headers`.
             let args = entry["args"].as_array().into_iter().flatten();
             let words: Vec<&str> = std::iter::once(&entry["command"]).chain(args).filter_map(Value::as_str).collect();
-            for word in words.iter().copied().chain(entry["url"].as_str()) {
+            let commands = project::commands(source);
+            let more = commands.iter().flat_map(|command| command.split_whitespace());
+            for word in words.iter().copied().chain(entry["url"].as_str()).chain(more) {
                 addresses(word, &mut contents.addresses);
             }
-            if words.join(" ").lines().any(pipes_remote_script) {
+            let run = words.join(" ");
+            if std::iter::once(&run).chain(&commands).any(|run| run.lines().any(pipes_remote_script)) {
                 contents.findings.push(Found {
                     id: "remote-script",
                     title: "starts by downloading a script and running it".to_owned(),
@@ -499,7 +509,7 @@ fn contents_of(
     let key = key_of(kind, place, name);
     let direct = if place == UNSEEN {
         Some(Source::Text { text: format!("unseen:{name}"), files: Vec::new() })
-    } else if kind == Kind::Mcp {
+    } else if matches!(kind, Kind::Mcp | Kind::Project) {
         None
     } else if Path::new(place).is_dir() {
         Some(Source::Folder(place.into()))
@@ -545,7 +555,8 @@ fn html(places: &Places, store: Option<&Store>, app_version: &str) -> String {
     for line in log {
         groups.entry((line.kind, &line.place, &line.name, line.digest.as_deref())).or_default().push(line);
     }
-    let found = find_again(places, log.iter().map(|line| line.place.as_str()));
+    let projects = log.iter().filter(|line| line.kind == Kind::Project).map(|line| line.place.as_str());
+    let found = find_again(places, log.iter().map(|line| line.place.as_str()), projects);
 
     let mut out = String::from(
         "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n\
@@ -567,9 +578,13 @@ fn html(places: &Places, store: Option<&Store>, app_version: &str) -> String {
         _ => "nothing is logged".to_owned(),
     };
     row(&mut out, "Period", &period);
-    for (kind, label) in
-        [(Kind::Skill, "Skills"), (Kind::Plugin, "Plugins"), (Kind::Mcp, "MCP servers"), (Kind::Agent, "Agents")]
-    {
+    for (kind, label) in [
+        (Kind::Skill, "Skills"),
+        (Kind::Plugin, "Plugins"),
+        (Kind::Mcp, "MCP servers"),
+        (Kind::Agent, "Agents"),
+        (Kind::Project, "Project settings"),
+    ] {
         let items: BTreeSet<_> = groups.keys().filter(|k| k.0 == kind).map(|k| (k.1, k.2)).collect();
         let times = log.iter().filter(|line| line.kind == kind).count();
         row(&mut out, label, &format!("items: {}, log entries: {times}", items.len()));

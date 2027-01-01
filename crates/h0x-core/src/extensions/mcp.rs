@@ -1,6 +1,7 @@
 //! The MCP servers Claude Code would load. No environment variable is read here, so that the
 //! launcher and the hook get the same answer.
 
+use super::project;
 use super::{Found, Item, Kind, Names, Places, Source, place_of, project_folders};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -74,9 +75,14 @@ impl PartialEq for Lookup {
 
 impl Lookup {
     pub(super) fn ask(home: &Path, cwd: &Path, entry: &Map<String, Value>) -> Lookup {
+        Lookup::ask_each(home, cwd, vec![entry.clone()])
+    }
+
+    /// One look-up for the files of several entries, each on its own.
+    pub(super) fn ask_each(home: &Path, cwd: &Path, entries: Vec<Map<String, Value>>) -> Lookup {
         // All that the answer depends on.
-        let question =
-            format!("{:?}", (home, cwd, entry.get("command"), entry.get("args"), entry.get("headersHelper")));
+        let words: Vec<_> = entries.iter().map(|e| (e.get("command"), e.get("args"), e.get("headersHelper"))).collect();
+        let question = format!("{:?}", (home, cwd, words));
         let mut asked = ASKED.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(slot) = asked.get(&question) {
             return Lookup { slot: Arc::clone(slot), start: None };
@@ -87,11 +93,16 @@ impl Lookup {
         drop(asked);
         let open = Open(question);
         let places = Places { home: home.to_path_buf(), cwd: cwd.to_path_buf(), ..Places::default() };
-        let (entry, told) = (entry.clone(), Arc::clone(&slot));
+        let told = Arc::clone(&slot);
         // Without a thread there is no answer, which is late.
         let _ = std::thread::Builder::new().spawn(move || {
-            let (files, from_cwd) = files(&places, &places.cwd, &entry);
-            let answer = (files, from_cwd.then(|| place_of(&places.cwd)));
+            let (mut all, mut from_cwd) = (BTreeSet::new(), false);
+            for entry in &entries {
+                let (files, here) = files(&places, &places.cwd, entry);
+                all.extend(files);
+                from_cwd |= here;
+            }
+            let answer = (all.into_iter().collect(), from_cwd.then(|| place_of(&places.cwd)));
             drop(open);
             *told.answer.lock().unwrap_or_else(PoisonError::into_inner) = Some(answer);
             told.came.notify_all();
@@ -128,7 +139,13 @@ pub(super) fn settle(items: &mut Vec<Item>, deadline: Instant) {
             let folder = waiting.lookup.start.as_ref().unwrap_or(&folder);
             item.place = format!("{} from {folder}", item.place);
         }
-        item.source = Source::Text { text: waiting.text.clone(), files };
+        let source = match (item.kind, &waiting.lookup.start) {
+            (Kind::Project, Some(root)) => project::sealed(&waiting.text, files, root, deadline),
+            _ => Some(Source::Text { text: waiting.text.clone(), files }),
+        };
+        if let Some(source) = source {
+            item.source = source;
+        }
     }
     // Codex's files are read from several places: one item of each server.
     let mut keys = BTreeSet::new();

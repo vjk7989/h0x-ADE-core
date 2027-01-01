@@ -2,7 +2,7 @@
 
 use super::decisions::{self, Action, Entry, Loaded, Reason};
 use super::plugins::{self, is_there, read_start};
-use super::{Found, Item, Kind, Places, Source, codex, digest, launch, mcp, place_of};
+use super::{Found, Item, Kind, Places, Source, codex, digest, launch, mcp, place_of, project};
 use crate::skillscan::Finding;
 use crate::skillscan::cache::{Color, Report, ReportFinding, color_of, last_report};
 use crate::skillscan::checks::{check_one, check_skill, pipes_remote_script};
@@ -51,6 +51,8 @@ pub struct ExtensionCounts {
     pub servers: usize,
     #[serde(default, skip_serializing_if = "none")]
     pub agents: usize,
+    #[serde(default, skip_serializing_if = "none")]
+    pub projects: usize,
 }
 
 fn none(count: &usize) -> bool {
@@ -142,6 +144,9 @@ pub struct ExtensionStartResult {
     /// Agent files.
     #[serde(default, skip_serializing_if = "none")]
     pub agents: usize,
+    /// Projects whose settings start something.
+    #[serde(default, skip_serializing_if = "none")]
+    pub projects: usize,
     pub on: usize,
     pub held: usize,
     /// What could not be read, one sentence each.
@@ -257,6 +262,7 @@ pub fn list(state: &Path, config: &Path) -> ExtensionList {
                 Kind::Plugin => list.allowed.plugins += 1,
                 Kind::Mcp => list.allowed.servers += 1,
                 Kind::Agent => list.allowed.agents += 1,
+                Kind::Project => list.allowed.projects += 1,
             }
             list.unreviewed += usize::from(!entry.reviewed);
             if let Some(tools) = &entry.tools {
@@ -345,12 +351,14 @@ pub fn start_with(state: &Path, hold_all: bool) -> Result<ExtensionStartResult, 
         })
         .collect();
     let agents = items.iter().filter(|(item, ..)| item.kind == Kind::Agent && !item.project).count();
+    let projects = items.iter().filter(|(item, ..)| item.kind == Kind::Project).count();
     let summary = decisions::start_with(state, &items, hold_all || lost, now())?;
     Ok(ExtensionStartResult {
         skills: summary.skills,
         plugins: summary.plugins,
         servers: summary.servers,
         agents,
+        projects,
         on: summary.on,
         held: summary.held,
         notes: found.notes,
@@ -377,6 +385,7 @@ pub(super) fn find_all(places: &Places) -> Found {
 pub(super) fn ask_all(places: &Places) -> Found {
     let mut found = super::ask(places);
     mcp::local(places, &mut found);
+    project::known(places, &mut found);
     project_plugins(places, &mut found);
     codex::find_all(places, &mut found);
     found
@@ -420,6 +429,10 @@ fn looks_red(item: &Item, reported: &HashMap<String, String>) -> Option<String> 
             downloads.then(|| "Starts by downloading a script and running it.".into())
         }
         (Kind::Agent, Source::File(path)) => red(check_one(path)),
+        (Kind::Project, source) => {
+            let downloads = project::commands(source).iter().any(|c| c.lines().any(pipes_remote_script));
+            downloads.then(|| "Starts by downloading a script and running it.".into())
+        }
         _ => None,
     }
 }

@@ -427,6 +427,11 @@
             "minimum": 0,
             "type": "integer"
           },
+          "projects": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
           "servers": {
             "format": "uint",
             "minimum": 0,
@@ -821,6 +826,12 @@
             "type": "integer"
           },
           "plugins": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "projects": {
+            "description": "Projects whose settings start something.",
             "format": "uint",
             "minimum": 0,
             "type": "integer"

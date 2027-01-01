@@ -8,6 +8,7 @@ mod digest;
 mod launch;
 mod mcp;
 mod plugins;
+mod project;
 mod report;
 mod skills;
 mod tools;

@@ -2,7 +2,9 @@
 //! allowed? No environment variable is read here.
 
 use super::decisions::{self, Loaded, Reason, Verdict};
-use super::{Found, Item, Kind, Names, Places, Source, UNSEEN, agents, digest, launch, mcp, plugins, skills};
+use super::{
+    Agent, Found, Item, Kind, Names, Places, Source, UNSEEN, agents, digest, launch, mcp, plugins, project, skills,
+};
 use serde_json::Value;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -38,6 +40,8 @@ pub fn check(places: &Places, state: &Path, event: &Value) -> Option<Answer> {
                 deny(format!("Hyper-0x: not sent, because this session runs as an agent that may not run. {why}"))
             }));
         }
+        // Of a project's settings only; the guard drops the other sources.
+        "ConfigChange" => return Some(settings(places, state).map(deny)),
         _ => return Some(None),
     };
     let name = name.strip_prefix('/').unwrap_or(name);
@@ -56,6 +60,15 @@ pub fn check(places: &Places, state: &Path, event: &Value) -> Option<Answer> {
 
 fn deny(reason: String) -> (&'static str, String) {
     ("deny", reason)
+}
+
+/// A change of the project's settings: kept out when what it would start is not allowed.
+fn settings(places: &Places, state: &Path) -> Option<String> {
+    let mut found = Found::default();
+    project::find(places, &mut found);
+    found.items.retain(|item| item.agent() != Agent::Codex);
+    mcp::settle(&mut found.items, Instant::now() + launch::LOOK_LIMIT);
+    judge(state, &decisions::load(state), &found.items)
 }
 
 fn skill(places: &Places, state: &Path, name: &str, cwd: Option<&str>) -> Answer {
@@ -217,6 +230,7 @@ fn judge(state: &Path, loaded: &Loaded, items: &[Item]) -> Option<String> {
             Kind::Plugin => "plugin",
             Kind::Mcp => "MCP server",
             Kind::Agent => "agent",
+            Kind::Project => "project settings",
         };
         match decisions::verdict(loaded, item, &digest) {
             Verdict::Allowed => {}

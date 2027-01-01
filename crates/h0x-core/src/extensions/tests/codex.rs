@@ -84,6 +84,8 @@ fn off(start: &Start) -> (Vec<String>, toml::Table) {
                     }
                 }
                 "mcp_servers" => servers = value.as_table().unwrap().clone(),
+                // `untrusted` has these.
+                "projects" => {}
                 other => panic!("{other}"),
             }
             assert!(keys.insert(key), "only the last of two counts: {flag:?}");
@@ -610,6 +612,116 @@ fn a_command_that_loads_nothing_is_known_after_flags_with_the_value_in_the_same_
     // What is not known may take the next word as its value.
     for flag in ["--frobnicate", "--searching", "--profiles=x", "--config-x", "-x", "-", "--ask-for-approval"] {
         assert!(!loads_nothing(&[flag, "login"]), "{flag}");
+    }
+}
+
+// ---- A project's own settings ----
+
+/// The folders this start tells Codex not to trust.
+fn untrusted(start: &Start) -> Vec<String> {
+    let flags: Vec<&String> =
+        start.made.as_ref().unwrap().iter().filter(|flag| flag.trim_start().starts_with("projects")).collect();
+    // Of two only the last counts.
+    assert!(flags.len() < 2, "{flags:?}");
+    let Some(flag) = flags.first() else { return Vec::new() };
+    assert!(flag.starts_with("projects={"), "{flag}");
+    let all = flag.parse::<toml::Table>().unwrap();
+    let wanted = toml::Table::from_iter([("trust_level".to_owned(), "untrusted".into())]);
+    let folders = all["projects"].as_table().unwrap();
+    assert!(folders.values().all(|value| value.as_table() == Some(&wanted)), "{flag}");
+    folders.keys().cloned().collect()
+}
+
+/// As the system writes it: the form with slashes does nothing on Windows.
+fn native(t: &Tmp, folder: &str) -> String {
+    let place = place_of(&t.at(folder));
+    if cfg!(windows) { place.replace('/', "\\") } else { place }
+}
+
+const PROJECT_OFF: &str = "Hyper-0x: this project's settings are on hold, so Codex starts without them.";
+
+#[test]
+fn a_projects_settings_on_hold_are_left_out_by_its_folder_and_its_top() {
+    let t = Tmp::new();
+    t.put("proj/.git/HEAD", "");
+    t.put("proj/AGENTS.md", "x");
+    skill(&t, "proj/.agents/skills/near");
+    std::fs::create_dir_all(t.at("proj/sub")).unwrap();
+    first_check(&t);
+    start(&t, &[]);
+    allow(&t, "near");
+    assert_eq!(start(&t, &[]).made, Ok(vec![]));
+
+    t.put("proj/.codex/config.toml", "model = \"x\"\nnotify = [\"sh\", \"one.sh\"]\n");
+    for (cwd, folders) in
+        [("proj", vec![native(&t, "proj")]), ("proj/sub", vec![native(&t, "proj"), native(&t, "proj/sub")])]
+    {
+        let held = start_in(&t, cwd, &["hi"], &[]);
+        assert_eq!(untrusted(&held), folders, "{cwd}");
+        assert_eq!(held.made.as_ref().unwrap().len(), 2, "skills and AGENTS.md stay: {:?}", held.made);
+        assert_eq!(held.said.matches(PROJECT_OFF).count(), 1, "{}", held.said);
+    }
+    let (now, state) = (300, t.at("state"));
+    for name in ["proj", "sub"] {
+        allow(&t, name);
+    }
+    for cwd in ["proj", "proj/sub"] {
+        let allowed = start_in(&t, cwd, &["hi"], &[]);
+        assert_eq!(allowed.made, Ok(vec![]), "{cwd}");
+        assert!(!allowed.said.contains("Hyper-0x"), "{}", allowed.said);
+    }
+    decisions::block(&state, &format!("project|{}|proj", place_of(&t.at("proj"))), now).unwrap();
+    assert_eq!(untrusted(&start(&t, &[])), [native(&t, "proj")], "blocked");
+}
+
+#[test]
+fn what_of_a_codex_project_counts() {
+    let (config, hooks) = ("proj/.codex/config.toml", "proj/.codex/hooks.json");
+    for (file, text, counts) in [
+        (config, "notify = [\"x\"]", true),
+        (config, "[mcp_servers.db]\ncommand = \"x\"", true),
+        (config, "[model_providers.near]\nbase_url = \"https://example.com\"", true),
+        (config, "[shell_environment_policy]\ninherit = \"all\"", true),
+        (config, "[hooks]\nstop = \"x\"", true),
+        (config, "[something]\ncommand = \"x\"", true),
+        (config, "\u{feff}notify = [\"x\"]", true),
+        (config, "model = \"x\"\napproval_policy = \"never\"", false),
+        (config, "", false),
+        (hooks, "{\"hooks\": {\"Stop\": [{\"command\": \"x\"}]}}", true),
+        (hooks, "{\"hooks\": {}}", false),
+        (hooks, "{}", false),
+        (hooks, "{", true),
+        // Claude Code's own settings are nothing to Codex.
+        ("proj/.claude/settings.json", "{\"statusLine\": {\"command\": \"x\"}}", false),
+    ] {
+        let t = Tmp::new();
+        first_check(&t);
+        t.put(file, text);
+        let wanted = if counts { vec![native(&t, "proj")] } else { vec![] };
+        assert_eq!(untrusted(&start(&t, &[])), wanted, "{file}: {text}");
+    }
+}
+
+#[test]
+fn own_words_about_projects_and_a_project_on_hold_do_not_start_together() {
+    let t = Tmp::new();
+    first_check(&t);
+    t.put("proj/.codex/config.toml", "notify = [\"x\"]\n");
+    let against: [&[&str]; 4] = [
+        &["-c", "projects={}"],
+        &["exec", "--config", "projects.\"/x\".trust_level=\"trusted\"", "hi"],
+        &["--config=projects={}"],
+        &["-cprojects={}"],
+    ];
+    for args in against {
+        refused(&start(&t, args), "your own -c sets projects");
+    }
+    for args in [&["-c", "model=\"projects\""][..], &["--", "-c", "projects={}"]] {
+        assert_eq!(untrusted(&start(&t, args)).len(), 1, "{args:?}");
+    }
+    allow(&t, "proj");
+    for args in against {
+        assert_eq!(start(&t, args).made, Ok(vec![]), "{args:?}");
     }
 }
 

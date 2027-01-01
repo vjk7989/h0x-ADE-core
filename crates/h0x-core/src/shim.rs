@@ -299,6 +299,7 @@ pub fn run(name: &str, mut args: Vec<OsString>) -> i32 {
     };
     let mut guard = Guard::Off;
     let mut held = false;
+    let mut project_out = false;
     if crate::client::vouched() {
         fire_skill_scan(name);
         if name == "claude" {
@@ -325,10 +326,9 @@ pub fn run(name: &str, mut args: Vec<OsString>) -> i32 {
             if !theirs && pavii_memory() {
                 add_memory(&mut args, &real);
             }
-            if let Some(Launch { places, state, .. }) = &asked
-                && !hold(&mut args, places, &real, state, depth)
-            {
-                return 1;
+            if let Some(Launch { places, state, .. }) = &asked {
+                let Some(out) = hold(&mut args, places, &real, state, depth) else { return 1 };
+                project_out = out;
             }
             guard = guard_for_claude();
         } else if name == "codex" {
@@ -374,6 +374,10 @@ pub fn run(name: &str, mut args: Vec<OsString>) -> i32 {
     if held && std::env::var_os("PYTHONDONTWRITEBYTECODE").is_none() {
         cmd.env("PYTHONDONTWRITEBYTECODE", "1");
     }
+    // CLAUDE.md and the rules come back with the folder given as an added one.
+    if project_out {
+        cmd.env("CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD", "1");
+    }
     match guard {
         Guard::Url(url) => {
             cmd.env("ANTHROPIC_BASE_URL", url);
@@ -384,22 +388,24 @@ pub fn run(name: &str, mut args: Vec<OsString>) -> i32 {
     launch(name, &real, cmd)
 }
 
-/// Switch off what is not allowed, and say what happened. False: Claude must not be started.
-fn hold(args: &mut Vec<OsString>, places: &Places, real: &Path, state: &Path, depth: u32) -> bool {
+/// Switch off what is not allowed, and say what happened. None: Claude must not be started; else
+/// whether the project's settings are left out.
+fn hold(args: &mut Vec<OsString>, places: &Places, real: &Path, state: &Path, depth: u32) -> Option<bool> {
     let seen = crate::extensions::look(places, state, Some(holding::LOOK_LIMIT));
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     if let Some(line) = holding::record(state, &seen, now) {
         eprintln!("{line}");
     }
     let version = || claude_version(real, state, depth);
+    let out = holding::leaves_project(args, &seen);
     match holding::apply(args, places, &seen, real, state, holding::managed_mcp(), version) {
         Ok(lines) => {
             lines.iter().for_each(|line| eprintln!("{line}"));
-            true
+            Some(out)
         }
         Err(line) => {
             eprintln!("{line}");
-            false
+            None
         }
     }
 }
@@ -615,9 +621,9 @@ fn guard_hook(real: &Path, state: &Path, depth: u32, asked: Option<&Launch>) -> 
     let events: &[&str] = match (asked.is_some(), version) {
         (false, v) if v < SKILL_SHELL_SINCE => &["PreToolUse"],
         (false, _) => &["PreToolUse", "PreSkillShellCommand"],
-        (true, v) if v < SKILL_SHELL_SINCE => &["PreToolUse", "UserPromptSubmit"],
-        (true, v) if v < EXPANSION_SINCE => &["PreToolUse", "PreSkillShellCommand", "UserPromptSubmit"],
-        (true, _) => &["PreToolUse", "PreSkillShellCommand", "UserPromptExpansion", "UserPromptSubmit"],
+        (true, v) if v < SKILL_SHELL_SINCE => &["PreToolUse", "UserPromptSubmit", "ConfigChange"],
+        (true, v) if v < EXPANSION_SINCE => &["PreToolUse", "PreSkillShellCommand", "UserPromptSubmit", "ConfigChange"],
+        (true, _) => &["PreToolUse", "PreSkillShellCommand", "UserPromptExpansion", "UserPromptSubmit", "ConfigChange"],
     };
     Ok((entry, events))
 }

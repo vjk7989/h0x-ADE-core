@@ -93,7 +93,7 @@ pub fn run(args: &[Option<&str>]) -> i32 {
     let mut event = "PreToolUse";
     let verdict = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| answer(places, &mut event)));
     let Some((decision, reason)) = verdict.unwrap_or_else(|_| Some(("deny", FAILED.into()))) else { return 0 };
-    let out = if matches!(event, "UserPromptExpansion" | "UserPromptSubmit") {
+    let out = if matches!(event, "UserPromptExpansion" | "UserPromptSubmit" | "ConfigChange") {
         json!({"decision": "block", "reason": reason})
     } else {
         json!({"hookSpecificOutput": {
@@ -142,6 +142,7 @@ fn answer(places: Option<&str>, event: &mut &'static str) -> Verdict {
         "PreSkillShellCommand" => Some("PreSkillShellCommand"),
         "UserPromptExpansion" if places.is_some() => Some("UserPromptExpansion"),
         "UserPromptSubmit" if places.is_some() => Some("UserPromptSubmit"),
+        "ConfigChange" if places.is_some() => Some("ConfigChange"),
         _ => None,
     });
     // Before anything can fail: the answer has the shape of its event.
@@ -149,6 +150,14 @@ fn answer(places: Option<&str>, event: &mut &'static str) -> Verdict {
     // An ordinary session's prompt is never held up, whatever can't be read.
     if name == Some("UserPromptSubmit") && input.as_ref().is_some_and(|v| !v["agent_type"].is_string()) {
         return None;
+    }
+    // Only a project's settings are looked at; a change that does not say what it is of is kept out.
+    if let (Some("ConfigChange"), Some(input)) = (name, &input) {
+        match input["source"].as_str() {
+            Some("project_settings" | "local_settings") => {}
+            Some("user_settings" | "policy_settings" | "skills") => return None,
+            _ => return failed(),
+        }
     }
     // With nowhere to look for the setting, it can't be read.
     if !config_findable() {
@@ -182,7 +191,7 @@ fn answer(places: Option<&str>, event: &mut &'static str) -> Verdict {
         }
     }
     // The guard's rules are about tools.
-    if matches!(name, "UserPromptExpansion" | "UserPromptSubmit") {
+    if matches!(name, "UserPromptExpansion" | "UserPromptSubmit" | "ConfigChange") {
         return None;
     }
     // With the guard off or watching, the hold still needs the protected files left alone.

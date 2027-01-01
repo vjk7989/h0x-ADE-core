@@ -11,6 +11,7 @@ pub mod digest;
 pub mod launch;
 pub mod mcp;
 pub mod plugins;
+mod project;
 pub mod report;
 pub mod skills;
 #[cfg(test)]
@@ -32,6 +33,8 @@ pub enum Kind {
     Plugin,
     Mcp,
     Agent,
+    /// The parts of a project's settings that start something.
+    Project,
 }
 
 /// Which agent loads an item.
@@ -115,6 +118,8 @@ pub enum Source {
     },
     /// A server whose files are still being looked for.
     Waiting(mcp::Waiting),
+    /// A project file that can't be used, and why.
+    Unread(String),
 }
 
 /// The names by which Claude Code's settings switch an item off.
@@ -165,6 +170,7 @@ fn key_of(kind: Kind, place: &str, name: &str) -> String {
         Kind::Plugin => "plugin",
         Kind::Mcp => "mcp",
         Kind::Agent => "agent",
+        Kind::Project => "project",
     };
     format!("{kind}|{place}|{name}")
 }
@@ -241,6 +247,7 @@ fn ask(places: &Places) -> Found {
     found.notes.append(&mut servers.notes);
     found.servers_unknown |= servers.servers_unknown;
     agents::find(places, &mut found);
+    project::find(places, &mut found);
     found
 }
 

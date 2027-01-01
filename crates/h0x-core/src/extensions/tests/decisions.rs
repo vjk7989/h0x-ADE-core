@@ -443,7 +443,7 @@ fn a_file_that_cannot_be_used_allows_nothing_and_is_kept() {
     start(&t.at("good"), &[(skill("a"), version("1"), None)], 1).unwrap();
     let good = saved(&t.at("good"));
     let mut newer: Value = serde_json::from_slice(&good).unwrap();
-    newer["version"] = json!(3);
+    newer["version"] = json!(4);
     newer["extra"] = json!(true);
     let mut cut = good;
     cut.truncate(cut.len() - 1);

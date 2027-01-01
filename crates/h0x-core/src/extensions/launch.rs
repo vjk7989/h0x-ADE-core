@@ -3,7 +3,7 @@
 
 use super::decisions::{self, Loaded, Reason, Verdict};
 use super::digest::{self, Digest};
-use super::{Item, Kind, Names, Places, Seen, agents, codex, place_of};
+use super::{Agent, Item, Kind, Looked, Names, Places, Seen, agents, codex, place_of, project};
 use crate::shim::{
     ANCHORED, TOO_LONG, add_once, anchored_at_the_file, fits_command_line, last_settings, put_settings,
     without_controls,
@@ -96,6 +96,56 @@ fn values(args: &[OsString], flag: &str, variadic: bool) -> Vec<(Range<usize>, O
     values
 }
 
+fn worktree(args: &[OsString]) -> bool {
+    let words = args.iter().take_while(|a| *a != "--").map(|a| a.as_encoded_bytes());
+    words.into_iter().any(|w| {
+        // `-w`, `-wname`, and behind Claude Code's short flags that take no value.
+        let short = w.strip_prefix(b"-").is_some_and(|rest| {
+            rest.iter().position(|c| *c == b'w').is_some_and(|at| rest[..at].iter().all(|c| b"pcdvh".contains(c)))
+        });
+        short || w == b"--worktree" || w.starts_with(b"--worktree=")
+    })
+}
+
+/// Whether this start has to run without the project's settings: they are on hold, or it makes a
+/// worktree, whose files can't be looked at before.
+pub fn leaves_project(args: &[OsString], seen: &Seen) -> bool {
+    let held =
+        |l: &Looked| l.item.kind == Kind::Project && l.item.agent() != Agent::Codex && l.verdict != Verdict::Allowed;
+    (worktree(args) || seen.items.iter().any(held))
+        && values(args, "--setting-sources", false)
+            .pop()
+            .is_none_or(|(_, v)| v.to_string_lossy().split(',').any(|s| matches!(s.trim(), "project" | "local")))
+}
+
+/// Takes the project's settings out of the sources and gives its folder as an added one, at `at`.
+fn leave_project(args: &mut Vec<OsString>, at: usize, places: &Places) -> Result<(), &'static str> {
+    let mut ours = vec![OsString::from("--add-dir"), codex::plain(&places.cwd).into()];
+    let theirs = values(args, "--setting-sources", false);
+    match theirs.last() {
+        None => ours.extend(["--setting-sources".into(), "user".into()]),
+        Some((words, value)) => {
+            let value = value.to_string_lossy();
+            let left: Vec<&str> =
+                value.split(',').map(str::trim).filter(|s| !matches!(*s, "project" | "local")).collect();
+            if left.is_empty() {
+                return Err("your own --setting-sources names only the project's settings");
+            }
+            if words.len() == 1 {
+                ours.push(format!("--setting-sources={}", left.join(",")).into());
+            } else {
+                ours.extend(["--setting-sources".into(), left.join(",").into()]);
+            }
+        }
+    }
+    // Theirs is taken out: a word before it would be one more folder to `--add-dir`.
+    for (words, _) in theirs.into_iter().rev() {
+        args.drain(words);
+    }
+    args.splice(at..at, ours);
+    Ok(())
+}
+
 /// What to switch off: the names of every item that is not allowed.
 pub fn off(seen: &Seen) -> Names {
     let mut off = Names::default();
@@ -167,6 +217,7 @@ fn called(item: &Item) -> String {
         Kind::Plugin => "plugin",
         Kind::Mcp => "MCP server",
         Kind::Agent => "agent",
+        Kind::Project => "project settings",
     };
     let name: String = without_controls(&item.name).chars().take(NAME_LENGTH).collect();
     format!("{kind} \"{name}\"")
@@ -243,9 +294,10 @@ pub fn apply(
     }
     switch(args, places, seen, real, state, managed, version).map_err(|reason| {
         let count = seen.items.iter().filter(|l| l.verdict != Verdict::Allowed).count().max(1);
+        let allow = if leaves_project(args, seen) { " Allow them in Settings, 0x Modes." } else { "" };
         format!(
             "Hyper-0x: Claude Code was not started: {count} skills, agents, plugins or MCP servers are on hold and could \
-             not be switched off ({reason})."
+             not be switched off ({reason}).{allow}"
         )
     })
 }
@@ -314,7 +366,8 @@ fn switch(
     if unsearched(seen).is_some() {
         off.agents.push(agents::ALL.to_owned());
     }
-    if off != Names::default() && version().is_some_and(|v| v < HOLD_SINCE) {
+    let project_out = leaves_project(args, seen);
+    if (off != Names::default() || project_out) && version().is_some_and(|v| v < HOLD_SINCE) {
         return Err("Claude Code is older than 2.1.129, please update");
     }
     let mut new = args.clone();
@@ -367,26 +420,44 @@ fn switch(
         lines.push(format!("Hyper-0x: all subagents are off in this session: {}", without_controls(note)));
     }
 
+    // After a leading `--settings` and its value.
+    let after = |new: &[OsString]| if new.first().is_some_and(|a| a == "--settings") { new.len().min(2) } else { 0 };
+    if project_out {
+        let at = after(&new);
+        leave_project(&mut new, at, places)?;
+        lines.push(if worktree(args) {
+            "Hyper-0x: this project's settings, skills, agents, commands and servers are left out of this session, \
+             because the files of a worktree that Claude makes can't be checked before. Start Claude inside that \
+             worktree's folder to use them."
+                .into()
+        } else {
+            "Hyper-0x: this project's settings are on hold, and its skills, agents, commands and servers are off with \
+             them. Allow them in Settings, 0x Modes."
+                .into()
+        });
+    }
+
     let end = new.iter().position(|a| a == "--").unwrap_or(new.len());
     let strict = seen.servers_unknown && !managed && !new[..end].iter().any(|a| a == "--strict-mcp-config");
     if strict {
-        // After a leading `--settings` and its value.
-        let at = if new.first().is_some_and(|a| a == "--settings") { new.len().min(2) } else { 0 };
+        let at = after(&new);
         new.insert(at, "--strict-mcp-config".into());
         let note = seen.notes.iter().find(|n| n.ends_with("MCP servers are unknown."));
         let note = note.map_or_else(|| "a file with MCP servers couldn't be read.".into(), |n| without_controls(n));
         lines.push(format!("Hyper-0x: MCP servers are off in this session: {note}"));
     }
 
-    if off != Names::default() {
+    let rules = if project_out { project::rules(places) } else { Default::default() };
+    if off != Names::default() || rules.iter().any(|(_, list)| !list.is_empty()) {
         let (spot, mut settings) = last_settings(&new)?;
         if !spot.inline && settings.values().any(anchored_at_the_file) {
             return Err(ANCHORED);
         }
         merge(&mut settings, off);
+        keep_rules(&mut settings, rules);
         put_settings(&mut new, &spot, &Value::Object(settings).to_string(), real, state, true)?;
     }
-    if strict && cfg!(windows) && !fits_command_line(real, &new) {
+    if (strict || project_out) && cfg!(windows) && !fits_command_line(real, &new) {
         return Err(TOO_LONG);
     }
     *args = new;
@@ -396,6 +467,25 @@ fn switch(
 fn allowed_plugin(seen: &Seen, path: &Path) -> bool {
     let place = place_of(path);
     seen.items.iter().any(|l| l.verdict == Verdict::Allowed && l.item.kind == Kind::Plugin && l.item.place == place)
+}
+
+/// The `permissions` rules of the settings that were left out.
+fn keep_rules(settings: &mut Map<String, Value>, rules: [(&str, Vec<Value>); 2]) {
+    for (kind, rules) in rules.into_iter().filter(|(_, rules)| !rules.is_empty()) {
+        let permissions = settings.entry("permissions").or_insert_with(|| json!({}));
+        if !permissions.is_object() {
+            *permissions = json!({});
+        }
+        let list = &mut permissions[kind];
+        if !list.is_array() {
+            *list = json!([]);
+        }
+        if let Some(list) = list.as_array_mut() {
+            for rule in rules {
+                add_once(list, &rule);
+            }
+        }
+    }
 }
 
 /// Over the person's own keys; a value of theirs of another shape is replaced.

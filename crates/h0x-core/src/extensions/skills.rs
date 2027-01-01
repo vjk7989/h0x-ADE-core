@@ -37,7 +37,7 @@ fn rank(places: &Places, item: &Item) -> Option<u8> {
     let (path, below, first) = match &item.source {
         Source::Folder(path) => (path, "skills", 0),
         Source::File(path) => (path, "commands", 2),
-        Source::Text { .. } | Source::Waiting(_) => return None,
+        Source::Text { .. } | Source::Waiting(_) | Source::Unread(_) => return None,
     };
     if item.kind != Kind::Skill || !item.names.plugins.is_empty() {
         return None;
@@ -136,8 +136,16 @@ fn walk_below(cwd: &Path, wanted: &str, items: &mut Vec<Item>, notes: &mut Vec<S
 
 /// The `.claude` of the main checkout, when `top` is a linked worktree without `below` of its own.
 pub(super) fn main_checkout(top: &Path, below: &str) -> Option<PathBuf> {
+    if top.join(".claude").join(below).is_dir() {
+        return None;
+    }
+    Some(main_root(top)?.join(".claude"))
+}
+
+/// The main checkout of the repository, when `top` is a linked worktree.
+pub(super) fn main_root(top: &Path) -> Option<PathBuf> {
     let dot_git = top.join(".git");
-    if !dot_git.is_file() || top.join(".claude").join(below).is_dir() {
+    if !dot_git.is_file() {
         return None;
     }
     let pointer = String::from_utf8(read_start(&dot_git, HEAD_BYTES).ok()?).ok()?;
@@ -147,7 +155,7 @@ pub(super) fn main_checkout(top: &Path, below: &str) -> Option<PathBuf> {
     if common.file_name()? != ".git" {
         return None;
     }
-    Some(common.parent()?.join(".claude"))
+    common.parent().map(Path::to_path_buf)
 }
 
 /// The skills and commands of one `.claude` folder.
