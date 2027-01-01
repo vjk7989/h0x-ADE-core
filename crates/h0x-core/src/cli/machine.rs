@@ -114,6 +114,14 @@ pub(super) fn machine(
             };
             crate::machines::login(paths, reach_of(m))?;
             let m = call("machine.connect", to(&p))?;
+            if m["state"] != "connected" {
+                let kind = if m["state"] == "needs_login" { "needs_login" } else { "unavailable" };
+                return Err(RpcError::new(
+                    kind,
+                    format!("{}: {}", p.machine, line_state(&m)),
+                    "see `h0x-core machine ls`",
+                ));
+            }
             let human = format!("logged in to {}: {}", p.machine, line_state(&m));
             Out { json: m, human }
         }
