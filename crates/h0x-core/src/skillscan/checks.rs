@@ -135,6 +135,14 @@ pub(super) fn is_reserved_name(path: &Path) -> bool {
             && matches!(stem.as_bytes()[3], b'1'..=b'9'))
 }
 
+/// The checks of one file that is not in a skill folder.
+pub(crate) fn check_one(path: &Path) -> Vec<Finding> {
+    let mut out = Vec::new();
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    check_file(path, &name, path.metadata().map_or(0, |m| m.len()), &mut out);
+    out
+}
+
 fn check_file(path: &Path, name: &str, size: u64, out: &mut Vec<Finding>) {
     let ext = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
     if size > LARGE {

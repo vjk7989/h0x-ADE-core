@@ -4,7 +4,7 @@ use super::decisions::{self, Action, Line, Loaded, Reason, Store};
 use super::plugins::read_start;
 use super::{Item, Kind, Places, Source, UNSEEN, calls, codex, digest, key_of};
 use crate::bridge::redact;
-use crate::skillscan::checks::{check_skill, pipes_remote_script};
+use crate::skillscan::checks::{check_one, check_skill, pipes_remote_script};
 use crate::skillscan::utc_stamp;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -167,6 +167,7 @@ fn kind_name(kind: Kind) -> &'static str {
         Kind::Skill => "skill",
         Kind::Plugin => "plugin",
         Kind::Mcp => "MCP server",
+        Kind::Agent => "agent",
     }
 }
 
@@ -444,7 +445,12 @@ fn read_source(kind: Kind, source: &Source) -> Contents {
         }
         Source::File(path) => {
             read_addresses(path, path.metadata().map_or(0, |m| m.len()), &mut contents);
-            if kind == Kind::Skill {
+            if kind == Kind::Agent {
+                contents.findings = check_one(path)
+                    .into_iter()
+                    .map(|f| Found { id: f.id, title: f.title, file: f.file, line: f.line })
+                    .collect();
+            } else if kind == Kind::Skill {
                 contents.notes.push("Our check reads skill folders only; it was not run on this single file.");
             }
         }
@@ -557,7 +563,9 @@ fn html(places: &Places, store: Option<&Store>, app_version: &str) -> String {
         _ => "nothing is logged".to_owned(),
     };
     row(&mut out, "Period", &period);
-    for (kind, label) in [(Kind::Skill, "Skills"), (Kind::Plugin, "Plugins"), (Kind::Mcp, "MCP servers")] {
+    for (kind, label) in
+        [(Kind::Skill, "Skills"), (Kind::Plugin, "Plugins"), (Kind::Mcp, "MCP servers"), (Kind::Agent, "Agents")]
+    {
         let items: BTreeSet<_> = groups.keys().filter(|k| k.0 == kind).map(|k| (k.1, k.2)).collect();
         let times = log.iter().filter(|line| line.kind == kind).count();
         row(&mut out, label, &format!("items: {}, log entries: {times}", items.len()));

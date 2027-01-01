@@ -20,7 +20,7 @@ pub fn find(places: &Places, found: &mut Found) {
 
     let folders = project_folders(places);
     let mut claudes: Vec<PathBuf> = folders.iter().map(|d| d.join(".claude")).collect();
-    claudes.extend(folders.last().and_then(|top| main_checkout(top)));
+    claudes.extend(folders.last().and_then(|top| main_checkout(top, "skills")));
     claudes.extend(places.add_dirs.iter().map(|d| places.cwd.join(d).join(".claude")));
     for claude in claudes {
         let place = place_of(&claude);
@@ -134,10 +134,10 @@ fn walk_below(cwd: &Path, wanted: &str, items: &mut Vec<Item>, notes: &mut Vec<S
     Ok(())
 }
 
-/// The `.claude` of the main checkout, when `top` is a linked worktree without skills of its own.
-fn main_checkout(top: &Path) -> Option<PathBuf> {
+/// The `.claude` of the main checkout, when `top` is a linked worktree without `below` of its own.
+pub(super) fn main_checkout(top: &Path, below: &str) -> Option<PathBuf> {
     let dot_git = top.join(".git");
-    if !dot_git.is_file() || top.join(".claude/skills").is_dir() {
+    if !dot_git.is_file() || top.join(".claude").join(below).is_dir() {
         return None;
     }
     let pointer = String::from_utf8(read_start(&dot_git, HEAD_BYTES).ok()?).ok()?;

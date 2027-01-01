@@ -537,6 +537,13 @@ fn hook_settings(
         Some(Ok((entry, events))) => {
             for event in events {
                 let list = hooks.entry(*event).or_insert_with(|| json!([])).as_array_mut().ok_or(UNREADABLE)?;
+                let mut entry = entry.clone();
+                // A check that can't run stops tools, not what the person types.
+                if *event == "UserPromptSubmit"
+                    && let Some(hook) = entry["hooks"][0].as_object_mut()
+                {
+                    hook.remove("onFailure");
+                }
                 changed |= add_once(list, &entry);
             }
             // A project's `disableAllHooks` must not switch the guard off.
@@ -602,12 +609,13 @@ fn guard_hook(real: &Path, state: &Path, depth: u32, asked: Option<&Launch>) -> 
     let entry = json!({"matcher": "*", "hooks": [
         {"type": "command", "command": core, "args": words, "timeout": 10, "onFailure": "block"}
     ]});
-    let events: &[&str] = if version < SKILL_SHELL_SINCE {
-        &["PreToolUse"]
-    } else if asked.is_some() && version >= EXPANSION_SINCE {
-        &["PreToolUse", "PreSkillShellCommand", "UserPromptExpansion"]
-    } else {
-        &["PreToolUse", "PreSkillShellCommand"]
+    // With the hold, each prompt is asked about: a session may run as an agent that is not allowed.
+    let events: &[&str] = match (asked.is_some(), version) {
+        (false, v) if v < SKILL_SHELL_SINCE => &["PreToolUse"],
+        (false, _) => &["PreToolUse", "PreSkillShellCommand"],
+        (true, v) if v < SKILL_SHELL_SINCE => &["PreToolUse", "UserPromptSubmit"],
+        (true, v) if v < EXPANSION_SINCE => &["PreToolUse", "PreSkillShellCommand", "UserPromptSubmit"],
+        (true, _) => &["PreToolUse", "PreSkillShellCommand", "UserPromptExpansion", "UserPromptSubmit"],
     };
     Ok((entry, events))
 }

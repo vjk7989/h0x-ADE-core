@@ -2,7 +2,7 @@
 //! allowed? No environment variable is read here.
 
 use super::decisions::{self, Loaded, Reason, Verdict};
-use super::{Found, Item, Kind, Names, Places, Source, UNSEEN, digest, mcp, plugins, skills};
+use super::{Found, Item, Kind, Names, Places, Source, UNSEEN, agents, digest, mcp, plugins, skills};
 use serde_json::Value;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -22,9 +22,22 @@ pub fn check(places: &Places, state: &Path, event: &Value) -> Option<Answer> {
         "PreToolUse" => match event["tool_name"].as_str()? {
             "Skill" => event["tool_input"]["skill"].as_str()?,
             "SlashCommand" => event["tool_input"]["command"].as_str()?.split_whitespace().next()?,
+            // A type without a file is one of Claude Code's own, and passes.
+            "Agent" | "Task" => {
+                let name = event["tool_input"]["subagent_type"].as_str().unwrap_or_default();
+                return Some(agent(places, state, name, event["cwd"].as_str(), true).map(deny));
+            }
             tool if tool.starts_with("mcp__") => return Some(server(places, state, tool, true).map(deny)),
             _ => return Some(None),
         },
+        // There only for a session that runs as an agent; a resumed one runs it despite the deny rule.
+        "UserPromptSubmit" => {
+            let Some(name) = event["agent_type"].as_str() else { return Some(None) };
+            return Some(agent(places, state, name, event["cwd"].as_str(), false).map(|why| {
+                let why = why.strip_suffix(" Don't work around this.").unwrap_or(&why);
+                deny(format!("Hyper-0x: not sent, because this session runs as an agent that may not run. {why}"))
+            }));
+        }
         _ => return Some(None),
     };
     let name = name.strip_prefix('/').unwrap_or(name);
@@ -89,6 +102,30 @@ fn skill(places: &Places, state: &Path, name: &str, cwd: Option<&str>) -> Answer
         items.retain(|item| !skills::hidden_names(places, item, &allowed).iter().any(|n| n == name));
     }
     judge(state, &loaded, &items).map(deny)
+}
+
+/// An agent about to start or to be asked. With a file whose name can't be read, any name may be that one.
+fn agent(places: &Places, state: &Path, name: &str, cwd: Option<&str>, subagent: bool) -> Option<String> {
+    let moved = cwd
+        .map(PathBuf::from)
+        .filter(|cwd| cwd.is_absolute() && *cwd != places.cwd)
+        .map(|cwd| Places { cwd, ..places.clone() });
+    let mut found = Found::default();
+    for places in std::iter::once(places).chain(&moved) {
+        agents::find(places, &mut found);
+    }
+    // Not for a session's own agent: nobody could get past that.
+    if subagent && found.notes.iter().any(|note| note.starts_with(agents::UNSEARCHED)) {
+        return Some("Hyper-0x couldn't look at every agent file, so no subagent may start.".to_owned());
+    }
+    // Claude Code finds a subagent whatever the capitals.
+    let wanted = name.to_lowercase();
+    let mut keys = HashSet::new();
+    found.items.retain(|item| {
+        (item.name.to_lowercase() == wanted || item.names.agents.iter().any(|rule| rule == agents::ALL))
+            && keys.insert(item.key())
+    });
+    judge(state, &decisions::load(state), &found.items)
 }
 
 /// `tool` is `mcp__<server>__<tool>`. Both parts can hold `__`, so the found names are compared
@@ -176,6 +213,7 @@ fn judge(state: &Path, loaded: &Loaded, items: &[Item]) -> Option<String> {
             Kind::Skill => "skill",
             Kind::Plugin => "plugin",
             Kind::Mcp => "MCP server",
+            Kind::Agent => "agent",
         };
         match decisions::verdict(loaded, item, &digest) {
             Verdict::Allowed => {}

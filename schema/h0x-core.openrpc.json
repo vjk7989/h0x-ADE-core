@@ -417,6 +417,11 @@
       },
       "ExtensionCounts": {
         "properties": {
+          "agents": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
           "plugins": {
             "format": "uint",
             "minimum": 0,
@@ -454,7 +459,7 @@
             "type": "string"
           },
           "kind": {
-            "description": "`skill`, `plugin` or `mcp`.",
+            "description": "`skill`, `plugin`, `mcp` or `agent`.",
             "type": "string"
           },
           "name": {
@@ -511,7 +516,7 @@
             "type": "string"
           },
           "kind": {
-            "description": "`skill`, `plugin` or `mcp`.",
+            "description": "`skill`, `plugin`, `mcp` or `agent`.",
             "type": "string"
           },
           "name": {
@@ -638,7 +643,7 @@
             ]
           },
           "kind": {
-            "description": "`skill`, `plugin` or `mcp`.",
+            "description": "`skill`, `plugin`, `mcp` or `agent`.",
             "type": "string"
           },
           "name": {
@@ -792,6 +797,12 @@
       },
       "ExtensionStartResult": {
         "properties": {
+          "agents": {
+            "description": "Agent files.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
           "held": {
             "format": "uint",
             "minimum": 0,
@@ -3395,7 +3406,7 @@
       }
     },
     {
-      "description": "Look at every skill, plugin and MCP server (the first run, and checking again): new ones are allowed as they are, changed or risky ones go on hold. The Hyper-0x app only, not from a terminal. Local only.",
+      "description": "Look at every skill, agent file, plugin and MCP server (the first run, and checking again): new ones are allowed as they are, changed or risky ones go on hold. The Hyper-0x app only, not from a terminal. Local only.",
       "errors": [
         {
           "code": -32000,

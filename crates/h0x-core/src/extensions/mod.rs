@@ -1,6 +1,7 @@
 //! Skills, plugins and MCP servers that Claude Code or Codex would load: finding them and telling
 //! whether their contents are still the ones the person allowed. Reads files only; starts nothing.
 
+pub mod agents;
 pub mod calls;
 pub mod check;
 pub mod clean;
@@ -30,6 +31,7 @@ pub enum Kind {
     Skill,
     Plugin,
     Mcp,
+    Agent,
 }
 
 /// Which agent loads an item.
@@ -122,6 +124,8 @@ pub struct Names {
     pub plugins: Vec<String>,
     /// Entries of `deniedMcpServers`.
     pub servers: Vec<serde_json::Value>,
+    /// Rules of `permissions.deny`.
+    pub agents: Vec<String>,
     /// There if Codex loads the item.
     pub codex: Option<codex::Loads>,
 }
@@ -158,6 +162,7 @@ fn key_of(kind: Kind, place: &str, name: &str) -> String {
         Kind::Skill => "skill",
         Kind::Plugin => "plugin",
         Kind::Mcp => "mcp",
+        Kind::Agent => "agent",
     };
     format!("{kind}|{place}|{name}")
 }
@@ -221,6 +226,7 @@ pub fn find(places: &Places) -> Found {
     skills::find(places, &mut found);
     plugins::find(places, &mut found);
     mcp::find(places, &mut found);
+    agents::find(places, &mut found);
     found
 }
 

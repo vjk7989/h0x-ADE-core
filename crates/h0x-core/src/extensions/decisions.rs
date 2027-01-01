@@ -330,6 +330,8 @@ pub fn start(
             Kind::Skill => summary.skills += 1,
             Kind::Plugin => summary.plugins += 1,
             Kind::Mcp => summary.servers += 1,
+            // Counted by the caller.
+            Kind::Agent => {}
         }
         let key = item.key();
         if let Some(entry) = store.entries.get_mut(&key) {

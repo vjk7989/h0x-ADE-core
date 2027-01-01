@@ -760,8 +760,9 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
             }
             ExtensionsAction::Start => {
                 let r = call("extensions.start", json!({}))?;
+                let agents = r["agents"].as_u64().map_or_else(String::new, |n| format!(", {n} agents"));
                 let human = format!(
-                    "{} skills, {} plugins, {} MCP servers: {} on, {} on hold",
+                    "{} skills, {} plugins, {} MCP servers{agents}: {} on, {} on hold",
                     r["skills"], r["plugins"], r["servers"], r["on"], r["held"]
                 );
                 Out { json: r, human }

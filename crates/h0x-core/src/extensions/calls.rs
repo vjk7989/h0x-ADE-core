@@ -3,8 +3,9 @@
 use super::decisions::{self, Action, Entry, Loaded, Reason};
 use super::plugins::{self, is_there, read_start};
 use super::{Found, Item, Kind, Places, Source, codex, digest, launch, mcp, place_of};
+use crate::skillscan::Finding;
 use crate::skillscan::cache::{Color, Report, ReportFinding, color_of, last_report};
-use crate::skillscan::checks::{check_skill, pipes_remote_script};
+use crate::skillscan::checks::{check_one, check_skill, pipes_remote_script};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -47,12 +48,18 @@ pub struct ExtensionCounts {
     pub skills: usize,
     pub plugins: usize,
     pub servers: usize,
+    #[serde(default, skip_serializing_if = "none")]
+    pub agents: usize,
+}
+
+fn none(count: &usize) -> bool {
+    *count == 0
 }
 
 #[derive(Serialize, JsonSchema)]
 pub struct ExtensionItem {
     pub key: String,
-    /// `skill`, `plugin` or `mcp`.
+    /// `skill`, `plugin`, `mcp` or `agent`.
     #[schemars(with = "String")]
     pub kind: Kind,
     pub name: String,
@@ -93,7 +100,7 @@ pub struct ExtensionLimited {
 pub struct ExtensionLine {
     /// Unix seconds.
     pub time: u64,
-    /// `skill`, `plugin` or `mcp`.
+    /// `skill`, `plugin`, `mcp` or `agent`.
     #[schemars(with = "String")]
     pub kind: Kind,
     pub name: String,
@@ -112,7 +119,7 @@ pub struct ExtensionLine {
 #[derive(Serialize, JsonSchema)]
 pub struct ExtensionDecision {
     pub key: String,
-    /// `skill`, `plugin` or `mcp`.
+    /// `skill`, `plugin`, `mcp` or `agent`.
     #[schemars(with = "String")]
     pub kind: Kind,
     pub name: String,
@@ -131,6 +138,9 @@ pub struct ExtensionStartResult {
     pub skills: usize,
     pub plugins: usize,
     pub servers: usize,
+    /// Agent files.
+    #[serde(default, skip_serializing_if = "none")]
+    pub agents: usize,
     pub on: usize,
     pub held: usize,
     /// What could not be read, one sentence each.
@@ -235,6 +245,7 @@ pub fn list(state: &Path, config: &Path) -> ExtensionList {
                 Kind::Skill => list.allowed.skills += 1,
                 Kind::Plugin => list.allowed.plugins += 1,
                 Kind::Mcp => list.allowed.servers += 1,
+                Kind::Agent => list.allowed.agents += 1,
             }
             list.unreviewed += usize::from(!entry.reviewed);
             if let Some(tools) = &entry.tools {
@@ -297,11 +308,13 @@ pub fn start(state: &Path) -> Result<ExtensionStartResult, String> {
             (item, digest, red)
         })
         .collect();
+    let agents = items.iter().filter(|(item, ..)| item.kind == Kind::Agent && !item.project).count();
     let summary = decisions::start(state, &items, now())?;
     Ok(ExtensionStartResult {
         skills: summary.skills,
         plugins: summary.plugins,
         servers: summary.servers,
+        agents,
         on: summary.on,
         held: summary.held,
         notes: found.notes,
@@ -361,17 +374,20 @@ fn looks_red(item: &Item, reported: &HashMap<String, String>) -> Option<String> 
             let downloads = words.join(" ").lines().any(pipes_remote_script);
             downloads.then(|| "Starts by downloading a script and running it.".into())
         }
+        (Kind::Agent, Source::File(path)) => red(check_one(path)),
         _ => None,
     }
 }
 
 fn red_skill(folder: &Path, reported: &HashMap<String, String>) -> Option<String> {
-    let mut findings: Vec<ReportFinding> = check_skill(folder).iter().map(ReportFinding::from).collect();
+    red(check_skill(folder)).or_else(|| reported.get(&place_of(folder)).cloned())
+}
+
+/// Why, if the findings make it red.
+fn red(found: Vec<Finding>) -> Option<String> {
+    let mut findings: Vec<ReportFinding> = found.iter().map(ReportFinding::from).collect();
     findings.sort_by_key(|f| Reverse(f.severity));
-    if color_of(&findings, None) == Color::Red {
-        return Some(why(&findings));
-    }
-    reported.get(&place_of(folder)).cloned()
+    (color_of(&findings, None) == Color::Red).then(|| why(&findings))
 }
 
 /// `findings` come worst first.

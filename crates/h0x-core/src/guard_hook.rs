@@ -93,7 +93,7 @@ pub fn run(args: &[Option<&str>]) -> i32 {
     let mut event = "PreToolUse";
     let verdict = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| answer(places, &mut event)));
     let Some((decision, reason)) = verdict.unwrap_or_else(|_| Some(("deny", FAILED.into()))) else { return 0 };
-    let out = if event == "UserPromptExpansion" {
+    let out = if matches!(event, "UserPromptExpansion" | "UserPromptSubmit") {
         json!({"decision": "block", "reason": reason})
     } else {
         json!({"hookSpecificOutput": {
@@ -141,10 +141,15 @@ fn answer(places: Option<&str>, event: &mut &'static str) -> Verdict {
         "PreToolUse" => Some("PreToolUse"),
         "PreSkillShellCommand" => Some("PreSkillShellCommand"),
         "UserPromptExpansion" if places.is_some() => Some("UserPromptExpansion"),
+        "UserPromptSubmit" if places.is_some() => Some("UserPromptSubmit"),
         _ => None,
     });
     // Before anything can fail: the answer has the shape of its event.
     *event = name.unwrap_or(*event);
+    // An ordinary session's prompt is never held up, whatever can't be read.
+    if name == Some("UserPromptSubmit") && input.as_ref().is_some_and(|v| !v["agent_type"].is_string()) {
+        return None;
+    }
     // With nowhere to look for the setting, it can't be read.
     if !config_findable() {
         return failed();
@@ -177,7 +182,7 @@ fn answer(places: Option<&str>, event: &mut &'static str) -> Verdict {
         }
     }
     // The guard's rules are about tools.
-    if name == "UserPromptExpansion" {
+    if matches!(name, "UserPromptExpansion" | "UserPromptSubmit") {
         return None;
     }
     // With the guard off or watching, the hold still needs the protected files left alone.

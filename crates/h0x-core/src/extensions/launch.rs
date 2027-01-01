@@ -3,7 +3,7 @@
 
 use super::decisions::{self, Loaded, Reason, Verdict};
 use super::digest::{self, Digest};
-use super::{Item, Kind, Names, Places, Seen, codex, place_of};
+use super::{Item, Kind, Names, Places, Seen, agents, codex, place_of};
 use crate::shim::{
     ANCHORED, TOO_LONG, add_once, anchored_at_the_file, fits_command_line, last_settings, put_settings,
     without_controls,
@@ -102,6 +102,7 @@ pub fn off(seen: &Seen) -> Names {
         off.skills.extend_from_slice(&looked.item.names.skills);
         off.plugins.extend_from_slice(&looked.item.names.plugins);
         off.servers.extend_from_slice(&looked.item.names.servers);
+        off.agents.extend_from_slice(&looked.item.names.agents);
     }
     off
 }
@@ -164,6 +165,7 @@ fn called(item: &Item) -> String {
         Kind::Skill => "skill",
         Kind::Plugin => "plugin",
         Kind::Mcp => "MCP server",
+        Kind::Agent => "agent",
     };
     let name: String = without_controls(&item.name).chars().take(NAME_LENGTH).collect();
     format!("{kind} \"{name}\"")
@@ -198,7 +200,9 @@ fn held_line(held: &[HeldItem], allowed: &[&Item], tail: &str) -> Option<String>
             };
             // Switching a name off takes every skill of that name with it.
             let shared = allowed.iter().any(|other| {
-                other.names.skills.iter().any(|n| item.names.skills.contains(n)) || codex::same_server(other, item)
+                other.names.skills.iter().any(|n| item.names.skills.contains(n))
+                    || other.names.agents.iter().any(|n| n != agents::ALL && item.names.agents.contains(n))
+                    || codex::same_server(other, item)
             });
             let also = if shared { "; your allowed one of that name is off too" } else { "" };
             format!("{} ({why}{also})", called(item))
@@ -233,13 +237,67 @@ pub fn apply(
     managed: bool,
     version: impl FnOnce() -> Option<[u32; 3]>,
 ) -> Result<Vec<String>, String> {
+    if let Some(line) = main_agent_refused(args, places, seen) {
+        return Err(line);
+    }
     switch(args, places, seen, real, state, managed, version).map_err(|reason| {
         let count = seen.items.iter().filter(|l| l.verdict != Verdict::Allowed).count().max(1);
         format!(
-            "Hyper-0x: Claude Code was not started: {count} skills, plugins or MCP servers are on hold and could \
+            "Hyper-0x: Claude Code was not started: {count} skills, plugins, agents or MCP servers are on hold and could \
              not be switched off ({reason})."
         )
     })
+}
+
+/// A deny rule does not stop the agent Claude Code starts as, so one that may not run ends the start.
+/// A project's settings file is not read for this.
+fn main_agent_refused(args: &[OsString], places: &Places, seen: &Seen) -> Option<String> {
+    let mut names: Vec<String> =
+        values(args, "--agent", false).into_iter().map(|(_, v)| v.to_string_lossy().into_owned()).collect();
+    let mut said = "--agent";
+    if names.is_empty() {
+        let named = |settings: &Map<String, Value>| settings.get("agent")?.as_str().map(str::to_owned);
+        let given = last_settings(args).ok().and_then(|(_, settings)| named(&settings));
+        said = "your --settings";
+        names = given
+            .or_else(|| {
+                said = "your settings.json";
+                let bytes = std::fs::read(places.claude().join("settings.json")).ok()?;
+                named(&serde_json::from_slice(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes)).ok()?)
+            })
+            .into_iter()
+            .collect();
+    }
+    names.iter().filter(|name| !name.is_empty()).find_map(|name| {
+        let shown: String = without_controls(name).chars().take(NAME_LENGTH).collect();
+        if unsearched(seen).is_some() {
+            return Some(format!(
+                "Hyper-0x: Claude Code was not started: {said} starts it as the agent \"{shown}\", and not all agent \
+                 files could be looked at (folders too deep or too many)."
+            ));
+        }
+        // A file whose name can't be read may be the one that is meant.
+        let held = seen.items.iter().find(|l| {
+            l.verdict != Verdict::Allowed
+                && l.item.kind == Kind::Agent
+                && (l.item.name == *name || l.item.names.agents.iter().any(|rule| rule == agents::ALL))
+        })?;
+        let state = if held.verdict == Verdict::Blocked { "blocked" } else { "on hold" };
+        let unread = if held.item.names.agents.iter().any(|rule| rule == agents::ALL) {
+            " and whose name can't be read"
+        } else {
+            ""
+        };
+        Some(format!(
+            "Hyper-0x: Claude Code was not started: {said} starts it as the agent \"{shown}\", and {} is \
+             {state}{unread}. Only you can allow it, in Settings, 0x Modes.",
+            called(&held.item)
+        ))
+    })
+}
+
+fn unsearched(seen: &Seen) -> Option<&String> {
+    seen.notes.iter().find(|note| note.starts_with(agents::UNSEARCHED))
 }
 
 fn switch(
@@ -251,7 +309,10 @@ fn switch(
     managed: bool,
     version: impl FnOnce() -> Option<[u32; 3]>,
 ) -> Result<Vec<String>, &'static str> {
-    let off = off(seen);
+    let mut off = off(seen);
+    if unsearched(seen).is_some() {
+        off.agents.push(agents::ALL.to_owned());
+    }
     if off != Names::default() && version().is_some_and(|v| v < HOLD_SINCE) {
         return Err("Claude Code is older than 2.1.129, please update");
     }
@@ -285,6 +346,24 @@ fn switch(
             "Hyper-0x: plugins that are not allowed were left out of this session: {}.",
             left.join(", ")
         ));
+    }
+
+    let unnamed: Vec<String> = seen
+        .items
+        .iter()
+        .filter(|l| l.verdict != Verdict::Allowed && l.item.names.agents.iter().any(|rule| rule == agents::ALL))
+        .map(|l| called(&l.item))
+        .collect();
+    if let Some(first) = unnamed.first() {
+        let more = if unnamed.len() > 1 { format!(" and {} more", unnamed.len() - 1) } else { String::new() };
+        lines.push(format!(
+            "Hyper-0x: all subagents are off in this session: the name of {first}{more} can't be read, so it can't \
+             be switched off alone. Allow or remove the file (Settings, 0x Modes)."
+        ));
+    }
+
+    if let Some(note) = unsearched(seen) {
+        lines.push(format!("Hyper-0x: all subagents are off in this session: {}", without_controls(note)));
     }
 
     let end = new.iter().position(|a| a == "--").unwrap_or(new.len());
@@ -332,6 +411,21 @@ fn merge(settings: &mut Map<String, Value>, off: Names) {
         }
         for name in names {
             map[name] = value.clone();
+        }
+    }
+    if !off.agents.is_empty() {
+        let permissions = settings.entry("permissions").or_insert_with(|| json!({}));
+        if !permissions.is_object() {
+            *permissions = json!({});
+        }
+        let deny = &mut permissions["deny"];
+        if !deny.is_array() {
+            *deny = json!([]);
+        }
+        if let Some(list) = deny.as_array_mut() {
+            for rule in off.agents {
+                add_once(list, &Value::String(rule));
+            }
         }
     }
     if off.servers.is_empty() {

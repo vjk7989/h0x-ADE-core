@@ -8,7 +8,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-const NEW_ENOUGH: Option<[u32; 3]> = Some([2, 1, 358]);
+pub(super) const NEW_ENOUGH: Option<[u32; 3]> = Some([2, 1, 358]);
 
 /// Folders above the temporary one may hold servers of their own: those are not this test's.
 fn ours(t: &Tmp, item: &Item) -> bool {
@@ -47,11 +47,11 @@ fn seen_within(t: &Tmp, places: &Places, limit: Option<Duration>) -> Seen {
     seen
 }
 
-fn words(words: &[&str]) -> Vec<OsString> {
+pub(super) fn words(words: &[&str]) -> Vec<OsString> {
     words.iter().map(OsString::from).collect()
 }
 
-fn apply(
+pub(super) fn apply(
     t: &Tmp,
     places: &Places,
     args: &mut Vec<OsString>,
@@ -61,11 +61,11 @@ fn apply(
     launch::apply(args, places, &seen(t, places), Path::new("claude"), &t.at("state"), managed, || version)
 }
 
-fn record(t: &Tmp, places: &Places, now: u64) -> Option<String> {
+pub(super) fn record(t: &Tmp, places: &Places, now: u64) -> Option<String> {
     launch::record(&t.at("state"), &seen(t, places), now)
 }
 
-fn inline(word: &OsString) -> Value {
+pub(super) fn inline(word: &OsString) -> Value {
     serde_json::from_str(word.to_str().unwrap()).unwrap()
 }
 
