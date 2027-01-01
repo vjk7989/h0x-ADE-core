@@ -1,0 +1,107 @@
+mod calls;
+mod check;
+mod decisions;
+mod digest;
+mod launch;
+mod mcp;
+mod plugins;
+mod skills;
+
+use super::{Item, Places, place_of};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
+
+static N: AtomicU32 = AtomicU32::new(0);
+
+/// A fresh folder with a `home` and a `proj` in it, removed on drop.
+struct Tmp(PathBuf);
+
+impl Tmp {
+    fn new() -> Tmp {
+        let n = N.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!("h0x ext é {} {n}", std::process::id()));
+        for dir in ["home", "proj"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        Tmp(root)
+    }
+
+    fn at(&self, rel: &str) -> PathBuf {
+        self.0.join(rel)
+    }
+
+    fn put(&self, rel: &str, data: impl AsRef<[u8]>) -> PathBuf {
+        let path = self.at(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, data).unwrap();
+        path
+    }
+
+    fn places(&self) -> Places {
+        Places { home: self.at("home"), cwd: self.at("proj"), ..Places::default() }
+    }
+}
+
+impl Drop for Tmp {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// False where this account may not make links (Windows).
+#[cfg(unix)]
+fn link(target: &Path, at: &Path) -> bool {
+    std::os::unix::fs::symlink(target, at).unwrap();
+    true
+}
+
+#[cfg(windows)]
+fn link(target: &Path, at: &Path) -> bool {
+    use std::os::windows::fs::{symlink_dir, symlink_file};
+    let folder = at.parent().unwrap().join(target).is_dir();
+    let made = if folder { symlink_dir(target, at) } else { symlink_file(target, at) };
+    made.is_ok()
+}
+
+fn names(items: &[Item]) -> Vec<&str> {
+    items.iter().map(|item| item.name.as_str()).collect()
+}
+
+fn named<'a>(items: &'a [Item], name: &str) -> &'a Item {
+    items.iter().find(|item| item.name == name).unwrap_or_else(|| panic!("no {name} in {items:?}"))
+}
+
+#[test]
+fn places_survive_the_trip_to_the_hook() {
+    let t = Tmp::new();
+    let mut places = t.places();
+    places.config_dir = Some(t.at("conf"));
+    places.plugin_root = Some(t.at("plugs"));
+    places.add_dirs = vec![PathBuf::from("../more")];
+    places.plugin_dirs = vec![t.at("p.zip")];
+    places.mcp_configs = vec![r#"{"mcpServers": {}}"#.into(), r"C:\x y\servers.json".into()];
+    let text = serde_json::to_string(&places).unwrap();
+    assert_eq!(serde_json::from_str::<Places>(&text).unwrap(), places);
+
+    let least = serde_json::json!({ "home": t.at("home"), "cwd": t.at("proj") }).to_string();
+    assert_eq!(serde_json::from_str::<Places>(&least).unwrap(), t.places());
+}
+
+#[test]
+fn a_folder_has_one_spelling_however_it_is_reached() {
+    let t = Tmp::new();
+    let real = t.at("home");
+    let place = place_of(&real);
+    assert!(!place.contains('\\') && !place.starts_with("//?/"), "{place}");
+    assert!(place.ends_with("/home"), "{place}");
+    assert_eq!(place_of(&t.at("proj/../home")), place);
+    assert_eq!(place_of(&std::fs::canonicalize(&real).unwrap()), place);
+    if cfg!(windows) {
+        assert_eq!(place_of(Path::new(&real.to_string_lossy().replace('\\', "/"))), place);
+        assert_eq!(place_of(Path::new(&real.to_string_lossy().to_uppercase())), place);
+    }
+    if link(&real, &t.at("other")) {
+        assert_eq!(place_of(&t.at("other")), place);
+    }
+    assert!(place_of(&t.at("gone")).ends_with("/gone"));
+}

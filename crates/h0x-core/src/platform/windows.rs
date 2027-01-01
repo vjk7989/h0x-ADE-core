@@ -1090,6 +1090,11 @@ pub fn pid_alive(pid: u32) -> bool {
     }
 }
 
+/// Windows has no such sessions; a terminal's programs end with it.
+pub fn session_of(_: u32) -> Option<u32> {
+    None
+}
+
 /// Whether `pid` is `root` or runs below it, looking up to 64 parents in one process snapshot. Unknown parents: false.
 pub fn descends_from(pid: u32, root: u32) -> bool {
     use windows_sys::Win32::System::Diagnostics::ToolHelp::*;

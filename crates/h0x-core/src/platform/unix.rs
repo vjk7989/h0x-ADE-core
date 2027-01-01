@@ -392,6 +392,11 @@ pub fn descends_from(pid: u32, root: u32) -> bool {
     false
 }
 
+/// The session `pid` belongs to: that of the terminal it came from, also when its parents are gone.
+pub fn session_of(pid: u32) -> Option<u32> {
+    u32::try_from(unsafe { libc::getsid(pid as libc::pid_t) }).ok()
+}
+
 pub fn exit_signal(status: &std::process::ExitStatus) -> Option<i32> {
     status.signal()
 }

@@ -61,6 +61,8 @@ More
                               "block" in config.toml; install puts it in Hyper-0x's own folder
   skills scan|report|quarantine|install   check skills and MCP configs an agent can use
                               (SkillSpector + own checks, offline); quarantine moves a skill aside
+  extensions list|start|allow|block|undo   skill and MCP blocker: what is on hold and what you
+                              allow or keep off; deciding works only outside terminals
   connect                     the API over stdin/stdout (ssh box h0x-core connect)
   schema                      the API as JSON Schema, for app builders
 
@@ -458,6 +460,95 @@ Options:
       --timeout <TIMEOUT>  Seconds before it and everything it started are ended (default 60, at most 600)
   -i, --stdin              Feed what is piped into h0x-core to its stdin
   -h, --help               Print help
+```
+
+## h0x-core extensions
+
+```text
+The skill and MCP blocker: what is on hold, and what you allow or keep off
+
+Usage: h0x-core extensions [OPTIONS] <COMMAND>
+
+Commands:
+  list   What is on hold, blocked, logged and recently decided
+  start  Look at everything now; what changed or looks risky goes on hold
+  allow  Allow items on hold, each as its `key` and `digest` from `list --json`
+  block  Keep an item off
+  undo   Take back the last decision on an item
+  help   Print this message or the help of the given subcommand(s)
+
+Options:
+      --json  JSON output even in a terminal
+  -h, --help  Print help
+```
+
+## h0x-core extensions allow
+
+```text
+Allow items on hold, each as its `key` and `digest` from `list --json`
+
+Usage: h0x-core extensions allow [OPTIONS] <KEY DIGEST>...
+
+Arguments:
+  <KEY DIGEST>...  
+
+Options:
+      --json  JSON output even in a terminal
+  -h, --help  Print help
+```
+
+## h0x-core extensions block
+
+```text
+Keep an item off
+
+Usage: h0x-core extensions block [OPTIONS] <KEY>
+
+Arguments:
+  <KEY>  The item's `key` from `extensions list --json`
+
+Options:
+      --json  JSON output even in a terminal
+  -h, --help  Print help
+```
+
+## h0x-core extensions list
+
+```text
+What is on hold, blocked, logged and recently decided
+
+Usage: h0x-core extensions list [OPTIONS]
+
+Options:
+      --json  JSON output even in a terminal
+  -h, --help  Print help
+```
+
+## h0x-core extensions start
+
+```text
+Look at everything now; what changed or looks risky goes on hold
+
+Usage: h0x-core extensions start [OPTIONS]
+
+Options:
+      --json  JSON output even in a terminal
+  -h, --help  Print help
+```
+
+## h0x-core extensions undo
+
+```text
+Take back the last decision on an item
+
+Usage: h0x-core extensions undo [OPTIONS] <KEY>
+
+Arguments:
+  <KEY>  The item's `key` from `extensions list --json`
+
+Options:
+      --json  JSON output even in a terminal
+  -h, --help  Print help
 ```
 
 ## h0x-core file

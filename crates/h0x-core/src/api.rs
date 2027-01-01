@@ -2,6 +2,7 @@
 //! params and results are in `api/types.rs`; `run` and the waits have their
 //! own files.
 
+use crate::extensions::calls;
 use crate::holder_proto as proto;
 use crate::rpc::{RpcError, methods};
 use crate::runtime::{Core, now_ms};
@@ -96,6 +97,21 @@ methods! { Ctx<'_>;
     "skills.scan" => skills_scan, SkillsScanParams => SkillsScanResult,
         "Check the skills and MCP servers for an agent that is starting in this live terminal, in the background: returns at once. Does nothing (`started: false`) when the `skill_scan` setting is not true, the caller is not vouched, or a scan is already running. The report is saved on this machine (`h0x-core skills report`). Local only.",
         errors [];
+    "extensions.list" => extensions_list, Empty => calls::ExtensionList,
+        "The skill and MCP blocker on this machine: what is on hold, what the person blocked, the block log and the last decisions. Local only.",
+        errors ["refused"];
+    "extensions.start" => extensions_start, Empty => calls::ExtensionStartResult,
+        "Look at every skill, plugin and MCP server (the first run, and checking again): new ones are allowed as they are, changed or risky ones go on hold. The Hyper-0x app only, not from a terminal. Local only.",
+        errors ["refused"];
+    "extensions.allow" => extensions_allow, calls::ExtensionAllowParams => Empty,
+        "Allow items on hold with exactly the contents that were shown; all or none. The Hyper-0x app only, not from a terminal. Local only.",
+        errors ["refused", "invalid_params"];
+    "extensions.block" => extensions_block, calls::ExtensionKeyParams => Empty,
+        "Keep an item off. The Hyper-0x app only, not from a terminal. Local only.",
+        errors ["refused"];
+    "extensions.undo" => extensions_undo, calls::ExtensionKeyParams => Empty,
+        "Take back the last decision on an item. The Hyper-0x app only, not from a terminal. Local only.",
+        errors ["refused"];
     "terminal.list" => terminal_list, ListParams => ListResult,
         "Live terminals (all with `all`), optionally filtered by labels.",
         errors [];
@@ -341,7 +357,10 @@ async fn skills_scan(core: Ctx<'_>, p: SkillsScanParams) -> Result<SkillsScanRes
     if from_afar(core) || !vouch_ok(core, &p.terminal, &p.scope).await {
         return Ok(no);
     }
-    let on = crate::config::load(&core.paths.config).map(|c| c.skill_scan == Some(true)).unwrap_or(false);
+    // A config that can't be loaded scans nothing, whatever the hold makes of it.
+    let config = crate::config::load(&core.paths.config).ok();
+    let hold = config.as_ref().is_some_and(|c| c.extension_hold == Some(true));
+    let on = hold || config.is_some_and(|c| c.skill_scan == Some(true));
     let cwd = std::path::PathBuf::from(&p.cwd);
     let folder = cwd.clone();
     if !on || !cwd.is_absolute() || crate::exec::look(move || folder.is_dir()).await != Some(true) {
@@ -355,7 +374,14 @@ async fn skills_scan(core: Ctx<'_>, p: SkillsScanParams) -> Result<SkillsScanRes
     let state = core.paths.state.clone();
     std::thread::spawn(move || {
         // A panic must not leave the flag set.
-        let _ = std::panic::catch_unwind(|| crate::skillscan::scan_now_cancellable(&state, &cwd, &cancel));
+        let _ = std::panic::catch_unwind(|| {
+            let report = crate::skillscan::scan_now_cancellable(&state, &cwd, &cancel);
+            if let Ok(report) = report
+                && hold
+            {
+                calls::flag(&state, &report);
+            }
+        });
         SCAN_RUNNING.store(false, Ordering::SeqCst);
     });
     Ok(SkillsScanResult { started: true })
@@ -385,6 +411,65 @@ async fn vouch_ok(core: Ctx<'_>, terminal: &str, scope: &str) -> bool {
         (Some(program), Some(peer)) => crate::platform::descends_from(peer, program),
         _ => false,
     }
+}
+
+async fn extensions_list(core: Ctx<'_>, _: Empty) -> Result<calls::ExtensionList, RpcError> {
+    if from_afar(core) {
+        return Err(refused("the skill and MCP list is only given on its own computer".into()));
+    }
+    let (state, config) = (core.paths.state.clone(), core.paths.config.clone());
+    blocking(move || Ok(calls::list(&state, &config))).await
+}
+
+async fn extensions_start(core: Ctx<'_>, _: Empty) -> Result<calls::ExtensionStartResult, RpcError> {
+    from_the_app(core).await?;
+    let state = core.paths.state.clone();
+    blocking(move || calls::start(&state).map_err(refused)).await
+}
+
+async fn extensions_allow(core: Ctx<'_>, p: calls::ExtensionAllowParams) -> Result<Empty, RpcError> {
+    from_the_app(core).await?;
+    if p.items.is_empty() {
+        return Err(RpcError::invalid_params("items is empty"));
+    }
+    let state = core.paths.state.clone();
+    blocking(move || calls::allow(&state, p.items).map(|()| Empty {}).map_err(refused)).await
+}
+
+async fn extensions_block(core: Ctx<'_>, p: calls::ExtensionKeyParams) -> Result<Empty, RpcError> {
+    from_the_app(core).await?;
+    let state = core.paths.state.clone();
+    blocking(move || calls::block(&state, &p.key).map(|()| Empty {}).map_err(refused)).await
+}
+
+async fn extensions_undo(core: Ctx<'_>, p: calls::ExtensionKeyParams) -> Result<Empty, RpcError> {
+    from_the_app(core).await?;
+    let state = core.paths.state.clone();
+    blocking(move || calls::undo(&state, &p.key).map(|()| Empty {}).map_err(refused)).await
+}
+
+fn refused(why: String) -> RpcError {
+    RpcError::new("refused", why, "see `h0x-core extensions list`")
+}
+
+/// Deciding what may run is the person's: never a program of a terminal, or one the core runs for it.
+async fn from_the_app(core: Ctx<'_>) -> Result<(), RpcError> {
+    const NOT_HERE: &str = "this can only be done in the Hyper-0x app, not from a terminal";
+    let no = || refused(NOT_HERE.into());
+    let Some(peer) = core.peer.filter(|_| !from_afar(core)) else { return Err(no()) };
+    let mut programs: Vec<u32> =
+        core.lock().reg.terminals.values().filter(|t| t.is_live()).filter_map(|t| t.pid).filter(|p| *p > 1).collect();
+    // One whose parents are gone still has its terminal's session.
+    if crate::platform::session_of(peer).is_some_and(|session| programs.contains(&session)) {
+        return Err(no());
+    }
+    // `exec` runs its program under the core, outside any terminal.
+    programs.push(std::process::id());
+    blocking(move || match programs.iter().any(|&program| crate::platform::descends_from(peer, program)) {
+        true => Err(no()),
+        false => Ok(()),
+    })
+    .await
 }
 
 async fn gate_stats(core: Ctx<'_>, _: Empty) -> Result<crate::gate::GateStats, RpcError> {

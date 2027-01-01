@@ -1,0 +1,224 @@
+//! Skills, plugins and MCP servers that Claude Code would load: finding them and telling whether
+//! their contents are still the ones the person allowed. Reads files only; starts nothing.
+
+pub mod calls;
+pub mod check;
+pub mod decisions;
+pub mod digest;
+pub mod launch;
+pub mod mcp;
+pub mod plugins;
+pub mod skills;
+#[cfg(test)]
+mod tests;
+
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+const READERS: usize = 4;
+/// The place of an MCP server that is used but that no file names.
+pub const UNSEEN: &str = "not found in any file";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    Skill,
+    Plugin,
+    Mcp,
+}
+
+/// Where one launch of Claude Code looks. The launcher fills it in and hands it to the hook.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Places {
+    pub home: PathBuf,
+    /// `CLAUDE_CONFIG_DIR`, if set; else Claude uses `<home>/.claude` and `<home>/.claude.json`.
+    #[serde(default)]
+    pub config_dir: Option<PathBuf>,
+    /// `CLAUDE_CODE_PLUGIN_CACHE_DIR`, if set.
+    #[serde(default)]
+    pub plugin_root: Option<PathBuf>,
+    pub cwd: PathBuf,
+    #[serde(default)]
+    pub add_dirs: Vec<PathBuf>,
+    #[serde(default)]
+    pub plugin_dirs: Vec<PathBuf>,
+    /// Values of `--mcp-config`: each a file or JSON text.
+    #[serde(default)]
+    pub mcp_configs: Vec<String>,
+}
+
+/// What the launcher hands to the hook. The paths ride along because a project's settings can change
+/// the environment of a hook, and with it where the core looks.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Launch {
+    pub places: Places,
+    pub config: PathBuf,
+    pub state: PathBuf,
+}
+
+impl Places {
+    /// Claude's folder: skills, commands and plugins are below it.
+    pub fn claude(&self) -> PathBuf {
+        self.config_dir.clone().unwrap_or_else(|| self.home.join(".claude"))
+    }
+
+    /// The file with the personal MCP servers.
+    pub fn claude_json(&self) -> PathBuf {
+        self.config_dir.as_ref().unwrap_or(&self.home).join(".claude.json")
+    }
+}
+
+/// What an item's fingerprint is made of.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Source {
+    Folder(PathBuf),
+    File(PathBuf),
+    /// Text (an MCP server's entry) and the files it names.
+    Text {
+        text: String,
+        files: Vec<PathBuf>,
+    },
+}
+
+/// The names by which Claude Code's settings switch an item off.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Names {
+    /// Keys of `skillOverrides`.
+    pub skills: Vec<String>,
+    /// Keys of `enabledPlugins`.
+    pub plugins: Vec<String>,
+    /// Entries of `deniedMcpServers`.
+    pub servers: Vec<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Item {
+    pub kind: Kind,
+    pub name: String,
+    /// The folder or config file it was found in, as `place_of` spells it.
+    pub place: String,
+    /// It came with a project folder, not from the person's own setup.
+    pub project: bool,
+    pub names: Names,
+    pub source: Source,
+}
+
+impl Item {
+    /// The same item at the same place, whatever its contents.
+    pub fn key(&self) -> String {
+        let kind = match self.kind {
+            Kind::Skill => "skill",
+            Kind::Plugin => "plugin",
+            Kind::Mcp => "mcp",
+        };
+        format!("{kind}|{}|{}", self.place, self.name)
+    }
+}
+
+/// Everything found, and what could not be read.
+#[derive(Debug, Default)]
+pub struct Found {
+    pub items: Vec<Item>,
+    /// One plain sentence each.
+    pub notes: Vec<String>,
+    /// A file with MCP servers could not be read: its servers are not in `items`.
+    pub servers_unknown: bool,
+}
+
+/// One spelling for a path, however it was reached: links resolved, no `\\?\`, `/` separators.
+/// A path that is not there keeps its own spelling.
+pub fn place_of(path: &std::path::Path) -> String {
+    let real =
+        std::fs::canonicalize(path).or_else(|_| std::path::absolute(path)).unwrap_or_else(|_| path.to_path_buf());
+    let text = real.to_string_lossy().replace('\\', "/");
+    match text.strip_prefix("//?/UNC/") {
+        Some(share) => format!("//{share}"),
+        None => text.strip_prefix("//?/").map(str::to_owned).unwrap_or(text),
+    }
+}
+
+/// `dir` and the folders above it, up to the top of its repository; without one, up to the drive's
+/// top but never the home folder or above it.
+pub fn project_folders(places: &Places) -> Vec<PathBuf> {
+    let cwd = std::path::absolute(&places.cwd).unwrap_or_else(|_| places.cwd.clone());
+    let mut folders = Vec::new();
+    for dir in cwd.ancestors() {
+        if dir != cwd && places.home.starts_with(dir) {
+            break;
+        }
+        folders.push(dir.to_path_buf());
+        if dir.join(".git").exists() {
+            break;
+        }
+    }
+    folders
+}
+
+/// One item, its contents now, and whether it may run.
+pub struct Looked {
+    pub item: Item,
+    pub digest: Result<digest::Digest, String>,
+    pub verdict: decisions::Verdict,
+}
+
+/// Everything one launch would load, compared with the decisions in `state`.
+pub struct Seen {
+    pub items: Vec<Looked>,
+    pub loaded: decisions::Loaded,
+    pub notes: Vec<String>,
+    pub servers_unknown: bool,
+}
+
+pub fn find(places: &Places) -> Found {
+    let mut found = Found::default();
+    skills::find(places, &mut found);
+    plugins::find(places, &mut found);
+    mcp::find(places, &mut found);
+    found
+}
+
+/// With a `limit`, what is not read by then has `digest::LATE` for its digest.
+/// The home folder as Claude Code finds it.
+fn home() -> Option<PathBuf> {
+    let name = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    std::env::var_os(name).filter(|home| !home.is_empty()).map(PathBuf::from).or_else(crate::skillscan::home_dir)
+}
+
+pub fn look(places: &Places, state: &std::path::Path, limit: Option<Duration>) -> Seen {
+    let found = find(places);
+    let loaded = decisions::load(state);
+    let deadline = limit.map(|limit| Instant::now() + limit);
+    let next = AtomicUsize::new(0);
+    // Each reader takes the next item, so one huge item holds up only its own reader.
+    let read = || {
+        let mut read = Vec::new();
+        loop {
+            let at = next.fetch_add(1, Ordering::Relaxed);
+            let Some(item) = found.items.get(at) else { break read };
+            // Blocked whatever it holds.
+            let digest = if decisions::blocked(&loaded, item) {
+                Err(String::new())
+            } else {
+                digest::of_until(&item.source, deadline)
+            };
+            read.push((at, digest));
+        }
+    };
+    let mut digests: Vec<_> = std::thread::scope(|scope| {
+        let readers: Vec<_> = (0..READERS.min(found.items.len())).map(|_| scope.spawn(read)).collect();
+        readers.into_iter().flat_map(|r| r.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))).collect()
+    });
+    digests.sort_by_key(|(at, _)| *at);
+    let items = found
+        .items
+        .into_iter()
+        .zip(digests)
+        .map(|(item, (_, digest))| {
+            let verdict = decisions::verdict(&loaded, &item, &digest);
+            Looked { item, digest, verdict }
+        })
+        .collect();
+    Seen { items, loaded, notes: found.notes, servers_unknown: found.servers_unknown }
+}

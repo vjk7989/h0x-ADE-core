@@ -114,6 +114,11 @@ enum Cmd {
         #[command(subcommand)]
         action: SkillsAction,
     },
+    /// The skill and MCP blocker: what is on hold, and what you allow or keep off.
+    Extensions {
+        #[command(subcommand)]
+        action: ExtensionsAction,
+    },
     /// Swap this h0x-core for another build and restart (terminals keep running).
     Update {
         /// A release archive (h0x-core-<target>.tar.gz or .zip) to use, with its
@@ -237,6 +242,23 @@ enum SkillsAction {
 }
 
 #[derive(Subcommand)]
+enum ExtensionsAction {
+    /// What is on hold, blocked, logged and recently decided.
+    List,
+    /// Look at everything now; what changed or looks risky goes on hold.
+    Start,
+    /// Allow items on hold, each as its `key` and `digest` from `list --json`.
+    Allow {
+        #[arg(required = true, value_name = "KEY DIGEST")]
+        words: Vec<String>,
+    },
+    /// Keep an item off.
+    Block(crate::extensions::calls::ExtensionKeyParams),
+    /// Take back the last decision on an item.
+    Undo(crate::extensions::calls::ExtensionKeyParams),
+}
+
+#[derive(Subcommand)]
 enum GateAction {
     /// Tokens saved so far on this machine.
     Stats,
@@ -312,7 +334,9 @@ pub fn main() -> i32 {
         [Some("route")] => return crate::route::run(),
         [Some("handoff")] => return crate::handoff::run(),
         [Some("hook"), Some("session"), rest @ ..] => return crate::session_hook::run(rest),
-        [Some("guard"), Some("claude")] => return crate::guard_hook::run(),
+        [Some("guard"), Some("claude"), rest @ ..] if matches!(rest, [] | [Some("--places"), ..]) => {
+            return crate::guard_hook::run(rest);
+        }
         [Some("--skill")] => {
             print!("{SKILL}");
             return 0;
@@ -406,6 +430,50 @@ fn skills_summary(r: &crate::skillscan::cache::Report, state: &std::path::Path) 
         count(Color::None),
         r.mcp.color.name()
     )
+}
+
+fn allow_request(words: &[String]) -> Result<Value, RpcError> {
+    let (pairs, rest) = words.as_chunks::<2>();
+    if !rest.is_empty() {
+        return Err(RpcError::new(
+            "usage",
+            "each KEY needs its DIGEST after it",
+            "see `h0x-core extensions allow --help`",
+        ));
+    }
+    let items: Vec<Value> = pairs.iter().map(|[key, digest]| json!({"key": key, "digest": digest})).collect();
+    Ok(json!({"items": items}))
+}
+
+/// Short lines: the state, each item on hold or blocked, and the block log in one.
+fn describe_extensions(r: &Value) -> String {
+    let text = |v: &Value| error_text(v.as_str().unwrap_or_default()).replace('\n', " ");
+    let rows = |name: &str| r[name].as_array().map(Vec::as_slice).unwrap_or_default();
+    match r["state"].as_str() {
+        Some("missing") => return "not checked yet: open Settings, 0x Modes, in the Hyper-0x app".into(),
+        Some("broken") => return format!("the list can't be read: {}", text(&r["error"])),
+        _ => {}
+    }
+    let mut lines = vec![format!(
+        "{}: {} on hold, {} blocked",
+        if r["on"] == true { "on" } else { "off" },
+        rows("held").len(),
+        rows("blocked").len()
+    )];
+    for item in rows("held") {
+        lines.push(format!("held     {}  ({})", text(&item["key"]), text(&item["reason"])));
+    }
+    for item in rows("blocked") {
+        lines.push(format!("blocked  {}", text(&item["key"])));
+    }
+    let newest: Vec<String> = rows("log")
+        .iter()
+        .take(5)
+        .map(|l| format!("{} {} {}", text(&l["action"]), text(&l["kind"]), text(&l["name"])))
+        .collect();
+    let newest = if newest.is_empty() { String::new() } else { format!("; newest: {}", newest.join(", ")) };
+    lines.push(format!("{} blocks{newest}", r["blocks"]));
+    lines.join("\n")
 }
 
 fn print(out: &Out, json: bool) {
@@ -681,6 +749,27 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
                 crate::safe_install::install_skillspector(&paths.state, &mut |line| eprintln!("{line}"))?;
                 Out { json: json!({"installed": true}), human: "SkillSpector installed".into() }
             }
+        },
+        Cmd::Extensions { action } => match action {
+            ExtensionsAction::List => {
+                let r = call("extensions.list", json!({}))?;
+                let human = describe_extensions(&r);
+                Out { json: r, human }
+            }
+            ExtensionsAction::Start => {
+                let r = call("extensions.start", json!({}))?;
+                let human = format!(
+                    "{} skills, {} plugins, {} MCP servers: {} on, {} on hold",
+                    r["skills"], r["plugins"], r["servers"], r["on"], r["held"]
+                );
+                Out { json: r, human }
+            }
+            ExtensionsAction::Allow { words } => {
+                let r = call("extensions.allow", allow_request(&words)?)?;
+                Out { json: r, human: "allowed".into() }
+            }
+            ExtensionsAction::Block(p) => Out { json: call("extensions.block", to(&p))?, human: "blocked".into() },
+            ExtensionsAction::Undo(p) => Out { json: call("extensions.undo", to(&p))?, human: "undone".into() },
         },
         Cmd::Hold { socket } => {
             crate::holder::run(socket).map_err(|e| RpcError::internal(e.to_string()))?;
@@ -1390,6 +1479,11 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("events", "events.subscribe"),
     ("templates", "templates.list"),
     ("gate stats", "gate.stats"),
+    ("extensions list", "extensions.list"),
+    ("extensions start", "extensions.start"),
+    ("extensions allow", "extensions.allow"),
+    ("extensions block", "extensions.block"),
+    ("extensions undo", "extensions.undo"),
     ("schema", "rpc.discover"),
     ("server start", "server.status"),
     ("server status", "server.status"),
@@ -1582,10 +1676,19 @@ mod tests {
         assert!(files.len() > 3, "the remote and bridge sources were not found: {files:?}");
         for file in files {
             let text = std::fs::read_to_string(&file).unwrap();
-            for needle in ["\"safe.", "safe_ensure", "safeagents::", "\"skills.", "skillscan::", "skills_scan"] {
+            for needle in [
+                "\"safe.",
+                "safe_ensure",
+                "safeagents::",
+                "\"skills.",
+                "skillscan::",
+                "skills_scan",
+                "\"extensions.",
+                "extensions::",
+            ] {
                 assert!(
                     !text.contains(needle),
-                    "{} names `{needle}`: safe.* and skills.* are local only",
+                    "{} names `{needle}`: safe.*, skills.* and extensions.* are local only",
                     file.display()
                 );
             }

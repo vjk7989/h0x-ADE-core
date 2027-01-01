@@ -1,0 +1,511 @@
+use super::{Tmp, named, names};
+use crate::extensions::{Found, Kind, Places, Source, decisions, digest, mcp, place_of};
+use serde_json::{Value, json};
+use std::path::PathBuf;
+
+/// `.mcp.json` is looked for up to the drive's top: what lies above the test's folder is left out.
+fn find(t: &Tmp, places: &Places) -> Found {
+    let mut found = Found::default();
+    mcp::find(places, &mut found);
+    let top = place_of(&t.0);
+    found.items.retain(|item| item.place == "--mcp-config" || item.place.starts_with(&top));
+    found
+}
+
+fn one(name: &str, entry: &Value) -> String {
+    json!({ "mcpServers": { name: entry } }).to_string()
+}
+
+/// The fingerprint of `entry` as a server of the project.
+fn value(t: &Tmp, entry: &Value) -> String {
+    t.put("proj/.mcp.json", one("s", entry));
+    digest::of(&named(&find(t, &t.places()).items, "s").source).unwrap().value
+}
+
+fn text(path: PathBuf) -> String {
+    path.to_string_lossy().into_owned()
+}
+
+#[test]
+fn servers_are_found_in_every_place() {
+    let t = Tmp::new();
+    let entry = json!({ "command": "node" });
+    let config = json!({
+        "mcpServers": { "user": entry },
+        "projects": {
+            text(t.at("proj")): { "mcpServers": { "local": entry } },
+            text(t.at("elsewhere")): { "mcpServers": { "other": entry } },
+            text(t.at("proj/a/b")): { "mcpServers": { "below": entry } }
+        }
+    });
+    t.put("home/.claude.json", config.to_string());
+    for (path, name) in [(".mcp.json", "above"), ("proj/.mcp.json", "parent"), ("proj/a/.mcp.json", "here")] {
+        t.put(path, one(name, &entry));
+    }
+    t.put("given.json", one("file", &entry));
+    let places = Places {
+        cwd: t.at("proj/a"),
+        mcp_configs: vec!["../../given.json".into(), format!("  {}", one("typed", &entry))],
+        ..t.places()
+    };
+    let found = find(&t, &places);
+    let list: Vec<(&str, bool)> = found.items.iter().map(|i| (i.name.as_str(), i.project)).collect();
+    assert_eq!(
+        list,
+        [
+            ("user", false),
+            ("local", false),
+            ("here", true),
+            ("parent", true),
+            ("above", true),
+            ("file", false),
+            ("typed", false)
+        ]
+    );
+    assert!(found.items.iter().all(|i| i.kind == Kind::Mcp));
+    assert!(!found.servers_unknown);
+    assert_eq!(named(&found.items, "parent").place, place_of(&t.at("proj/.mcp.json")));
+    assert_eq!(named(&found.items, "typed").place, "--mcp-config");
+}
+
+#[test]
+fn a_server_of_one_project_is_apart_from_a_personal_one_of_the_same_name() {
+    let t = Tmp::new();
+    let key = text(t.at("proj"));
+    let server = json!({ "mcpServers": { "db": { "command": "node", "args": ["run.js"] } } });
+    let mut config = server.clone();
+    config["projects"] = json!({ &key: server, "/some/where/else": server });
+    t.put("home/.claude.json", config.to_string());
+    t.put("proj/run.js", "1");
+    let found = find(&t, &t.places());
+    assert_eq!(names(&found.items), ["db", "db"]);
+    let file = place_of(&t.at("home/.claude.json"));
+    let cwd = place_of(&t.at("proj"));
+    assert_eq!(found.items[0].place, format!("{file} from {cwd}"));
+    assert_eq!(found.items[1].place, format!("{file} [{key}] from {cwd}"));
+    assert_ne!(found.items[0].key(), found.items[1].key());
+
+    // The list of all projects shows the same item as a launch in that project.
+    let mut all = Found::default();
+    mcp::local(&t.places(), &mut all);
+    assert_eq!(all.items.len(), 2);
+    assert!(all.items.contains(&found.items[1]));
+}
+
+#[test]
+fn the_config_folder_has_its_own_file_with_servers() {
+    let t = Tmp::new();
+    t.put("home/.claude.json", one("old", &json!({ "command": "a" })));
+    t.put("conf/.claude.json", one("new", &json!({ "command": "a" })));
+    let places = Places { config_dir: Some(t.at("conf")), ..t.places() };
+    assert_eq!(names(&find(&t, &places).items), ["new"]);
+}
+
+#[cfg(windows)]
+#[test]
+fn a_project_is_recognised_in_every_windows_spelling() {
+    let t = Tmp::new();
+    let path = text(t.at("proj"));
+    for key in [path.replace('/', "\\"), path.replace('\\', "/"), path.to_lowercase(), format!("{path}\\")] {
+        let config = json!({ "projects": { &key: { "mcpServers": { "local": { "command": "a" } } } } });
+        t.put("home/.claude.json", config.to_string());
+        assert_eq!(names(&find(&t, &t.places()).items), ["local"], "{key}");
+    }
+}
+
+#[test]
+fn missing_files_and_odd_shapes_have_no_servers() {
+    let t = Tmp::new();
+    assert!(find(&t, &t.places()).items.is_empty());
+    for config in [
+        "{}",
+        "[]",
+        "null",
+        r#"{"mcpServers": []}"#,
+        r#"{"mcpServers": null, "projects": []}"#,
+        r#"{"mcpServers": {"a": 5, "b": "node", "c": null}}"#,
+    ] {
+        t.put("proj/.mcp.json", config);
+        t.put("home/.claude.json", config);
+        let none = find(&t, &t.places());
+        assert!(none.items.is_empty() && !none.servers_unknown, "{config}: {none:?}");
+    }
+}
+
+#[test]
+fn a_file_that_cannot_be_read_makes_the_servers_unknown_and_keeps_the_others() {
+    let t = Tmp::new();
+    t.put("home/.claude.json", format!("\u{feff}{}", one("user", &json!({ "command": "node" }))));
+    let unknown = |what: &str| {
+        let found = find(&t, &t.places());
+        assert!(found.servers_unknown, "{what}");
+        assert!(found.notes.iter().any(|n| n.contains(".mcp.json")), "{what}: {:?}", found.notes);
+        assert_eq!(names(&found.items), ["user"], "{what}");
+    };
+    for broken in ["", "{", "{\"mcpServers\": {}} x", "\u{feff}"] {
+        t.put("proj/.mcp.json", broken);
+        unknown(broken);
+    }
+    std::fs::File::create(t.at("proj/.mcp.json")).unwrap().set_len((32 << 20) + 1).unwrap();
+    unknown("huge");
+    std::fs::remove_file(t.at("proj/.mcp.json")).unwrap();
+    std::fs::create_dir(t.at("proj/.mcp.json")).unwrap();
+    unknown("a folder");
+    std::fs::remove_dir(t.at("proj/.mcp.json")).unwrap();
+
+    let places = Places { mcp_configs: vec!["{broken".into()], ..t.places() };
+    let found = find(&t, &places);
+    assert!(found.servers_unknown && found.notes.iter().any(|n| n.contains("--mcp-config")));
+}
+
+#[test]
+fn a_server_is_switched_off_by_name_or_else_by_what_it_runs() {
+    let t = Tmp::new();
+    let config = json!({ "mcpServers": {
+        "plain": { "command": "node", "args": ["a b"] },
+        " pad ": { "command": "node", "args": ["a b", "c"] },
+        "": { "command": "solo" },
+        "web ": { "url": "https://x.example/mcp" }
+    }});
+    t.put("proj/.mcp.json", config.to_string());
+    let found = find(&t, &t.places());
+    for (name, want) in [
+        ("plain", json!({ "serverName": "plain" })),
+        (" pad ", json!({ "serverCommand": ["node", "a b", "c"] })),
+        ("", json!({ "serverCommand": ["solo"] })),
+        ("web ", json!({ "serverUrl": "https://x.example/mcp" })),
+    ] {
+        assert_eq!(named(&found.items, name).names.servers, [want], "{name:?}");
+    }
+}
+
+#[test]
+fn values_count_only_for_variables_that_load_code() {
+    let t = Tmp::new();
+    let with = |name: &str, v: &str| value(&t, &json!({ "command": "node", "env": { name: v } }));
+    for name in [
+        "LD_PRELOAD",
+        "DYLD_INSERT_LIBRARIES",
+        "NODE_OPTIONS",
+        "PYTHONPATH",
+        "Path",
+        "NPM_CONFIG_REGISTRY",
+        "npm_config_registry",
+        "PIP_INDEX_URL",
+        "Pip_Extra_Index_Url",
+        "UV_INDEX",
+        "uv_default_index",
+    ] {
+        assert_ne!(with(name, "one"), with(name, "two"), "{name}");
+        assert_eq!(with(name, "one"), with(name, "one"), "{name}");
+    }
+    for name in ["API_TOKEN", "PIPELINE", "UVX", "MY_UV_INDEX", "XNPM_CONFIG_REGISTRY"] {
+        assert_eq!(with(name, "one"), with(name, "two"), "{name}");
+    }
+    assert_ne!(with("API_TOKEN", "one"), with("API_KEY", "one"));
+}
+
+#[test]
+fn the_fingerprint_follows_the_entry_but_not_its_header_values() {
+    let t = Tmp::new();
+    let web = |url: &str, name: &str, v: &str| value(&t, &json!({ "url": url, "headers": { name: v } }));
+    assert_eq!(web("https://a.example", "X-Key", "1"), web("https://a.example", "X-Key", "2"));
+    assert_ne!(web("https://a.example", "X-Key", "1"), web("https://a.example", "X-Other", "1"));
+    assert_ne!(web("https://a.example", "X-Key", "1"), web("https://b.example", "X-Key", "1"));
+
+    let entries = [
+        json!({ "command": "node" }),
+        json!({ "command": "deno" }),
+        json!({ "command": "node", "args": ["a", "b"] }),
+        json!({ "command": "node", "args": ["b", "a"] }),
+        json!({ "command": "node", "args": ["a b"] }),
+        json!({ "command": "node", "headersHelper": "get" }),
+        json!({ "command": "node", "headersHelper": "got" }),
+    ];
+    let values: std::collections::BTreeSet<String> = entries.iter().map(|entry| value(&t, entry)).collect();
+    assert_eq!(values.len(), entries.len());
+
+    let typed = |text: &str| {
+        let places = Places { mcp_configs: vec![text.into()], ..t.places() };
+        digest::of(&named(&find(&t, &places).items, "typed").source).unwrap().value
+    };
+    assert_eq!(
+        typed(r#"{"mcpServers": {"typed": {"command": "n", "args": [], "env": {"A": "1", "B": "2"}}}}"#),
+        typed(r#"{"mcpServers":{"typed":{"env":{"B":"2","A":"1"},"args":[],"command":"n"}}}"#)
+    );
+}
+
+#[test]
+fn a_file_named_in_the_command_is_part_of_the_fingerprint() {
+    let t = Tmp::new();
+    let (run, tool, own) = ("proj/srv/run.js", "proj/my tools/run.js", "home/bin/run.js");
+    let node = |arg: &str| json!({ "command": "node", "args": [arg] });
+    let mut cases = vec![
+        (node("srv/run.js"), run),
+        (node("./srv/run.js"), run),
+        (node("--require=srv/run.js"), run),
+        (node("${CLAUDE_PROJECT_DIR}/srv/run.js"), run),
+        (node("${CLAUDE_PROJECT_DIR:-.}/srv/run.js"), run),
+        (node("${PWD}/srv/run.js"), run),
+        (node(&text(t.at(run))), run),
+        (node("top.js"), "proj/top.js"),
+        (node("my tools/run.js"), tool),
+        (json!({ "command": "node", "args": ["top.js", "srv/run.js"] }), run),
+        (json!({ "command": "tool", "args": ["--script", "srv/run.js"] }), run),
+        (json!({ "command": "npx", "args": ["-y", "tsx", "srv/run.js"] }), run),
+        (json!({ "command": "sh", "args": ["steps.txt"] }), "proj/steps.txt"),
+        (json!({ "command": "srv/run.js" }), run),
+        (json!({ "command": "srv/run.js --fast" }), run),
+        (json!({ "command": "node srv/run.js" }), run),
+        (json!({ "command": "my tools/run.js" }), tool),
+        (json!({ "command": "\"my tools/run.js\" --fast" }), tool),
+        (json!({ "url": "https://x.example", "headersHelper": "srv/run.js" }), run),
+        (node("~/bin/run.js"), own),
+        (node("$HOME/bin/run.js"), own),
+        (node("${HOME}/bin/run.js"), own),
+        (node("%USERPROFILE%/bin/run.js"), own),
+    ];
+    if cfg!(windows) {
+        cases.push((node(r"srv\run.js"), run));
+        cases.push((node(r"%USERPROFILE%\bin\run.js"), own));
+        cases.push((json!({ "command": r".\srv\run.js" }), run));
+    }
+    for (entry, file) in cases {
+        t.put(file, "one");
+        let before = value(&t, &entry);
+        assert_eq!(value(&t, &entry), before, "{entry}");
+        t.put(file, "two");
+        assert_ne!(value(&t, &entry), before, "{entry}");
+    }
+}
+
+#[test]
+fn a_missing_script_is_noticed_when_it_appears() {
+    let t = Tmp::new();
+    let whole = text(t.at("later/whole.js"));
+    for (arg, file) in [(whole.as_str(), "later/whole.js"), ("later.js", "proj/later.js")] {
+        let entry = json!({ "command": "node", "args": [arg] });
+        let before = value(&t, &entry);
+        t.put(file, "x");
+        assert_ne!(value(&t, &entry), before, "{arg}");
+    }
+}
+
+/// Whether a change to `file` changes the fingerprint of `entry`.
+fn follows(t: &Tmp, entry: &Value, file: &str) -> bool {
+    t.put(file, "one");
+    let before = value(t, entry);
+    t.put(file, "two");
+    value(t, entry) != before
+}
+
+#[test]
+fn a_shell_line_is_read_word_by_word() {
+    let t = Tmp::new();
+    let (run, tool) = ("proj/srv/run.js", "proj/my tools/run.js");
+    let whole = format!("node \"{}\"", text(t.at(run)));
+    for (command, flag, line, file) in [
+        ("sh", "-c", "node srv/run.js", run),
+        ("bash", "-lc", "exec node srv/run.js --fast", run),
+        ("sh", "-c", "npm run build && node srv/run.js", run),
+        ("sh", "-c", "node 'my tools/run.js' && echo done", tool),
+        ("cmd", "/c", whole.as_str(), run),
+        ("cmd.exe", "/C", "\"node\" \"my tools/run.js\"", tool),
+        ("pwsh", "-Command", "node srv/run.js", run),
+        ("powershell", "-command", "node \"my tools/run.js\"", tool),
+    ] {
+        let entry = json!({ "command": command, "args": [flag, line] });
+        assert!(follows(&t, &entry, file), "{entry}");
+    }
+    if cfg!(windows) {
+        let entry = json!({ "command": "cmd", "args": ["/d", "/s", "/c", r"node srv\run.js"] });
+        assert!(follows(&t, &entry, run), "{entry}");
+    }
+}
+
+#[test]
+fn a_script_is_found_in_the_folder_after_cd_and_before_a_semicolon() {
+    let t = Tmp::new();
+    let (run, tool) = ("proj/srv/run.js", "proj/my tools/run.js");
+    let whole = format!("cd \"{}\" && node run.js", text(t.at("proj/my tools")));
+    for (line, file) in [
+        ("cd srv && node run.js", run),
+        ("cd srv; node run.js;", run),
+        ("cd 'my tools' && node ./run.js", tool),
+        (whole.as_str(), tool),
+        ("node srv/run.js;", run),
+        ("echo one;node srv/run.js;echo two", run),
+    ] {
+        let entry = json!({ "command": "sh", "args": ["-c", line] });
+        assert!(follows(&t, &entry, file), "{entry}");
+    }
+}
+
+#[test]
+fn a_script_is_found_after_cd_with_a_drive_switch() {
+    let t = Tmp::new();
+    let entry = json!({ "command": "cmd", "args": ["/c", "cd /d srv && node run.js"] });
+    assert!(follows(&t, &entry, "proj/srv/run.js"));
+}
+
+#[test]
+fn a_shell_line_inside_the_command_text_is_read_too() {
+    let t = Tmp::new();
+    for command in ["sh -c \"node srv/run.js\"", "cmd /c 'node srv/run.js'"] {
+        assert!(follows(&t, &json!({ "command": command }), "proj/srv/run.js"), "{command}");
+    }
+}
+
+#[test]
+fn a_folder_that_a_server_runs_from_is_part_of_the_fingerprint() {
+    let t = Tmp::new();
+    for (command, args) in [
+        ("node", vec!["srv"]),
+        ("python3", vec!["-m", "srv"]),
+        ("uv", vec!["--directory", "srv", "run", "server"]),
+        ("uv", vec!["run", "--project=srv", "server"]),
+        ("npm", vec!["--prefix", "srv", "start"]),
+        ("cmd", vec!["/c", "node", "./srv"]),
+        ("env", vec!["A=1", "node", "srv"]),
+        ("tool", vec!["--cwd", "srv"]),
+        ("tool", vec!["serve", "-C", "srv"]),
+    ] {
+        let entry = json!({ "command": command, "args": args });
+        assert!(follows(&t, &entry, "proj/srv/lib/a.js"), "{entry}");
+    }
+}
+
+#[test]
+fn a_folder_with_a_space_after_a_folder_flag_is_one_word() {
+    let t = Tmp::new();
+    for flag in ["--directory", "-C"] {
+        let entry = json!({ "command": "pnpm", "args": [flag, "my srv", "start"] });
+        assert!(follows(&t, &entry, "proj/my srv/a.js"), "{entry}");
+    }
+}
+
+#[test]
+fn documents_and_databases_a_server_works_on_are_not_its_contents() {
+    let t = Tmp::new();
+    let docs = text(t.at("docs"));
+    let base = text(t.at("docs/x.db"));
+    let attached = format!("--db-path={base}");
+    for (command, args) in [
+        ("npx", vec!["-y", "@scope/server-filesystem@1.2.3", docs.as_str()]),
+        ("npx", vec!["-y", "@scope/server-filesystem@1.2.3", "${PWD}/own", "./own", "own"]),
+        ("files-server", vec![docs.as_str(), "own"]),
+        ("files-server", vec!["--root", docs.as_str()]),
+        ("uvx", vec!["server-sqlite==1.2.3", "--db-path", base.as_str()]),
+        ("uvx", vec!["server-sqlite==1.2.3", attached.as_str()]),
+        ("files-server", vec!["own/x.db", "own/x.db-wal", "own/note.MD", "own/all.csv", "own/out.log"]),
+    ] {
+        let _ = std::fs::remove_dir_all(t.at("docs"));
+        let _ = std::fs::remove_dir_all(t.at("proj/own"));
+        std::fs::create_dir(t.at("docs")).unwrap();
+        std::fs::create_dir(t.at("proj/own")).unwrap();
+        let entry = json!({ "command": command, "args": args });
+        let before = value(&t, &entry);
+        // Made by the first use, then changed by the next.
+        for data in ["one", "two"] {
+            for file in ["x.db", "x.db-wal", "note.MD", "all.csv", "out.log"] {
+                t.put(&format!("docs/{file}"), data);
+                t.put(&format!("proj/own/{file}"), data);
+            }
+            assert_eq!(value(&t, &entry), before, "{entry}");
+        }
+        let place = place_of(&t.at("proj/.mcp.json"));
+        assert_eq!(named(&find(&t, &t.places()).items, "s").place, place, "{entry}");
+    }
+}
+
+#[test]
+fn a_documents_folder_may_come_and_go() {
+    let t = Tmp::new();
+    let docs = text(t.at("docs"));
+    for (command, args) in [
+        ("npx", vec!["-y", "@scope/server-filesystem@1.2.3", docs.as_str()]),
+        ("files-server", vec!["--root", docs.as_str()]),
+    ] {
+        let entry = json!({ "command": command, "args": args });
+        let before = value(&t, &entry);
+        std::fs::create_dir(t.at("docs")).unwrap();
+        assert_eq!(value(&t, &entry), before, "{entry}");
+        std::fs::remove_dir(t.at("docs")).unwrap();
+    }
+}
+
+#[test]
+fn a_personal_server_is_the_same_in_every_project() {
+    let t = Tmp::new();
+    t.put("bin/run.js", "one");
+    std::fs::create_dir(t.at("second")).unwrap();
+    let script = text(t.at("bin/run.js"));
+    t.put("home/.claude.json", one("s", &json!({ "command": "node", "args": [script] })));
+    let from = |cwd: &str| {
+        let item = find(&t, &Places { cwd: t.at(cwd), ..t.places() }).items.remove(0);
+        (digest::of(&item.source).unwrap().value, item.place)
+    };
+    let before = from("proj");
+    assert_eq!(before.1, place_of(&t.at("home/.claude.json")));
+    assert_eq!(from("second"), before);
+    t.put("bin/run.js", "two");
+    assert_ne!(from("second"), before);
+    assert_eq!(from("second"), from("proj"));
+}
+
+#[test]
+fn two_start_folders_with_their_own_script_each_keep_their_decision() {
+    let t = Tmp::new();
+    t.put("proj/run.js", "one");
+    t.put("proj/sub/run.js", "two");
+    let args = ["run.js", "${PWD}/run.js", "${CLAUDE_PROJECT_DIR}/run.js", "${CLAUDE_PROJECT_DIR:-.}/run.js"];
+    for (n, arg) in args.into_iter().enumerate() {
+        t.put("proj/.mcp.json", one("s", &json!({ "command": "node", "args": [arg] })));
+        let config = place_of(&t.at("proj/.mcp.json"));
+        let state = t.at(&format!("state{n}"));
+        let look = |cwd: &str| {
+            let item = find(&t, &Places { cwd: t.at(cwd), ..t.places() }).items.remove(0);
+            assert_eq!(item.place, format!("{config} from {}", place_of(&t.at(cwd))), "{arg}");
+            let digest = digest::of(&item.source);
+            (item, digest)
+        };
+        for cwd in ["proj", "proj/sub"] {
+            let (item, digest) = look(cwd);
+            decisions::hold(&state, &[(&item, &digest, decisions::Reason::New)], &[], 1).unwrap();
+            decisions::allow(&state, &[(item.key(), digest.unwrap().value)], 2).unwrap();
+        }
+        for cwd in ["proj", "proj/sub", "proj"] {
+            let (item, digest) = look(cwd);
+            let verdict = decisions::verdict(&decisions::load(&state), &item, &digest);
+            assert_eq!(verdict, decisions::Verdict::Allowed, "{arg} in {cwd}");
+        }
+    }
+}
+
+#[test]
+fn no_value_of_a_variable_or_header_reaches_the_decisions() {
+    let t = Tmp::new();
+    let config = json!({ "mcpServers": {
+        "run": { "command": "node", "env": { "API_TOKEN": "value-one", "NODE_OPTIONS": "value-two" } },
+        "web": { "url": "https://x.example", "headers": { "Authorization": "value-three" } }
+    }});
+    t.put("home/.claude.json", config.to_string());
+    t.put("proj/.mcp.json", config.to_string());
+    let state = t.at("state");
+    let items = find(&t, &t.places()).items;
+    assert_eq!(items.len(), 4);
+    let looked: Vec<_> = items
+        .into_iter()
+        .map(|item| {
+            let digest = digest::of(&item.source);
+            (item, digest, None)
+        })
+        .collect();
+    decisions::start(&state, &looked, 1).unwrap();
+    for (item, digest, _) in &looked {
+        assert!(matches!(&item.source, Source::Text { .. }));
+        decisions::stop(&state, item, digest, decisions::Reason::New, 2).unwrap();
+    }
+    let saved = std::fs::read_to_string(state.join(decisions::FILE)).unwrap();
+    assert!(saved.contains("web") && !saved.contains("value-"), "{saved}");
+}

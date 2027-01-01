@@ -204,6 +204,9 @@
         ],
         "type": "object"
       },
+      "Empty": {
+        "type": "object"
+      },
       "ExecResult": {
         "properties": {
           "code": {
@@ -251,6 +254,314 @@
           "truncated",
           "timed_out",
           "ms"
+        ],
+        "type": "object"
+      },
+      "ExtensionCounts": {
+        "properties": {
+          "plugins": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "servers": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "skills": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "skills",
+          "plugins",
+          "servers"
+        ],
+        "type": "object"
+      },
+      "ExtensionDecision": {
+        "properties": {
+          "action": {
+            "description": "`allowed` or `blocked`.",
+            "type": "string"
+          },
+          "key": {
+            "type": "string"
+          },
+          "kind": {
+            "description": "`skill`, `plugin` or `mcp`.",
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "place": {
+            "type": "string"
+          },
+          "time": {
+            "description": "Unix seconds.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "undo": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "key",
+          "kind",
+          "name",
+          "place",
+          "action",
+          "time",
+          "undo"
+        ],
+        "type": "object"
+      },
+      "ExtensionItem": {
+        "properties": {
+          "changed": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "detail": {
+            "type": "string"
+          },
+          "digest": {
+            "description": "What `allow` takes; none when the item couldn't be checked or is not on hold.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "key": {
+            "type": "string"
+          },
+          "kind": {
+            "description": "`skill`, `plugin` or `mcp`.",
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "place": {
+            "type": "string"
+          },
+          "project": {
+            "type": "boolean"
+          },
+          "reason": {
+            "description": "`new`, `changed`, `flagged` or `unchecked`; none when it is not on hold.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "stops": {
+            "description": "How often a use was stopped.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "time": {
+            "description": "Unix seconds.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "undo": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "key",
+          "kind",
+          "name",
+          "place",
+          "project",
+          "detail",
+          "changed",
+          "time",
+          "stops",
+          "undo"
+        ],
+        "type": "object"
+      },
+      "ExtensionLine": {
+        "properties": {
+          "action": {
+            "description": "`held` (put on hold) or `stopped` (a use was stopped).",
+            "type": "string"
+          },
+          "kind": {
+            "description": "`skill`, `plugin` or `mcp`.",
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "place": {
+            "type": "string"
+          },
+          "reason": {
+            "description": "`new`, `changed`, `flagged` or `unchecked`.",
+            "type": "string"
+          },
+          "time": {
+            "description": "Unix seconds.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "time",
+          "kind",
+          "name",
+          "place",
+          "reason",
+          "action"
+        ],
+        "type": "object"
+      },
+      "ExtensionList": {
+        "properties": {
+          "allowed": {
+            "$ref": "#/components/schemas/ExtensionCounts"
+          },
+          "blocked": {
+            "description": "Blocked by the person.",
+            "items": {
+              "$ref": "#/components/schemas/ExtensionItem"
+            },
+            "type": "array"
+          },
+          "blocks": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "held": {
+            "description": "On hold, newest first.",
+            "items": {
+              "$ref": "#/components/schemas/ExtensionItem"
+            },
+            "type": "array"
+          },
+          "log": {
+            "description": "The last blocks, newest first.",
+            "items": {
+              "$ref": "#/components/schemas/ExtensionLine"
+            },
+            "type": "array"
+          },
+          "on": {
+            "description": "New and changed items are kept off (`extension_hold`, or a config.toml that can't be read).",
+            "type": "boolean"
+          },
+          "recent": {
+            "description": "The last decisions that can be undone, newest first.",
+            "items": {
+              "$ref": "#/components/schemas/ExtensionDecision"
+            },
+            "type": "array"
+          },
+          "state": {
+            "description": "`ok`, `missing` (never started) or `broken`.",
+            "type": "string"
+          },
+          "unreviewed": {
+            "description": "Allowed items nobody has looked at.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "on",
+          "state",
+          "allowed",
+          "unreviewed",
+          "held",
+          "blocked",
+          "log",
+          "recent"
+        ],
+        "type": "object"
+      },
+      "ExtensionShown": {
+        "description": "An item with the fingerprint that was shown for it.",
+        "properties": {
+          "digest": {
+            "type": "string"
+          },
+          "key": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "key",
+          "digest"
+        ],
+        "type": "object"
+      },
+      "ExtensionStartResult": {
+        "properties": {
+          "held": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "notes": {
+            "description": "What could not be read, one sentence each.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "on": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "plugins": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "servers": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "skills": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "skills",
+          "plugins",
+          "servers",
+          "on",
+          "held",
+          "notes"
         ],
         "type": "object"
       },
@@ -2789,6 +3100,149 @@
         "name": "result",
         "schema": {
           "$ref": "#/components/schemas/SkillsScanResult"
+        }
+      }
+    },
+    {
+      "description": "The skill and MCP blocker on this machine: what is on hold, what the person blocked, the block log and the last decisions. Local only.",
+      "errors": [
+        {
+          "code": -32000,
+          "data": {
+            "kind": "refused"
+          },
+          "message": "refused"
+        }
+      ],
+      "name": "extensions.list",
+      "paramStructure": "by-name",
+      "params": [],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/ExtensionList"
+        }
+      }
+    },
+    {
+      "description": "Look at every skill, plugin and MCP server (the first run, and checking again): new ones are allowed as they are, changed or risky ones go on hold. The Hyper-0x app only, not from a terminal. Local only.",
+      "errors": [
+        {
+          "code": -32000,
+          "data": {
+            "kind": "refused"
+          },
+          "message": "refused"
+        }
+      ],
+      "name": "extensions.start",
+      "paramStructure": "by-name",
+      "params": [],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/ExtensionStartResult"
+        }
+      }
+    },
+    {
+      "description": "Allow items on hold with exactly the contents that were shown; all or none. The Hyper-0x app only, not from a terminal. Local only.",
+      "errors": [
+        {
+          "code": -32000,
+          "data": {
+            "kind": "refused"
+          },
+          "message": "refused"
+        },
+        {
+          "code": -32602,
+          "data": {
+            "kind": "invalid_params"
+          },
+          "message": "invalid_params"
+        }
+      ],
+      "name": "extensions.allow",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "items",
+          "required": true,
+          "schema": {
+            "items": {
+              "$ref": "#/components/schemas/ExtensionShown"
+            },
+            "type": "array"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/Empty"
+        }
+      }
+    },
+    {
+      "description": "Keep an item off. The Hyper-0x app only, not from a terminal. Local only.",
+      "errors": [
+        {
+          "code": -32000,
+          "data": {
+            "kind": "refused"
+          },
+          "message": "refused"
+        }
+      ],
+      "name": "extensions.block",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "The item's `key` from `extensions list --json`.",
+          "name": "key",
+          "required": true,
+          "schema": {
+            "description": "The item's `key` from `extensions list --json`.",
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/Empty"
+        }
+      }
+    },
+    {
+      "description": "Take back the last decision on an item. The Hyper-0x app only, not from a terminal. Local only.",
+      "errors": [
+        {
+          "code": -32000,
+          "data": {
+            "kind": "refused"
+          },
+          "message": "refused"
+        }
+      ],
+      "name": "extensions.undo",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "The item's `key` from `extensions list --json`.",
+          "name": "key",
+          "required": true,
+          "schema": {
+            "description": "The item's `key` from `extensions list --json`.",
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/Empty"
         }
       }
     },

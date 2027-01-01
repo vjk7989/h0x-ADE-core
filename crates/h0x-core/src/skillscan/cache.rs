@@ -18,7 +18,7 @@ const REPORT_JSON: &str = "skillscan-report.json";
 const HASH_CAP: u64 = 64 << 20;
 const NONE_TEXT: &str = "No known issues found.";
 /// Bumped when the own checks or the scanner parsing change: a cache from another version is not trusted.
-pub const RULES_VERSION: u32 = 2;
+pub const RULES_VERSION: u32 = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -756,5 +756,20 @@ mod tests {
         assert!(!title.contains('\n'), "{title}");
         let md = std::fs::read_to_string(t.0.join("state/skillscan-report.md")).unwrap();
         assert!(md.lines().filter(|l| l.starts_with("- ")).all(|l| !l.contains("`tick`")));
+    }
+
+    #[test]
+    fn a_cache_from_other_rules_is_not_used() {
+        let t = Tmp::new();
+        t.put("home/.claude/skills/a/SKILL.md", b"x");
+        t.run(&|_| clean());
+        assert!(t.run(&|_| clean()).skills[0].reused);
+        let file = t.0.join("state/skillscan.json");
+        for rules in [RULES_VERSION - 1, RULES_VERSION + 1] {
+            let mut cache: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+            cache["rules"] = rules.into();
+            std::fs::write(&file, cache.to_string()).unwrap();
+            assert!(!t.run(&|_| clean()).skills[0].reused, "{rules}");
+        }
     }
 }

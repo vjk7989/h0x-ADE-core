@@ -1,0 +1,518 @@
+//! What the person allowed, blocked and has on hold, kept in `<state>/extensions.json`.
+
+use super::digest::{self, Digest};
+use super::{Item, Kind, UNSEEN};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fs::{self, File, TryLockError};
+use std::io::{self, Read};
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+pub const FILE: &str = "extensions.json";
+const LOCK_FILE: &str = "extensions.lock";
+const LOCK_WAIT: Duration = Duration::from_secs(2);
+const VERSION: u32 = 1;
+const MAX_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_FILES: usize = 200;
+const MAX_CHANGED: usize = 20;
+const MAX_LOG: usize = 200;
+const TOO_BIG: &str = "Too big to read in full. If you allow it, only names, sizes and dates are compared.";
+const BY_NAME: &str = "Hyper-0x can't see what this server runs; allowing goes by its name only.";
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+pub struct Store {
+    pub version: u32,
+    pub blocks: u64,
+    /// By `Item::key`.
+    pub entries: BTreeMap<String, Entry>,
+    /// One line for each of the last 200 `blocks`, the oldest first.
+    pub log: Vec<Line>,
+}
+
+/// Names and places only: never a command, a value or a finding's text.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+pub struct Line {
+    pub time: u64,
+    pub kind: Kind,
+    pub name: String,
+    pub place: String,
+    pub reason: Reason,
+    pub action: Action,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "lowercase")]
+pub enum Action {
+    /// Put on hold.
+    Held,
+    /// A use was stopped.
+    Stopped,
+}
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+pub struct Entry {
+    pub kind: Kind,
+    pub name: String,
+    pub place: String,
+    pub project: bool,
+    /// The fingerprint of the allowed contents.
+    pub allowed: Option<String>,
+    /// The files of the allowed contents; empty when there are over 200.
+    pub files: BTreeMap<String, String>,
+    pub blocked: bool,
+    pub reviewed: bool,
+    pub held: Option<Held>,
+    pub before: Option<Before>,
+    /// Unix seconds.
+    pub decided: u64,
+}
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+pub struct Held {
+    pub digest: Option<String>,
+    /// The files of these contents; empty when there are over 200.
+    pub files: BTreeMap<String, String>,
+    pub reason: Reason,
+    pub detail: String,
+    pub changed: Vec<String>,
+    pub time: u64,
+    pub stops: u64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "lowercase")]
+pub enum Reason {
+    New,
+    Changed,
+    Flagged,
+    Unchecked,
+}
+
+/// An entry as it was before the last decision.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+pub struct Before {
+    pub allowed: Option<String>,
+    pub files: BTreeMap<String, String>,
+    pub blocked: bool,
+    pub reviewed: bool,
+    pub held: Option<Held>,
+}
+
+#[derive(PartialEq, Debug)]
+pub enum Loaded {
+    Missing,
+    Broken(String),
+    Ready(Store),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Verdict {
+    Allowed,
+    Blocked,
+    Held(Reason),
+}
+
+/// What the first run found. Items that came with a project folder are not counted.
+#[derive(Serialize, Default, PartialEq, Debug)]
+pub struct Summary {
+    pub skills: usize,
+    pub plugins: usize,
+    pub servers: usize,
+    pub on: usize,
+    pub held: usize,
+}
+
+pub fn load(state: &Path) -> Loaded {
+    match read(&state.join(FILE)) {
+        Ok(Some(store)) => Loaded::Ready(store),
+        Ok(None) => Loaded::Missing,
+        Err(why) => Loaded::Broken(why),
+    }
+}
+
+pub fn blocked(loaded: &Loaded, item: &Item) -> bool {
+    matches!(loaded, Loaded::Ready(store) if store.entries.get(&item.key()).is_some_and(|e| e.blocked))
+}
+
+pub fn verdict(loaded: &Loaded, item: &Item, digest: &Result<Digest, String>) -> Verdict {
+    let entry = match loaded {
+        Loaded::Ready(store) => store.entries.get(&item.key()),
+        Loaded::Missing => None,
+        Loaded::Broken(_) => return Verdict::Held(Reason::Unchecked),
+    };
+    if blocked(loaded, item) {
+        return Verdict::Blocked;
+    }
+    let Ok(digest) = digest else {
+        return Verdict::Held(Reason::Unchecked);
+    };
+    let Some(entry) = entry else {
+        return Verdict::Held(if digest.is_partial() { Reason::Unchecked } else { Reason::New });
+    };
+    let now = Some(&digest.value);
+    let same = entry.allowed.as_ref() == now;
+    if entry.held.as_ref().is_some_and(|h| h.reason == Reason::Flagged && (same || h.digest.as_ref() == now)) {
+        Verdict::Held(Reason::Flagged)
+    } else if same {
+        Verdict::Allowed
+    } else if digest.is_partial() {
+        Verdict::Held(Reason::Unchecked)
+    } else if entry.allowed.is_some() {
+        Verdict::Held(Reason::Changed)
+    } else {
+        Verdict::Held(Reason::New)
+    }
+}
+
+/// Records what is held, and ends the hold of items (`back`) that have their allowed contents again.
+/// Returns the keys of the versions that were not held before.
+pub fn hold(
+    state: &Path,
+    items: &[(&Item, &Result<Digest, String>, Reason)],
+    back: &[String],
+    now: u64,
+) -> Result<Vec<String>, String> {
+    change(state, |store| {
+        for key in back {
+            if let Some(entry) = store.entries.get_mut(key) {
+                entry.held = None;
+            }
+        }
+        let mut new = Vec::new();
+        for (item, digest, reason) in items {
+            if record(store, item, digest, *reason, None, now) {
+                count(store, &item.key(), Action::Held, now);
+                new.push(item.key());
+            }
+        }
+        Ok(new)
+    })
+}
+
+/// A use that was stopped.
+pub fn stop(
+    state: &Path,
+    item: &Item,
+    digest: &Result<Digest, String>,
+    reason: Reason,
+    now: u64,
+) -> Result<(), String> {
+    change(state, |store| {
+        record(store, item, digest, reason, None, now);
+        if let Some(held) = store.entries.get_mut(&item.key()).and_then(|e| e.held.as_mut()) {
+            held.stops += 1;
+        }
+        count(store, &item.key(), Action::Stopped, now);
+        Ok(())
+    })
+}
+
+/// The first run. `items` carry why an item looks red, if it does.
+pub fn start(
+    state: &Path,
+    items: &[(Item, Result<Digest, String>, Option<String>)],
+    now: u64,
+) -> Result<Summary, String> {
+    let _lock = lock(state)?;
+    let path = state.join(FILE);
+    let mut store = match read(&path) {
+        Ok(store) => store.unwrap_or_else(empty),
+        Err(_) => {
+            set_aside(&path, now)?;
+            empty()
+        }
+    };
+    let mut summary = Summary::default();
+    for (item, digest, red) in items.iter().filter(|(item, ..)| !item.project) {
+        match item.kind {
+            Kind::Skill => summary.skills += 1,
+            Kind::Plugin => summary.plugins += 1,
+            Kind::Mcp => summary.servers += 1,
+        }
+        let key = item.key();
+        // Its allowed contents are back.
+        if let Some(entry) = store.entries.get_mut(&key)
+            && let Ok(digest) = digest
+            && entry.allowed.as_ref() == Some(&digest.value)
+            && entry.held.as_ref().is_some_and(|h| h.digest.as_ref() != Some(&digest.value))
+        {
+            entry.held = None;
+        }
+        if store.entries.get(&key).is_some_and(|e| e.blocked || e.held.is_some()) {
+            summary.held += 1;
+            continue;
+        }
+        let known = store.entries.get(&key);
+        let allowed = known.and_then(|e| e.allowed.clone());
+        let same = allowed.is_some() && allowed.as_ref() == digest.as_ref().ok().map(|d| &d.value);
+        // Looked at before, with these contents.
+        let red = red.as_deref().filter(|_| !(same && known.is_some_and(|e| e.reviewed)));
+        match (red, digest) {
+            (None, Ok(_)) if same => summary.on += 1,
+            (None, Ok(digest)) if allowed.is_none() && !digest.is_partial() => {
+                let entry = store.entries.entry(key).or_insert_with(|| fresh(item));
+                entry.allowed = Some(digest.value.clone());
+                entry.files = kept(&digest.files);
+                entry.decided = now;
+                summary.on += 1;
+            }
+            _ => {
+                let reason = match (red, digest) {
+                    (Some(_), _) => Reason::Flagged,
+                    (None, Ok(digest)) if !digest.is_partial() => Reason::Changed,
+                    (None, _) => Reason::Unchecked,
+                };
+                if record(&mut store, item, digest, reason, red, now) {
+                    count(&mut store, &key, Action::Held, now);
+                }
+                summary.held += 1;
+            }
+        }
+    }
+    save(&path, &store)?;
+    Ok(summary)
+}
+
+/// A later scan: `(key, digest, why)`. Reviewed entries are left alone.
+pub fn flag(state: &Path, found: &[(String, String, String)], now: u64) -> Result<(), String> {
+    change(state, |store| {
+        for (key, digest, why) in found {
+            let Some(entry) = store.entries.get_mut(key) else { continue };
+            let flagged =
+                entry.held.as_ref().is_some_and(|h| h.reason == Reason::Flagged && h.digest.as_ref() == Some(digest));
+            if entry.blocked || entry.reviewed || entry.allowed.as_ref() != Some(digest) || flagged {
+                continue;
+            }
+            entry.held = Some(Held {
+                digest: Some(digest.clone()),
+                files: entry.files.clone(),
+                reason: Reason::Flagged,
+                detail: why.clone(),
+                changed: Vec::new(),
+                time: now,
+                stops: 0,
+            });
+            count(store, key, Action::Held, now);
+        }
+        Ok(())
+    })
+}
+
+/// All or nothing: each item must still be held with exactly the fingerprint that was shown.
+pub fn allow(state: &Path, items: &[(String, String)], now: u64) -> Result<(), String> {
+    change(state, |store| {
+        for (key, digest) in items {
+            let Some(entry) = store.entries.get_mut(key) else {
+                return Err(unknown(key));
+            };
+            let Some(held) = entry.held.clone().filter(|h| h.digest.as_ref() == Some(digest)) else {
+                return Err(format!("\"{}\" is not on hold with these contents; look at it again", entry.name));
+            };
+            entry.before = Some(snapshot(entry));
+            entry.allowed = held.digest;
+            entry.files = held.files;
+            entry.blocked = false;
+            entry.reviewed = true;
+            entry.held = None;
+            entry.decided = now;
+        }
+        Ok(())
+    })
+}
+
+pub fn block(state: &Path, key: &str, now: u64) -> Result<(), String> {
+    change(state, |store| {
+        let entry = store.entries.get_mut(key).ok_or_else(|| unknown(key))?;
+        // A second Block must not replace what Undo goes back to.
+        if entry.blocked {
+            return Ok(());
+        }
+        entry.before = Some(snapshot(entry));
+        entry.blocked = true;
+        entry.reviewed = true;
+        entry.decided = now;
+        Ok(())
+    })
+}
+
+pub fn undo(state: &Path, key: &str, now: u64) -> Result<(), String> {
+    change(state, |store| {
+        let entry = store.entries.get_mut(key).ok_or_else(|| unknown(key))?;
+        let Some(before) = entry.before.take() else {
+            return Err(format!("there is nothing to undo for \"{}\"", entry.name));
+        };
+        entry.allowed = before.allowed;
+        entry.files = before.files;
+        entry.blocked = before.blocked;
+        entry.reviewed = before.reviewed;
+        entry.held = before.held;
+        entry.decided = now;
+        Ok(())
+    })
+}
+
+/// One more block, and its line in the log.
+fn count(store: &mut Store, key: &str, action: Action, now: u64) {
+    store.blocks += 1;
+    let Some(entry) = store.entries.get(key) else { return };
+    let Some(held) = &entry.held else { return };
+    let (kind, name, place) = (entry.kind, entry.name.clone(), entry.place.clone());
+    store.log.push(Line { time: now, kind, name, place, reason: held.reason, action });
+    let extra = store.log.len().saturating_sub(MAX_LOG);
+    store.log.drain(..extra);
+}
+
+/// Puts the item on hold; false when this version already is.
+fn record(
+    store: &mut Store,
+    item: &Item,
+    digest: &Result<Digest, String>,
+    reason: Reason,
+    why: Option<&str>,
+    now: u64,
+) -> bool {
+    let entry = store.entries.entry(item.key()).or_insert_with(|| fresh(item));
+    let version = digest.as_ref().ok().map(|d| &d.value);
+    if entry
+        .held
+        .as_ref()
+        .is_some_and(|h| h.digest.as_ref() == version && (version.is_some() || h.reason == Reason::Unchecked))
+    {
+        return false;
+    }
+    let changed = match digest {
+        Ok(d) if !entry.files.is_empty() && !d.is_partial() => {
+            digest::changed(&entry.files, &d.files).into_iter().take(MAX_CHANGED).collect()
+        }
+        _ => Vec::new(),
+    };
+    let note = match digest {
+        Ok(d) if d.is_partial() => Some(TOO_BIG),
+        Ok(_) => (item.place == UNSEEN).then_some(BY_NAME),
+        Err(why) => Some(why.as_str()),
+    };
+    let detail = why.or(note).unwrap_or_default().to_owned();
+    let files = digest.as_ref().map(|d| kept(&d.files)).unwrap_or_default();
+    entry.held = Some(Held { digest: version.cloned(), files, reason, detail, changed, time: now, stops: 0 });
+    true
+}
+
+fn empty() -> Store {
+    Store { version: VERSION, blocks: 0, entries: BTreeMap::new(), log: Vec::new() }
+}
+
+fn fresh(item: &Item) -> Entry {
+    Entry {
+        kind: item.kind,
+        name: item.name.clone(),
+        place: item.place.clone(),
+        project: item.project,
+        allowed: None,
+        files: BTreeMap::new(),
+        blocked: false,
+        reviewed: false,
+        held: None,
+        before: None,
+        decided: 0,
+    }
+}
+
+fn snapshot(entry: &Entry) -> Before {
+    Before {
+        allowed: entry.allowed.clone(),
+        files: entry.files.clone(),
+        blocked: entry.blocked,
+        reviewed: entry.reviewed,
+        held: entry.held.clone(),
+    }
+}
+
+fn kept(files: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    if files.len() > MAX_FILES { BTreeMap::new() } else { files.clone() }
+}
+
+fn unknown(key: &str) -> String {
+    format!("\"{key}\" is not known")
+}
+
+/// `None` when there is no file; an error when there is one that can't be used.
+fn read(path: &Path) -> Result<Option<Store>, String> {
+    let failed = |why: String| format!("{}: {why}", path.display());
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(failed(e.to_string())),
+        Ok(_) => {}
+    }
+    // Checked before opening: opening a pipe would wait for a writer.
+    if !fs::metadata(path).map_err(|e| failed(e.to_string()))?.is_file() {
+        return Err(failed("not a file".into()));
+    }
+    let mut bytes = Vec::new();
+    File::open(path)
+        .and_then(|file| file.take(MAX_BYTES + 1).read_to_end(&mut bytes))
+        .map_err(|e| failed(e.to_string()))?;
+    if bytes.len() as u64 > MAX_BYTES {
+        return Err(failed("over 16 MB".into()));
+    }
+    let store: Store = serde_json::from_slice(&bytes).map_err(|e| failed(e.to_string()))?;
+    if store.version != VERSION {
+        return Err(failed(format!("version {} is not known here", store.version)));
+    }
+    Ok(Some(store))
+}
+
+/// Held until the file is dropped.
+fn lock(state: &Path) -> Result<File, String> {
+    let path = state.join(LOCK_FILE);
+    let failed = |why: String| format!("{}: {why}", path.display());
+    crate::platform::private_dir(state).map_err(|e| failed(e.to_string()))?;
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .map_err(|e| failed(e.to_string()))?;
+    let began = Instant::now();
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(TryLockError::WouldBlock) if began.elapsed() < LOCK_WAIT => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(TryLockError::WouldBlock) => return Err(failed("busy, try again".into())),
+            Err(TryLockError::Error(e)) => return Err(failed(e.to_string())),
+        }
+    }
+}
+
+/// Reads, changes and writes under the lock. Nothing is written when either step fails.
+fn change<T>(state: &Path, edit: impl FnOnce(&mut Store) -> Result<T, String>) -> Result<T, String> {
+    let _lock = lock(state)?;
+    let path = state.join(FILE);
+    let mut store = read(&path)?.unwrap_or_else(empty);
+    let out = edit(&mut store)?;
+    save(&path, &store)?;
+    Ok(out)
+}
+
+fn save(path: &Path, store: &Store) -> Result<(), String> {
+    let failed = |why: String| format!("{}: {why}", path.display());
+    let bytes = serde_json::to_vec(store).map_err(|e| failed(e.to_string()))?;
+    // A larger file would be read as broken.
+    if bytes.len() as u64 > MAX_BYTES {
+        return Err(failed("would be over 16 MB".into()));
+    }
+    crate::paths::write_atomic_unique(path, &bytes).map_err(|e| failed(e.to_string()))
+}
+
+/// Renames a file that can't be used, never over an earlier one.
+fn set_aside(path: &Path, now: u64) -> Result<(), String> {
+    let mut aside = path.with_file_name(format!("{FILE}.broken-{now}"));
+    let mut n = 1;
+    while fs::symlink_metadata(&aside).is_ok() {
+        n += 1;
+        aside = path.with_file_name(format!("{FILE}.broken-{now}-{n}"));
+    }
+    fs::rename(path, &aside).map_err(|e| format!("{}: {e}", path.display()))
+}

@@ -145,8 +145,28 @@ fn parse_toml(text: &str) -> Option<Vec<Server>> {
 fn check_server(s: &Server, file: &str, out: &mut Vec<Finding>) {
     let name = format!("server `{}`", one_line(&s.name));
     let mut tokens: VecDeque<String> = s.command.iter().cloned().chain(s.args.iter().cloned()).collect();
-    if let Some(msg) = unpinned(&mut tokens) {
-        out.push(finding("mcp-unpinned", Severity::Medium, format!("{name}: {msg}"), file));
+    // Variables set by an `env ...` wrapper count like the config's own.
+    let mut env = s.secrets_from.clone();
+    if unwrap_command(&mut tokens, &mut env).is_some() {
+        let tokens = tokens.make_contiguous();
+        if let Some((args, python)) = runner(tokens) {
+            let (spec, mut sources) = package_spec(args, python);
+            if let Some(msg) = spec.and_then(|spec| unpinned(&spec, python)) {
+                out.push(finding("mcp-unpinned", Severity::Medium, format!("{name}: {msg}"), file));
+            }
+            sources.extend(env.iter().filter(|(k, _)| is_source_var(k)).map(|(_, v)| v.as_str()));
+            if let Some(host) = sources.iter().flat_map(|v| v.split_whitespace()).find_map(other_source) {
+                let from = match host {
+                    Some(host) => format!("`{}`", one_line(&host)),
+                    None => "another place than the default".into(),
+                };
+                let title = format!("{name}: takes packages from {from}");
+                out.push(finding("mcp-registry", Severity::Medium, title, file));
+            }
+        } else if let Some(image) = container_image(tokens).filter(|i| lacks_digest(i)) {
+            let title = format!("{name}: image `{}` has no digest", one_line(image));
+            out.push(finding("mcp-unpinned", Severity::Medium, title, file));
+        }
     }
     let joined = s.command.iter().chain(s.args.iter()).cloned().collect::<Vec<_>>().join(" ");
     if joined.lines().any(pipes_remote_script) {
@@ -204,15 +224,17 @@ fn split_single(tokens: &mut VecDeque<String>) {
     }
 }
 
-/// A message when the server runs a package without a pinned version (`npx`, `bunx`, `uvx`, `pnpm dlx`).
-fn unpinned(tokens: &mut VecDeque<String>) -> Option<String> {
-    // Look through `env ...`, `cmd /c ...` and `powershell -Command ...` wrappers.
+/// Looks through `env ...`, `cmd /c ...` and `powershell -Command ...` wrappers. None: the command is not readable.
+fn unwrap_command(tokens: &mut VecDeque<String>, env: &mut Vec<(String, String)>) -> Option<()> {
     while let Some(first) = tokens.front().map(|t| base_name(t)) {
         match first.as_str() {
             "env" => {
                 tokens.pop_front();
                 while tokens.front().is_some_and(|t| t.starts_with('-') || t.contains('=')) {
-                    tokens.pop_front();
+                    let token = tokens.pop_front()?;
+                    if let Some((k, v)) = token.split_once('=').filter(|(k, _)| !k.starts_with('-')) {
+                        env.push((k.to_string(), v.to_string()));
+                    }
                 }
             }
             "cmd" => {
@@ -232,16 +254,22 @@ fn unpinned(tokens: &mut VecDeque<String>) -> Option<String> {
             _ => break,
         }
     }
-    let tokens = tokens.make_contiguous();
-    let runner = base_name(tokens.first()?);
-    let rest = &tokens[1..];
-    let (rest, python) = match runner.as_str() {
-        "npx" | "bunx" => (rest, false),
-        "uvx" => (rest, true),
-        "pnpm" if rest.first().is_some_and(|a| a == "dlx") => (&rest[1..], false),
-        _ => return None,
-    };
-    let spec = package_spec(rest)?;
+    Some(())
+}
+
+/// The arguments of a package runner (`npx`, `bunx`, `uvx`, `pnpm dlx`), and whether it is a Python one.
+fn runner(tokens: &[String]) -> Option<(&[String], bool)> {
+    let rest = tokens.get(1..)?;
+    match base_name(tokens.first()?).as_str() {
+        "npx" | "bunx" => Some((rest, false)),
+        "uvx" => Some((rest, true)),
+        "pnpm" if rest.first().is_some_and(|a| a == "dlx") => Some((&rest[1..], false)),
+        _ => None,
+    }
+}
+
+/// A message when the package has no pinned version.
+fn unpinned(spec: &str, python: bool) -> Option<String> {
     let drive = spec
         .as_bytes()
         .get(..3)
@@ -254,30 +282,144 @@ fn unpinned(tokens: &mut VecDeque<String>) -> Option<String> {
     {
         return None;
     }
-    let spec = one_line(&spec);
+    let spec = one_line(spec);
     if spec.to_ascii_lowercase().ends_with("@latest") {
         return Some(format!("package `{spec}` follows @latest"));
     }
     if is_pinned(&spec, python) { None } else { Some(format!("package `{spec}` has no pinned version")) }
 }
 
-/// The package to run: the value of `--from`/`-p`/`--package`, else the first argument that is not a flag.
-fn package_spec(args: &[String]) -> Option<String> {
+/// The package to run (the value of `--from`/`-p`/`--package`, else the first argument that is not a flag),
+/// and the values of the flags before it that name where packages come from.
+fn package_spec(args: &[String], python: bool) -> (Option<String>, Vec<&str>) {
+    let (mut spec, mut sources) = (None, Vec::new());
     let mut it = args.iter();
     while let Some(a) = it.next() {
-        match a.as_str() {
-            "--from" | "-p" | "--package" => return it.next().cloned(),
-            "--with" | "--python" | "--with-requirements" | "-c" | "--call" | "--registry" => {
+        let (flag, attached) = match a.split_once('=') {
+            Some((f, v)) if a.starts_with('-') => (f, Some(v)),
+            _ => (a.as_str(), None),
+        };
+        match flag {
+            "--registry" | "--index-url" | "--extra-index-url" | "--index" | "--default-index" => {
+                sources.extend(attached.or_else(|| it.next().map(String::as_str)));
+            }
+            "-i" if python => sources.extend(attached.or_else(|| it.next().map(String::as_str))),
+            "--from" | "-p" | "--package" => {
+                let value = attached.map(String::from).or_else(|| it.next().cloned());
+                spec = spec.or(value);
+            }
+            "--with" | "--python" | "--with-requirements" | "-c" | "--call" if attached.is_none() => {
                 it.next();
             }
-            _ if a.starts_with("--from=") || a.starts_with("--package=") => {
-                return a.split_once('=').map(|(_, v)| v.to_string());
-            }
             _ if a.starts_with('-') => {}
-            _ => return Some(a.clone()),
+            _ => {
+                spec = spec.or_else(|| Some(a.clone()));
+                break;
+            }
+        }
+    }
+    (spec, sources)
+}
+
+fn is_source_var(key: &str) -> bool {
+    key.eq_ignore_ascii_case("NPM_CONFIG_REGISTRY")
+        || ["UV_INDEX_URL", "UV_DEFAULT_INDEX", "UV_INDEX", "UV_EXTRA_INDEX_URL", "PIP_INDEX_URL"].contains(&key)
+}
+
+/// None for an empty or default source. Else its host alone (never userinfo, path or query), when it has one.
+fn other_source(value: &str) -> Option<Option<String>> {
+    // uv also accepts `name=url`.
+    let url = match value.split_once('=') {
+        Some((name, url)) if !name.contains(['/', ':']) => url,
+        _ => value,
+    };
+    let plain = url.strip_suffix('/').unwrap_or(url);
+    let default = ["https://registry.npmjs.org", "https://pypi.org/simple"];
+    if url.is_empty() || default.iter().any(|d| plain.eq_ignore_ascii_case(d)) {
+        return None;
+    }
+    let host = url.split_once("://").map(|(_, rest)| host_of(rest));
+    Some(host.filter(|h| !h.is_empty()))
+}
+
+/// The image of `docker run` / `podman run`; None when it is not certain which word it is.
+fn container_image(tokens: &[String]) -> Option<&str> {
+    const WITH_VALUE: [&str; 31] = [
+        "-e",
+        "--env",
+        "--env-file",
+        "-v",
+        "--volume",
+        "--mount",
+        "-p",
+        "--publish",
+        "--name",
+        "--network",
+        "--net",
+        "-w",
+        "--workdir",
+        "-u",
+        "--user",
+        "--entrypoint",
+        "-l",
+        "--label",
+        "--platform",
+        "--pull",
+        "--add-host",
+        "--memory",
+        "-m",
+        "--cpus",
+        "--gpus",
+        "--security-opt",
+        "--cap-add",
+        "--cap-drop",
+        "--device",
+        "--hostname",
+        "-h",
+    ];
+    const ALONE: [&str; 9] = [
+        "--rm",
+        "--interactive",
+        "--tty",
+        "--detach",
+        "--init",
+        "--read-only",
+        "--privileged",
+        "--no-healthcheck",
+        "--quiet",
+    ];
+    let engine = base_name(tokens.first()?);
+    if !matches!(engine.as_str(), "docker" | "podman") || tokens.get(1)? != "run" {
+        return None;
+    }
+    let mut it = tokens[2..].iter();
+    while let Some(a) = it.next() {
+        let a = a.as_str();
+        if !a.starts_with('-') {
+            return Some(a);
+        }
+        if WITH_VALUE.contains(&a) {
+            it.next()?;
+            continue;
+        }
+        let known = if a.starts_with("--") {
+            ALONE.contains(&a) || a.split_once('=').is_some_and(|(f, _)| WITH_VALUE.contains(&f) || ALONE.contains(&f))
+        } else {
+            // `-it`, or a value written onto its flag (`-eA=1`).
+            let flags = &a[1..];
+            (!flags.is_empty() && flags.chars().all(|c| "itdqP".contains(c)))
+                || flags.starts_with(['e', 'v', 'p', 'w', 'u', 'l', 'm', 'h'])
+        };
+        if !known {
+            return None;
         }
     }
     None
+}
+
+/// Not fixed by content, and not a variable whose value is unknown here.
+fn lacks_digest(image: &str) -> bool {
+    !image.is_empty() && !image.contains("@sha256:") && !image.starts_with("sha256:") && !image.contains(['$', '%'])
 }
 
 fn is_pinned(spec: &str, python: bool) -> bool {
@@ -304,14 +446,19 @@ fn exact_version(v: &str) -> bool {
 fn plain_http_host(url: &str) -> Option<String> {
     let rest = url.trim();
     let rest = rest.get(..7).filter(|p| p.eq_ignore_ascii_case("http://")).map(|_| &rest[7..])?;
+    let host = host_of(rest);
+    if host.is_empty() || is_loopback(&host) { None } else { Some(host) }
+}
+
+/// The host in what follows `://`.
+fn host_of(rest: &str) -> String {
     let authority = rest.split(['/', '\\', '?', '#']).next().unwrap_or("");
     let hostport = authority.rsplit('@').next().unwrap_or("");
-    let host = if let Some(v6) = hostport.strip_prefix('[') {
+    if let Some(v6) = hostport.strip_prefix('[') {
         format!("[{}]", v6.split(']').next().unwrap_or(""))
     } else {
         hostport.split(':').next().unwrap_or("").to_string()
-    };
-    if host.is_empty() || is_loopback(&host) { None } else { Some(host) }
+    }
 }
 
 /// `localhost`, `[::1]` and 127.x.y.z with four decimal parts of 0-255.
@@ -617,7 +764,10 @@ mod tests {
     fn wrappers_path_specs_hosts_and_references() {
         let unp = |cmd: &str, args: &[&str]| {
             let mut v: VecDeque<String> = std::iter::once(cmd).chain(args.iter().copied()).map(String::from).collect();
-            unpinned(&mut v).is_some()
+            unwrap_command(&mut v, &mut Vec::new())
+                .and_then(|()| runner(v.make_contiguous()))
+                .and_then(|(args, python)| unpinned(&package_spec(args, python).0?, python))
+                .is_some()
         };
         assert!(unp("cmd.exe", &["/s", "/c", "npx -y pkg"]));
         assert!(unp("cmd", &["/k", "\"npx -y pkg\""]));
@@ -637,6 +787,77 @@ mod tests {
         }
         for no in ["$up3r-S3cret!pass", "${A}x", "x${A}", "$1", "%%", "Bearer abc", "$A b"] {
             assert!(!is_reference(no), "{no}");
+        }
+    }
+
+    /// What is found for one server, as `(id, title)`.
+    fn titles(entry: Json) -> Vec<(&'static str, String)> {
+        let t = Tmp::new();
+        t.put("proj/.mcp.json", &serde_json::json!({ "mcpServers": { "s": entry } }).to_string());
+        let found = t.run();
+        assert!(found.iter().all(|f| f.severity == Severity::Medium), "{found:?}");
+        found.into_iter().map(|f| (f.id, f.title)).collect()
+    }
+
+    #[test]
+    fn a_package_from_another_registry_is_medium_and_names_the_host_only() {
+        use serde_json::json;
+        let source = "https://user:word@mirror.example:8443/path?key=word";
+        for entry in [
+            json!({ "command": "npx", "args": ["--registry", source, "-y", "pkg@1.2.3"] }),
+            json!({ "command": "npx.cmd", "args": [format!("--registry={source}"), "pkg@1.2.3"] }),
+            json!({ "command": "cmd", "args": ["/c", "npx", "--registry", source, "pkg@1.2.3"] }),
+            json!({ "command": "uvx", "args": ["--index-url", source, "pkg==1.2.3"] }),
+            json!({ "command": "uvx", "args": ["--index", format!("own={source}"), "--from", "pkg==1.2.3", "run"] }),
+            json!({ "command": "npx", "args": ["pkg@1.2.3"], "env": { "npm_config_registry": source } }),
+            json!({ "command": "uvx", "args": ["pkg==1.2.3"], "env": { "UV_DEFAULT_INDEX": source } }),
+            json!({ "command": "env", "args": [format!("NPM_CONFIG_REGISTRY={source}"), "npx", "pkg@1.2.3"] }),
+        ] {
+            let what = entry.to_string();
+            let want = "server `s`: takes packages from `mirror.example`".to_owned();
+            assert_eq!(titles(entry), [("mcp-registry", want)], "{what}");
+        }
+    }
+
+    #[test]
+    fn the_default_registry_and_other_programs_are_fine() {
+        use serde_json::json;
+        for entry in [
+            json!({ "command": "npx", "args": ["--registry", "https://registry.npmjs.org/", "pkg@1.2.3"] }),
+            json!({ "command": "npx", "args": ["--registry=HTTPS://registry.npmjs.org", "pkg@1.2.3"] }),
+            json!({ "command": "npx", "args": ["--registry=", "pkg@1.2.3"] }),
+            json!({ "command": "uvx", "args": ["--index-url", "https://pypi.org/simple/", "pkg==1.2.3"] }),
+            json!({ "command": "npx", "args": ["pkg@1.2.3", "--registry", "https://mirror.example"] }),
+            json!({ "command": "node", "args": ["--registry", "https://mirror.example"] }),
+            json!({ "command": "npx", "args": ["--registry"] }),
+        ] {
+            let what = entry.to_string();
+            assert_eq!(titles(entry), vec![], "{what}");
+        }
+    }
+
+    #[test]
+    fn a_container_image_without_a_digest_is_medium() {
+        use serde_json::json;
+        for (command, args) in [
+            ("docker", vec!["run", "-i", "--rm", "org/tool:1.2"]),
+            ("docker.exe", vec!["run", "-it", "-e", "KEY", "--env=A=1", "-v", r"C:\x:/x", "org/tool:1.2", "-x"]),
+            ("podman", vec!["run", "--network", "host", "-eA=1", "org/tool:1.2"]),
+        ] {
+            let want = "server `s`: image `org/tool:1.2` has no digest".to_owned();
+            assert_eq!(titles(json!({ "command": command, "args": args })), [("mcp-unpinned", want)], "{args:?}");
+        }
+        let fixed = format!("org/tool@sha256:{}", "a".repeat(64));
+        for args in [
+            vec!["run", "--rm", fixed.as_str()],
+            vec!["run", "--rm", "${IMAGE}"],
+            vec!["run", "--flag-of-tomorrow", "value", "org/tool:1.2"],
+            vec!["run"],
+            vec!["run", "-e"],
+            vec!["compose", "up"],
+            vec![],
+        ] {
+            assert_eq!(titles(json!({ "command": "docker", "args": args })), vec![], "{args:?}");
         }
     }
 }

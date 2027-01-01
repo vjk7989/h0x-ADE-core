@@ -49,6 +49,10 @@ pub struct Config {
     /// when Agent security is available). Any other value or type is off.
     #[serde(default, deserialize_with = "raw_bool")]
     pub skill_scan: Option<bool>,
+    /// Claude Code starts with every skill, plugin and MCP server that is not allowed switched off:
+    /// only a real `true` turns it on. Any other value or type is off.
+    #[serde(default, deserialize_with = "raw_bool")]
+    pub extension_hold: Option<bool>,
     /// Agent usage telemetry to HyperOx's own receiver: only a real `true` turns it on. Any other value or type is off.
     #[serde(default, deserialize_with = "raw_bool")]
     pub telemetry: Option<bool>,
@@ -314,6 +318,15 @@ mod tests {
         }
         for bad in ["-1", "4294967296", "\"30\""] {
             assert!(bridge(&format!("[bridge]\nrate_limit = {bad}")).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn extension_hold_is_on_only_for_a_real_true() {
+        assert_eq!(with("extension_hold = true\n").extension_hold, Some(true));
+        assert_eq!(with("extension_hold = false\n").extension_hold, Some(false));
+        for off in ["extension_hold = \"true\"\n", "extension_hold = 1\n", "extension_hold = [true]\n", ""] {
+            assert_ne!(with(off).extension_hold, Some(true), "{off:?}");
         }
     }
 

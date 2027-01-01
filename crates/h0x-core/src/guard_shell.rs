@@ -18,7 +18,9 @@ mod words;
 mod wrappers;
 
 use crate::guard::{Action, Kind, Place, Trait};
-pub use paths::{KEY_FILES, data_in_url, guards, has_secret, host, resolve, secret_file, unresolved};
+pub use paths::{
+    KEY_FILES, OUR_CONFIG, OUR_STATE, data_in_url, guards, has_secret, host, resolve, secret_file, unresolved,
+};
 use std::collections::HashMap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Skill and MCP blocker: with `extension_hold = true`, new or changed skills, plugins and MCP servers stay off in Claude Code started in a Hyper-0x ADE terminal until you allow them. `h0x-core extensions list|start|allow|block|undo`; deciding works only outside terminals.
+
 ## [0.1.36] - 2026-12-31
 
 Closing the app can free the memory its terminals use.

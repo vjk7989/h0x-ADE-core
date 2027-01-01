@@ -8,6 +8,7 @@ pub mod client;
 pub mod config;
 pub mod events;
 pub mod exec;
+pub mod extensions;
 pub mod files;
 pub mod foreground;
 pub mod gate;

@@ -1,0 +1,331 @@
+//! With `extension_hold` on, a start of Claude Code keeps every skill, plugin and MCP server that is
+//! not allowed switched off in that session, by what this launch's `--settings` holds.
+
+use super::decisions::{self, Loaded, Reason, Verdict};
+use super::digest::{self, Digest};
+use super::{Item, Kind, Names, Places, Seen, place_of};
+use crate::shim::{
+    ANCHORED, TOO_LONG, add_once, anchored_at_the_file, fits_command_line, last_settings, put_settings,
+    without_controls,
+};
+use serde_json::{Map, Value, json};
+use std::ffi::{OsStr, OsString};
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+/// How long a start reads items before it goes on without the rest.
+pub const LOOK_LIMIT: Duration = Duration::from_secs(5);
+/// The oldest Claude Code that knows the settings used here.
+const HOLD_SINCE: [u32; 3] = [2, 1, 129];
+const NAMES_SHOWN: usize = 5;
+const NAME_LENGTH: usize = 60;
+const UNREAD: &str = "Hyper-0x: your list of allowed skills and MCP servers could not be read, so all of them are \
+                      off. Open Settings, 0x Modes.";
+const NOT_MADE: &str = "Hyper-0x: your list of allowed skills and MCP servers has not been made yet, so all of them \
+                        are off. Open Settings, 0x Modes.";
+
+/// A config that can't be loaded counts as on.
+pub fn on(config: &Path) -> bool {
+    !matches!(crate::config::load(config), Ok(c) if c.extension_hold != Some(true))
+}
+
+/// Where this launch looks, from the environment and the person's own arguments.
+pub fn places(args: &[OsString]) -> Option<Places> {
+    let var = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
+    Some(places_from(
+        args,
+        super::home()?,
+        var("CLAUDE_CONFIG_DIR"),
+        var("CLAUDE_CODE_PLUGIN_CACHE_DIR"),
+        std::env::current_dir().ok()?,
+    ))
+}
+
+pub fn places_from(
+    args: &[OsString],
+    home: PathBuf,
+    config_dir: Option<PathBuf>,
+    plugin_root: Option<PathBuf>,
+    cwd: PathBuf,
+) -> Places {
+    let given = |flag, variadic| values(args, flag, variadic).into_iter().map(|v| v.1).filter(|v| !v.is_empty());
+    Places {
+        home,
+        config_dir: config_dir.map(|dir| cwd.join(dir)),
+        plugin_root: plugin_root.map(|dir| cwd.join(dir)),
+        add_dirs: given("--add-dir", true).map(PathBuf::from).collect(),
+        plugin_dirs: given("--plugin-dir", false).map(PathBuf::from).collect(),
+        mcp_configs: given("--mcp-config", true).map(|v| v.to_string_lossy().into_owned()).collect(),
+        cwd,
+    }
+}
+
+/// Each value `flag` has before `--`, with the words that give it. A flag that takes one value and
+/// has none comes with an empty one.
+fn values(args: &[OsString], flag: &str, variadic: bool) -> Vec<(Range<usize>, OsString)> {
+    let end = args.iter().position(|a| a == "--").unwrap_or(args.len());
+    let mut values = Vec::new();
+    let mut i = 0;
+    while i < end {
+        let word = args[i].as_encoded_bytes();
+        if word == flag.as_bytes() {
+            let at = i;
+            i += 1;
+            if variadic {
+                while i < end && !args[i].as_encoded_bytes().starts_with(b"-") {
+                    values.push((at..i + 1, args[i].clone()));
+                    i += 1;
+                }
+            } else if i < end {
+                values.push((at..i + 1, args[i].clone()));
+                i += 1;
+            } else {
+                values.push((at..i, OsString::new()));
+            }
+            continue;
+        }
+        if let Some(value) = word.strip_prefix(flag.as_bytes()).and_then(|w| w.strip_prefix(b"=")) {
+            // SAFETY: the bytes are cut right after an ASCII `=`.
+            let value = unsafe { OsStr::from_encoded_bytes_unchecked(value) };
+            values.push((i..i + 1, value.to_os_string()));
+        }
+        i += 1;
+    }
+    values
+}
+
+/// What to switch off: the names of every item that is not allowed.
+pub fn off(seen: &Seen) -> Names {
+    let mut off = Names::default();
+    for looked in seen.items.iter().filter(|l| l.verdict != Verdict::Allowed) {
+        off.skills.extend_from_slice(&looked.item.names.skills);
+        off.plugins.extend_from_slice(&looked.item.names.plugins);
+        off.servers.extend_from_slice(&looked.item.names.servers);
+    }
+    off
+}
+
+type HeldItem<'a> = (&'a Item, &'a Result<Digest, String>, Reason);
+
+/// Save what is on hold now, and the lines that tell the person what is off.
+pub fn record(state: &Path, seen: &Seen, now: u64) -> Option<String> {
+    let store = match &seen.loaded {
+        Loaded::Broken(_) => return Some(UNREAD.into()),
+        Loaded::Missing => return Some(NOT_MADE.into()),
+        Loaded::Ready(store) => store,
+    };
+    let (mut held, mut back, mut late) = (Vec::new(), Vec::new(), Vec::new());
+    for looked in &seen.items {
+        // Nothing to decide, so not put on hold.
+        if matches!(&looked.digest, Err(why) if why == digest::LATE) {
+            late.push(&looked.item);
+            continue;
+        }
+        match looked.verdict {
+            Verdict::Held(reason) => held.push((&looked.item, &looked.digest, reason)),
+            Verdict::Allowed => {
+                let key = looked.item.key();
+                if store.entries.get(&key).is_some_and(|e| e.held.is_some()) {
+                    back.push(key);
+                }
+            }
+            Verdict::Blocked => {}
+        }
+    }
+    let mut said = None;
+    if !held.is_empty() || !back.is_empty() {
+        said = match decisions::hold(state, &held, &back, now) {
+            Ok(new) => {
+                held.retain(|(item, ..)| new.contains(&item.key()));
+                held_line(&held, "")
+            }
+            Err(why) => held_line(&held, &format!(" (this could not be saved: {})", without_controls(&why))),
+        };
+    }
+    let lines: Vec<String> = said.into_iter().chain(late_line(&late)).collect();
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+/// An item as a line names it.
+fn called(item: &Item) -> String {
+    let kind = match item.kind {
+        Kind::Skill => "skill",
+        Kind::Plugin => "plugin",
+        Kind::Mcp => "MCP server",
+    };
+    let name: String = without_controls(&item.name).chars().take(NAME_LENGTH).collect();
+    format!("{kind} \"{name}\"")
+}
+
+fn late_line(late: &[&Item]) -> Option<String> {
+    if late.is_empty() {
+        return None;
+    }
+    let mut names = late.iter().take(NAMES_SHOWN).map(|item| called(item)).collect::<Vec<_>>().join(", ");
+    if late.len() > NAMES_SHOWN {
+        names += &format!(" and {} more", late.len() - NAMES_SHOWN);
+    }
+    Some(format!("Hyper-0x: not checked in time, so off in this session: {names}. Start Claude again to check them."))
+}
+
+fn held_line(held: &[HeldItem], tail: &str) -> Option<String> {
+    if held.is_empty() {
+        return None;
+    }
+    let mut names: Vec<String> = held
+        .iter()
+        .take(NAMES_SHOWN)
+        .map(|(item, _, reason)| {
+            let why = match reason {
+                Reason::New => "new",
+                Reason::Changed => "changed",
+                Reason::Flagged => "looks dangerous",
+                Reason::Unchecked => "couldn't be checked",
+            };
+            format!("{} ({why})", called(item))
+        })
+        .collect();
+    if held.len() > NAMES_SHOWN {
+        names.push(format!("and {} more", held.len() - NAMES_SHOWN));
+    }
+    Some(format!("Hyper-0x: on hold until you allow them in Settings, 0x Modes: {}{tail}.", names.join(", ")))
+}
+
+/// Whether this machine has MCP servers set by its administrator: Claude then uses only those.
+pub fn managed_mcp() -> bool {
+    let dir = if cfg!(windows) {
+        r"C:\Program Files\ClaudeCode"
+    } else if cfg!(target_os = "macos") {
+        "/Library/Application Support/ClaudeCode"
+    } else {
+        "/etc/claude-code"
+    };
+    Path::new(dir).join("managed-mcp.json").exists()
+}
+
+/// Change `args` so that nothing on hold or blocked is loaded. Ok has the lines to show; Err has the
+/// line that says why Claude must not be started, and leaves `args` as they were.
+pub fn apply(
+    args: &mut Vec<OsString>,
+    places: &Places,
+    seen: &Seen,
+    real: &Path,
+    state: &Path,
+    managed: bool,
+    version: impl FnOnce() -> Option<[u32; 3]>,
+) -> Result<Vec<String>, String> {
+    switch(args, places, seen, real, state, managed, version).map_err(|reason| {
+        let count = seen.items.iter().filter(|l| l.verdict != Verdict::Allowed).count().max(1);
+        format!(
+            "Hyper-0x: Claude Code was not started: {count} skills, plugins or MCP servers are on hold and could \
+             not be switched off ({reason})."
+        )
+    })
+}
+
+fn switch(
+    args: &mut Vec<OsString>,
+    places: &Places,
+    seen: &Seen,
+    real: &Path,
+    state: &Path,
+    managed: bool,
+    version: impl FnOnce() -> Option<[u32; 3]>,
+) -> Result<Vec<String>, &'static str> {
+    let off = off(seen);
+    if off != Names::default() && version().is_some_and(|v| v < HOLD_SINCE) {
+        return Err("Claude Code is older than 2.1.129, please update");
+    }
+    let mut new = args.clone();
+    let mut lines = Vec::new();
+
+    // A plugin from a file or an address can't be relied on to be switched off by name.
+    let mut out = Vec::new();
+    let mut left = Vec::new();
+    for (words, value) in values(args, "--plugin-dir", false) {
+        let path = places.cwd.join(value);
+        if path.is_file() && !allowed_plugin(seen, &path) {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            left.push(format!("\"{}\"", without_controls(&name)));
+            out.push(words);
+        }
+    }
+    let urls = values(args, "--plugin-url", false);
+    if !urls.is_empty() {
+        left.push(format!("{} from --plugin-url", urls.len()));
+        out.extend(urls.into_iter().map(|(words, _)| words));
+    }
+    if !left.is_empty() {
+        let mut i = 0;
+        new.retain(|_| {
+            let keep = !out.iter().any(|words| words.contains(&i));
+            i += 1;
+            keep
+        });
+        lines.push(format!(
+            "Hyper-0x: plugins that are not allowed were left out of this session: {}.",
+            left.join(", ")
+        ));
+    }
+
+    let end = new.iter().position(|a| a == "--").unwrap_or(new.len());
+    let strict = seen.servers_unknown && !managed && !new[..end].iter().any(|a| a == "--strict-mcp-config");
+    if strict {
+        // After a leading `--settings` and its value.
+        let at = if new.first().is_some_and(|a| a == "--settings") { new.len().min(2) } else { 0 };
+        new.insert(at, "--strict-mcp-config".into());
+        let note = seen.notes.iter().find(|n| n.ends_with("MCP servers are unknown."));
+        let note = note.map_or_else(|| "a file with MCP servers couldn't be read.".into(), |n| without_controls(n));
+        lines.push(format!("Hyper-0x: MCP servers are off in this session: {note}"));
+    }
+
+    if off != Names::default() {
+        let (spot, mut settings) = last_settings(&new)?;
+        if !spot.inline && settings.values().any(anchored_at_the_file) {
+            return Err(ANCHORED);
+        }
+        merge(&mut settings, off);
+        put_settings(&mut new, &spot, &Value::Object(settings).to_string(), real, state, true)?;
+    }
+    if strict && cfg!(windows) && !fits_command_line(real, &new) {
+        return Err(TOO_LONG);
+    }
+    *args = new;
+    Ok(lines)
+}
+
+fn allowed_plugin(seen: &Seen, path: &Path) -> bool {
+    let place = place_of(path);
+    seen.items.iter().any(|l| l.verdict == Verdict::Allowed && l.item.kind == Kind::Plugin && l.item.place == place)
+}
+
+/// Over the person's own keys; a value of theirs of another shape is replaced.
+fn merge(settings: &mut Map<String, Value>, off: Names) {
+    for (key, names, value) in
+        [("skillOverrides", off.skills, json!("off")), ("enabledPlugins", off.plugins, json!(false))]
+    {
+        if names.is_empty() {
+            continue;
+        }
+        let map = settings.entry(key).or_insert_with(|| json!({}));
+        if !map.is_object() {
+            *map = json!({});
+        }
+        for name in names {
+            map[name] = value.clone();
+        }
+    }
+    if off.servers.is_empty() {
+        return;
+    }
+    let denied = settings.entry("deniedMcpServers").or_insert_with(|| json!([]));
+    if !denied.is_array() {
+        *denied = json!([]);
+    }
+    if let Some(list) = denied.as_array_mut() {
+        for server in &off.servers {
+            add_once(list, server);
+        }
+    }
+}

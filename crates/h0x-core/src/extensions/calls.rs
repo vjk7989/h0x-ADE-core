@@ -1,0 +1,354 @@
+//! What the `extensions.*` methods do with the decisions.
+
+use super::decisions::{self, Action, Entry, Loaded, Reason};
+use super::plugins::{self, is_there, read_start};
+use super::{Found, Item, Kind, Places, Source, digest, launch, mcp, place_of};
+use crate::skillscan::cache::{Color, Report, ReportFinding, color_of, last_report};
+use crate::skillscan::checks::{check_skill, pipes_remote_script};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::cmp::Reverse;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+const LIST_BYTES: u64 = 8 << 20;
+const RECENT: usize = 20;
+const WHY_CHARS: usize = 200;
+
+#[derive(Serialize, JsonSchema)]
+pub struct ExtensionList {
+    /// New and changed items are kept off (`extension_hold`, or a config.toml that can't be read).
+    pub on: bool,
+    /// `ok`, `missing` (never started) or `broken`.
+    pub state: String,
+    pub error: Option<String>,
+    pub blocks: Option<u64>,
+    pub allowed: ExtensionCounts,
+    /// Allowed items nobody has looked at.
+    pub unreviewed: usize,
+    /// On hold, newest first.
+    pub held: Vec<ExtensionItem>,
+    /// Blocked by the person.
+    pub blocked: Vec<ExtensionItem>,
+    /// The last blocks, newest first.
+    pub log: Vec<ExtensionLine>,
+    /// The last decisions that can be undone, newest first.
+    pub recent: Vec<ExtensionDecision>,
+}
+
+#[derive(Serialize, JsonSchema, Default)]
+pub struct ExtensionCounts {
+    pub skills: usize,
+    pub plugins: usize,
+    pub servers: usize,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct ExtensionItem {
+    pub key: String,
+    /// `skill`, `plugin` or `mcp`.
+    #[schemars(with = "String")]
+    pub kind: Kind,
+    pub name: String,
+    pub place: String,
+    pub project: bool,
+    /// What `allow` takes; none when the item couldn't be checked or is not on hold.
+    pub digest: Option<String>,
+    /// `new`, `changed`, `flagged` or `unchecked`; none when it is not on hold.
+    #[schemars(with = "Option<String>")]
+    pub reason: Option<Reason>,
+    pub detail: String,
+    pub changed: Vec<String>,
+    /// Unix seconds.
+    pub time: u64,
+    /// How often a use was stopped.
+    pub stops: u64,
+    pub undo: bool,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct ExtensionLine {
+    /// Unix seconds.
+    pub time: u64,
+    /// `skill`, `plugin` or `mcp`.
+    #[schemars(with = "String")]
+    pub kind: Kind,
+    pub name: String,
+    pub place: String,
+    /// `new`, `changed`, `flagged` or `unchecked`.
+    #[schemars(with = "String")]
+    pub reason: Reason,
+    /// `held` (put on hold) or `stopped` (a use was stopped).
+    #[schemars(with = "String")]
+    pub action: Action,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct ExtensionDecision {
+    pub key: String,
+    /// `skill`, `plugin` or `mcp`.
+    #[schemars(with = "String")]
+    pub kind: Kind,
+    pub name: String,
+    pub place: String,
+    /// `allowed` or `blocked`.
+    pub action: String,
+    /// Unix seconds.
+    pub time: u64,
+    pub undo: bool,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct ExtensionStartResult {
+    pub skills: usize,
+    pub plugins: usize,
+    pub servers: usize,
+    pub on: usize,
+    pub held: usize,
+    /// What could not be read, one sentence each.
+    pub notes: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct ExtensionAllowParams {
+    pub items: Vec<ExtensionShown>,
+}
+
+/// An item with the fingerprint that was shown for it.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct ExtensionShown {
+    pub key: String,
+    pub digest: String,
+}
+
+#[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
+pub struct ExtensionKeyParams {
+    /// The item's `key` from `extensions list --json`.
+    pub key: String,
+}
+
+pub fn list(state: &Path, config: &Path) -> ExtensionList {
+    let mut list = ExtensionList {
+        on: launch::on(config),
+        state: "ok".into(),
+        error: None,
+        blocks: Some(0),
+        allowed: ExtensionCounts::default(),
+        unreviewed: 0,
+        held: Vec::new(),
+        blocked: Vec::new(),
+        log: Vec::new(),
+        recent: Vec::new(),
+    };
+    let store = match decisions::load(state) {
+        Loaded::Ready(store) => store,
+        Loaded::Missing => {
+            list.state = "missing".into();
+            return list;
+        }
+        Loaded::Broken(why) => {
+            list.state = "broken".into();
+            list.error = Some(why);
+            list.blocks = None;
+            return list;
+        }
+    };
+    list.blocks = Some(store.blocks);
+    list.log = store
+        .log
+        .into_iter()
+        .rev()
+        .map(|line| ExtensionLine {
+            time: line.time,
+            kind: line.kind,
+            name: line.name,
+            place: line.place,
+            reason: line.reason,
+            action: line.action,
+        })
+        .collect();
+    for (key, entry) in &store.entries {
+        if entry.before.is_some() {
+            list.recent.push(ExtensionDecision {
+                key: key.clone(),
+                kind: entry.kind,
+                name: entry.name.clone(),
+                place: entry.place.clone(),
+                action: if entry.blocked { "blocked" } else { "allowed" }.into(),
+                time: entry.decided,
+                undo: true,
+            });
+        }
+        if entry.blocked {
+            list.blocked.push(row(key, entry, entry.decided));
+        } else if let Some(held) = &entry.held {
+            if entry.kind == Kind::Mcp || is_there(Path::new(&entry.place)) {
+                list.held.push(row(key, entry, held.time));
+            }
+        } else if entry.allowed.is_some() {
+            match entry.kind {
+                Kind::Skill => list.allowed.skills += 1,
+                Kind::Plugin => list.allowed.plugins += 1,
+                Kind::Mcp => list.allowed.servers += 1,
+            }
+            list.unreviewed += usize::from(!entry.reviewed);
+        }
+    }
+    list.held.sort_by_key(|item| Reverse(item.time));
+    list.blocked.sort_by_key(|item| Reverse(item.time));
+    list.recent.sort_by_key(|decision| Reverse(decision.time));
+    list.recent.truncate(RECENT);
+    list
+}
+
+fn row(key: &str, entry: &Entry, time: u64) -> ExtensionItem {
+    let held = entry.held.as_ref();
+    ExtensionItem {
+        key: key.to_owned(),
+        kind: entry.kind,
+        name: entry.name.clone(),
+        place: entry.place.clone(),
+        project: entry.project,
+        digest: held.and_then(|h| h.digest.clone()),
+        reason: held.map(|h| h.reason),
+        detail: held.map(|h| h.detail.clone()).unwrap_or_default(),
+        changed: held.map(|h| h.changed.clone()).unwrap_or_default(),
+        time,
+        stops: held.map_or(0, |h| h.stops),
+        undo: entry.before.is_some(),
+    }
+}
+
+/// The first run, and "check again": everything Claude Code would load for this person.
+pub fn start(state: &Path) -> Result<ExtensionStartResult, String> {
+    let home = super::home().ok_or("no home folder")?;
+    let set = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
+    let (config_dir, plugin_root) = (set("CLAUDE_CONFIG_DIR"), set("CLAUDE_CODE_PLUGIN_CACHE_DIR"));
+    let places = launch::places_from(&[], home.clone(), config_dir, plugin_root, home);
+    let mut found = super::find(&places);
+    mcp::local(&places, &mut found);
+    project_plugins(&places, &mut found);
+    let reported: HashMap<String, String> = last_report(state)
+        .skills
+        .iter()
+        .filter(|skill| skill.result.color == Color::Red)
+        .map(|skill| (place_of(Path::new(&skill.path)), why(&skill.result.findings)))
+        .collect();
+    let mut keys = HashSet::new();
+    let items: Vec<_> = found
+        .items
+        .into_iter()
+        .filter(|item| keys.insert(item.key()))
+        .map(|item| {
+            let digest = digest::of(&item.source);
+            let red = looks_red(&item, &reported);
+            (item, digest, red)
+        })
+        .collect();
+    let summary = decisions::start(state, &items, now())?;
+    Ok(ExtensionStartResult {
+        skills: summary.skills,
+        plugins: summary.plugins,
+        servers: summary.servers,
+        on: summary.on,
+        held: summary.held,
+        notes: found.notes,
+    })
+}
+
+/// Plugins installed for one project are only found from that project.
+fn project_plugins(places: &Places, found: &mut Found) {
+    let root = places.plugin_root.clone().unwrap_or_else(|| places.claude().join("plugins"));
+    // `plugins::find` notes a list it can't read.
+    let Ok(bytes) = read_start(&root.join("installed_plugins.json"), LIST_BYTES) else { return };
+    let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
+    let Ok(list) = serde_json::from_slice::<Value>(bytes) else { return };
+    let folders: BTreeSet<&str> = list
+        .get("plugins")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flat_map(|plugins| plugins.values())
+        .flat_map(|entries| entries.as_array().map_or(std::slice::from_ref(entries), Vec::as_slice))
+        .filter_map(|entry| entry.get("projectPath")?.as_str())
+        .collect();
+    for folder in folders {
+        plugins::find(&Places { cwd: folder.into(), ..places.clone() }, found);
+    }
+}
+
+/// Why an item looks risky, by Hyper-0x's own checks and the last scan.
+fn looks_red(item: &Item, reported: &HashMap<String, String>) -> Option<String> {
+    match (item.kind, &item.source) {
+        (Kind::Skill, Source::Folder(folder)) => red_skill(folder, reported),
+        (Kind::Plugin, Source::Folder(folder)) => plugins::list(&folder.join("skills"), &mut Vec::new())
+            .iter()
+            .filter(|skill| skill.is_dir())
+            .find_map(|skill| red_skill(skill, reported)),
+        (Kind::Mcp, Source::Text { text, .. }) => {
+            let value: Value = serde_json::from_str(text).ok()?;
+            let entry = &value["entry"];
+            let args = entry["args"].as_array().into_iter().flatten();
+            let words: Vec<&str> = std::iter::once(&entry["command"]).chain(args).filter_map(Value::as_str).collect();
+            let downloads = words.join(" ").lines().any(pipes_remote_script);
+            downloads.then(|| "Starts by downloading a script and running it.".into())
+        }
+        _ => None,
+    }
+}
+
+fn red_skill(folder: &Path, reported: &HashMap<String, String>) -> Option<String> {
+    let mut findings: Vec<ReportFinding> = check_skill(folder).iter().map(ReportFinding::from).collect();
+    findings.sort_by_key(|f| Reverse(f.severity));
+    if color_of(&findings, None) == Color::Red {
+        return Some(why(&findings));
+    }
+    reported.get(&place_of(folder)).cloned()
+}
+
+/// `findings` come worst first.
+fn why(findings: &[ReportFinding]) -> String {
+    let title = findings.first().map_or("The check found it risky.", |f| f.title.as_str());
+    title.chars().take(WHY_CHARS).collect()
+}
+
+/// Puts the allowed skills that a scan marked red, and nobody has looked at, on hold.
+pub fn flag(state: &Path, report: &Report) {
+    // Writing would create the list before the first run.
+    let Loaded::Ready(store) = decisions::load(state) else { return };
+    let mut red = Vec::new();
+    for skill in report.skills.iter().filter(|skill| skill.result.color == Color::Red) {
+        let folder = Path::new(&skill.path);
+        let place = place_of(folder);
+        let mut keys = store.entries.iter().filter(|(_, e)| e.kind == Kind::Skill && e.place == place).peekable();
+        if keys.peek().is_none() {
+            continue;
+        }
+        let Ok(digest) = digest::of(&Source::Folder(folder.to_path_buf())) else { continue };
+        let why = why(&skill.result.findings);
+        red.extend(keys.map(|(key, _)| (key.clone(), digest.value.clone(), why.clone())));
+    }
+    if !red.is_empty()
+        && let Err(e) = decisions::flag(state, &red, now())
+    {
+        let _ = writeln!(std::io::stderr(), "core: cannot put a scanned skill on hold: {e}");
+    }
+}
+
+pub fn allow(state: &Path, items: Vec<ExtensionShown>) -> Result<(), String> {
+    let items: Vec<_> = items.into_iter().map(|item| (item.key, item.digest)).collect();
+    decisions::allow(state, &items, now())
+}
+
+pub fn block(state: &Path, key: &str) -> Result<(), String> {
+    decisions::block(state, key, now())
+}
+
+pub fn undo(state: &Path, key: &str) -> Result<(), String> {
+    decisions::undo(state, key, now())
+}
+
+fn now() -> u64 {
+    crate::runtime::now_ms() / 1000
+}

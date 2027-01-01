@@ -1,0 +1,482 @@
+//! The MCP servers Claude Code would load. No environment variable is read here, so that the
+//! launcher and the hook get the same answer.
+
+use super::{Found, Item, Kind, Names, Places, Source, place_of, project_folders};
+use serde_json::{Map, Value, json};
+use std::collections::BTreeSet;
+use std::io::{ErrorKind, Read};
+use std::path::{Path, PathBuf};
+
+const MAX_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Variables that make a program load code; their values are part of the fingerprint, as are those
+/// that say where packages come from.
+const LOADS_CODE: &[&str] = &[
+    "LD_PRELOAD",
+    "LD_LIBRARY_PATH",
+    "LD_AUDIT",
+    "NODE_OPTIONS",
+    "NODE_PATH",
+    "PYTHONPATH",
+    "PYTHONSTARTUP",
+    "PYTHONHOME",
+    "PERL5OPT",
+    "PERL5LIB",
+    "RUBYOPT",
+    "RUBYLIB",
+    "JAVA_TOOL_OPTIONS",
+    "_JAVA_OPTIONS",
+    "JDK_JAVA_OPTIONS",
+    "BASH_ENV",
+    "ENV",
+    "GIT_SSH_COMMAND",
+    "PATH",
+];
+
+/// One `mcpServers` object and how its servers are run.
+struct From {
+    place: String,
+    project: bool,
+}
+
+pub fn find(places: &Places, found: &mut Found) {
+    let cwd = std::path::absolute(&places.cwd).unwrap_or_else(|_| places.cwd.clone());
+
+    let path = places.claude_json();
+    if let Some(config) = read(&path, found) {
+        let place = place_of(&path);
+        let personal = From { place: place.clone(), project: false };
+        add(places, &cwd, &config, &personal, found);
+        let folders: Vec<String> =
+            project_folders(places).iter().chain([&cwd]).map(|folder| comparable(&folder.to_string_lossy())).collect();
+        for (key, project) in config.get("projects").and_then(Value::as_object).into_iter().flatten() {
+            if folders.contains(&comparable(key)) {
+                let local = From { place: of_project(&place, key), project: false };
+                add(places, &cwd, project, &local, found);
+            }
+        }
+    }
+
+    for dir in cwd.ancestors() {
+        let path = dir.join(".mcp.json");
+        if let Some(config) = read(&path, found) {
+            let from = From { place: place_of(&path), project: true };
+            add(places, &cwd, &config, &from, found);
+        }
+    }
+
+    for value in &places.mcp_configs {
+        let (config, place) = if value.trim_start().starts_with('{') {
+            let name = "--mcp-config";
+            (parse(value.as_bytes(), name, found), name.to_owned())
+        } else {
+            let path = cwd.join(value);
+            (read(&path, found), place_of(&path))
+        };
+        if let Some(config) = config {
+            let from = From { place, project: false };
+            add(places, &cwd, &config, &from, found);
+        }
+    }
+}
+
+/// The servers of all projects in `~/.claude.json`, each as a launch in its own folder would see it.
+pub fn local(places: &Places, found: &mut Found) {
+    let path = places.claude_json();
+    let Some(config) = read(&path, found) else { return };
+    let place = place_of(&path);
+    for (key, project) in config.get("projects").and_then(Value::as_object).into_iter().flatten() {
+        let cwd = Path::new(key);
+        let from = From { place: of_project(&place, key), project: false };
+        add(places, cwd, project, &from, found);
+    }
+}
+
+/// Each project's servers are items of their own, apart from the personal ones.
+fn of_project(file: &str, key: &str) -> String {
+    format!("{file} [{key}]")
+}
+
+fn comparable(path: &str) -> String {
+    let path = path.replace('\\', "/");
+    let path = path.trim_end_matches('/');
+    if cfg!(windows) { path.to_lowercase() } else { path.to_owned() }
+}
+
+fn read(path: &Path, found: &mut Found) -> Option<Value> {
+    let name = path.display().to_string();
+    let bytes = std::fs::metadata(path).and_then(|meta| {
+        // A pipe or a device is never opened.
+        if !meta.is_file() {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        let mut bytes = Vec::new();
+        std::fs::File::open(path)?.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
+        Ok(bytes)
+    });
+    match bytes {
+        Ok(bytes) => parse(&bytes, &name, found),
+        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => None,
+        Err(_) => unknown(&name, found),
+    }
+}
+
+fn parse(bytes: &[u8], name: &str, found: &mut Found) -> Option<Value> {
+    let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+    if bytes.len() as u64 > MAX_BYTES {
+        return unknown(name, found);
+    }
+    match serde_json::from_slice(bytes) {
+        Ok(config) => Some(config),
+        Err(_) => unknown(name, found),
+    }
+}
+
+fn unknown(name: &str, found: &mut Found) -> Option<Value> {
+    found.notes.push(format!("{name} couldn't be read, so its MCP servers are unknown."));
+    found.servers_unknown = true;
+    None
+}
+
+fn add(places: &Places, cwd: &Path, config: &Value, from: &From, found: &mut Found) {
+    let servers = config.get("mcpServers").and_then(Value::as_object);
+    for (name, entry) in servers.into_iter().flatten() {
+        let Some(entry) = entry.as_object() else { continue };
+        let (files, from_cwd) = files(places, cwd, entry);
+        // Other files in another start folder: decided there on its own.
+        let place = if from_cwd { format!("{} from {}", from.place, place_of(cwd)) } else { from.place.clone() };
+        found.items.push(Item {
+            kind: Kind::Mcp,
+            name: name.clone(),
+            place,
+            project: from.project,
+            names: Names { servers: switch_off(name, entry), ..Names::default() },
+            source: Source::Text { text: fingerprint_text(entry), files },
+        });
+    }
+}
+
+fn switch_off(name: &str, entry: &Map<String, Value>) -> Vec<Value> {
+    if !name.is_empty() && name.trim() == name {
+        return vec![json!({ "serverName": name })];
+    }
+    if let Some(command) = entry.get("command").and_then(Value::as_str) {
+        let words: Vec<&str> = std::iter::once(command).chain(args(entry)).collect();
+        return vec![json!({ "serverCommand": words })];
+    }
+    entry.get("url").and_then(Value::as_str).map(|url| json!({ "serverUrl": url })).into_iter().collect()
+}
+
+fn args(entry: &Map<String, Value>) -> impl Iterator<Item = &str> {
+    entry.get("args").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str)
+}
+
+/// The entry with only the names of `env` and `headers`, and the values that load code. Keys
+/// come out sorted: `serde_json` keeps its objects ordered by key.
+fn fingerprint_text(entry: &Map<String, Value>) -> String {
+    let mut kept = entry.clone();
+    for key in ["env", "headers"] {
+        if let Some(value) = kept.get_mut(key) {
+            let names = value.as_object().into_iter().flat_map(Map::keys);
+            *value = names.cloned().collect();
+        }
+    }
+    let loads: Map<String, Value> = entry
+        .get("env")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .filter(|(name, _)| {
+            let name = name.to_ascii_uppercase();
+            ["DYLD_", "NPM_CONFIG_", "PIP_", "UV_"].iter().any(|start| name.starts_with(start))
+                || LOADS_CODE.contains(&name.as_str())
+        })
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect();
+    json!({ "entry": kept, "loads": loads }).to_string()
+}
+
+/// Programs whose first plain word says what they run.
+const RUNNERS: &[&str] = &[
+    "node",
+    "bun",
+    "deno",
+    "py",
+    "uv",
+    "uvx",
+    "npx",
+    "npm",
+    "pnpm",
+    "yarn",
+    "ruby",
+    "perl",
+    "php",
+    "java",
+    "lua",
+    "sh",
+    "bash",
+    "zsh",
+    "cmd",
+    "pwsh",
+    "powershell",
+    "env",
+    "tsx",
+    "ts-node",
+];
+const SUBCOMMANDS: &[&str] = &["run", "exec", "dlx", "x", "tool", "start", "/c", "/s", "/d"];
+/// Flags whose value is a folder the program runs from.
+const FOLDER_FLAGS: &[&str] = &["-C", "--directory", "--project", "--cwd", "--prefix"];
+const VALUE_FLAGS: &[&str] = &[
+    "-r",
+    "--require",
+    "--import",
+    "--loader",
+    "--experimental-loader",
+    "--env-file",
+    "--config",
+    "-X",
+    "-W",
+    "-cp",
+    "-classpath",
+];
+const DATA: &[&str] = &["db", "db3", "sqlite", "sqlite3", "duckdb", "log", "csv", "tsv", "parquet", "md", "txt", "pdf"];
+
+/// What a word may name and still count as the server's contents.
+#[derive(Clone, Copy, PartialEq)]
+enum Takes {
+    /// A file, or a folder if the word is written as a path.
+    Path,
+    /// A file or a folder.
+    Any,
+    /// A file that is not data the server works on.
+    Code,
+}
+
+fn runner(word: &str) -> bool {
+    let name = Path::new(word).file_name().and_then(|name| name.to_str()).unwrap_or_default();
+    let mut name = if cfg!(windows) { name.to_ascii_lowercase() } else { name.to_owned() };
+    if let Some(bare) = name.strip_suffix(".exe").or_else(|| name.strip_suffix(".cmd")) {
+        name = bare.to_owned();
+    }
+    let python = name.strip_prefix("python").is_some_and(|v| v.chars().all(|c| c.is_ascii_digit() || c == '.'));
+    python || RUNNERS.contains(&name.as_str())
+}
+
+fn data(path: &Path) -> bool {
+    let name = path.file_name().map(|name| name.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    ["-wal", "-shm", "-journal"].iter().any(|end| name.ends_with(end))
+        || name.rsplit_once('.').is_some_and(|(_, end)| DATA.contains(&end))
+}
+
+/// The words of `command` or `headersHelper`.
+fn line_words(places: &Places, cwd: &Path, entry: &Map<String, Value>, key: &str) -> Vec<String> {
+    let Some(line) = entry.get(key).and_then(Value::as_str) else { return Vec::new() };
+    // A program path with spaces in it is one word, if that file is there.
+    if cwd.join(expand(line, &places.home, cwd)).is_file() { vec![line.to_owned()] } else { words(line) }
+}
+
+/// The words of `command` and `args` after the program, and what each may name. A runner's words
+/// count whatever they are, up to and including the one that says what it runs.
+fn arguments<'a>(program: &str, rest: &'a [String]) -> Vec<(&'a str, Takes)> {
+    let mut named = Vec::new();
+    let mut open = runner(program);
+    let mut env = Path::new(program).file_stem().is_some_and(|name| name.eq_ignore_ascii_case("env"));
+    let mut before = program;
+    for word in rest {
+        let flag = word.starts_with('-');
+        let (name, value) = match word.split_once('=') {
+            Some((name, value)) if flag => (name, Some(value)),
+            _ => (word.as_str(), None),
+        };
+        let folder = FOLDER_FLAGS.contains(&before);
+        if !open {
+            match value {
+                Some(value) => {
+                    named.push((value, if FOLDER_FLAGS.contains(&name) { Takes::Any } else { Takes::Code }));
+                }
+                None if folder => named.push((name, Takes::Any)),
+                None if !flag => named.push((name, Takes::Code)),
+                None => {}
+            }
+        } else if flag {
+            named.extend(value.map(|value| (value, Takes::Any)));
+        } else if folder || VALUE_FLAGS.contains(&before) {
+            named.push((name, Takes::Any));
+        } else if runner(word) {
+            env |= word == "env";
+            if word.chars().any(std::path::is_separator) {
+                named.push((name, Takes::Any));
+            }
+        } else if let Some((_, value)) = word.split_once('=').filter(|_| env) {
+            named.push((value, Takes::Any));
+        } else if !SUBCOMMANDS.contains(&word.to_ascii_lowercase().as_str()) {
+            named.push((name, Takes::Any));
+            open = false;
+        }
+        before = word;
+    }
+    named
+}
+
+/// The files and folders that `command`, `args` and `headersHelper` name, and whether any of them
+/// depends on the start folder.
+fn files(places: &Places, cwd: &Path, entry: &Map<String, Value>) -> (Vec<PathBuf>, bool) {
+    let mut run: Vec<String> = Vec::new();
+    for word in line_words(places, cwd, entry, "command").into_iter().chain(args(entry).map(str::to_owned)) {
+        let line = run.last().is_some_and(|flag| {
+            matches!(flag.as_str(), "-c" | "-lc")
+                || flag.eq_ignore_ascii_case("/c")
+                || flag.eq_ignore_ascii_case("-command")
+        });
+        if line { run.extend(shell_line(&word, places, cwd)) } else { run.push(word) }
+    }
+    let helper = line_words(places, cwd, entry, "headersHelper");
+
+    // Each word, what it may name, and whether it is the program to run.
+    let mut candidates: Vec<(&str, Takes, bool)> = Vec::new();
+    if let Some((program, rest)) = run.split_first() {
+        candidates.push((program, Takes::Path, true));
+        candidates.extend(arguments(program, rest).into_iter().map(|(word, takes)| (word, takes, false)));
+    }
+    for (at, word) in helper.iter().enumerate() {
+        let value = word.starts_with('-').then(|| word.split_once('=')).flatten();
+        candidates.push((value.map_or(word.as_str(), |(_, value)| value), Takes::Path, at == 0));
+    }
+
+    let above: Vec<PathBuf> = [cwd, &places.home].iter().map(|dir| PathBuf::from(place_of(dir))).collect();
+    let mut files = BTreeSet::new();
+    let mut from_cwd = false;
+    for (raw, takes, program) in candidates {
+        let word = expand(raw, &places.home, cwd);
+        if word.is_empty() || word.contains("://") {
+            continue;
+        }
+        let separator = word.chars().any(std::path::is_separator);
+        // A bare command is looked up on the search path.
+        if program && !separator {
+            continue;
+        }
+        let path = Path::new(&word);
+        let full = if path.is_absolute() { path.to_path_buf() } else { cwd.join(path) };
+        let code = takes != Takes::Code || !data(&full);
+        let named = match std::fs::metadata(&full) {
+            Ok(meta) if meta.is_file() => code,
+            Ok(meta) => {
+                meta.is_dir() && (takes == Takes::Any || takes == Takes::Path && separator) && {
+                    let real = PathBuf::from(place_of(&full));
+                    !above.iter().any(|dir| dir.starts_with(&real))
+                }
+            }
+            Err(error) => match error.kind() {
+                ErrorKind::NotFound | ErrorKind::NotADirectory => path.is_absolute() && takes != Takes::Code,
+                // Kept, so that the fingerprint says it can't be checked.
+                ErrorKind::PermissionDenied => separator && code,
+                _ => false,
+            },
+        };
+        if named {
+            from_cwd |= !path.is_absolute() || raw.contains("${PWD}") || raw.contains("${CLAUDE_PROJECT_DIR");
+            files.insert(full);
+        }
+    }
+    (files.into_iter().collect(), from_cwd)
+}
+
+/// The words of the one argument that holds a shell's command line. A file named after `cd` is
+/// looked for in that folder; with no such file the folder itself counts.
+fn shell_line(line: &str, places: &Places, cwd: &Path) -> Vec<String> {
+    let mut folder: Option<String> = None;
+    let mut out: Vec<String> = Vec::new();
+    let mut found = false;
+    for word in split(line, |c| c.is_whitespace() || matches!(c, ';' | '&' | '|')) {
+        let moved = folder.as_ref().map(|folder| format!("{folder}/{word}"));
+        let there = moved
+            .filter(|moved| !Path::new(&word).is_absolute() && cwd.join(expand(moved, &places.home, cwd)).is_file());
+        if out.last().is_some_and(|before| before == "cd") {
+            if word.eq_ignore_ascii_case("/d") {
+                continue;
+            }
+            folder = Some(word.clone());
+        }
+        found |= there.is_some();
+        out.push(there.unwrap_or(word));
+    }
+    if let Some(folder) = folder.filter(|_| !found) {
+        out.extend(["--cwd".to_owned(), folder]);
+    }
+    out
+}
+
+/// The words of a command line, quotes taken off. Backslashes stay: they are Windows paths.
+fn words(line: &str) -> Vec<String> {
+    split(line, char::is_whitespace)
+}
+
+fn split(line: &str, ends: impl Fn(char) -> bool) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut quote = None;
+    for c in line.chars() {
+        match quote {
+            Some(open) if c == open => quote = None,
+            None if c == '"' || c == '\'' => quote = Some(c),
+            None if ends(c) => {
+                if !word.is_empty() {
+                    words.push(std::mem::take(&mut word));
+                }
+            }
+            _ => word.push(c),
+        }
+    }
+    if !word.is_empty() {
+        words.push(word);
+    }
+    words
+}
+
+fn expand(word: &str, home: &Path, cwd: &Path) -> String {
+    let home = home.to_string_lossy();
+    let cwd = cwd.to_string_lossy();
+    let mut out = String::new();
+    let mut rest = word;
+    if let Some(below) = rest.strip_prefix("~/") {
+        out = format!("{home}/");
+        rest = below;
+    }
+    while let Some(c) = rest.chars().next() {
+        let (value, length) = if rest.starts_with("%USERPROFILE%") {
+            (&home, "%USERPROFILE%".len())
+        } else if rest.starts_with("${HOME}") {
+            (&home, "${HOME}".len())
+        } else if rest.starts_with("$HOME") && !rest[5..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_') {
+            (&home, "$HOME".len())
+        } else if rest.starts_with("${PWD}") {
+            (&cwd, "${PWD}".len())
+        } else if rest.starts_with("${CLAUDE_PROJECT_DIR}") {
+            (&cwd, "${CLAUDE_PROJECT_DIR}".len())
+        } else if let Some(end) = rest.starts_with("${CLAUDE_PROJECT_DIR:-").then(|| closing(rest)).flatten() {
+            (&cwd, end + 1)
+        } else {
+            out.push(c);
+            rest = &rest[c.len_utf8()..];
+            continue;
+        };
+        out.push_str(value);
+        rest = &rest[length..];
+    }
+    out
+}
+
+/// The `}` that closes the `${` at the start, past any inside its default.
+fn closing(text: &str) -> Option<usize> {
+    let mut open = 0;
+    for (at, c) in text.char_indices() {
+        match c {
+            '{' => open += 1,
+            '}' if open == 1 => return Some(at),
+            '}' => open -= 1,
+            _ => {}
+        }
+    }
+    None
+}
