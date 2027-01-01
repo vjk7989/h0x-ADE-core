@@ -2,7 +2,7 @@
 
 use super::decisions::{self, Action, Line, Loaded, Reason, Store};
 use super::plugins::read_start;
-use super::{Item, Kind, Places, Source, UNSEEN, calls, codex, digest, key_of};
+use super::{Item, Kind, Places, Source, UNSEEN, calls, codex, digest, key_of, launch, mcp};
 use crate::bridge::redact;
 use crate::skillscan::checks::{check_one, check_skill, pipes_remote_script};
 use crate::skillscan::utc_stamp;
@@ -12,6 +12,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 const MAX_ADDRESSES: usize = 100;
 const MAX_FINDINGS: usize = 200;
@@ -100,11 +101,13 @@ pub(super) fn find_again<'a>(person: &Places, places: impl Iterator<Item = &'a s
                 })
         })
         .collect();
-    let mut found = calls::find_all(person);
+    let mut found = calls::ask_all(person);
     for folder in folders {
-        found.items.extend(super::find(&Places { cwd: folder.into(), ..person.clone() }).items);
+        found.items.extend(super::ask(&Places { cwd: folder.into(), ..person.clone() }).items);
         codex::find_in(person, Path::new(folder), &mut found);
     }
+    // One wait for all of them, however many projects there are.
+    mcp::settle(&mut found.items, Instant::now() + launch::LOOK_LIMIT);
     found.items
 }
 
@@ -436,6 +439,7 @@ fn read_folder(folder: &Path, contents: &mut Contents) {
 fn read_source(kind: Kind, source: &Source) -> Contents {
     let mut contents = Contents::default();
     match source {
+        Source::Waiting(_) => {}
         Source::Folder(folder) => {
             read_folder(folder, &mut contents);
             contents.findings = check_skill(folder)

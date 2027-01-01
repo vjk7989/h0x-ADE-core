@@ -10,9 +10,10 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::cmp::Reverse;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 const LIST_BYTES: u64 = 8 << 20;
 const RECENT: usize = 20;
@@ -245,7 +246,9 @@ pub fn list(state: &Path, config: &Path) -> ExtensionList {
         if entry.blocked {
             list.blocked.push(row(key, entry, entry.decided));
         } else if let Some(held) = &entry.held {
-            if entry.kind == Kind::Mcp || is_there(Path::new(&entry.place)) {
+            if (entry.kind == Kind::Mcp && !stood_in(&store.entries, entry))
+                || (entry.kind != Kind::Mcp && is_there(Path::new(&entry.place)))
+            {
                 list.held.push(row(key, entry, held.time));
             }
         } else if let Some(digest) = &entry.allowed {
@@ -275,6 +278,22 @@ pub fn list(state: &Path, config: &Path) -> ExtensionList {
     list.recent.sort_by_key(|decision| Reverse(decision.time));
     list.recent.truncate(RECENT);
     list
+}
+
+/// A server that was held before its files were known, by a place without `from <folder>`, and whose
+/// entry with that folder is there now: nothing can be decided about the first one.
+fn stood_in(entries: &BTreeMap<String, Entry>, late: &Entry) -> bool {
+    let unknown = late.allowed.is_none()
+        && late
+            .held
+            .as_ref()
+            .is_some_and(|h| h.digest.is_none() && (h.detail == digest::LATE || h.reason == Reason::Flagged));
+    let is_it = |other: &Entry| {
+        other.kind == Kind::Mcp
+            && other.name == late.name
+            && other.place.strip_prefix(&late.place).is_some_and(|rest| rest.starts_with(" from "))
+    };
+    unknown && entries.values().any(is_it)
 }
 
 fn row(key: &str, entry: &Entry, time: u64) -> ExtensionItem {
@@ -348,7 +367,15 @@ pub fn personal_places() -> Result<Places, String> {
 
 /// Everything Claude Code or Codex would load for this person, the projects their files name included.
 pub(super) fn find_all(places: &Places) -> Found {
-    let mut found = super::find(places);
+    let mut found = ask_all(places);
+    // One wait for all of them, however many projects there are.
+    mcp::settle(&mut found.items, Instant::now() + launch::LOOK_LIMIT);
+    found
+}
+
+/// `find_all`, without waiting for the server look-ups it starts.
+pub(super) fn ask_all(places: &Places) -> Found {
+    let mut found = super::ask(places);
     mcp::local(places, &mut found);
     project_plugins(places, &mut found);
     codex::find_all(places, &mut found);
@@ -383,7 +410,8 @@ fn looks_red(item: &Item, reported: &HashMap<String, String>) -> Option<String> 
             .iter()
             .filter(|skill| skill.is_dir())
             .find_map(|skill| red_skill(skill, reported)),
-        (Kind::Mcp, Source::Text { text, .. }) => {
+        // Also one whose files were not found in time: its own words are known.
+        (Kind::Mcp, Source::Text { text, .. } | Source::Waiting(mcp::Waiting { text, .. })) => {
             let value: Value = serde_json::from_str(text).ok()?;
             let entry = &value["entry"];
             let args = entry["args"].as_array().into_iter().flatten();

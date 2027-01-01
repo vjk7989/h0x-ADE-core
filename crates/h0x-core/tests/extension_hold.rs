@@ -1582,6 +1582,47 @@ fn a_start_with_hold_all_switches_everything_off_until_it_is_allowed() {
 }
 
 #[test]
+fn a_check_over_a_list_that_cannot_be_read_allows_nothing_and_says_so() {
+    let note = "The earlier list couldn't be read, so everything is on hold until you allow it.";
+    let rig = with_items();
+    rig.put(".claude/skills/unwanted/SKILL.md", "text of unwanted");
+    let counts = |on: u64, notes: &[&str]| {
+        let held = 5 - on;
+        json!({"skills": 3, "plugins": 0, "servers": 1, "agents": 1, "on": on, "held": held, "notes": notes})
+    };
+    // No list is the first time, not a lost one.
+    assert_eq!(rig.extensions(&["start"]), counts(4, &[]));
+    rig.extensions(&["block", &rig.skill_key("unwanted")]);
+    let list = std::fs::read_to_string(rig.decisions()).unwrap();
+    let typed = |name: &str, value: Value| {
+        let mut list: Value = serde_json::from_str(&list).unwrap();
+        list[name] = value;
+        list.to_string()
+    };
+    for (what, broken) in [
+        ("cut off", list[..list.len() / 2].to_owned()),
+        ("empty", String::new()),
+        ("another type", typed("blocks", json!("x"))),
+        ("entries of another type", typed("entries", json!([]))),
+        ("no object", "[]".to_owned()),
+    ] {
+        std::fs::write(rig.decisions(), &broken).unwrap();
+        assert_eq!(rig.extensions(&["start"]), counts(0, &[note]), "{what}");
+        for (name, reason) in
+            [("notes", "new"), ("unwanted", "new"), ("one", "new"), ("helper", "new"), ("setup", "flagged")]
+        {
+            assert_eq!(rig.held(name)[0]["reason"], reason, "{what}: {name}");
+        }
+        assert_eq!(rig.extensions(&["start"]), counts(0, &[]), "{what}: the new list is read, and allows nothing");
+    }
+    let claude = rig.claude(&["hi"]);
+    assert!(claude.context.is_empty() && !rig.played("helper"), "{}", claude.err);
+
+    std::fs::remove_file(rig.decisions()).unwrap();
+    assert_eq!(rig.extensions(&["start"]), counts(4, &[]), "no file at all is a first time again");
+}
+
+#[test]
 fn the_app_asks_for_hold_all_in_its_call_and_without_it_nothing_is_new() {
     for (params, notes) in [(json!({}), 0), (json!({"hold_all": false}), 0), (json!({"hold_all": true}), 1)] {
         let rig = with_items();

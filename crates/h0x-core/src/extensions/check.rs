@@ -2,11 +2,11 @@
 //! allowed? No environment variable is read here.
 
 use super::decisions::{self, Loaded, Reason, Verdict};
-use super::{Found, Item, Kind, Names, Places, Source, UNSEEN, agents, digest, mcp, plugins, skills};
+use super::{Found, Item, Kind, Names, Places, Source, UNSEEN, agents, digest, launch, mcp, plugins, skills};
 use serde_json::Value;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_NAME: usize = 60;
 /// Servers Claude Code brings itself: no file names them.
@@ -131,6 +131,7 @@ fn agent(places: &Places, state: &Path, name: &str, cwd: Option<&str>, subagent:
 /// `tool` is `mcp__<server>__<tool>`. Both parts can hold `__`, so the found names are compared
 /// with its start. `call` is false for a server's prompt, which no tool list covers.
 fn server(places: &Places, state: &Path, tool: &str, call: bool) -> Option<String> {
+    let deadline = Instant::now() + launch::LOOK_LIMIT;
     let mut found = Found::default();
     mcp::find(places, &mut found);
     plugins::find(places, &mut found);
@@ -143,6 +144,8 @@ fn server(places: &Places, state: &Path, tool: &str, call: bool) -> Option<Strin
         Kind::Mcp => tool.starts_with(&format!("mcp__{}__", spelled(&item.name))),
         _ => item.names.plugins.iter().any(|id| tool.starts_with(&format!("mcp__plugin_{}_", spelled(plugin_of(id))))),
     });
+    // Only this server's files are waited for: a dead share holds up no other tool.
+    mcp::settle(&mut items, deadline);
     let judged = |items: &[Item]| {
         let loaded = decisions::load(state);
         judge(state, &loaded, items).or_else(|| call.then(|| unlisted(state, &loaded, items, tool)).flatten())
@@ -224,6 +227,14 @@ fn judge(state: &Path, loaded: &Loaded, items: &[Item]) -> Option<String> {
                 ));
             }
             Verdict::Held(reason) => {
+                // Nothing is known about it, so nothing is put on hold.
+                if matches!(&digest, Err(why) if why == digest::LATE) {
+                    return Some(format!(
+                        "Hyper-0x couldn't check the {kind} \"{}\" in time: its program or folder didn't answer. \
+                         Don't work around this.",
+                        shown(&item.name)
+                    ));
+                }
                 // Denied whether or not the use could be recorded. Before the first run there is no list,
                 // and one with only this item would look like a finished one.
                 if !matches!(loaded, Loaded::Missing) {

@@ -37,7 +37,7 @@ fn rank(places: &Places, item: &Item) -> Option<u8> {
     let (path, below, first) = match &item.source {
         Source::Folder(path) => (path, "skills", 0),
         Source::File(path) => (path, "commands", 2),
-        Source::Text { .. } => return None,
+        Source::Text { .. } | Source::Waiting(_) => return None,
     };
     if item.kind != Kind::Skill || !item.names.plugins.is_empty() {
         return None;

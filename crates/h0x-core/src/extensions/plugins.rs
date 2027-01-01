@@ -80,7 +80,7 @@ fn json(bytes: &[u8]) -> Option<Value> {
 fn add(found: &mut Found, id: String, source: Source) {
     let path = match &source {
         Source::Folder(path) | Source::File(path) => path,
-        Source::Text { .. } => return,
+        Source::Text { .. } | Source::Waiting(_) => return,
     };
     let place = place_of(path);
     match found.items.iter_mut().find(|item| item.kind == Kind::Plugin && item.place == place) {

@@ -3,7 +3,7 @@
 //! test's folders. Codex itself is never started.
 
 use super::launch::allow;
-use super::{Tmp, link, named};
+use super::{Tmp, link, named, slow_command};
 use crate::extensions::calls::{self, ExtensionShown};
 use crate::extensions::check::check;
 use crate::extensions::clean;
@@ -797,4 +797,35 @@ fn no_line_of_a_codex_start_speaks_of_agents() {
     first_check(&t);
     std::fs::rename(t.at("later"), t.at("home/.agents")).unwrap();
     lines("a new skill", "skill \"notes\" (new)");
+}
+
+#[test]
+fn a_server_that_does_not_answer_is_off_for_a_start_and_held_by_the_first_check() {
+    let t = Tmp::new();
+    skill(&t, "home/.agents/skills/notes");
+    let quick = server("quick", "command", "x");
+    t.put("home/.codex/config.toml", &quick);
+    first_check(&t);
+    let before = store(&t);
+    let slow = slow_command(60_000);
+    t.put("home/.codex/config.toml", format!("{quick}[mcp_servers.slow]\ncommand = \"{slow}\"\n"));
+    let late = start(&t, &[]);
+    assert!(servers_off(&late).contains(&"slow".to_owned()));
+    assert!(late.said.contains("not checked in time") && late.said.contains("MCP server \"slow\""), "{}", late.said);
+    assert!(!late.said.contains("on hold until"), "{}", late.said);
+    assert_eq!(store(&t), before, "nothing is written down");
+
+    t.put("home/.claude.json", json!({"mcpServers": {"claudes": {"command": slow}}}).to_string());
+    first_check(&t);
+    for entry in store(&t).entries.into_values() {
+        let reason = entry.held.map(|held| held.reason);
+        if ["slow", "claudes"].contains(&entry.name.as_str()) {
+            assert_eq!((entry.allowed, reason), (None, Some(Reason::Unchecked)), "{}", entry.name);
+        } else {
+            assert!(entry.allowed.is_some() && reason.is_none(), "{}: {reason:?}", entry.name);
+        }
+    }
+    assert_eq!(store(&t).entries.len(), 4);
+
+    assert_eq!((servers_off(&late), skills_off(&t, &late)), (vec!["slow".to_owned()], vec![]), "nothing else is off");
 }

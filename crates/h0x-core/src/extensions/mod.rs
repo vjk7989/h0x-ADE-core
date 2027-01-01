@@ -113,6 +113,8 @@ pub enum Source {
         text: String,
         files: Vec<PathBuf>,
     },
+    /// A server whose files are still being looked for.
+    Waiting(mcp::Waiting),
 }
 
 /// The names by which Claude Code's settings switch an item off.
@@ -222,10 +224,22 @@ pub struct Seen {
 }
 
 pub fn find(places: &Places) -> Found {
+    let mut found = ask(places);
+    mcp::settle(&mut found.items, Instant::now() + launch::LOOK_LIMIT);
+    found
+}
+
+/// `find`, without waiting for the server look-ups it starts.
+fn ask(places: &Places) -> Found {
+    // Servers first, so that their look-ups run while the folders are walked.
+    let mut servers = Found::default();
+    mcp::find(places, &mut servers);
     let mut found = Found::default();
     skills::find(places, &mut found);
     plugins::find(places, &mut found);
-    mcp::find(places, &mut found);
+    found.items.append(&mut servers.items);
+    found.notes.append(&mut servers.notes);
+    found.servers_unknown |= servers.servers_unknown;
     agents::find(places, &mut found);
     found
 }
@@ -238,7 +252,11 @@ fn home() -> Option<PathBuf> {
 }
 
 pub fn look(places: &Places, state: &std::path::Path, limit: Option<Duration>) -> Seen {
-    let mut seen = judge(find(places), state, limit);
+    let deadline = Instant::now() + limit.unwrap_or(launch::LOOK_LIMIT);
+    let mut found = ask(places);
+    mcp::settle(&mut found.items, deadline);
+    // Reading has a limit of its own: a server that does not answer must not make the rest late.
+    let mut seen = judge(found, state, limit);
     let items = &mut seen.items;
     // A name that an allowed item takes first is not switched off for one that may not run.
     let allowed: Vec<&Item> =

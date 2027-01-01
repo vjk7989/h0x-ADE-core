@@ -1,15 +1,22 @@
 use super::{Tmp, link, named, names};
-use crate::extensions::{Found, Kind, Places, Source, decisions, digest, mcp, place_of};
+use crate::extensions::{Found, Item, Kind, Names, Places, Source, calls, decisions, digest, mcp, place_of};
 use serde_json::{Value, json};
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 /// `.mcp.json` is looked for up to the drive's top: what lies above the test's folder is left out.
 fn find(t: &Tmp, places: &Places) -> Found {
     let mut found = Found::default();
     mcp::find(places, &mut found);
+    answered(&mut found);
     let top = place_of(&t.0);
     found.items.retain(|item| item.place == "--mcp-config" || item.place.starts_with(&top));
     found
+}
+
+/// Waits for the look-ups, much longer than they take.
+fn answered(found: &mut Found) {
+    mcp::settle(&mut found.items, Instant::now() + Duration::from_secs(20));
 }
 
 fn one(name: &str, entry: &Value) -> String {
@@ -88,6 +95,7 @@ fn a_server_of_one_project_is_apart_from_a_personal_one_of_the_same_name() {
     // The list of all projects shows the same item as a launch in that project.
     let mut all = Found::default();
     mcp::local(&t.places(), &mut all);
+    answered(&mut all);
     assert_eq!(all.items.len(), 2);
     assert!(all.items.contains(&found.items[1]));
 }
@@ -548,4 +556,119 @@ fn a_project_opened_through_a_link_keeps_the_decision_about_its_script() {
             assert_eq!(verdicts(), [held; 3], "{arg} changed, first in {first}");
         }
     }
+}
+
+// ---- Look-ups that take their time ----
+
+/// A server whose files nobody is looking for, so the answer never comes.
+fn unanswered(name: &str) -> Item {
+    Item {
+        kind: Kind::Mcp,
+        name: name.into(),
+        place: "servers.json".into(),
+        project: false,
+        names: Names::default(),
+        source: Source::Waiting(mcp::Waiting { text: "x".into(), lookup: mcp::Lookup::default(), fixed: false }),
+    }
+}
+
+#[test]
+fn look_ups_without_an_answer_share_one_deadline_and_every_item_keeps_its_spot() {
+    let t = Tmp::new();
+    t.put("home/.claude.json", json!({"mcpServers": {"b": {"command": "x"}, "d": {"command": "x"}}}).to_string());
+    let mut found = Found::default();
+    mcp::find(&t.places(), &mut found);
+    found.items.retain(|item| item.place.starts_with(&place_of(&t.0)));
+    let mut items = found.items;
+    for (at, name) in [(0, "a"), (2, "c"), (4, "e"), (5, "f"), (6, "g")] {
+        items.insert(at, unanswered(name));
+    }
+    let limit = Duration::from_secs(1);
+    let began = Instant::now();
+    mcp::settle(&mut items, began + limit);
+    assert!(began.elapsed() >= limit && began.elapsed() < limit * 3, "{:?}", began.elapsed());
+    assert_eq!(names(&items), ["a", "b", "c", "d", "e", "f", "g"]);
+    for item in &items {
+        let late = digest::of(&item.source).err().is_some_and(|why| why == digest::LATE);
+        assert_eq!(late, !["b", "d"].contains(&item.name.as_str()), "{}", item.name);
+    }
+    assert!(matches!(items[0].source, Source::Waiting(_)) && items[0].place == "servers.json");
+
+    let began = Instant::now();
+    mcp::settle(&mut items, began);
+    assert!(began.elapsed() < limit, "the deadline is over");
+}
+
+#[test]
+fn an_answered_look_up_has_the_fingerprint_and_place_it_always_had() {
+    let t = Tmp::new();
+    for folder in ["home", "home/tool", "proj", "bin"] {
+        t.put(&format!("{folder}/run.js"), "1");
+    }
+    let real = |folder: &str| PathBuf::from(place_of(&t.at(folder))).join("run.js");
+    let wanted = |entry: &Value, file: PathBuf| {
+        let text = mcp::fingerprint_text(entry.as_object().unwrap());
+        digest::of(&Source::Text { text, files: vec![file] }).unwrap().value
+    };
+    let full = text(t.at("bin/run.js"));
+    let config = place_of(&t.put("home/.claude.json", "{}"));
+    for (arg, file, place) in [
+        ("run.js", real("proj"), format!("{config} from {}", place_of(&t.at("proj")))),
+        (full.as_str(), t.at("bin/run.js"), config),
+    ] {
+        let entry = json!({"command": "node", "args": [arg], "env": {"A": "b"}});
+        t.put("home/.claude.json", one("s", &entry));
+        let item = find(&t, &t.places()).items.remove(0);
+        assert_eq!((digest::of(&item.source).unwrap().value, item.place), (wanted(&entry, file), place), "{arg}");
+    }
+
+    // The start folder is the person's home here; `cwd` is the server's own.
+    let config = place_of(&t.put("home/.codex/config.toml", ""));
+    let from_home = format!("{config} from {}", place_of(&t.at("home")));
+    for (cwd, file, place) in [
+        (None, real("home"), from_home.clone()),
+        (Some(text(t.at("proj"))), real("proj"), config),
+        (Some("tool".to_owned()), real("home/tool"), from_home),
+    ] {
+        let mut entry = json!({"command": "node", "args": ["run.js"]});
+        let mut toml = "[mcp_servers.s]\ncommand = \"node\"\nargs = [\"run.js\"]\n".to_owned();
+        if let Some(cwd) = &cwd {
+            entry["cwd"] = json!(cwd);
+            toml += &format!("cwd = '{cwd}'\n");
+        }
+        t.put("home/.codex/config.toml", toml);
+        let items = calls::find_all(&t.places()).items;
+        let item = items.iter().find(|item| item.name == "s" && item.names.codex.is_some()).unwrap();
+        let digest = digest::of(&item.source).unwrap().value;
+        assert_eq!((digest, &item.place), (wanted(&entry, file), &place), "{cwd:?}");
+    }
+}
+
+#[test]
+fn a_question_that_is_still_open_is_not_asked_twice_and_an_answered_one_is_asked_anew() {
+    let t = Tmp::new();
+    let (home, cwd) = (t.at("home"), t.at("proj"));
+    let ask = |cwd: &PathBuf, entry: &Value| mcp::Lookup::ask(&home, cwd, entry.as_object().unwrap());
+    let slow = json!({"command": super::slow_command(20_000)});
+    let first = ask(&cwd, &slow);
+    assert_eq!(ask(&cwd, &slow), first);
+    let named = json!({"command": slow["command"], "env": {"A": "b"}});
+    assert_eq!(ask(&cwd, &named), first, "the answer does not depend on it");
+    assert_ne!(ask(&home, &json!({"command": "x"})), first);
+
+    let quick = json!({"command": "node", "args": ["run.js"]});
+    let files = || {
+        let lookup = ask(&cwd, &quick);
+        let mut item = unanswered("s");
+        item.source = Source::Waiting(mcp::Waiting { text: "x".into(), lookup, fixed: false });
+        let mut items = vec![item];
+        mcp::settle(&mut items, Instant::now() + Duration::from_secs(20));
+        match items.remove(0).source {
+            Source::Text { files, .. } => files.len(),
+            other => panic!("{other:?}"),
+        }
+    };
+    assert_eq!(files(), 0);
+    t.put("proj/run.js", "1");
+    assert_eq!(files(), 1, "the file is there now");
 }

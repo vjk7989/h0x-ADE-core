@@ -114,6 +114,7 @@ impl Walk {
                 let name = name_of(path.file_name().map_or(path.as_path(), Path::new))?;
                 self.entry(path, name, 0)?;
             }
+            Source::Waiting(_) => return Err(Halt::Late),
             Source::Text { files, .. } => {
                 for path in files {
                     let mut name = name_of(path)?;
@@ -137,7 +138,8 @@ impl Walk {
     fn digest(self, source: &Source) -> Digest {
         let mut value = Sha256::new();
         match source {
-            Source::Folder(_) => value.update(b"folder"),
+            // A waiting one never gets here.
+            Source::Folder(_) | Source::Waiting(_) => value.update(b"folder"),
             Source::File(_) => value.update(b"file"),
             Source::Text { text, .. } => {
                 value.update(b"text");

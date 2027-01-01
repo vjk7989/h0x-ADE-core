@@ -634,3 +634,39 @@ fn a_relative_program_allowed_in_one_project_asks_again_in_the_next() {
         }
     }
 }
+
+/// Something allowed of each kind, and a new server whose look-up does not end.
+fn with_a_slow_server() -> (Tmp, Seen) {
+    let t = Tmp::new();
+    skill(&t, "notes");
+    servers(&t, "home/.claude.json", &["quick"]);
+    first_run(&t, &t.places());
+    let slow =
+        json!({"mcpServers": {"quick": {"command": "helper"}, "slow": {"command": super::slow_command(20_000)}}});
+    t.put("home/.claude.json", slow.to_string());
+    let seen = seen_within(&t, &t.places(), Some(Duration::from_millis(500)));
+    (t, seen)
+}
+
+#[test]
+fn a_server_that_is_not_found_in_time_is_off_for_this_start_and_not_put_on_hold() {
+    let (t, seen) = with_a_slow_server();
+    let state = t.at("state");
+    let before = std::fs::read(state.join("extensions.json")).unwrap();
+    let line = launch::record(&state, &seen, 200).unwrap();
+    assert!(line.contains("not checked in time") && line.contains("MCP server \"slow\""), "{line}");
+    assert!(line.contains("Start Claude again") && !line.contains("on hold"), "{line}");
+    assert!(std::fs::read(state.join("extensions.json")).unwrap() == before, "it was written down");
+    let mut args = words(&["--settings", "{}"]);
+    launch::apply(&mut args, &t.places(), &seen, Path::new("claude"), &state, false, || NEW_ENOUGH).unwrap();
+    let denied = inline(&args[1])["deniedMcpServers"].clone();
+    assert!(denied.as_array().unwrap().contains(&json!({"serverName": "slow"})), "{denied}");
+}
+
+#[test]
+fn a_server_that_is_not_found_in_time_switches_nothing_else_off() {
+    let (_t, seen) = with_a_slow_server();
+    let off: Vec<&str> =
+        seen.items.iter().filter(|l| l.verdict != Verdict::Allowed).map(|l| l.item.name.as_str()).collect();
+    assert_eq!(off, ["slow"]);
+}

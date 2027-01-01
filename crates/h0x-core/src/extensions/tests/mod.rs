@@ -122,6 +122,12 @@ fn spot_pairs() -> Vec<(&'static str, &'static str)> {
     (0..4).flat_map(|first| (first + 1..4).map(move |later| (SPOTS[first], SPOTS[later]))).collect()
 }
 
+/// A command that is looked through for far longer than a test waits: each open `${` is followed to
+/// the end of the text. It ends with the test's process.
+fn slow_command(times: usize) -> String {
+    "${CLAUDE_PROJECT_DIR:-".repeat(times)
+}
+
 fn names(items: &[Item]) -> Vec<&str> {
     items.iter().map(|item| item.name.as_str()).collect()
 }

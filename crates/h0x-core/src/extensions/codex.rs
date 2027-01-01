@@ -7,7 +7,6 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::OsString;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
 use std::time::Instant;
 
 const SKILL_DEPTH: usize = 6;
@@ -117,24 +116,15 @@ fn add(places: &Places, found: &mut Found) -> Option<String> {
     files.extend(places.profiles.iter().map(|file| (file.clone(), false)));
     files.extend(folders.iter().map(|dir| (dir.join(".codex").join("config.toml"), true)));
     let mut seen = BTreeSet::new();
-    // Asked for before the folders are walked, so a share that does not answer takes no time from them.
-    let mut lookups = Vec::new();
+    // Before the folders are walked, so that the server look-ups run meanwhile.
     for (file, project) in files {
         if seen.insert(real(&file))
             && let Some(table) = config(&file, found)
         {
-            look_up(places, &file, project, &table, &mut lookups);
+            servers(places, &file, project, &table, found);
         }
     }
-
-    let at = found.items.len();
-    let unread = add_skills(places, &system, &folders, deadline, found);
-    let skills = found.items.len() - at;
-    for lookup in lookups {
-        server(places, lookup, deadline, found);
-    }
-    found.items[at..].rotate_left(skills);
-    unread
+    add_skills(places, &system, &folders, deadline, found)
 }
 
 fn add_skills(
@@ -230,17 +220,7 @@ fn skill(file: &Path, path: String, project: bool, found: &mut Found) {
     found.items.push(Item { kind: Kind::Skill, name, place, project, names, source });
 }
 
-/// A server whose files are being looked for.
-struct Lookup {
-    file: PathBuf,
-    project: bool,
-    name: String,
-    entry: serde_json::Map<String, serde_json::Value>,
-    files: mpsc::Receiver<(Vec<PathBuf>, bool)>,
-}
-
-/// Each on a thread of its own: a call on a share that does not answer can't be broken off.
-fn look_up(places: &Places, file: &Path, project: bool, table: &toml::Table, lookups: &mut Vec<Lookup>) {
+fn servers(places: &Places, file: &Path, project: bool, table: &toml::Table, found: &mut Found) {
     let servers = table.get("mcp_servers").and_then(toml::Value::as_table);
     for (name, entry) in servers.into_iter().flatten() {
         let Ok(serde_json::Value::Object(mut entry)) = serde_json::to_value(entry) else { continue };
@@ -248,39 +228,20 @@ fn look_up(places: &Places, file: &Path, project: bool, table: &toml::Table, loo
         if let Some(headers) = entry.remove("http_headers") {
             entry.insert("headers".into(), headers);
         }
-        let cwd = entry.get("cwd").and_then(serde_json::Value::as_str);
-        let cwd = cwd.map_or_else(|| places.cwd.clone(), |dir| places.cwd.join(dir));
-        let at = super::Places { home: places.home.clone(), cwd, ..Default::default() };
-        let (send, files) = mpsc::channel();
-        let asked = entry.clone();
-        std::thread::spawn(move || {
-            // Nobody waits for a late answer.
-            let _ = send.send(mcp::files(&at, &at.cwd, &asked));
-        });
-        lookups.push(Lookup { file: file.to_path_buf(), project, name: name.clone(), entry, files });
-    }
-}
-
-fn server(places: &Places, lookup: Lookup, deadline: Instant, found: &mut Found) {
-    let Lookup { file, project, name, entry, files } = lookup;
-    let answer = files.recv_timeout(deadline.saturating_duration_since(Instant::now()));
-    let unread = answer.is_err().then_some(digest::LATE);
-    let (files, from_cwd) = answer.unwrap_or_default();
-    let mut place = place_of(&file);
-    let own_cwd = entry.get("cwd").and_then(serde_json::Value::as_str);
-    if from_cwd && !own_cwd.is_some_and(|dir| Path::new(dir).is_absolute()) {
-        place = format!("{place} from {}", place_of(&places.cwd));
-    }
-    let own = ["command", "url"]
-        .into_iter()
-        .find_map(|key| Some((key, entry.get(key)?.as_str()?.to_owned())))
-        .filter(|_| project);
-    let off = Off::Server { name: name.clone(), own };
-    let names = Names { codex: Some(Loads { only: true, off, unread }), ..Names::default() };
-    let source = Source::Text { text: mcp::fingerprint_text(&entry), files };
-    let item = Item { kind: Kind::Mcp, name, place, project, names, source };
-    if !found.items.iter().any(|other| other.key() == item.key()) {
-        found.items.push(item);
+        let own_cwd = entry.get("cwd").and_then(serde_json::Value::as_str);
+        let cwd = own_cwd.map_or_else(|| places.cwd.clone(), |dir| places.cwd.join(dir));
+        let fixed = own_cwd.is_some_and(|dir| Path::new(dir).is_absolute());
+        let own = ["command", "url"]
+            .into_iter()
+            .find_map(|key| Some((key, entry.get(key)?.as_str()?.to_owned())))
+            .filter(|_| project);
+        let off = Off::Server { name: name.clone(), own };
+        let names = Names { codex: Some(Loads { only: true, off, unread: None }), ..Names::default() };
+        let mut lookup = mcp::Lookup::ask(&places.home, &cwd, &entry);
+        lookup.start = Some(place_of(&places.cwd));
+        let source = Source::Waiting(mcp::Waiting { text: mcp::fingerprint_text(&entry), lookup, fixed });
+        let place = place_of(file);
+        found.items.push(Item { kind: Kind::Mcp, name: name.clone(), place, project, names, source });
     }
 }
 
@@ -374,12 +335,14 @@ pub fn hold(args: &[OsString], state: &Path) -> Result<Vec<OsString>, String> {
         ));
     };
     let places = places(&claude.home, &claude.cwd, args);
+    let deadline = Instant::now() + launch::LOOK_LIMIT;
     // Claude Code's skills first: a folder both load keeps the name, and so the decision, it has there.
     let mut found = Found::default();
     skills::find(&super::Places { cwd: places.cwd.clone(), ..claude }, &mut found);
     found.notes.clear();
     let unread = add(&places, &mut found);
     found.items.retain(|item| item.names.codex.is_some());
+    mcp::settle(&mut found.items, deadline);
     let seen = super::judge(found, state, Some(launch::LOOK_LIMIT));
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     if let Some(line) = launch::record(state, &seen, now) {

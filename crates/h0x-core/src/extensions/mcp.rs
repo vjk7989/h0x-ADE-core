@@ -3,9 +3,11 @@
 
 use super::{Found, Item, Kind, Names, Places, Source, place_of, project_folders};
 use serde_json::{Map, Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::time::Instant;
 
 const MAX_BYTES: u64 = 32 * 1024 * 1024;
 
@@ -32,6 +34,106 @@ const LOADS_CODE: &[&str] = &[
     "GIT_SSH_COMMAND",
     "PATH",
 ];
+
+/// A server's files, and the start folder if they depend on it.
+type Answer = (Vec<PathBuf>, Option<String>);
+
+#[derive(Debug, Default)]
+struct Slot {
+    answer: Mutex<Option<Answer>>,
+    came: Condvar,
+}
+
+/// The look-ups that are not answered yet. Each question has one thread however often it is asked, so
+/// a share that never answers holds no more than that one in a core that runs for weeks.
+static ASKED: Mutex<BTreeMap<String, Arc<Slot>>> = Mutex::new(BTreeMap::new());
+
+/// A question in `ASKED`; it leaves when its thread is done, panics or never starts.
+struct Open(String);
+
+impl Drop for Open {
+    fn drop(&mut self) {
+        ASKED.lock().unwrap_or_else(PoisonError::into_inner).remove(&self.0);
+    }
+}
+
+/// A look for a server's files, on a thread of its own: a call on a share that does not answer can't
+/// be broken off.
+#[derive(Debug, Clone, Default)]
+pub struct Lookup {
+    slot: Arc<Slot>,
+    /// The start folder that the place names, where it is not the one the files were looked for from.
+    pub(super) start: Option<String>,
+}
+
+impl PartialEq for Lookup {
+    fn eq(&self, other: &Lookup) -> bool {
+        Arc::ptr_eq(&self.slot, &other.slot)
+    }
+}
+
+impl Lookup {
+    pub(super) fn ask(home: &Path, cwd: &Path, entry: &Map<String, Value>) -> Lookup {
+        // All that the answer depends on.
+        let question =
+            format!("{:?}", (home, cwd, entry.get("command"), entry.get("args"), entry.get("headersHelper")));
+        let mut asked = ASKED.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(slot) = asked.get(&question) {
+            return Lookup { slot: Arc::clone(slot), start: None };
+        }
+        let slot = Arc::<Slot>::default();
+        asked.insert(question.clone(), Arc::clone(&slot));
+        // The guard below locks it, also when no thread starts.
+        drop(asked);
+        let open = Open(question);
+        let places = Places { home: home.to_path_buf(), cwd: cwd.to_path_buf(), ..Places::default() };
+        let (entry, told) = (entry.clone(), Arc::clone(&slot));
+        // Without a thread there is no answer, which is late.
+        let _ = std::thread::Builder::new().spawn(move || {
+            let (files, from_cwd) = files(&places, &places.cwd, &entry);
+            let answer = (files, from_cwd.then(|| place_of(&places.cwd)));
+            drop(open);
+            *told.answer.lock().unwrap_or_else(PoisonError::into_inner) = Some(answer);
+            told.came.notify_all();
+        });
+        Lookup { slot, start: None }
+    }
+
+    /// None if it has not come by `deadline`.
+    fn wait(&self, deadline: Instant) -> Option<Answer> {
+        let answer = self.slot.answer.lock().unwrap_or_else(PoisonError::into_inner);
+        let left = deadline.saturating_duration_since(Instant::now());
+        let waited = self.slot.came.wait_timeout_while(answer, left, |answer| answer.is_none());
+        waited.unwrap_or_else(PoisonError::into_inner).0.clone()
+    }
+}
+
+/// A server whose files are not known yet. One that stays so was not checked in time.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Waiting {
+    /// Its entry, as `Source::Text` has it.
+    pub text: String,
+    pub lookup: Lookup,
+    /// The entry names its own start folder, so the place does not depend on ours.
+    pub fixed: bool,
+}
+
+/// Takes the answers that come by `deadline`.
+pub(super) fn settle(items: &mut Vec<Item>, deadline: Instant) {
+    for item in items.iter_mut() {
+        let Source::Waiting(waiting) = &item.source else { continue };
+        let Some((files, folder)) = waiting.lookup.wait(deadline) else { continue };
+        // Other files in another start folder: decided there on its own.
+        if let Some(folder) = folder.filter(|_| !waiting.fixed) {
+            let folder = waiting.lookup.start.as_ref().unwrap_or(&folder);
+            item.place = format!("{} from {folder}", item.place);
+        }
+        item.source = Source::Text { text: waiting.text.clone(), files };
+    }
+    // Codex's files are read from several places: one item of each server.
+    let mut keys = BTreeSet::new();
+    items.retain(|item| item.kind != Kind::Mcp || item.names.codex.is_none() || keys.insert(item.key()));
+}
 
 /// One `mcpServers` object and how its servers are run.
 struct From {
@@ -142,16 +244,14 @@ fn add(places: &Places, cwd: &Path, config: &Value, from: &From, found: &mut Fou
     let servers = config.get("mcpServers").and_then(Value::as_object);
     for (name, entry) in servers.into_iter().flatten() {
         let Some(entry) = entry.as_object() else { continue };
-        let (files, from_cwd) = files(places, cwd, entry);
-        // Other files in another start folder: decided there on its own.
-        let place = if from_cwd { format!("{} from {}", from.place, place_of(cwd)) } else { from.place.clone() };
+        let lookup = Lookup::ask(&places.home, cwd, entry);
         found.items.push(Item {
             kind: Kind::Mcp,
             name: name.clone(),
-            place,
+            place: from.place.clone(),
             project: from.project,
             names: Names { servers: switch_off(name, entry), ..Names::default() },
-            source: Source::Text { text: fingerprint_text(entry), files },
+            source: Source::Waiting(Waiting { text: fingerprint_text(entry), lookup, fixed: false }),
         });
     }
 }
@@ -320,7 +420,7 @@ fn arguments<'a>(program: &str, rest: &'a [String]) -> Vec<(&'a str, Takes)> {
 
 /// The files and folders that `command`, `args` and `headersHelper` name, and whether any of them
 /// depends on the start folder.
-pub(super) fn files(places: &Places, cwd: &Path, entry: &Map<String, Value>) -> (Vec<PathBuf>, bool) {
+fn files(places: &Places, cwd: &Path, entry: &Map<String, Value>) -> (Vec<PathBuf>, bool) {
     // The paths are part of the fingerprint: the same through a link.
     let cwd = &PathBuf::from(place_of(cwd));
     let mut run: Vec<String> = Vec::new();

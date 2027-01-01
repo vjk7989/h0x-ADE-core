@@ -5,6 +5,7 @@ use crate::extensions::decisions::{self, Action, Loaded, Store};
 use crate::extensions::{Places, UNSEEN, launch, look, place_of};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 type Answer = Option<(&'static str, String)>;
 
@@ -418,4 +419,26 @@ fn a_held_skill_is_stopped_only_under_the_name_nobody_else_has() {
     t.put("proj/.claude/skills/Same/SKILL.md", "x");
     assert_eq!(ask(&t, &skill("same")), None);
     denied(&t, &skill("Same"), "it is new");
+}
+
+#[test]
+fn a_server_that_does_not_answer_stops_its_own_tools_only() {
+    let t = Tmp::new();
+    let config = |extra: Value| {
+        let mut servers = json!({"quick": {"command": "a"}});
+        servers.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        t.put("home/.claude.json", json!({ "mcpServers": servers }).to_string());
+    };
+    config(json!({}));
+    first_run(&t, &t.places());
+    config(json!({"slow": {"command": super::slow_command(60_000)}}));
+    let before = store(&t);
+    let began = Instant::now();
+    assert_eq!(ask(&t, &tool("mcp__quick__run")), None);
+    assert!(began.elapsed() < launch::LOOK_LIMIT, "waited for the other one: {:?}", began.elapsed());
+
+    let began = Instant::now();
+    denied(&t, &tool("mcp__slow__run"), "couldn't check the MCP server \"slow\" in time");
+    assert!(began.elapsed() < launch::LOOK_LIMIT * 2, "{:?}", began.elapsed());
+    assert_eq!(store(&t), before, "nothing is put on hold or counted");
 }
