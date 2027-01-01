@@ -1759,9 +1759,9 @@ fn an_observer_never_sets_the_size_and_its_leaving_resizes_nothing() {
     core.detach(&watcher, Some(watching));
     assert_eq!(size(&core), (100, 30), "an observer leaving resizes nothing");
     core.detach(&typist, Some(typing));
-    assert_eq!(size(&core), core.headless(), "the last typing viewer gone: headless, observers aside");
+    assert_eq!(size(&core), (100, 30), "the last typing viewer gone: the size stays, observers aside");
     core.detach(&watcher, Some(second));
-    assert_eq!(size(&core), core.headless());
+    assert_eq!(size(&core), (100, 30));
     drop(core);
     remove_root(&root);
 }

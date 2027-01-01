@@ -173,9 +173,9 @@ fn size_follows_the_last_active_typing_viewer() {
     b.conn.send(b.channel, wire::RESIZE, &[90, 0, 20, 0]);
     wait_until("b resized", || size(&s, &t) == (90, 20));
 
-    drop(a);
-    drop(b);
-    wait_until("headless again", || size(&s, &t) == (160, 50));
+    leave(a);
+    leave(b);
+    assert_eq!(size(&s, &t), (90, 20), "the last typing viewer left");
     drop(observer);
 }
 
@@ -232,8 +232,8 @@ fn observers_receive_the_terminal_grid_and_a_repaint_when_it_changes() {
     check(60, 20);
     active.conn.send(active.channel, wire::RESIZE, &[100, 0, 30, 0]);
     check(100, 30);
-    drop(active);
-    check(160, 50);
+    leave(active);
+    assert_eq!(size(&s, &t), (100, 30), "the last typing viewer left");
     assert!(
         initial.iter().any(|(_, kind, p)| *kind == wire::RESIZE && p == &[160, 0, 50, 0]),
         "first paint must also announce the actual grid"
@@ -547,5 +547,122 @@ fn hc_attach_relays_both_ways_and_detaches_on_ctrl_backslash() {
     assert!(s.json(&["read", &outer])["text"].as_str().unwrap().contains("detached"));
     let rec: Value = s.json(&["get", &inner]);
     assert_eq!(rec["state"], "live");
-    wait_until("headless after detach", || size(&s, &inner) == (160, 50));
+    assert_eq!(size(&s, &inner), (90, 25), "the size stays after detach");
+}
+
+/// Closes a view as a person does, and waits until the core has let it go.
+fn leave(mut v: Viewer) {
+    v.conn.send(v.channel, wire::CLOSE, &[]);
+    v.until("detached", |v| v.closed.is_some());
+}
+
+/// A program that prints its size at every change.
+fn prints_sizes(s: &Session) -> String {
+    let t = run(s, &["sh", "-c", "trap 'stty size' WINCH; echo ready; while :; do sleep 0.05; done"]);
+    wait_until("ready", || text(s, &t).contains("ready"));
+    t
+}
+
+#[test]
+fn a_viewer_that_comes_and_goes_changes_a_terminals_size_only_once() {
+    let s = Session::new();
+    let t = prints_sizes(&s);
+    for round in 0..2 {
+        let v = Viewer::attach(&s, &t, 100, 30, json!({}));
+        wait_until("the viewer's size", || text(&s, &t).contains("30 100"));
+        leave(v);
+        assert_eq!(size(&s, &t), (100, 30), "the last typing viewer left, round {round}");
+    }
+    let _other = Viewer::attach(&s, &t, 90, 20, json!({}));
+    wait_until("another size", || text(&s, &t).contains("20 90"));
+    let sizes: Vec<String> = text(&s, &t).lines().skip(1).map(|l| l.trim().to_string()).collect();
+    assert_eq!(sizes, ["30 100", "20 90"]);
+}
+
+#[test]
+fn a_terminal_nobody_typed_in_is_160x50_also_after_an_observer() {
+    let s = Session::new();
+    let t = run(&s, &["sleep", "100"]);
+    assert_eq!(size(&s, &t), (160, 50), "never viewed");
+    let observer = Viewer::attach(&s, &t, 50, 10, json!({"observe": true}));
+    assert_eq!(size(&s, &t), (160, 50), "watched");
+    leave(observer);
+    assert_eq!(size(&s, &t), (160, 50), "no longer watched");
+}
+
+#[test]
+fn when_the_second_viewer_leaves_the_first_ones_size_comes_back() {
+    let s = Session::new();
+    let t = run(&s, &["sleep", "100"]);
+    let _first = Viewer::attach(&s, &t, 100, 30, json!({}));
+    let second = Viewer::attach(&s, &t, 80, 20, json!({}));
+    assert_eq!(size(&s, &t), (80, 20));
+    leave(second);
+    assert_eq!(size(&s, &t), (100, 30));
+}
+
+#[test]
+fn an_observer_that_stays_or_leaves_last_never_sets_the_size() {
+    let s = Session::new();
+    let t = run(&s, &["sleep", "100"]);
+    let typist = Viewer::attach(&s, &t, 100, 30, json!({}));
+    let observer = Viewer::attach(&s, &t, 50, 10, json!({"observe": true}));
+    assert_eq!(size(&s, &t), (100, 30), "both there");
+    leave(typist);
+    assert_eq!(size(&s, &t), (100, 30), "only the observer there");
+    leave(observer);
+    assert_eq!(size(&s, &t), (100, 30), "nobody there");
+}
+
+const FLOOD: usize = 30_000;
+
+/// What a viewer shows, top to bottom, that stopped reading while the program printed `FLOOD` numbered
+/// lines (5 MB) and then read again; and the bytes it was sent.
+fn after_a_flood(observe: bool, history: usize) -> (Vec<usize>, usize) {
+    let s = Session::new();
+    let config = s.root.join("config/h0x-core/config.toml");
+    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+    std::fs::write(config, "headless = \"200x24\"\nhistory_mb = 200.0\n").unwrap();
+    let awk = "BEGIN { x = sprintf(\"%170s\", \"\"); gsub(\" \", \"x\", x); \
+               for (i = 0; i < 30000; i++) printf \"line %05d %s\\n\", i, x }";
+    let t = run(&s, &["sh", "-c", &after_go(&s, &format!("awk '{awk}'; printf '\\033]2;DONE\\007'; sleep 100"))]);
+    let mut stalled = Viewer::attach(&s, &t, 200, 24, json!({"observe": observe, "history": history}));
+    stalled.credit = false;
+    stalled.screen = ghostty_vt::Terminal::new(200, 24, 256 << 20);
+    let mut live = Viewer::attach(&s, &t, 200, 24, json!({"observe": true}));
+    go(&s);
+    live.until("the end of the flood", |v| v.screen.title() == "DONE");
+    stalled.credit = true;
+    stalled.conn.send(stalled.channel, wire::CREDIT, &(64u32 << 20).to_le_bytes());
+    stalled.until("the end of the flood", |v| v.screen.title() == "DONE");
+    let text = stalled.text();
+    let lines = text.lines().filter_map(|l| l.strip_prefix("line ")?.get(..5)?.parse().ok()).collect();
+    (lines, stalled.received)
+}
+
+/// Where a number does not follow the one before.
+fn gaps(lines: &[usize]) -> Vec<&[usize]> {
+    lines.windows(2).filter(|two| two[1] != two[0] + 1).collect()
+}
+
+#[test]
+fn a_viewer_that_stopped_reading_finds_no_gap_within_its_history() {
+    let (lines, _) = after_a_flood(false, 10_000);
+    assert_eq!(lines.last(), Some(&(FLOOD - 1)));
+    assert_eq!(gaps(&lines[lines.len().saturating_sub(10_000)..]), Vec::<&[usize]>::new());
+}
+
+#[test]
+fn an_observer_that_stopped_reading_finds_no_gap_within_its_history() {
+    let (lines, _) = after_a_flood(true, 10_000);
+    assert_eq!(lines.last(), Some(&(FLOOD - 1)));
+    assert_eq!(gaps(&lines[lines.len().saturating_sub(10_000)..]), Vec::<&[usize]>::new());
+}
+
+#[test]
+fn a_viewer_that_stopped_reading_and_asked_for_no_history_gets_the_end_without_the_backlog() {
+    let (lines, received) = after_a_flood(false, 0);
+    assert_eq!(lines.last(), Some(&(FLOOD - 1)));
+    assert_eq!(gaps(&lines).len(), 1, "what it did not ask for is left out once");
+    assert!(received < wire::MAX_PENDING + 2 * wire::WINDOW, "sent the whole backlog: {received} bytes");
 }

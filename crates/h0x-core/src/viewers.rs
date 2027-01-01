@@ -37,6 +37,9 @@ pub struct Viewer {
     pub observe: bool,
     resize_notifications: bool,
     repaint_pending: bool,
+    history: usize,
+    /// Output it never got was dropped: its next repaint brings the history.
+    lost: bool,
     size: (u16, u16),
     /// None: not active since it came back after a dropped line.
     active_at: Option<Instant>,
@@ -93,6 +96,8 @@ impl Core {
             observe: req.observe,
             resize_notifications: req.observe && req.resize_notifications,
             repaint_pending: false,
+            history: req.history,
+            lost: false,
             size: req.size,
             active_at: (!req.resumed).then(Instant::now),
             display: req.display,
@@ -176,16 +181,13 @@ impl Core {
             });
         }
         if !behind.is_empty() {
-            let paint = first_paint(st, id, 0);
-            let recovering = st.screens[&id].continuation().is_none();
             let viewers = st.viewers.get_mut(&id).expect("viewers with queued output");
             for index in behind {
-                let v = &mut viewers[index];
-                v.recovering = recovering;
-                v.conn.with(|ob| {
-                    ob.data(v.channel, &paint);
-                });
+                viewers[index].lost = true;
+                viewers[index].repaint_pending = true;
             }
+            // Without credit it waits: nothing is serialized for a viewer that is not reading.
+            self.paint_pending(st, id, |v| v.lost && v.conn.outbox().has_credit(v.channel));
         }
         if full_screen && let Some(t) = st.reg.terminals.get_mut(&id) {
             t.full_screen = true;
@@ -393,15 +395,14 @@ impl Core {
     }
 
     /// The most recently active typing viewer sets size and display facts;
-    /// with none, the terminal runs headless.
+    /// with none, both stay: no size change without a person.
     fn apply_size(&self, st: &mut State, id: u32) {
         let leader = st.viewers.get(&id).and_then(|vs| vs.iter().filter(|v| !v.observe).max_by_key(|v| v.active_at));
-        let (cols, rows) = leader.map_or_else(|| self.headless(), |v| v.size);
-        let display = leader.map(|v| v.display.clone());
+        let Some(((cols, rows), display)) = leader.map(|v| (v.size, v.display.clone())) else { return };
         if !st.screens.contains_key(&id) {
             return;
         }
-        self.apply_display(st, id, display.as_ref());
+        self.apply_display(st, id, Some(&display));
         let rec = st.reg.terminals.get_mut(&id).expect("live terminal");
         // One column can keep a program redrawing for ever (Windows).
         if (rec.cols, rec.rows) == (cols, rows) || cols < 2 || rows == 0 {
@@ -416,7 +417,10 @@ impl Core {
         let size = [cols.to_le_bytes(), rows.to_le_bytes()].concat();
         for v in st.viewers.get_mut(&id).into_iter().flatten().filter(|v| v.resize_notifications) {
             v.repaint_pending = true;
-            v.conn.with(|out| out.resize(v.channel, &size));
+            v.conn.with(|out| {
+                v.lost |= out.queued(v.channel) > 0;
+                out.resize(v.channel, &size);
+            });
         }
         self.save_soon();
         self.emit(st, "size", id, serde_json::json!({"cols": cols, "rows": rows}));
@@ -439,18 +443,40 @@ impl Core {
 
     /// On exit there will be no later writer pass over this screen.
     pub(crate) fn queue_resize_paints(&self, st: &mut State, id: u32, conn: Option<&Arc<Conn>>) {
-        let ready = |v: &Viewer| {
-            v.repaint_pending && conn.is_none_or(|conn| Arc::ptr_eq(&v.conn, conn) && conn.outbox().can_send(v.channel))
-        };
-        if !st.viewers.get(&id).into_iter().flatten().any(ready) {
+        self.paint_pending(st, id, |v| {
+            conn.is_none_or(|conn| Arc::ptr_eq(&v.conn, conn) && conn.outbox().can_send(v.channel))
+        });
+    }
+
+    fn paint_pending(&self, st: &mut State, id: u32, ready: impl Fn(&Viewer) -> bool) {
+        let due: Vec<usize> = st
+            .viewers
+            .get(&id)
+            .into_iter()
+            .flatten()
+            .enumerate()
+            .filter(|(_, v)| v.repaint_pending && ready(v))
+            .map(|(index, _)| index)
+            .collect();
+        if due.is_empty() {
             return;
         }
-        let paint = first_paint(st, id, 0);
         let recovering = st.screens[&id].continuation().is_none();
-        for v in st.viewers.get_mut(&id).into_iter().flatten().filter(|v| ready(v)) {
-            v.conn.with(|out| {
-                out.data(v.channel, &paint);
-            });
+        let mut screen = None;
+        for index in due {
+            let v = &st.viewers[&id][index];
+            let (conn, channel, history, lost) = (v.conn.clone(), v.channel, v.history, v.lost);
+            let mut dropped = lost;
+            if !lost {
+                let paint = screen.get_or_insert_with(|| first_paint(st, id, 0));
+                conn.with(|out| dropped = !out.data(channel, paint));
+            }
+            if dropped {
+                let paint = catch_up(st, id, history);
+                conn.with(|out| out.data_replacing(channel, &paint));
+            }
+            let v = &mut st.viewers.get_mut(&id).expect("viewers being painted")[index];
+            v.lost = false;
             v.repaint_pending = false;
             v.recovering = recovering;
         }
@@ -467,6 +493,16 @@ impl Core {
             link.input(id, &replies);
         }
     }
+}
+
+/// The first paint again, for a viewer whose output was dropped.
+fn catch_up(st: &State, id: u32, history: usize) -> Vec<u8> {
+    let mut paint = first_paint(st, id, history);
+    if history > 0 {
+        // Its old lines would show twice. Erase the screen first: that can itself scroll lines back.
+        paint.splice(1..1, *b"\x1b[?1049l\x1b[H\x1b[2J\x1b[3J");
+    }
+    paint
 }
 
 /// The screen, then the latest 7501 report of every record and whether the
