@@ -4,7 +4,6 @@ use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 
 use anstyle::Style;
-use fs2::FileExt;
 use h0x_wt::path::format_path_for_display;
 use h0x_wt::shell::{self, Shell};
 use h0x_wt::styling::{
@@ -812,7 +811,7 @@ fn open_locked_rc_file(path: &Path) -> Result<fs::File, String> {
                 e
             )
         })?;
-    file.lock_exclusive().map_err(|e| {
+    file.lock().map_err(|e| {
         format!(
             "Failed to lock {} for writing: {}",
             format_path_for_display(path),
@@ -2189,12 +2188,12 @@ mod tests {
             .append(true)
             .open(&rc)
             .unwrap();
-        assert!(contender.try_lock_exclusive().is_err());
+        assert!(contender.try_lock().is_err());
         drop(locked);
         // A child that a concurrent test forks while `locked` is open inherits
         // the lock until it execs, so the release can take an instant to land.
         h0x_wt::testing::wait_for("the rc lock to be released", || {
-            contender.try_lock_exclusive().is_ok()
+            contender.try_lock().is_ok()
         });
     }
 
