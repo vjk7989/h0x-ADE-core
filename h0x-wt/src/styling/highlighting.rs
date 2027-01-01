@@ -1,9 +1,11 @@
 //! Syntax highlighting for bash and TOML
 //!
-//! Provides token-to-style mappings for tree-sitter bash and synoptic TOML highlighting.
+//! Provides token-to-style mappings for tree-sitter bash and TOML highlighting.
+
+use std::sync::LazyLock;
 
 use anstyle::{AnsiColor, Color, Style};
-use synoptic::{TokOpt, from_extension};
+use regex::Regex;
 
 // ============================================================================
 // Bash Syntax Highlighting
@@ -86,35 +88,23 @@ pub(super) fn bash_token_style(kind: &str) -> Option<Style> {
 // TOML Syntax Highlighting
 // ============================================================================
 
-/// Formats TOML content with syntax highlighting using synoptic
+/// Formats TOML content with syntax highlighting
 ///
 /// Returns formatted output without trailing newline (consistent with format_with_gutter
 /// and format_bash_with_gutter).
 pub fn format_toml(content: &str) -> String {
-    // synoptic has built-in TOML support, so this always succeeds
-    let mut highlighter = from_extension("toml", 4).expect("synoptic supports TOML");
     let gutter = super::GUTTER;
     let dim = Style::new().dimmed();
-    let lines: Vec<String> = content.lines().map(|s| s.to_string()).collect();
-
-    // Process all lines through the highlighter
-    highlighter.run(&lines);
 
     // Render each line with gutter and appropriate styling
     // Build lines without trailing newline - caller is responsible for element separation
-    let output_lines: Vec<String> = lines
-        .iter()
-        .enumerate()
-        .map(|(y, line)| {
+    let output_lines: Vec<String> = toml_spans(content)
+        .into_iter()
+        .map(|spans| {
             let mut line_output = format!("{gutter} {gutter:#} ");
 
-            for token in highlighter.line(y, line) {
-                let (text, style) = match token {
-                    TokOpt::Some(text, kind) => (text, toml_token_style(&kind)),
-                    TokOpt::None(text) => (text, None),
-                };
-
-                if let Some(s) = style {
+            for (kind, text) in spans {
+                if let Some(s) = kind.and_then(toml_token_style) {
                     line_output.push_str(&format!("{s}{text}{s:#}"));
                 } else {
                     // Unstyled tokens (keys, operators, whitespace) rendered dim
@@ -129,9 +119,100 @@ pub fn format_toml(content: &str) -> String {
     output_lines.join("\n")
 }
 
+/// Cuts each line into parts with their kind; tabs become four blanks.
+fn toml_spans(content: &str) -> Vec<Vec<(Option<&'static str>, String)>> {
+    // These patterns come from `synoptic` (MIT).
+    // The two quotes come first: a string is what can go over several lines.
+    static MARKS: LazyLock<[(&str, Regex); 7]> = LazyLock::new(|| {
+        [
+            ("string", "(\")"),
+            ("string", "(')"),
+            ("comment", "(#.*)$"),
+            ("boolean", r"\b(true|false)\b"),
+            ("table", r"^(\[.*\])"),
+            (
+                "digit",
+                r"(?:=|\[|,)\s*(0x[a-fA-F]+|0o[0-7]+|0b[0-1]+|(?:\+|-)?[0-9]+(?:\.[0-9]+)?(?:e|E)(?:\+|-)?[0-9]+|(?:\+|-)?[0-9_]+(?:\.[0-9]+)?)",
+            ),
+            ("keyword", r"\b(inf|nan)\b"),
+        ]
+        .map(|(kind, exp)| (kind, Regex::new(exp).expect("valid pattern")))
+    });
+    let mut quote = None;
+    content
+        .lines()
+        .map(|line| {
+            let mut marks: Vec<_> = MARKS
+                .iter()
+                .enumerate()
+                .flat_map(|(mark, (_, exp))| {
+                    exp.captures_iter(line)
+                        .filter_map(move |found| Some((found.get(1)?.range(), mark)))
+                })
+                .collect();
+            marks.sort_by_key(|(at, _)| at.start);
+
+            let chars: Vec<char> = line.chars().collect();
+            let (mut seen, mut column) = (0, 0);
+            let (mut open_at, mut done) = (0, 0);
+            let mut found = Vec::new();
+            for (at, mark) in marks {
+                if at.start < done {
+                    continue;
+                }
+                let end = at.end;
+                if mark < 2 {
+                    column += line[seen..at.start]
+                        .chars()
+                        .map(|c| if c == '\t' { 4 } else { 1 })
+                        .sum::<usize>();
+                    seen = at.start;
+                    // Looked up at the column with wide tabs, as the colours always were.
+                    let backslashes = chars.get(..column).map_or(0, |before| {
+                        before.iter().rev().take_while(|c| **c == '\\').count()
+                    });
+                    if backslashes % 2 == 1 {
+                        continue;
+                    }
+                    match quote {
+                        None => (quote, open_at) = (Some(mark), at.start),
+                        Some(open) if open == mark => {
+                            found.push((open_at..end, "string"));
+                            quote = None;
+                        }
+                        Some(_) => continue,
+                    }
+                } else if quote.is_none() {
+                    found.push((at, MARKS[mark].0));
+                } else {
+                    continue;
+                }
+                done = end;
+            }
+            if quote.is_some() {
+                found.push((open_at..line.len(), "string"));
+            }
+
+            let mut spans = Vec::new();
+            let mut at = 0;
+            for (range, kind) in found {
+                spans.push((None, &line[at..range.start]));
+                at = range.end;
+                spans.push((Some(kind), &line[range]));
+            }
+            spans.push((None, &line[at..]));
+            spans
+                .into_iter()
+                .filter(|(_, text)| !text.is_empty())
+                .map(|(kind, text)| (kind, text.replace('\t', "    ")))
+                .collect()
+        })
+        .collect()
+}
+
 /// Maps TOML token kinds to anstyle styles
 ///
-/// Token names come from synoptic's TOML highlighter:
+/// Token names come from `toml_spans`:
 /// - "string": quoted strings
 /// - "comment": hash-prefixed comments
 /// - "boolean": true/false values
@@ -254,26 +335,19 @@ mod tests {
     /// format_toml handles both styled tokens (string, table) and unstyled text.
     #[test]
     fn test_format_toml_has_styled_and_unstyled_text() {
-        use synoptic::{TokOpt, from_extension};
-
         let content = "key = \"value\"";
-        let mut highlighter = from_extension("toml", 4).expect("synoptic supports TOML");
-        let lines: Vec<String> = content.lines().map(|s| s.to_string()).collect();
-        highlighter.run(&lines);
 
         let mut has_styled = false;
         let mut has_unstyled = false;
-        for (y, line) in lines.iter().enumerate() {
-            for token in highlighter.line(y, line) {
-                match token {
-                    TokOpt::Some(_, kind) => {
-                        if toml_token_style(&kind).is_some() {
-                            has_styled = true;
-                        }
+        for (kind, _) in toml_spans(content).into_iter().flatten() {
+            match kind {
+                Some(kind) => {
+                    if toml_token_style(kind).is_some() {
+                        has_styled = true;
                     }
-                    TokOpt::None(_) => {
-                        has_unstyled = true;
-                    }
+                }
+                None => {
+                    has_unstyled = true;
                 }
             }
         }
