@@ -82,7 +82,7 @@ fn ls_shows_the_key_exchange_of_web_devices_only_as_json_and_as_text() {
         listed[2]["key_exchange"] = json!("standard");
         assert_eq!(
             s.json(&["bridge", "ls"]),
-            json!({"identities": listed, "locked": false, "telegram_token": "unset"})
+            json!({"identities": listed, "locked": false, "telegram_token": "unset", "telegram_token_in_file": false})
         );
 
         // The text is for a terminal, so it runs in one.
