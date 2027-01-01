@@ -842,4 +842,351 @@ mod tests {
             format_bash_with_gutter_at_width("function wt\n    wt $argv\nend", 80, LineFit::Wrap),
         );
     }
+
+    /// One line per wrapped line, each between quotes, with escape codes as `\e`.
+    fn wrapped(cases: &[(usize, &str)]) -> String {
+        let show = |text: &str| format!("{text:?}").replace("\\u{1b}", "\\e");
+        cases
+            .iter()
+            .map(|(width, text)| {
+                let lines = wrap_styled_text(text, *width);
+                let lines: String = lines.iter().map(|l| format!("  {}\n", show(l))).collect();
+                format!("{width} {}\n{lines}", show(text))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn wrap_styled_text_breaks_plain_text_the_same() {
+        let text = "one two three four";
+        assert_snapshot!(wrapped(&[
+            (0, text),
+            (1, text),
+            (9, text),
+            (10, text),
+            (11, text),
+            (13, text),
+            (14, text),
+            (18, text),
+            (1000, text),
+            (0, ""),
+            (10, ""),
+            (10, "aaaaaaaaaa bbbbbbbbbb"),
+            (10, "aaaaaaaaaaa b"),
+            (10, "a bbbbbbbbbbbbbbbbbbbbbbbbb c"),
+            (10, "aaaaaaaaaaaa bbbbbbbbbbbb"),
+            (12, "https://a.b/c/d/e-f-g see"),
+        ]), @r#"
+        0 "one two three four"
+          "one two three four"
+        1 "one two three four"
+          "one two three four"
+        9 "one two three four"
+          "one two three four"
+        10 "one two three four"
+          "one two "
+          "three four"
+        11 "one two three four"
+          "one two "
+          "three four"
+        13 "one two three four"
+          "one two three"
+          " four"
+        14 "one two three four"
+          "one two three "
+          "four"
+        18 "one two three four"
+          "one two three four"
+        1000 "one two three four"
+          "one two three four"
+        0 ""
+          ""
+        10 ""
+          ""
+        10 "aaaaaaaaaa bbbbbbbbbb"
+          "aaaaaaaaaa"
+          " "
+          "bbbbbbbbbb"
+        10 "aaaaaaaaaaa b"
+          "aaaaaaaaaaa"
+          " b"
+        10 "a bbbbbbbbbbbbbbbbbbbbbbbbb c"
+          "a "
+          "bbbbbbbbbbbbbbbbbbbbbbbbb"
+          " c"
+        10 "aaaaaaaaaaaa bbbbbbbbbbbb"
+          "aaaaaaaaaaaa"
+          " "
+          "bbbbbbbbbbbb"
+        12 "https://a.b/c/d/e-f-g see"
+          "https://a.b/c/d/e-f-g"
+          " see"
+        "#);
+    }
+
+    #[test]
+    fn wrap_styled_text_keeps_spaces_tabs_and_new_lines_the_same() {
+        assert_snapshot!(wrapped(&[
+            (0, "   "),
+            (10, "   "),
+            (10, "            "),
+            (12, "  lead and trail  "),
+            (13, "    one two three"),
+            (14, "    one two three"),
+            (20, "            one two three"),
+            (10, "one   two     three"),
+            (10, "one two   "),
+            (10, "aaaaaaaaaa "),
+            (10, "aaaaaaaaaa          b"),
+            (10, "one\ttwo\tthree four"),
+            (12, "\tone two three"),
+            (10, "one two\nthree four five"),
+            (40, "one\n\ntwo\n"),
+            (40, "\none"),
+            (10, "one\r\ntwo three four"),
+            (12, "  one two\n  three four five"),
+            (10, "one\u{a0}two three four"),
+        ]), @r#"
+        0 "   "
+          "   "
+        10 "   "
+          "   "
+        10 "            "
+          "            "
+        12 "  lead and trail  "
+          "  lead and "
+          "  trail  "
+        13 "    one two three"
+          "    one two three"
+        14 "    one two three"
+          "    one two "
+          "    three"
+        20 "            one two three"
+          "            one two three"
+        10 "one   two     three"
+          "one   two "
+          "    three"
+        10 "one two   "
+          "one two   "
+        10 "aaaaaaaaaa "
+          "aaaaaaaaaa"
+          " "
+        10 "aaaaaaaaaa          b"
+          "aaaaaaaaaa"
+          "          "
+          "b"
+        10 "one\ttwo\tthree four"
+          "one\ttwo\tthree"
+          " four"
+        12 "\tone two three"
+          "\tone two "
+          "three"
+        10 "one two\nthree four five"
+          "one two"
+          "three four"
+          " five"
+        40 "one\n\ntwo\n"
+          "one"
+          ""
+          "two"
+        40 "\none"
+          ""
+          "one"
+        10 "one\r\ntwo three four"
+          "one"
+          "two three "
+          "four"
+        12 "  one two\n  three four five"
+          "  one two"
+          "    three "
+          "  four five"
+        10 "one\u{a0}two three four"
+          "one\u{a0}two "
+          "three four"
+        "#);
+    }
+
+    #[test]
+    fn wrap_styled_text_measures_wide_letters_the_same() {
+        assert_snapshot!(wrapped(&[
+            (10, "日本 日本 日本 日本"),
+            (11, "日本 日本 日本 日本"),
+            (10, "日本語日本語日本語 a"),
+            (10, "a 日本語日本語日本語"),
+            (10, "éé éé éé éé"),
+            (10, "e\u{301}e\u{301} e\u{301}e\u{301} e\u{301}e\u{301} e\u{301}e\u{301}"),
+            (10, "🎉 🎉 🎉 🎉 🎉"),
+            (10, "👩\u{200d}💻 one two three"),
+            (10, "⚠\u{fe0f} one two three"),
+            (10, "↕ ↑ ↓ … — ✓ ✗ ⊘"),
+        ]), @r#"
+        10 "日本 日本 日本 日本"
+          "日本 日本 "
+          "日本 日本"
+        11 "日本 日本 日本 日本"
+          "日本 日本 "
+          "日本 日本"
+        10 "日本語日本語日本語 a"
+          "日本語日本語日本語"
+          " a"
+        10 "a 日本語日本語日本語"
+          "a "
+          "日本語日本語日本語"
+        10 "éé éé éé éé"
+          "éé éé éé "
+          "éé"
+        10 "e\u{301}e\u{301} e\u{301}e\u{301} e\u{301}e\u{301} e\u{301}e\u{301}"
+          "e\u{301}e\u{301} e\u{301}e\u{301} e\u{301}e\u{301} "
+          "e\u{301}e\u{301}"
+        10 "🎉 🎉 🎉 🎉 🎉"
+          "🎉 🎉 🎉 "
+          "🎉 🎉"
+        10 "👩\u{200d}💻 one two three"
+          "👩\u{200d}💻 one two"
+          " three"
+        10 "⚠\u{fe0f} one two three"
+          "⚠\u{fe0f} one two"
+          " three"
+        10 "↕ ↑ ↓ … — ✓ ✗ ⊘"
+          "↕ ↑ ↓ … — "
+          "✓ ✗ ⊘"
+        "#);
+    }
+
+    #[test]
+    fn wrap_styled_text_carries_colours_and_dim_over_a_break_the_same() {
+        assert_snapshot!(wrapped(&[
+            (10, "\x1b[32mone two three four\x1b[0m end"),
+            (10, "one \x1b[32mtwo three\x1b[0m four five"),
+            (10, "\x1b[42mone two three four\x1b[0m end"),
+            (10, "\x1b[31;42mone two three four\x1b[0m end"),
+            (10, "\x1b[31m\x1b[42mone two three four\x1b[0m end"),
+            (10, "\x1b[92mone two three four\x1b[39m end now"),
+            (10, "\x1b[38;5;208mone two three four\x1b[0m end"),
+            (10, "\x1b[38;2;1;2;3mone two three four\x1b[0m end"),
+            (10, "\x1b[2mone two three four\x1b[0m end"),
+            (10, "\x1b[2m\x1b[32mone two three four\x1b[0m\x1b[2m end now\x1b[0m"),
+            (10, "\x1b[1mone two three four\x1b[0m end"),
+            (10, "\x1b[1mone two three four\x1b[22m end now"),
+            (10, "\x1b[4mone two three four\x1b[24m end now"),
+            (10, "\x1b[32mone two\x1b[0m three four"),
+            (10, "\x1b[32mone two \x1b[0mthree four"),
+            (10, "\x1b[32maaaaaaaaaaaaaa\x1b[0m bbb"),
+            (10, "\x1b[0m\x1b[0mone two three four"),
+            (12, "  \x1b[2mone two three four\x1b[0m"),
+            (12, "\x1b[2m  one two three four\x1b[0m"),
+            (10, "\x1b[32mone two\nthree four five\x1b[0m end"),
+            (10, "one two three \x1b["),
+        ]), @r#"
+        10 "\e[32mone two three four\e[0m end"
+          "\e[32mone two "
+          "\e[2m\e[32mthree four\e[0m"
+          " end"
+        10 "one \e[32mtwo three\e[0m four five"
+          "one \e[32mtwo "
+          "\e[2m\e[32mthree\e[0m four"
+          " five"
+        10 "\e[42mone two three four\e[0m end"
+          "\e[42mone two "
+          "\e[42mthree four\e[0m"
+          "\e[42m end"
+        10 "\e[31;42mone two three four\e[0m end"
+          "\e[31;42mone two "
+          "three four\e[0m"
+          " end"
+        10 "\e[31m\e[42mone two three four\e[0m end"
+          "\e[31m\e[42mone two "
+          "\e[2m\e[31m\e[42mthree four\e[0m"
+          "\e[42m end"
+        10 "\e[92mone two three four\e[39m end now"
+          "\e[92mone two "
+          "\e[92mthree four"
+          " end now"
+        10 "\e[38;5;208mone two three four\e[0m end"
+          "\e[38;5;208mone two "
+          "three four\e[0m"
+          " end"
+        10 "\e[38;2;1;2;3mone two three four\e[0m end"
+          "\e[38;2;1;2;3mone two "
+          "three four\e[0m"
+          " end"
+        10 "\e[2mone two three four\e[0m end"
+          "\e[2mone two "
+          "\e[2mthree four\e[0m"
+          " end"
+        10 "\e[2m\e[32mone two three four\e[0m\e[2m end now\e[0m"
+          "\e[2m\e[32mone two "
+          "\e[2m\e[32mthree four\e[0m\e[2m"
+          "\e[2m end now\e[0m"
+        10 "\e[1mone two three four\e[0m end"
+          "\e[1mone two "
+          "\e[1mthree four\e[0m"
+          " end"
+        10 "\e[1mone two three four\e[22m end now"
+          "\e[1mone two "
+          "\e[1mthree four\e[22m"
+          "\e[22m end now"
+        10 "\e[4mone two three four\e[24m end now"
+          "\e[4mone two "
+          "\e[4mthree four\e[24m"
+          "\e[24m end now"
+        10 "\e[32mone two\e[0m three four"
+          "\e[32mone two\e[0m "
+          "three four"
+        10 "\e[32mone two \e[0mthree four"
+          "\e[32mone two "
+          "\e[2m\e[32m\e[0mthree four"
+        10 "\e[32maaaaaaaaaaaaaa\e[0m bbb"
+          "\e[32maaaaaaaaaaaaaa\e[0m"
+          " bbb"
+        10 "\e[0m\e[0mone two three four"
+          "\e[0mone two "
+          "three four"
+        12 "  \e[2mone two three four\e[0m"
+          "  \e[2mone two "
+          "  \e[2mthree four\e[0m"
+        12 "\e[2m  one two three four\e[0m"
+          "\e[2m  one two "
+          "\e[2mthree four\e[0m"
+        10 "\e[32mone two\nthree four five\e[0m end"
+          "\e[32mone two"
+          "three four"
+          " five\e[0m end"
+        10 "one two three \e["
+          "one two "
+          "three \e["
+        "#);
+    }
+
+    #[test]
+    fn wrap_styled_text_carries_links_over_a_break_the_same() {
+        assert_snapshot!(wrapped(&[
+            (10, "\x1b]8;;https://a.b\x1b\\one two three\x1b]8;;\x1b\\ four five"),
+            (10, "\x1b]8;;https://a.b\x07one two three\x1b]8;;\x07 four five"),
+            (10, "see \x1b]8;;https://a.b\x1b\\link\x1b]8;;\x1b\\ or not at all"),
+            (10, "see \x1b]8;;https://a.b\x07link\x1b]8;;\x07 or not at all"),
+            (10, "\x1b[4m\x1b]8;;https://a.b\x07one two three\x1b]8;;\x07\x1b[24m four five"),
+        ]), @r#"
+        10 "\e]8;;https://a.b\e\\one two three\e]8;;\e\\ four five"
+          "\e]8;;https://a.b\e\\one two "
+          "three\e]8;;\e\\ four"
+          " five"
+        10 "\e]8;;https://a.b\u{7}one two three\e]8;;\u{7} four five"
+          "\e]8;;https://a.b\u{7}one two \e]8;;\u{7}"
+          "\e]8;;https://a.b\u{7}three\e]8;;\u{7} four"
+          " five"
+        10 "see \e]8;;https://a.b\e\\link\e]8;;\e\\ or not at all"
+          "see \e]8;;https://a.b\e\\link\e]8;;\e\\ "
+          "or not at "
+          "all"
+        10 "see \e]8;;https://a.b\u{7}link\e]8;;\u{7} or not at all"
+          "see \e]8;;https://a.b\u{7}link\e]8;;\u{7} "
+          "or not at "
+          "all"
+        10 "\e[4m\e]8;;https://a.b\u{7}one two three\e]8;;\u{7}\e[24m four five"
+          "\e[4m\e]8;;https://a.b\u{7}one two \e]8;;\u{7}"
+          "\e[4m\e]8;;https://a.b\u{7}three\e]8;;\u{7}\e[24m four"
+          "\e[24m five"
+        "#);
+    }
 }

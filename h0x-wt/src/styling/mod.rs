@@ -20,7 +20,8 @@ mod hyperlink;
 mod line;
 mod suggest;
 
-use ansi_str::AnsiStr;
+use std::borrow::Cow;
+
 use unicode_width::UnicodeWidthStr;
 
 // Re-exports from anstream (auto-detecting output)
@@ -139,6 +140,17 @@ const STATUSLINE_UI_RESERVED_COLUMNS: usize = 5;
 /// statusline-specific concern.
 pub fn terminal_width_for_statusline() -> Option<usize> {
     terminal_width().map(|w| w.saturating_sub(STATUSLINE_UI_RESERVED_COLUMNS))
+}
+
+/// Text without its ANSI escape codes.
+pub trait AnsiStrip {
+    fn ansi_strip(&self) -> Cow<'_, str>;
+}
+
+impl AnsiStrip for str {
+    fn ansi_strip(&self) -> Cow<'_, str> {
+        ansi_str::AnsiStr::ansi_strip(self)
+    }
 }
 
 /// Calculate visual width of a string, ignoring ANSI escape codes
@@ -818,5 +830,91 @@ cp -cR {{ repo_root }}/target/debug/.fingerprint {{ repo_root }}/target/debug/bu
             fix_dim_after_color_reset("\x1b[39m\x1b[1m"),
             "\x1b[39m\x1b[1m"
         );
+    }
+
+    #[test]
+    fn ansi_strip_leaves_the_same_plain_text() {
+        let cases = [
+            "",
+            "plain",
+            "é 日本 🎉 e\u{301}",
+            "one\ntwo\r\nthree\n",
+            "\u{1b}[31mred\u{1b}[0m",
+            "\u{1b}[1;38;5;208mbold\u{1b}[22m\u{1b}[39m",
+            "\u{1b}[38;2;1;2;3mtrue\u{1b}[m",
+            "\u{1b}[4:3mcurly\u{1b}[24m",
+            "\u{1b}[32mé\n日本\u{1b}[0m 🎉",
+            "\u{1b}[31m\u{1b}[0m",
+            "a\u{1b}[2Kb\u{1b}[1;1Hc\u{1b}[?25l",
+            "\u{1b}]8;;https://a.b/?x=1;2\u{1b}\\link\u{1b}]8;;\u{1b}\\ after",
+            "\u{1b}]8;;https://a.b\u{7}link\u{1b}]8;;\u{7} after",
+            "\u{1b}]8;id=1;https://a.b\u{1b}\\link\u{1b}]8;;\u{1b}\\",
+            "\u{1b}]0;title\u{7}text",
+            "a\tb",
+            "[31m is no code",
+        ];
+        let got = cases.map(|case| format!("{case:?} => {:?}", case.ansi_strip()));
+        assert_snapshot!(got.join("\n"), @r#"
+        "" => ""
+        "plain" => "plain"
+        "é 日本 🎉 e\u{301}" => "é 日本 🎉 e\u{301}"
+        "one\ntwo\r\nthree\n" => "one\ntwo\r\nthree\n"
+        "\u{1b}[31mred\u{1b}[0m" => "red"
+        "\u{1b}[1;38;5;208mbold\u{1b}[22m\u{1b}[39m" => "bold"
+        "\u{1b}[38;2;1;2;3mtrue\u{1b}[m" => "true"
+        "\u{1b}[4:3mcurly\u{1b}[24m" => "curly"
+        "\u{1b}[32mé\n日本\u{1b}[0m 🎉" => "é\n日本 🎉"
+        "\u{1b}[31m\u{1b}[0m" => ""
+        "a\u{1b}[2Kb\u{1b}[1;1Hc\u{1b}[?25l" => "abc"
+        "\u{1b}]8;;https://a.b/?x=1;2\u{1b}\\link\u{1b}]8;;\u{1b}\\ after" => "link after"
+        "\u{1b}]8;;https://a.b\u{7}link\u{1b}]8;;\u{7} after" => "link after"
+        "\u{1b}]8;id=1;https://a.b\u{1b}\\link\u{1b}]8;;\u{1b}\\" => "link"
+        "\u{1b}]0;title\u{7}text" => "text"
+        "a\tb" => "a\tb"
+        "[31m is no code" => "[31m is no code"
+        "#);
+    }
+
+    #[test]
+    fn ansi_strip_handles_cut_off_codes_the_same() {
+        let cases = [
+            "a\u{1b}",
+            "a\u{1b}[",
+            "a\u{1b}[3",
+            "a\u{1b}[31",
+            "a\u{1b}[31;",
+            "a\u{1b}]8;;",
+            "a\u{1b}]8;;https://a.b",
+            "a\u{1b}]8;;https://a.b\u{1b}",
+            "a\u{1b}[\u{1b}[31mb",
+            "a\u{1b}[31é",
+        ];
+        let got = cases.map(|case| format!("{case:?} => {:?}", case.ansi_strip()));
+        assert_snapshot!(got.join("\n"), @r#"
+        "a\u{1b}" => "a"
+        "a\u{1b}[" => "a"
+        "a\u{1b}[3" => "a"
+        "a\u{1b}[31" => "a"
+        "a\u{1b}[31;" => "a"
+        "a\u{1b}]8;;" => "a"
+        "a\u{1b}]8;;https://a.b" => "a"
+        "a\u{1b}]8;;https://a.b\u{1b}" => "a"
+        "a\u{1b}[\u{1b}[31mb" => "ab"
+        "a\u{1b}[31é" => "a"
+        "#);
+    }
+
+    #[test]
+    fn visual_width_counts_only_visible_columns() {
+        for (text, width) in [
+            ("", 0),
+            ("\u{1b}[31m\u{1b}[0m", 0),
+            ("\u{1b}[31mé\u{1b}[0m", 1),
+            ("\u{1b}[31m日本\u{1b}[0m 🎉", 7),
+            ("\u{1b}]8;;https://a.b\u{1b}\\link\u{1b}]8;;\u{1b}\\", 4),
+            ("\u{1b}]8;;https://a.b\u{7}link\u{1b}]8;;\u{7}", 4),
+        ] {
+            assert_eq!(visual_width(text), width, "{text:?}");
+        }
     }
 }

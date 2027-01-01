@@ -847,4 +847,126 @@ mod tests {
         // The empty suffix Unix carries strips nothing.
         assert_eq!(strip_suffix_ignoring_case("wt.exe", ""), "wt.exe");
     }
+
+    #[test]
+    fn test_sanitize_for_filename_keeps_the_same_names() {
+        let cases = [
+            "",
+            ".",
+            "..",
+            "...",
+            " ",
+            ". .",
+            ".hidden",
+            "..a",
+            "a/b",
+            r"a\b",
+            r"C:\Users\me\repo",
+            "//",
+            r#"<>:"\|?*/"#,
+            "CON",
+            "con",
+            "con.txt",
+            "con.tar.gz",
+            "con.",
+            "con ",
+            "con .txt",
+            "xcon",
+            "console",
+            "PRN",
+            "aux",
+            "NUL",
+            "COM0",
+            "COM1",
+            "COM9",
+            "COM10",
+            "lpt0",
+            "LPT5.log",
+            "LPT10",
+            "CON/x",
+            "name.",
+            "name ",
+            "name. . ",
+            " name",
+            "a b",
+            "a\0b",
+            "a\tb\nc\r",
+            "a\u{1f}b",
+            "a\u{7f}b",
+            "a\u{80}\u{9f}b",
+            "a\u{a0}b",
+            "é",
+            "e\u{301}",
+            "日本/語",
+            "🎉",
+            "-",
+            "a-",
+            "a--/",
+        ];
+        let got = cases.map(|case| format!("{case:?} => {:?}", sanitize_for_filename(case)));
+        insta::assert_snapshot!(got.join("\n"), @r#"
+        "" => "_empty-j7i"
+        "." => "-k3u"
+        ".." => "-7zt"
+        "..." => "-bsb"
+        " " => "-0z2"
+        ". ." => "-0y0"
+        ".hidden" => ".hidden"
+        "..a" => "..a"
+        "a/b" => "a-b-2qc"
+        "a\\b" => "a-b-xno"
+        "C:\\Users\\me\\repo" => "C--Users-me-repo-g3p"
+        "//" => "--gpa"
+        "<>:\"\\|?*/" => "---------s78"
+        "CON" => "-asj"
+        "con" => "-n56"
+        "con.txt" => "-71o"
+        "con.tar.gz" => "-2b2"
+        "con." => "-4ux"
+        "con " => "con-8t5"
+        "con .txt" => "con .txt"
+        "xcon" => "xcon"
+        "console" => "console"
+        "PRN" => "-y7c"
+        "aux" => "-av7"
+        "NUL" => "-cc7"
+        "COM0" => "-1fj"
+        "COM1" => "-12t"
+        "COM9" => "-4ua"
+        "COM10" => "COM10"
+        "lpt0" => "-q3r"
+        "LPT5.log" => "-x38"
+        "LPT10" => "LPT10"
+        "CON/x" => "CON-x-rl6"
+        "name." => "name-rn7"
+        "name " => "name-59d"
+        "name. . " => "name-1c4"
+        " name" => " name"
+        "a b" => "a b"
+        "a\0b" => "a-b-ntm"
+        "a\tb\nc\r" => "a-b-c-3uf"
+        "a\u{1f}b" => "a-b-gmi"
+        "a\u{7f}b" => "a\u{7f}b"
+        "a\u{80}\u{9f}b" => "a--b-s2k"
+        "a\u{a0}b" => "a\u{a0}b"
+        "é" => "é"
+        "e\u{301}" => "e\u{301}"
+        "日本/語" => "日本-語-1c4"
+        "🎉" => "🎉"
+        "-" => "-"
+        "a-" => "a-"
+        "a--/" => "a---pyt"
+        "#);
+    }
+
+    #[test]
+    fn test_sanitize_for_filename_does_not_cut_long_names() {
+        for letter in ["a", "é"] {
+            let long = letter.repeat(300);
+            assert_eq!(sanitize_for_filename(&long), long);
+            let changed = sanitize_for_filename(&format!("{long}/"));
+            assert!(changed.starts_with(&format!("{long}-")), "{changed}");
+            assert_eq!(changed.chars().count(), 304);
+        }
+    }
 }

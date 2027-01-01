@@ -252,4 +252,131 @@ mod tests {
         );
         assert!(!stale.exists(), "stale path should be moved away");
     }
+
+    #[test]
+    fn back_up_never_writes_over_what_already_has_the_name() {
+        for source_is_dir in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let source = temp.path().join("feature");
+            if source_is_dir {
+                std::fs::create_dir(&source).unwrap();
+                std::fs::write(source.join("inside"), "mine").unwrap();
+            } else {
+                std::fs::write(&source, "mine").unwrap();
+            }
+            std::fs::write(temp.path().join("feature.bak.S"), "file").unwrap();
+            std::fs::create_dir(temp.path().join("feature.bak.S-2")).unwrap();
+            std::fs::create_dir(temp.path().join("feature.bak.S-3")).unwrap();
+            std::fs::write(temp.path().join("feature.bak.S-3").join("keep"), "full").unwrap();
+            std::fs::write(temp.path().join("feature.bak.S-4"), "").unwrap();
+
+            let used = back_up_clobbered_path(&source, "S").unwrap();
+
+            assert_eq!(used, temp.path().join("feature.bak.S-5"));
+            assert!(!source.exists());
+            let moved = if source_is_dir {
+                used.join("inside")
+            } else {
+                used
+            };
+            assert_eq!(std::fs::read_to_string(moved).unwrap(), "mine");
+            let read = |name: &str| std::fs::read_to_string(temp.path().join(name)).unwrap();
+            assert_eq!(read("feature.bak.S"), "file");
+            assert_eq!(read("feature.bak.S-3/keep"), "full");
+            assert_eq!(read("feature.bak.S-4"), "");
+            assert!(temp.path().join("feature.bak.S-2").is_dir());
+        }
+    }
+
+    #[test]
+    fn back_up_counts_past_a_broken_link_and_moves_one_itself() {
+        let temp = tempfile::tempdir().unwrap();
+        let gone = temp.path().join("gone");
+        let link = |name: &str| {
+            let at = temp.path().join(name);
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&gone, &at).unwrap();
+            // A junction, unlike a symlink, needs no special rights.
+            #[cfg(windows)]
+            assert!(
+                std::process::Command::new("cmd")
+                    .args(["/c", "mklink", "/J"])
+                    .args([&at, &gone])
+                    .output()
+                    .unwrap()
+                    .status
+                    .success()
+            );
+            assert!(!at.exists() && at.symlink_metadata().is_ok());
+            at
+        };
+        let source = link("feature");
+        let taken = link("feature.bak.S");
+
+        let used = back_up_clobbered_path(&source, "S").unwrap();
+
+        assert_eq!(used, temp.path().join("feature.bak.S-2"));
+        assert!(source.symlink_metadata().is_err());
+        for path in [taken, used] {
+            assert!(std::fs::read_link(&path).unwrap().ends_with("gone"));
+        }
+    }
+
+    #[test]
+    fn back_up_handles_spaces_and_letters_beyond_ascii() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("my é 日本.txt");
+        std::fs::write(&source, "mine").unwrap();
+
+        let used = back_up_clobbered_path(&source, "S").unwrap();
+
+        assert_eq!(used, temp.path().join("my é 日本.txt.bak.S"));
+        assert_eq!(std::fs::read_to_string(used).unwrap(), "mine");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn back_up_reports_a_file_in_use_and_leaves_it() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("feature");
+        std::fs::write(&source, "mine").unwrap();
+        let in_use = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&source)
+            .unwrap();
+
+        let err = back_up_clobbered_path(&source, "S").unwrap_err();
+        drop(in_use);
+
+        assert!(err.to_string().contains("Failed to move"), "{err}");
+        assert_eq!(std::fs::read_to_string(&source).unwrap(), "mine");
+        assert!(!temp.path().join("feature.bak.S").exists());
+    }
+
+    #[test]
+    fn back_up_name_holds_the_utc_time() {
+        // `20250101-000000`, from the same clock as the ISO 8601 text.
+        let now = || {
+            let iso = h0x_wt::utils::now_iso8601();
+            iso.replace(['-', ':', 'Z'], "").replace('T', "-")
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("feature");
+        std::fs::create_dir(&source).unwrap();
+
+        let before = now();
+        let used = back_up_clobbered_path_now(&source).unwrap();
+        let after = now();
+
+        let name = used.file_name().unwrap().to_string_lossy().into_owned();
+        let stamp = name.strip_prefix("feature.bak.").unwrap();
+        assert_eq!(stamp.len(), before.len());
+        assert!(
+            (before.as_str()..=after.as_str()).contains(&stamp),
+            "{stamp}"
+        );
+    }
 }

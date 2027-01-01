@@ -970,6 +970,10 @@ fn unapproved_for_hook(
         .unapproved_project_commands(approvals, project_id)
 }
 
+fn parse_min_age(min_age: &str) -> anyhow::Result<Duration> {
+    humantime::parse_duration(min_age).context("Invalid --min-age duration")
+}
+
 /// Remove worktrees and branches integrated into the default branch.
 ///
 /// Handles four cases: live worktrees with branches (removed + branch deleted),
@@ -984,8 +988,7 @@ pub fn step_prune(
     foreground: bool,
     format: crate::cli::SwitchFormat,
 ) -> anyhow::Result<()> {
-    let min_age_duration =
-        humantime::parse_duration(min_age).context("Invalid --min-age duration")?;
+    let min_age_duration = parse_min_age(min_age)?;
 
     let repo = Repository::current()?;
     let config = UserConfig::load().context("Failed to load config")?;
@@ -1686,5 +1689,142 @@ mod tests {
         shared_stale.deletes_branch = false;
         assert_eq!(prune_summary(&[shared_worktree]), "1 worktree");
         assert_eq!(prune_summary(&[shared_stale]), "1 worktree");
+    }
+
+    #[test]
+    fn min_age_reads_the_same_values() {
+        let cases = [
+            "0",
+            "0s",
+            "1h",
+            "2d",
+            "1h 30m",
+            "1h30m",
+            " 1h  30 m ",
+            "1h1h",
+            "2weeks",
+            "1month",
+            "1M",
+            "1m",
+            "1y",
+            "500ms",
+            "7us",
+            "7µs",
+            "7ns",
+            "1.5h",
+            "0.25s",
+            "1 . 5 h",
+            "1 0s",
+            "18446744073709551615s",
+        ];
+        let got = cases.map(|case| format!("{case:?} => {:?}", parse_min_age(case).unwrap()));
+        insta::assert_snapshot!(got.join("\n"), @r#"
+        "0" => 0ns
+        "0s" => 0ns
+        "1h" => 3600s
+        "2d" => 172800s
+        "1h 30m" => 5400s
+        "1h30m" => 5400s
+        " 1h  30 m " => 5400s
+        "1h1h" => 7200s
+        "2weeks" => 1209600s
+        "1month" => 2630016s
+        "1M" => 2630016s
+        "1m" => 60s
+        "1y" => 31557600s
+        "500ms" => 500ms
+        "7us" => 7µs
+        "7µs" => 7µs
+        "7ns" => 7ns
+        "1.5h" => 5400s
+        "0.25s" => 250ms
+        "1 . 5 h" => 5400s
+        "1 0s" => 10s
+        "18446744073709551615s" => 18446744073709551615s
+        "#);
+    }
+
+    #[test]
+    fn min_age_knows_every_unit_name() {
+        let units = [
+            (1, "s sec secs second seconds"),
+            (60, "m min mins minute minutes"),
+            (3_600, "h hr hrs hour hours"),
+            (86_400, "d day days"),
+            (604_800, "w wk wks week weeks"),
+            (2_630_016, "M month months"),
+            (31_557_600, "y yr yrs year years"),
+        ];
+        for (secs, names) in units {
+            for name in names.split(' ') {
+                let got = parse_min_age(&format!("3{name}")).unwrap();
+                assert_eq!(got, Duration::from_secs(3 * secs), "{name}");
+            }
+        }
+        for (nanos, names) in [
+            (1, "ns nsec nanos"),
+            (1_000, "us µs usec"),
+            (1_000_000, "ms msec millis"),
+        ] {
+            for name in names.split(' ') {
+                let got = parse_min_age(&format!("3{name}")).unwrap();
+                assert_eq!(got, Duration::from_nanos(3 * nanos), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn min_age_refuses_the_same_values_with_the_same_words() {
+        let cases = [
+            "",
+            "   ",
+            "5",
+            "d",
+            "-1d",
+            "+1d",
+            "1x",
+            "1H",
+            "1 Day",
+            "1d-2h",
+            "1h 2",
+            "1,5h",
+            "1.h",
+            ".5h",
+            "0.5ns",
+            "1é",
+            "١h",
+            "18446744073709551616s",
+            "99999999999999999999y",
+            "9999999999999y",
+            "18446744073709551615s 1s",
+        ];
+        let got = cases.map(|case| {
+            let err = parse_min_age(case).unwrap_err();
+            assert_eq!(err.to_string(), "Invalid --min-age duration", "{case}");
+            format!("{case:?} => {}", err.root_cause())
+        });
+        insta::assert_snapshot!(got.join("\n"), @r#"
+        "" => value was empty
+        "   " => value was empty
+        "5" => time unit needed, for example 5sec or 5ms
+        "d" => expected number at 0
+        "-1d" => expected number at 0
+        "+1d" => expected number at 0
+        "1x" => unknown time unit "x", supported units: ns, us/µs, ms, sec, min, hours, days, weeks, months, years (and few variations)
+        "1H" => unknown time unit "H", supported units: ns, us/µs, ms, sec, min, hours, days, weeks, months, years (and few variations)
+        "1 Day" => unknown time unit "Day", supported units: ns, us/µs, ms, sec, min, hours, days, weeks, months, years (and few variations)
+        "1d-2h" => invalid character at 2
+        "1h 2" => time unit needed, for example 2sec or 2ms
+        "1,5h" => invalid character at 1
+        "1.h" => invalid character at 1
+        ".5h" => expected number at 0
+        "0.5ns" => number is too large or cannot be represented without a lack of precision (values below 1ns are not supported)
+        "1é" => invalid character at 1
+        "١h" => expected number at 0
+        "18446744073709551616s" => number is too large or cannot be represented without a lack of precision (values below 1ns are not supported)
+        "99999999999999999999y" => number is too large or cannot be represented without a lack of precision (values below 1ns are not supported)
+        "9999999999999y" => number is too large or cannot be represented without a lack of precision (values below 1ns are not supported)
+        "18446744073709551615s 1s" => number is too large or cannot be represented without a lack of precision (values below 1ns are not supported)
+        "#);
     }
 }

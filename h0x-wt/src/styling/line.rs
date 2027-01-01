@@ -349,4 +349,68 @@ mod tests {
         let s = StyledString::styled("test", style);
         assert_snapshot!(s.render(), @"[1mtest[0m");
     }
+
+    /// The cut keeps the escapes of the kept part and closes what it opened.
+    #[test]
+    fn truncate_visible_cuts_styled_text_the_same() {
+        let link = "\u{1b}]8;;https://a.b\u{1b}\\link text\u{1b}]8;;\u{1b}\\";
+        let cases = [
+            ("plain text".to_string(), 6),
+            ("\u{1b}[31mred text\u{1b}[0m".to_string(), 6),
+            ("\u{1b}[31mred\u{1b}[0m text".to_string(), 6),
+            ("\u{1b}[31mred\u{1b}[0m text".to_string(), 4),
+            (
+                "\u{1b}[1m\u{1b}[2m\u{1b}[3;4mmany styles\u{1b}[0m".to_string(),
+                6,
+            ),
+            ("\u{1b}[1;31;42mone code many\u{1b}[0m".to_string(), 6),
+            ("\u{1b}[38;5;208m256 colours\u{1b}[39m".to_string(), 6),
+            ("\u{1b}[38;2;1;2;3mtrue colour\u{1b}[39m".to_string(), 6),
+            ("\u{1b}[7minverse\u{1b}[27m then plain".to_string(), 10),
+            (
+                "\u{1b}[92mbright\u{1b}[0m\u{1b}[2m dim rest\u{1b}[0m".to_string(),
+                9,
+            ),
+            ("\u{1b}[31m日本語\u{1b}[0m".to_string(), 4),
+            ("\u{1b}[31m日本語\u{1b}[0m".to_string(), 5),
+            (link.to_string(), 6),
+            (format!("{link} and more"), 12),
+            (format!("\u{1b}[4m{link}\u{1b}[24m and more"), 6),
+        ];
+        let got = cases.map(|(text, width)| {
+            format!("{width} {text:?}\n   {:?}", truncate_visible(&text, width))
+        });
+        assert_snapshot!(got.join("\n"), @r#"
+        6 "plain text"
+           "plain…"
+        6 "\u{1b}[31mred text\u{1b}[0m"
+           "\u{1b}[31mred t\u{1b}[39m…\u{1b}[0m"
+        6 "\u{1b}[31mred\u{1b}[0m text"
+           "\u{1b}[31mred\u{1b}[0m t…\u{1b}[0m"
+        4 "\u{1b}[31mred\u{1b}[0m text"
+           "\u{1b}[31mred\u{1b}[0m…\u{1b}[0m"
+        6 "\u{1b}[1m\u{1b}[2m\u{1b}[3;4mmany styles\u{1b}[0m"
+           "\u{1b}[1m\u{1b}[2m\u{1b}[3;4mmany \u{1b}[22m\u{1b}[23m\u{1b}[24m…\u{1b}[0m"
+        6 "\u{1b}[1;31;42mone code many\u{1b}[0m"
+           "\u{1b}[1;31;42mone c\u{1b}[22m\u{1b}[39m\u{1b}[49m…\u{1b}[0m"
+        6 "\u{1b}[38;5;208m256 colours\u{1b}[39m"
+           "\u{1b}[38;5;208m256 c\u{1b}[39m…\u{1b}[0m"
+        6 "\u{1b}[38;2;1;2;3mtrue colour\u{1b}[39m"
+           "\u{1b}[38;2;1;2;3mtrue \u{1b}[39m…\u{1b}[0m"
+        10 "\u{1b}[7minverse\u{1b}[27m then plain"
+           "\u{1b}[7minverse\u{1b}[27m t…\u{1b}[0m"
+        9 "\u{1b}[92mbright\u{1b}[0m\u{1b}[2m dim rest\u{1b}[0m"
+           "\u{1b}[92mbright\u{1b}[0m\u{1b}[2m d\u{1b}[22m…\u{1b}[0m"
+        4 "\u{1b}[31m日本語\u{1b}[0m"
+           "\u{1b}[31m日\u{1b}[39m…\u{1b}[0m"
+        5 "\u{1b}[31m日本語\u{1b}[0m"
+           "\u{1b}[31m日本\u{1b}[39m…\u{1b}[0m"
+        6 "\u{1b}]8;;https://a.b\u{1b}\\link text\u{1b}]8;;\u{1b}\\"
+           "\u{1b}]8;;https://a.b\u{1b}\\link…\u{1b}[0m"
+        12 "\u{1b}]8;;https://a.b\u{1b}\\link text\u{1b}]8;;\u{1b}\\ and more"
+           "\u{1b}]8;;https://a.b\u{1b}\\link text\u{1b}]8;;\u{1b}\\ a…\u{1b}[0m"
+        6 "\u{1b}[4m\u{1b}]8;;https://a.b\u{1b}\\link text\u{1b}]8;;\u{1b}\\\u{1b}[24m and more"
+           "\u{1b}[4m\u{1b}]8;;https://a.b\u{1b}\\link \u{1b}[24m…\u{1b}[0m"
+        "#);
+    }
 }

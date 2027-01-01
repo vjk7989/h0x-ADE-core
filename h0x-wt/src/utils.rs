@@ -330,4 +330,40 @@ mod tests {
         let once = escape_controls("x\0y\x1bz").into_owned();
         assert_eq!(escape_controls(&once), once);
     }
+
+    #[test]
+    fn format_timestamp_iso8601_keeps_the_same_text() {
+        for (timestamp, expected) in [
+            (0, "1970-01-01T00:00:00Z"),
+            (-1, "1969-12-31T23:59:59Z"),
+            (951_782_400, "2000-02-29T00:00:00Z"),
+            (1_709_164_800, "2024-02-29T00:00:00Z"),
+            (1_735_689_599, "2024-12-31T23:59:59Z"),
+            (1_735_689_600, "2025-01-01T00:00:00Z"),
+            (2_147_483_648, "2038-01-19T03:14:08Z"),
+            (4_107_542_400, "2100-03-01T00:00:00Z"),
+            (253_402_214_400, "9999-12-31T00:00:00Z"),
+            (-62_135_596_800, "0001-01-01T00:00:00Z"),
+        ] {
+            assert_eq!(
+                format_timestamp_iso8601_opt(timestamp).as_deref(),
+                Some(expected)
+            );
+            if let Ok(timestamp) = u64::try_from(timestamp) {
+                assert_eq!(format_timestamp_iso8601(timestamp), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn format_timestamp_iso8601_refuses_the_smallest_and_largest_number() {
+        assert_eq!(format_timestamp_iso8601_opt(i64::MIN), None);
+        assert_eq!(format_timestamp_iso8601_opt(i64::MAX), None);
+        for timestamp in [i64::MAX as u64, u64::MAX] {
+            assert_eq!(
+                format_timestamp_iso8601(timestamp),
+                format!("invalid-timestamp({timestamp})")
+            );
+        }
+    }
 }

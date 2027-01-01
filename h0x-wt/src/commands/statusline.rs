@@ -1901,4 +1901,144 @@ mod tests {
         let ctx = ClaudeCodeContext::parse(json).expect("should parse");
         assert!(ctx.rate_limits.is_empty());
     }
+
+    /// Window bounds at a fixed offset from UTC. With the next helper, the only
+    /// place of the tests below that knows the date library.
+    fn bounds_at(resets_at: i64, window: i64, offset_secs: i32, fmt: ClockFormat) -> String {
+        let zone = chrono::FixedOffset::east_opt(offset_secs).unwrap();
+        format_window_bounds(resets_at, window, &zone, fmt)
+    }
+
+    /// Window bounds in Berlin in 2026: one hour ahead of UTC, two in summer.
+    fn bounds_in_berlin(resets_at: i64, window: i64, fmt: ClockFormat) -> String {
+        use chrono::{FixedOffset, MappedLocalTime, NaiveDate, NaiveDateTime};
+
+        #[derive(Clone)]
+        struct Berlin;
+        impl chrono::TimeZone for Berlin {
+            type Offset = FixedOffset;
+            fn from_offset(_: &FixedOffset) -> Self {
+                Self
+            }
+            fn offset_from_local_date(&self, _: &NaiveDate) -> MappedLocalTime<FixedOffset> {
+                unimplemented!()
+            }
+            fn offset_from_local_datetime(
+                &self,
+                _: &NaiveDateTime,
+            ) -> MappedLocalTime<FixedOffset> {
+                unimplemented!()
+            }
+            fn offset_from_utc_date(&self, _: &NaiveDate) -> FixedOffset {
+                unimplemented!()
+            }
+            fn offset_from_utc_datetime(&self, utc: &NaiveDateTime) -> FixedOffset {
+                let summer = (SUMMER_2026..WINTER_2026).contains(&utc.and_utc().timestamp());
+                FixedOffset::east_opt(if summer { 7_200 } else { 3_600 }).unwrap()
+            }
+        }
+        format_window_bounds(resets_at, window, &Berlin, fmt)
+    }
+
+    /// 2026-03-29 and 2026-10-25, 01:00 UTC: the clocks change in Berlin.
+    const SUMMER_2026: i64 = 1_774_746_000;
+    const WINTER_2026: i64 = 1_792_890_000;
+    /// 2026-05-23 (a Saturday) 00:00 UTC.
+    const SATURDAY: i64 = 1_779_494_400;
+
+    #[test]
+    fn window_bounds_write_every_kind_of_hour_the_same() {
+        let cases = [
+            (0, 0),
+            (0, 5),
+            (5, 0),
+            (9, 5),
+            (12, 0),
+            (12, 5),
+            (13, 0),
+            (23, 59),
+        ];
+        let got = cases.map(|(hour, minute)| {
+            let resets_at = SATURDAY + hour * 3_600 + minute * 60;
+            let all = [
+                (FIVE_HOUR_SECS, ClockFormat::H12),
+                (FIVE_HOUR_SECS, ClockFormat::H24),
+                (SEVEN_DAY_SECS, ClockFormat::H12),
+                (SEVEN_DAY_SECS, ClockFormat::H24),
+            ]
+            .map(|(window, fmt)| bounds_at(resets_at, window, 0, fmt));
+            format!("{hour:02}:{minute:02} => {}", all.join(" | "))
+        });
+        insta::assert_snapshot!(got.join("\n"), @"
+        00:00 => 7pm–12am | 19:00–00:00 | Sat–Sat 12am | Sat–Sat 00:00
+        00:05 => 7:05pm–12:05am | 19:05–00:05 | Sat–Sat 12:05am | Sat–Sat 00:05
+        05:00 => 12am–5am | 00:00–05:00 | Sat–Sat 5am | Sat–Sat 05:00
+        09:05 => 4:05am–9:05am | 04:05–09:05 | Sat–Sat 9:05am | Sat–Sat 09:05
+        12:00 => 7am–12pm | 07:00–12:00 | Sat–Sat 12pm | Sat–Sat 12:00
+        12:05 => 7:05am–12:05pm | 07:05–12:05 | Sat–Sat 12:05pm | Sat–Sat 12:05
+        13:00 => 8am–1pm | 08:00–13:00 | Sat–Sat 1pm | Sat–Sat 13:00
+        23:59 => 6:59pm–11:59pm | 18:59–23:59 | Sat–Sat 11:59pm | Sat–Sat 23:59
+        ");
+    }
+
+    #[test]
+    fn window_bounds_use_the_hour_and_weekday_of_the_time_zone() {
+        let hour = 3_600;
+        let cases = [-11 * hour, -hour / 2, 0, 5 * hour + hour / 2, 14 * hour];
+        let got = cases.map(|offset| {
+            let short = bounds_at(SATURDAY, FIVE_HOUR_SECS, offset, ClockFormat::H24);
+            let long = bounds_at(SATURDAY, SEVEN_DAY_SECS, offset, ClockFormat::H12);
+            format!("{offset} => {short} | {long}")
+        });
+        insta::assert_snapshot!(got.join("\n"), @"
+        -39600 => 08:00–13:00 | Fri–Fri 1pm
+        -1800 => 18:30–23:30 | Fri–Fri 11:30pm
+        0 => 19:00–00:00 | Sat–Sat 12am
+        19800 => 00:30–05:30 | Sat–Sat 5:30am
+        50400 => 09:00–14:00 | Sat–Sat 2pm
+        ");
+
+        let days = [0, 1, 2, 3, 4, 5, 6].map(|day| {
+            let resets_at = SATURDAY + day * 86_400 + 1;
+            bounds_at(resets_at, SEVEN_DAY_SECS - 86_400, 0, ClockFormat::H24)
+        });
+        insta::assert_snapshot!(days.join(", "), @"Sun–Sat 00:00, Mon–Sun 00:00, Tue–Mon 00:00, Wed–Tue 00:00, Thu–Wed 00:00, Fri–Thu 00:00, Sat–Fri 00:00");
+    }
+
+    #[test]
+    fn window_bounds_follow_the_change_to_summer_time_and_back() {
+        let got = [SUMMER_2026, WINTER_2026].map(|change| {
+            [-1, 0, 2 * 3_600, 86_400]
+                .map(|after| {
+                    let resets_at = change + after;
+                    let short = bounds_in_berlin(resets_at, FIVE_HOUR_SECS, ClockFormat::H24);
+                    let long = bounds_in_berlin(resets_at, SEVEN_DAY_SECS, ClockFormat::H12);
+                    format!("{after} => {short} | {long}")
+                })
+                .join("\n")
+        });
+        insta::assert_snapshot!(got.join("\n\n"), @"
+        -1 => 20:59–01:59 | Sun–Sun 1:59am
+        0 => 21:00–03:00 | Sun–Sun 3am
+        7200 => 23:00–05:00 | Sun–Sun 5am
+        86400 => 22:00–03:00 | Mon–Mon 3am
+
+        -1 => 21:59–02:59 | Sun–Sun 2:59am
+        0 => 22:00–02:00 | Sun–Sun 2am
+        7200 => 00:00–04:00 | Sun–Sun 4am
+        86400 => 21:00–02:00 | Mon–Mon 2am
+        ");
+    }
+
+    #[test]
+    fn window_bounds_show_something_for_times_no_calendar_holds() {
+        // A nonsense reset time from the host shows the time now, it does not crash.
+        for resets_at in [i64::MAX, i64::MIN + SEVEN_DAY_SECS, 9_000_000_000_000] {
+            for window in [FIVE_HOUR_SECS, SEVEN_DAY_SECS] {
+                for fmt in [ClockFormat::H12, ClockFormat::H24] {
+                    assert!(bounds_at(resets_at, window, 0, fmt).contains('\u{2013}'));
+                }
+            }
+        }
+    }
 }

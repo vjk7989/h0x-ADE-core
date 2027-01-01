@@ -2478,4 +2478,32 @@ mod tests {
         fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o644)).unwrap();
         assert!(found.unwrap().is_empty());
     }
+
+    #[test]
+    fn test_rc_file_lock_makes_a_second_writer_wait_until_the_file_is_closed() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let rc = dir.path().join(".zshrc");
+        fs::write(&rc, "").unwrap();
+
+        let locked = open_locked_rc_file(&rc).unwrap();
+        let contender = fs::File::open(&rc).unwrap();
+        assert!(matches!(
+            contender.try_lock(),
+            Err(fs::TryLockError::WouldBlock)
+        ));
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let second = std::thread::spawn(move || {
+            let file = open_locked_rc_file(&rc);
+            sender.send(()).unwrap();
+            file.map(drop)
+        });
+        let wait = std::time::Duration::from_millis(300);
+        assert!(receiver.recv_timeout(wait).is_err());
+        drop(locked);
+        receiver
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .unwrap();
+        second.join().unwrap().unwrap();
+    }
 }
