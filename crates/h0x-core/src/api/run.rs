@@ -145,7 +145,9 @@ fn ask_report(argv: &mut [String], cwd: &str, parent: &str) {
     let plain = matches!(agent.as_str(), "claude" | "codex" | "opencode" | "gemini" | "agy");
     if plain && is_task(task, cwd) && !task.contains("h0x-core send") {
         task.push_str(&format!(
-            " When this is done, or if you are stuck, report the result with h0x-core send {parent} 'RESULT'"
+            " When done or stuck, send one report with h0x-core send {parent} 'MESSAGE'. Its first line is DONE: or \
+             BLOCKED: plus one sentence. Then short lines: files, commit or branch, checks run and results, what is \
+             open or needed to go on. Put long text in a file and send its path."
         ));
     }
 }
@@ -1180,7 +1182,9 @@ mod tests {
             super::ask_report(&mut argv, cwd, parent);
             argv
         };
-        let added = " When this is done, or if you are stuck, report the result with h0x-core send t12 'RESULT'";
+        let added = " When done or stuck, send one report with h0x-core send t12 'MESSAGE'. Its first line is DONE: or \
+                     BLOCKED: plus one sentence. Then short lines: files, commit or branch, checks run and results, \
+                     what is open or needed to go on. Put long text in a file and send its path.";
         for task in
             ["fix the typo", "fix the typo\n", "first\r\nsecond\r\n", "a\tb", "fix é 文", "say \"hi\" & %PATH% \\"]
         {

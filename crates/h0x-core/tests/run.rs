@@ -347,7 +347,9 @@ fn a_background_task_asks_for_a_report_only_to_a_live_session_here_that_reported
     assert_eq!(get(&s, &ended)["reported"], true);
 
     let asked = format!(
-        "fix the typo When this is done, or if you are stuck, report the result with h0x-core send {parent} 'RESULT'"
+        "fix the typo When done or stuck, send one report with h0x-core send {parent} 'MESSAGE'. Its first line is DONE: \
+         or BLOCKED: plus one sentence. Then short lines: files, commit or branch, checks run and results, what is open \
+         or needed to go on. Put long text in a file and send its path."
     );
     for (agent, flag) in
         [("claude", ""), ("codex", ""), ("opencode", "[--prompt]"), ("gemini", "[-i]"), ("agy", "[-i]")]
@@ -358,7 +360,7 @@ fn a_background_task_asks_for_a_report_only_to_a_live_session_here_that_reported
         let got = std::fs::read_to_string(root.join(&t)).unwrap();
         assert!(got.ends_with(&format!("{flag}[{asked}]")), "{agent}: {got}");
         assert_eq!(got.matches("fix the typo").count(), 1, "{agent}: {got}");
-        assert_eq!(got.matches("report the result").count(), 1, "{agent}: {got}");
+        assert_eq!(got.matches("send one report").count(), 1, "{agent}: {got}");
         let argv =
             if flag.is_empty() { json!([agent, asked]) } else { json!([agent, &flag[1..flag.len() - 1], asked]) };
         assert_eq!(get(&s, &t)["argv"], argv);
