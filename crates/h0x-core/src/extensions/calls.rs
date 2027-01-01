@@ -2,7 +2,7 @@
 
 use super::decisions::{self, Action, Entry, Loaded, Reason};
 use super::plugins::{self, is_there, read_start};
-use super::{Found, Item, Kind, Places, Source, digest, launch, mcp, place_of};
+use super::{Found, Item, Kind, Places, Source, codex, digest, launch, mcp, place_of};
 use crate::skillscan::cache::{Color, Report, ReportFinding, color_of, last_report};
 use crate::skillscan::checks::{check_skill, pipes_remote_script};
 use schemars::JsonSchema;
@@ -25,6 +25,8 @@ pub struct ExtensionList {
     pub state: String,
     pub error: Option<String>,
     pub blocks: Option<u64>,
+    /// Whose starts are checked.
+    pub agents: Vec<&'static str>,
     pub allowed: ExtensionCounts,
     /// Allowed items nobody has looked at.
     pub unreviewed: usize,
@@ -56,6 +58,8 @@ pub struct ExtensionItem {
     pub name: String,
     pub place: String,
     pub project: bool,
+    /// `Claude Code`, `Codex` or `Claude Code and Codex`.
+    pub agent: String,
     /// What `allow` takes; none when the item couldn't be checked or is not on hold.
     pub digest: Option<String>,
     /// `new`, `changed`, `flagged` or `unchecked`; none when it is not on hold.
@@ -76,6 +80,8 @@ pub struct ExtensionLimited {
     pub name: String,
     pub place: String,
     pub project: bool,
+    /// `Claude Code`, `Codex` or `Claude Code and Codex`.
+    pub agent: String,
     pub tools: Vec<String>,
     /// Tools that were stopped and not decided, the newest last.
     pub asked: Vec<String>,
@@ -111,6 +117,8 @@ pub struct ExtensionDecision {
     pub kind: Kind,
     pub name: String,
     pub place: String,
+    /// `Claude Code`, `Codex` or `Claude Code and Codex`.
+    pub agent: String,
     /// `allowed` or `blocked`.
     pub action: String,
     /// Unix seconds.
@@ -166,6 +174,7 @@ pub fn list(state: &Path, config: &Path) -> ExtensionList {
         state: "ok".into(),
         error: None,
         blocks: Some(0),
+        agents: vec!["Claude Code", "Codex"],
         allowed: ExtensionCounts::default(),
         unreviewed: 0,
         held: Vec::new(),
@@ -209,6 +218,7 @@ pub fn list(state: &Path, config: &Path) -> ExtensionList {
                 kind: entry.kind,
                 name: entry.name.clone(),
                 place: entry.place.clone(),
+                agent: entry.agent.name().into(),
                 action: if entry.blocked { "blocked" } else { "allowed" }.into(),
                 time: entry.decided,
                 undo: true,
@@ -233,6 +243,7 @@ pub fn list(state: &Path, config: &Path) -> ExtensionList {
                     name: entry.name.clone(),
                     place: entry.place.clone(),
                     project: entry.project,
+                    agent: entry.agent.name().into(),
                     tools: tools.iter().cloned().collect(),
                     asked: entry.asked.clone(),
                     digest: digest.clone(),
@@ -255,6 +266,7 @@ fn row(key: &str, entry: &Entry, time: u64) -> ExtensionItem {
         name: entry.name.clone(),
         place: entry.place.clone(),
         project: entry.project,
+        agent: entry.agent.name().into(),
         digest: held.and_then(|h| h.digest.clone()),
         reason: held.map(|h| h.reason),
         detail: held.map(|h| h.detail.clone()).unwrap_or_default(),
@@ -265,7 +277,7 @@ fn row(key: &str, entry: &Entry, time: u64) -> ExtensionItem {
     }
 }
 
-/// The first run, and "check again": everything Claude Code would load for this person.
+/// The first run, and "check again": everything Claude Code or Codex would load for this person.
 pub fn start(state: &Path) -> Result<ExtensionStartResult, String> {
     let found = find_all(&personal_places()?);
     let reported: HashMap<String, String> = last_report(state)
@@ -280,7 +292,7 @@ pub fn start(state: &Path) -> Result<ExtensionStartResult, String> {
         .into_iter()
         .filter(|item| keys.insert(item.key()))
         .map(|item| {
-            let digest = digest::of(&item.source);
+            let digest = codex::digest_of(&item, None);
             let red = looks_red(&item, &reported);
             (item, digest, red)
         })
@@ -304,11 +316,12 @@ pub fn personal_places() -> Result<Places, String> {
     Ok(launch::places_from(&[], home.clone(), config_dir, plugin_root, home))
 }
 
-/// Everything Claude Code would load for this person, the projects its files name included.
+/// Everything Claude Code or Codex would load for this person, the projects their files name included.
 pub(super) fn find_all(places: &Places) -> Found {
     let mut found = super::find(places);
     mcp::local(places, &mut found);
     project_plugins(places, &mut found);
+    codex::find_all(places, &mut found);
     found
 }
 

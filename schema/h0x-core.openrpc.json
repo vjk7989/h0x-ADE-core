@@ -446,6 +446,10 @@
             "description": "`allowed` or `blocked`.",
             "type": "string"
           },
+          "agent": {
+            "description": "`Claude Code`, `Codex` or `Claude Code and Codex`.",
+            "type": "string"
+          },
           "key": {
             "type": "string"
           },
@@ -474,6 +478,7 @@
           "kind",
           "name",
           "place",
+          "agent",
           "action",
           "time",
           "undo"
@@ -482,6 +487,10 @@
       },
       "ExtensionItem": {
         "properties": {
+          "agent": {
+            "description": "`Claude Code`, `Codex` or `Claude Code and Codex`.",
+            "type": "string"
+          },
           "changed": {
             "items": {
               "type": "string"
@@ -543,6 +552,7 @@
           "name",
           "place",
           "project",
+          "agent",
           "detail",
           "changed",
           "time",
@@ -568,6 +578,10 @@
       },
       "ExtensionLimited": {
         "properties": {
+          "agent": {
+            "description": "`Claude Code`, `Codex` or `Claude Code and Codex`.",
+            "type": "string"
+          },
           "asked": {
             "description": "Tools that were stopped and not decided, the newest last.",
             "items": {
@@ -603,6 +617,7 @@
           "name",
           "place",
           "project",
+          "agent",
           "tools",
           "asked",
           "digest"
@@ -655,6 +670,13 @@
       },
       "ExtensionList": {
         "properties": {
+          "agents": {
+            "description": "Whose starts are checked.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "allowed": {
             "$ref": "#/components/schemas/ExtensionCounts"
           },
@@ -725,6 +747,7 @@
         "required": [
           "on",
           "state",
+          "agents",
           "allowed",
           "unreviewed",
           "held",

@@ -6,13 +6,14 @@
 //! Claude gets HyperOx's hooks as `--settings`, merged into the person's own when they gave one, and
 //! Codex a `notify` program unless they have their own, and, in a terminal without a parent, how to
 //! open more sessions as `developer_instructions` unless they have their own (Claude is told by its
-//! session hook). Claude's `--settings` of ours also gets Pavii Memory's hooks when the terminal's
+//! session hook). With `extension_hold` on, Codex gets `-c` flags that switch off what is not allowed
+//! (`extensions::codex`). Claude's `--settings` of ours also gets Pavii Memory's hooks when the terminal's
 //! environment asks for them. With the `guard` setting on or watch,
 //! Claude's `--settings` also gets the security guard's hook; the first Claude launch after that
 //! setting was switched off says so once. With `extension_hold` on, Claude starts with what is not
 //! allowed switched off (`extensions::launch`). Anywhere else it runs the agent unchanged.
 
-use crate::extensions::{Launch, Places, launch as holding};
+use crate::extensions::{Launch, Places, codex, launch as holding};
 use crate::paths::Paths;
 use serde_json::{Map, Value, json};
 use std::cell::OnceCell;
@@ -137,7 +138,7 @@ fn codex_notify(args: &[OsString], codex_home: Option<&Path>, exe: Option<&OsStr
 }
 
 /// The values given to the option `short` / `long` before any `--`, in every spelling.
-fn option_values(args: &[OsString], short: &str, long: &str) -> Vec<String> {
+pub(crate) fn option_values(args: &[OsString], short: &str, long: &str) -> Vec<String> {
     let mut words = args.iter().map(|a| a.to_string_lossy()).take_while(|a| a != "--");
     let mut values = Vec::new();
     while let Some(word) = words.next() {
@@ -214,7 +215,7 @@ fn codex_hint(
 }
 
 /// Codex's machine-wide config file.
-fn system_codex_config() -> PathBuf {
+pub(crate) fn system_codex_config() -> PathBuf {
     if cfg!(windows) {
         let data = std::env::var_os("ProgramData").unwrap_or_else(|| "C:/ProgramData".into());
         PathBuf::from(data).join("OpenAI").join("Codex").join("config.toml")
@@ -339,10 +340,31 @@ pub fn run(name: &str, mut args: Vec<OsString>) -> i32 {
                 let system = system_codex_config();
                 flags.extend(codex_hint(&args, home.as_deref(), &system, cwd.as_deref(), hint));
             }
-            args.splice(0..0, flags.iter().cloned());
+            let paths = Paths::from_env().ok().filter(|p| !codex::loads_nothing(&args) && holding::on(&p.config));
+            held = paths.is_some();
+            let off = match paths.map(|paths| codex::hold(&args, &paths.state)).transpose() {
+                Ok(off) => off.unwrap_or_default(),
+                Err(line) => {
+                    eprintln!("{line}");
+                    return 1;
+                }
+            };
+            // Before the person's own: a later `-c mcp_servers={…}` would replace theirs.
+            args.splice(0..0, flags.iter().chain(&off).cloned());
             // Windows limits the whole line: the hint is what goes when it does not fit.
             if cfg!(windows) && flags.len() > ours && !fits_command_line(&real, &args) {
                 args.drain(ours..flags.len());
+                flags.truncate(ours);
+            }
+            // Then `notify`: what is on hold matters more.
+            if !off.is_empty() {
+                if cfg!(windows) && !fits_command_line(&real, &args) {
+                    args.drain(..flags.len());
+                }
+                if let Err(line) = codex::fits(&real, &args) {
+                    eprintln!("{line}");
+                    return 1;
+                }
             }
         }
     }

@@ -2,7 +2,7 @@
 
 use super::decisions::{self, Action, Line, Loaded, Reason, Store};
 use super::plugins::read_start;
-use super::{Item, Kind, Places, Source, UNSEEN, calls, digest, key_of};
+use super::{Item, Kind, Places, Source, UNSEEN, calls, codex, digest, key_of};
 use crate::bridge::redact;
 use crate::skillscan::checks::{check_skill, pipes_remote_script};
 use crate::skillscan::utc_stamp;
@@ -78,23 +78,34 @@ pub(super) fn below(root: &Path) -> Result<Vec<Below>, String> {
     Ok(found)
 }
 
-/// The items Claude Code would load now, from this person's setup and the project folders in `places`.
+/// The items Claude Code or Codex would load now, from this person's setup and the project folders in `places`.
 pub(super) fn find_again<'a>(person: &Places, places: impl Iterator<Item = &'a str>) -> Vec<Item> {
     let folders: BTreeSet<&str> = places
         .filter_map(|place| {
-            // `<file>.json from <folder>` is a server whose files depend on where it is started.
+            // `<file> from <folder>` is a server whose files depend on where it is started.
             place
                 .split_once(".json from ")
+                .or_else(|| place.split_once(".toml from "))
                 .map(|(_, folder)| folder)
                 .or_else(|| place.strip_suffix("/.mcp.json"))
-                .or_else(|| place.rsplit_once("/.claude/").map(|(folder, _)| folder))
+                .or_else(|| place.strip_suffix("/.codex/config.toml"))
+                .or_else(|| {
+                    let below = ["/.claude/", "/.agents/skills/", "/.codex/skills/"];
+                    // The innermost one: a worktree can be inside a `.claude` folder.
+                    below
+                        .iter()
+                        .filter_map(|part| place.rsplit_once(part))
+                        .map(|(folder, _)| folder)
+                        .max_by_key(|f| f.len())
+                })
         })
         .collect();
-    let mut items = calls::find_all(person).items;
+    let mut found = calls::find_all(person);
     for folder in folders {
-        items.extend(super::find(&Places { cwd: folder.into(), ..person.clone() }).items);
+        found.items.extend(super::find(&Places { cwd: folder.into(), ..person.clone() }).items);
+        codex::find_in(person, Path::new(folder), &mut found);
     }
-    items
+    found.items
 }
 
 pub fn write(state: &Path, places: &Places, params: &ExtensionReportParams) -> Result<ExtensionReportResult, String> {
@@ -573,7 +584,7 @@ fn html(places: &Places, store: Option<&Store>, app_version: &str) -> String {
         );
         row(&mut out, "Name", &redact(name));
         row(&mut out, "Kind", kind_name(*kind));
-        row(&mut out, "Agent", "Claude Code");
+        row(&mut out, "Agent", entry.map(|e| e.agent).unwrap_or_default().name());
         let scope = match entry.map(|e| e.project) {
             Some(true) => "project",
             Some(false) => "personal",

@@ -1,9 +1,10 @@
-//! Skills, plugins and MCP servers that Claude Code would load: finding them and telling whether
-//! their contents are still the ones the person allowed. Reads files only; starts nothing.
+//! Skills, plugins and MCP servers that Claude Code or Codex would load: finding them and telling
+//! whether their contents are still the ones the person allowed. Reads files only; starts nothing.
 
 pub mod calls;
 pub mod check;
 pub mod clean;
+pub mod codex;
 pub mod decisions;
 pub mod digest;
 pub mod launch;
@@ -29,6 +30,34 @@ pub enum Kind {
     Skill,
     Plugin,
     Mcp,
+}
+
+/// Which agent loads an item.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Agent {
+    #[default]
+    Claude,
+    Codex,
+    Both,
+}
+
+impl Agent {
+    pub fn name(self) -> &'static str {
+        match self {
+            Agent::Claude => "Claude Code",
+            Agent::Codex => "Codex",
+            Agent::Both => "Claude Code and Codex",
+        }
+    }
+
+    pub fn is_claude(&self) -> bool {
+        *self == Agent::Claude
+    }
+
+    pub fn with(self, other: Agent) -> Agent {
+        if self == other { self } else { Agent::Both }
+    }
 }
 
 /// Where one launch of Claude Code looks. The launcher fills it in and hands it to the hook.
@@ -93,6 +122,8 @@ pub struct Names {
     pub plugins: Vec<String>,
     /// Entries of `deniedMcpServers`.
     pub servers: Vec<serde_json::Value>,
+    /// There if Codex loads the item.
+    pub codex: Option<codex::Loads>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -111,6 +142,14 @@ impl Item {
     /// The same item at the same place, whatever its contents.
     pub fn key(&self) -> String {
         key_of(self.kind, &self.place, &self.name)
+    }
+
+    pub fn agent(&self) -> Agent {
+        match &self.names.codex {
+            None => Agent::Claude,
+            Some(codex) if codex.only => Agent::Codex,
+            Some(_) => Agent::Both,
+        }
     }
 }
 
@@ -193,39 +232,8 @@ fn home() -> Option<PathBuf> {
 }
 
 pub fn look(places: &Places, state: &std::path::Path, limit: Option<Duration>) -> Seen {
-    let found = find(places);
-    let loaded = decisions::load(state);
-    let deadline = limit.map(|limit| Instant::now() + limit);
-    let next = AtomicUsize::new(0);
-    // Each reader takes the next item, so one huge item holds up only its own reader.
-    let read = || {
-        let mut read = Vec::new();
-        loop {
-            let at = next.fetch_add(1, Ordering::Relaxed);
-            let Some(item) = found.items.get(at) else { break read };
-            // Blocked whatever it holds.
-            let digest = if decisions::blocked(&loaded, item) {
-                Err(String::new())
-            } else {
-                digest::of_until(&item.source, deadline)
-            };
-            read.push((at, digest));
-        }
-    };
-    let mut digests: Vec<_> = std::thread::scope(|scope| {
-        let readers: Vec<_> = (0..READERS.min(found.items.len())).map(|_| scope.spawn(read)).collect();
-        readers.into_iter().flat_map(|r| r.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))).collect()
-    });
-    digests.sort_by_key(|(at, _)| *at);
-    let mut items: Vec<Looked> = found
-        .items
-        .into_iter()
-        .zip(digests)
-        .map(|(item, (_, digest))| {
-            let verdict = decisions::verdict(&loaded, &item, &digest);
-            Looked { item, digest, verdict }
-        })
-        .collect();
+    let mut seen = judge(find(places), state, limit);
+    let items = &mut seen.items;
     // A name that an allowed item takes first is not switched off for one that may not run.
     let allowed: Vec<&Item> =
         items.iter().filter(|l| l.verdict == decisions::Verdict::Allowed).map(|l| &l.item).collect();
@@ -239,5 +247,39 @@ pub fn look(places: &Places, state: &std::path::Path, limit: Option<Duration>) -
     for (looked, hidden) in items.iter_mut().zip(hidden) {
         looked.item.names.skills.retain(|name| !hidden.contains(name));
     }
+    seen
+}
+
+/// Each item of `found` with its contents now and its verdict.
+fn judge(found: Found, state: &std::path::Path, limit: Option<Duration>) -> Seen {
+    let loaded = decisions::load(state);
+    let deadline = limit.map(|limit| Instant::now() + limit);
+    let next = AtomicUsize::new(0);
+    // Each reader takes the next item, so one huge item holds up only its own reader.
+    let read = || {
+        let mut read = Vec::new();
+        loop {
+            let at = next.fetch_add(1, Ordering::Relaxed);
+            let Some(item) = found.items.get(at) else { break read };
+            // Blocked whatever it holds.
+            let digest =
+                if decisions::blocked(&loaded, item) { Err(String::new()) } else { codex::digest_of(item, deadline) };
+            read.push((at, digest));
+        }
+    };
+    let mut digests: Vec<_> = std::thread::scope(|scope| {
+        let readers: Vec<_> = (0..READERS.min(found.items.len())).map(|_| scope.spawn(read)).collect();
+        readers.into_iter().flat_map(|r| r.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))).collect()
+    });
+    digests.sort_by_key(|(at, _)| *at);
+    let items: Vec<Looked> = found
+        .items
+        .into_iter()
+        .zip(digests)
+        .map(|(item, (_, digest))| {
+            let verdict = decisions::verdict(&loaded, &item, &digest);
+            Looked { item, digest, verdict }
+        })
+        .collect();
     Seen { items, loaded, notes: found.notes, servers_unknown: found.servers_unknown }
 }

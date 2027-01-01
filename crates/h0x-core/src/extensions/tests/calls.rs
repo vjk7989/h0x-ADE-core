@@ -72,8 +72,8 @@ fn held_blocked_and_recent_items_are_in_their_own_lists_newest_first() {
     assert_eq!(all["allowed"], json!({"skills": 1, "plugins": 0, "servers": 0}));
     assert_eq!(all["recent"], json!([]), "the first run is no decision to undo");
     let key = server("a").key();
-    let row = json!({"key": key, "kind": "mcp", "name": "a", "place": "servers.json", "project": true, "digest": digests[0],
-        "reason": "new", "detail": "", "changed": [], "time": 200, "stops": 0, "undo": false});
+    let row = json!({"key": key, "kind": "mcp", "name": "a", "place": "servers.json", "project": true,
+        "agent": "Claude Code", "digest": digests[0], "reason": "new", "detail": "", "changed": [], "time": 200, "stops": 0, "undo": false});
     assert_eq!(all["held"][2], row);
     let line = json!({"time": 250, "kind": "mcp", "name": "c", "place": "servers.json", "reason": "new",
         "action": "held", "digest": digests[2]});

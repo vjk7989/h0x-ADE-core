@@ -1,7 +1,7 @@
 //! What the person allowed, blocked and has on hold, kept in `<state>/extensions.json`.
 
 use super::digest::{self, Digest};
-use super::{Item, Kind, UNSEEN};
+use super::{Agent, Item, Kind, UNSEEN};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, TryLockError};
@@ -81,6 +81,9 @@ pub struct Entry {
     /// Tools that were stopped and not decided, the newest last.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub asked: Vec<String>,
+    /// Which agent loads it.
+    #[serde(default, skip_serializing_if = "Agent::is_claude")]
+    pub agent: Agent,
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
@@ -211,6 +214,18 @@ pub fn hold(
     })
 }
 
+/// Each entry in `found` is loaded by that agent too.
+pub fn add_agents(state: &Path, found: &[(String, Agent)]) -> Result<(), String> {
+    change(state, |store| {
+        for (key, agent) in found {
+            if let Some(entry) = store.entries.get_mut(key) {
+                entry.agent = entry.agent.with(*agent);
+            }
+        }
+        Ok(())
+    })
+}
+
 /// A use that was stopped.
 pub fn stop(
     state: &Path,
@@ -317,6 +332,9 @@ pub fn start(
             Kind::Mcp => summary.servers += 1,
         }
         let key = item.key();
+        if let Some(entry) = store.entries.get_mut(&key) {
+            entry.agent = entry.agent.with(item.agent());
+        }
         // Its allowed contents are back.
         if let Some(entry) = store.entries.get_mut(&key)
             && let Ok(digest) = digest
@@ -401,6 +419,10 @@ pub fn allow_limited(state: &Path, items: &[(String, String)], tools_only: &[Str
             let entry = store.entries.get_mut(key).ok_or_else(|| unknown(key))?;
             if entry.kind != Kind::Mcp {
                 return Err(format!("\"{}\" is not an MCP server: it has no tools to list", entry.name));
+            }
+            // Nothing checks the calls of Codex against a list.
+            if !entry.agent.is_claude() {
+                return Err(format!("\"{}\" is used by Codex, which can't be limited to a tool list", entry.name));
             }
             entry.tools.get_or_insert_default();
         }
@@ -495,6 +517,7 @@ fn record(
     now: u64,
 ) -> bool {
     let entry = store.entries.entry(item.key()).or_insert_with(|| fresh(item));
+    entry.agent = entry.agent.with(item.agent());
     let version = digest.as_ref().ok().map(|d| &d.value);
     if entry
         .held
@@ -539,6 +562,7 @@ fn fresh(item: &Item) -> Entry {
         decided: 0,
         tools: None,
         asked: Vec::new(),
+        agent: item.agent(),
     }
 }
 

@@ -173,7 +173,7 @@ fn args(entry: &Map<String, Value>) -> impl Iterator<Item = &str> {
 
 /// The entry with only the names of `env` and `headers`, and the values that load code. Keys
 /// come out sorted: `serde_json` keeps its objects ordered by key.
-fn fingerprint_text(entry: &Map<String, Value>) -> String {
+pub(super) fn fingerprint_text(entry: &Map<String, Value>) -> String {
     let mut kept = entry.clone();
     for key in ["env", "headers"] {
         if let Some(value) = kept.get_mut(key) {
@@ -320,7 +320,7 @@ fn arguments<'a>(program: &str, rest: &'a [String]) -> Vec<(&'a str, Takes)> {
 
 /// The files and folders that `command`, `args` and `headersHelper` name, and whether any of them
 /// depends on the start folder.
-fn files(places: &Places, cwd: &Path, entry: &Map<String, Value>) -> (Vec<PathBuf>, bool) {
+pub(super) fn files(places: &Places, cwd: &Path, entry: &Map<String, Value>) -> (Vec<PathBuf>, bool) {
     // The paths are part of the fingerprint: the same through a link.
     let cwd = &PathBuf::from(place_of(cwd));
     let mut run: Vec<String> = Vec::new();

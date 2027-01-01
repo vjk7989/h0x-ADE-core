@@ -3,7 +3,7 @@
 
 use super::decisions::{self, Loaded, Reason, Verdict};
 use super::digest::{self, Digest};
-use super::{Item, Kind, Names, Places, Seen, place_of};
+use super::{Item, Kind, Names, Places, Seen, codex, place_of};
 use crate::shim::{
     ANCHORED, TOO_LONG, add_once, anchored_at_the_file, fits_command_line, last_settings, put_settings,
     without_controls,
@@ -116,6 +116,8 @@ pub fn record(state: &Path, seen: &Seen, now: u64) -> Option<String> {
         Loaded::Ready(store) => store,
     };
     let (mut held, mut back, mut late) = (Vec::new(), Vec::new(), Vec::new());
+    // Allowed entries that another agent turns out to load too.
+    let mut wider = Vec::new();
     for looked in &seen.items {
         // Nothing to decide, so not put on hold.
         if matches!(&looked.digest, Err(why) if why == digest::LATE) {
@@ -126,7 +128,11 @@ pub fn record(state: &Path, seen: &Seen, now: u64) -> Option<String> {
             Verdict::Held(reason) => held.push((&looked.item, &looked.digest, reason)),
             Verdict::Allowed => {
                 let key = looked.item.key();
-                if store.entries.get(&key).is_some_and(|e| e.held.is_some()) {
+                let Some(entry) = store.entries.get(&key) else { continue };
+                if entry.agent.with(looked.item.agent()) != entry.agent {
+                    wider.push((key.clone(), looked.item.agent()));
+                }
+                if entry.held.is_some() {
                     back.push(key);
                 }
             }
@@ -138,6 +144,10 @@ pub fn record(state: &Path, seen: &Seen, now: u64) -> Option<String> {
     if !held.is_empty() || !back.is_empty() {
         said = match decisions::hold(state, &held, &back, now) {
             Ok(new) => {
+                // Written only when a start saves anyway. Only the label: a failure costs nothing.
+                if !wider.is_empty() {
+                    let _ = decisions::add_agents(state, &wider);
+                }
                 held.retain(|(item, ..)| new.contains(&item.key()));
                 held_line(&held, &allowed, "")
             }
@@ -167,7 +177,8 @@ fn late_line(late: &[&Item]) -> Option<String> {
     if late.len() > NAMES_SHOWN {
         names += &format!(" and {} more", late.len() - NAMES_SHOWN);
     }
-    Some(format!("Hyper-0x: not checked in time, so off in this session: {names}. Start Claude again to check them."))
+    let agent = if late[0].names.codex.is_some() { "Codex" } else { "Claude" };
+    Some(format!("Hyper-0x: not checked in time, so off in this session: {names}. Start {agent} again to check them."))
 }
 
 fn held_line(held: &[HeldItem], allowed: &[&Item], tail: &str) -> Option<String> {
@@ -186,7 +197,9 @@ fn held_line(held: &[HeldItem], allowed: &[&Item], tail: &str) -> Option<String>
                 Reason::Tool => "a tool is not allowed",
             };
             // Switching a name off takes every skill of that name with it.
-            let shared = allowed.iter().any(|other| other.names.skills.iter().any(|n| item.names.skills.contains(n)));
+            let shared = allowed.iter().any(|other| {
+                other.names.skills.iter().any(|n| item.names.skills.contains(n)) || codex::same_server(other, item)
+            });
             let also = if shared { "; your allowed one of that name is off too" } else { "" };
             format!("{} ({why}{also})", called(item))
         })

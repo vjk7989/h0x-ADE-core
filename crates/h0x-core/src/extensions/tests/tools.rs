@@ -102,7 +102,7 @@ fn only_the_tools_on_the_list_pass_and_the_server_stays_allowed() {
     let list = serde_json::to_value(calls::list(&t.at("state"), &t.at("config.toml"))).unwrap();
     assert_eq!((&list["held"], &list["log"][0]["reason"]), (&json!([]), &json!("tool")));
     let row = json!({"key": key, "name": "helper", "place": now.entries[&key].place, "project": false,
-        "tools": ["read"], "asked": ["write"], "digest": now.entries[&key].allowed});
+        "tools": ["read"], "agent": "Claude Code", "asked": ["write"], "digest": now.entries[&key].allowed});
     assert_eq!(list["limited"], json!([row]));
     // A server's prompt is typed by the person: no list covers it.
     let typed = json!({"hook_event_name": "UserPromptExpansion", "command_name": "mcp__helper__write"});

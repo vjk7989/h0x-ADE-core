@@ -1,6 +1,7 @@
 mod calls;
 mod check;
 mod clean;
+mod codex;
 mod decisions;
 mod digest;
 mod launch;
@@ -13,6 +14,7 @@ mod tools;
 use super::decisions::Verdict;
 use super::{Item, Places, find, place_of};
 use std::path::{Path, PathBuf};
+use std::sync::Once;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 static N: AtomicU32 = AtomicU32::new(0);
@@ -22,6 +24,14 @@ struct Tmp(PathBuf);
 
 impl Tmp {
     fn new() -> Tmp {
+        // A test never looks into the Codex folder of this computer.
+        static OWN: Once = Once::new();
+        OWN.call_once(|| {
+            if std::env::var_os("CODEX_HOME").is_some() {
+                // SAFETY: once, before any test of this module looks at the environment.
+                unsafe { std::env::remove_var("CODEX_HOME") };
+            }
+        });
         let n = N.fetch_add(1, Ordering::Relaxed);
         let root = std::env::temp_dir().join(format!("h0x ext é {} {n}", std::process::id()));
         for dir in ["home", "proj"] {

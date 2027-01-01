@@ -4,7 +4,7 @@
 //! commands that are on, puts the skills that are on before the model, and asks the hook at each use.
 //!
 //! Nothing here is the person's: every program gets a short list of variables that all point into
-//! this test's own folder, and `claude` is looked up in two folders of it only.
+//! this test's own folder, and `claude` and `codex` are looked up in two folders of it only.
 #![cfg_attr(not(any(unix, windows)), allow(dead_code, unused_imports))]
 #[cfg(unix)]
 mod common;
@@ -27,8 +27,9 @@ use std::time::{Duration, Instant};
 const BIN: &str = env!("CARGO_BIN_EXE_h0x-core");
 const HOLD: &str = "extension_hold = true\n";
 const CLAUDE: &str = if cfg!(windows) { "claude.exe" } else { "claude" };
+const CODEX: &str = if cfg!(windows) { "codex.exe" } else { "codex" };
 
-/// The one program the tests start: as `claude` it notes its words and environment; `play FILE` is a
+/// The one program the tests start: as `claude` or `codex` it notes its words and environment; `play FILE` is a
 /// server's or plugin's program and makes each file that FILE names; `with FILE` runs a command with
 /// only the environment in FILE and what a terminal gives; `later FILE` does so when its own parent,
 /// `away FILE`, is gone. A copy named as the app is the app: `run PROGRAM ARGS` starts a program as its
@@ -210,7 +211,7 @@ struct Ran {
     took: Duration,
 }
 
-/// What a start of `claude` came to. Without `words` Claude was not started.
+/// What a start of `claude` or `codex` came to. Without `words` the agent was not started.
 struct Start {
     code: Option<i32>,
     err: String,
@@ -233,6 +234,9 @@ fn environment(root: &Path, home: &Path) -> Vec<(String, String)> {
         ("USERPROFILE", text(home)),
         ("APPDATA", text(&home.join("AppData").join("Roaming"))),
         ("LOCALAPPDATA", text(&home.join("AppData").join("Local"))),
+        ("CODEX_HOME", text(&home.join(".codex"))),
+        // The machine-wide files of Codex on Windows.
+        ("ProgramData", text(&root.join("data"))),
         ("XDG_CONFIG_HOME", text(&root.join("config"))),
         ("XDG_STATE_HOME", text(&root.join("state"))),
         ("XDG_RUNTIME_DIR", text(&root.join("run"))),
@@ -240,6 +244,17 @@ fn environment(root: &Path, home: &Path) -> Vec<(String, String)> {
     ];
     env.extend(["TMPDIR", "TEMP", "TMP"].map(|name| (name, text(&root.join("tmp")))));
     env.into_iter().map(|(name, value)| (name.to_owned(), value)).collect()
+}
+
+/// The launcher under the name of an agent, and the stand-in where the real one would be.
+fn put_launcher(root: &Path, name: &str) {
+    for (from, folder) in [(BIN, "shim"), (stand_in(), "real")] {
+        let to = root.join(folder).join(name);
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(from, to).unwrap();
+        #[cfg(windows)]
+        std::fs::copy(from, to).unwrap();
+    }
 }
 
 impl Rig {
@@ -268,13 +283,7 @@ impl Rig {
         }
         std::fs::write(root.join("shim").join(MARKER), "").unwrap();
         std::fs::write(root.join("config").join("h0x-core").join("config.toml"), config).unwrap();
-        for (from, folder) in [(BIN, "shim"), (stand_in(), "real")] {
-            let to = root.join(folder).join(CLAUDE);
-            #[cfg(unix)]
-            std::os::unix::fs::symlink(from, to).unwrap();
-            #[cfg(windows)]
-            std::fs::copy(from, to).unwrap();
-        }
+        put_launcher(&root, CLAUDE);
         #[cfg(unix)]
         s.env.extend(environment(&s.root, &home));
         let rig = Rig { s, home, project };
@@ -393,9 +402,18 @@ impl Rig {
     }
 
     fn launch(&self, args: &[&str], extra: &[(&str, &str)]) -> Start {
+        self.launch_as(CLAUDE, args, extra)
+    }
+
+    /// In a rig of `with_codex`.
+    fn codex(&self, args: &[&str]) -> Start {
+        self.launch_as(CODEX, args, &[])
+    }
+
+    fn launch_as(&self, name: &str, args: &[&str], extra: &[(&str, &str)]) -> Start {
         let got = self.at("got");
         let _ = std::fs::remove_file(&got);
-        let ran = self.in_terminal(&self.at("shim").join(CLAUDE), args, extra);
+        let ran = self.in_terminal(&self.at("shim").join(name), args, extra);
         let parts = |file: &Path| -> Option<Vec<String>> {
             Some(std::fs::read_to_string(file).ok()?.split('\0').map(str::to_owned).collect())
         };
@@ -1176,6 +1194,99 @@ fn with_the_setting_off_words_environment_and_output_are_as_before() {
     }
     assert_eq!(names.len(), 1, "{names:?}");
     assert!(!names.first().unwrap().contains("PYTHONDONTWRITEBYTECODE"));
+}
+
+// ---- Codex ----
+
+/// As `Rig::new`, with a launcher and a stand-in called `codex` and what Codex has already.
+fn with_codex(config: &str) -> Rig {
+    let rig = Rig::new(config);
+    put_launcher(&rig.at(""), CODEX);
+    rig.put(".codex/skills/known/SKILL.md", "x");
+    rig.put(".codex/config.toml", "model = \"x\"\n");
+    rig
+}
+
+/// A new skill and a new server; the flags that switch them off.
+fn new_for_codex(rig: &Rig) -> [String; 4] {
+    let skill = place_of(&rig.put(".agents/skills/fresh/SKILL.md", "x"));
+    rig.put(".codex/config.toml", "model = \"x\"\n[mcp_servers.db]\ncommand = \"x\"\n");
+    let skills = format!("skills.config=[{{path={},enabled=false}}]", json!(skill));
+    ["-c".into(), skills, "-c".into(), "mcp_servers={\"db\"={enabled=false}}".into()]
+}
+
+/// The words after the two flags that every Codex in a terminal gets.
+fn after_ours(start: &Start) -> &[String] {
+    let words = start.words.as_ref().unwrap_or_else(|| panic!("not started: {}", start.err));
+    assert!(words.len() >= 4 && words[0] == "-c" && words[2] == "-c", "{words:?}");
+    assert!(words[1].starts_with("notify=[") && words[3].starts_with("developer_instructions="), "{words:?}");
+    &words[4..]
+}
+
+#[test]
+fn codex_starts_with_what_is_on_hold_off_before_the_persons_words() {
+    let rig = with_codex(HOLD);
+    rig.first_run();
+    let args = ["exec", "-c", "model=\"o\"", "a \"b\" 50%", "", "C:\\x y\\"];
+    let start = rig.codex(&args);
+    assert_eq!((start.code, start.err.as_str(), after_ours(&start)), (Some(0), "", &args.map(String::from)[..]));
+
+    let off = new_for_codex(&rig);
+    let start = rig.codex(&args);
+    assert_eq!(start.code, Some(0), "{}", start.err);
+    assert_eq!(after_ours(&start), [&off[..], &args.map(String::from)].concat());
+    for name in ["skill \"fresh\" (new)", "MCP server \"db\" (new)"] {
+        assert!(start.err.contains(name), "{}", start.err);
+    }
+    assert!(start.env.contains(&("PYTHONDONTWRITEBYTECODE".into(), "1".into())));
+    for name in ["fresh", "db"] {
+        assert_eq!(rig.held(name)[0]["agent"], "Codex");
+        rig.allow(name);
+    }
+    let start = rig.codex(&args);
+    assert_eq!((start.err.as_str(), after_ours(&start)), ("", &args.map(String::from)[..]));
+}
+
+#[test]
+fn with_the_setting_off_codex_gets_only_what_it_always_got() {
+    for config in ["", "extension_hold = false\n"] {
+        let rig = with_codex(config);
+        new_for_codex(&rig);
+        for args in [&["a b", "", "--", "-c", "skills.config=[]"][..], &["-c", "mcp_servers={}"], &["login"]] {
+            let start = rig.codex(args);
+            assert_eq!((start.code, start.err.as_str()), (Some(0), ""), "{config:?}");
+            assert_eq!(after_ours(&start), args, "{config:?}");
+            assert!(start.env.iter().all(|(name, _)| name != "PYTHONDONTWRITEBYTECODE"), "{config:?}");
+        }
+        assert!(!rig.decisions().exists(), "{config:?}");
+    }
+}
+
+#[test]
+fn a_codex_that_cannot_be_held_is_not_started_and_its_plain_commands_always_are() {
+    let rig = with_codex(HOLD);
+    rig.first_run();
+    new_for_codex(&rig);
+    let refused = |args: &[&str], why: &str| {
+        let start = rig.codex(args);
+        assert_eq!((start.code, &start.words), (Some(1), &None), "{args:?}");
+        let last = start.err.lines().last().unwrap_or_default();
+        assert!(last.starts_with("Hyper-0x: Codex was not started: ") && last.contains(why), "{}", start.err);
+    };
+    refused(&["-c", "skills.config=[]", "exec", "hi"], "your own -c sets skills");
+    refused(&["--config=mcp_servers.db.enabled=true"], "your own -c sets a server that is on hold");
+    for args in [&["--version"][..], &["-p", "x", "login"], &["-c", "skills.config=[]", "mcp", "list"]] {
+        let start = rig.codex(args);
+        assert_eq!((start.code, start.err.as_str(), after_ours(&start)), (Some(0), "", &to_words(args)[..]));
+    }
+    rig.put(".codex/config.toml", "[mcp_servers");
+    refused(&["resume", "--last"], "couldn't be read, so its MCP servers are unknown");
+    let start = rig.codex(&["login"]);
+    assert_eq!((start.code, start.err.as_str(), start.words), (Some(0), "", Some(to_words(&["login"]))));
+}
+
+fn to_words(args: &[&str]) -> Vec<String> {
+    args.iter().map(|arg| (*arg).to_owned()).collect()
 }
 
 // ---- The launcher beside other features ----
