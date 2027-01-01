@@ -1,21 +1,21 @@
 //! Own checks on one skill folder: files that hide or run code, and risky text.
 //! Never follows a link, never runs anything, never panics on a bad file.
 
-use super::{Finding, Severity};
+use super::{Finding, Severity, scripts};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
 pub(super) const MAX_FILES: usize = 10_000;
 pub(super) const MAX_DEPTH: usize = 20;
 /// Content checks read at most this much of a file.
-const READ_CAP: u64 = 4 << 20;
+pub(super) const READ_CAP: u64 = 4 << 20;
 const LARGE: u64 = 1 << 20;
 const PADDING: usize = 64 * 1024;
 const BASE64_RUN: usize = 4 * 1024;
 
-const ARCHIVE_EXTS: [&str; 7] = ["zip", "tar", "gz", "tgz", "7z", "whl", "jar"];
+pub(super) const ARCHIVE_EXTS: [&str; 7] = ["zip", "tar", "gz", "tgz", "7z", "whl", "jar"];
 
-fn finding(id: &'static str, severity: Severity, title: &str, file: &str, line: Option<u32>) -> Finding {
+pub(super) fn finding(id: &'static str, severity: Severity, title: &str, file: &str, line: Option<u32>) -> Finding {
     Finding { id, severity, title: title.to_string(), file: file.to_string(), line }
 }
 
@@ -30,9 +30,10 @@ pub fn check_skill(dir: &Path) -> Vec<Finding> {
         }
     };
     let mut seen = 0usize;
+    let mut files = Vec::new();
     // The resolved folder is walked: on Windows its `\\?\` form opens device names as the files they are.
     let mut stack: Vec<(PathBuf, usize)> = vec![(root.clone(), 0)];
-    while let Some((folder, depth)) = stack.pop() {
+    'walk: while let Some((folder, depth)) = stack.pop() {
         let rel_folder = rel(&root, &folder);
         let mut entries: Vec<PathBuf> = match std::fs::read_dir(&folder) {
             Ok(it) => it.filter_map(|e| e.ok().map(|e| e.path())).collect(),
@@ -48,7 +49,7 @@ pub fn check_skill(dir: &Path) -> Vec<Finding> {
             seen += 1;
             if seen > MAX_FILES {
                 out.push(finding("limit", Severity::Medium, "too many files: the rest was not checked", ".", None));
-                return out;
+                break 'walk;
             }
             let name = rel(&root, &path);
             if cfg!(windows) && is_reserved_name(&path) {
@@ -78,10 +79,12 @@ pub fn check_skill(dir: &Path) -> Vec<Finding> {
                 }
             } else if meta.is_file() {
                 check_file(&path, &name, meta.len(), &mut out);
+                files.push((name, path));
             }
         }
         stack.extend(subs.into_iter().rev());
     }
+    scripts::check(&files, &mut out);
     // A device-named entry that stays unread is not a mere note.
     for f in &mut out {
         if cfg!(windows) && f.id == "unreadable" && is_reserved_name(Path::new(&f.file)) {
@@ -207,7 +210,7 @@ fn binary_kind(d: &[u8]) -> Option<Binary> {
     None
 }
 
-fn is_archive(d: &[u8]) -> bool {
+pub(super) fn is_archive(d: &[u8]) -> bool {
     d.starts_with(b"PK\x03\x04")
         || d.starts_with(b"PK\x05\x06")
         || d.starts_with(b"PK\x07\x08")
@@ -267,7 +270,7 @@ fn is_name_byte(b: u8) -> bool {
 }
 
 /// Where the first known drop site is named.
-fn drop_site(low: &str) -> Option<usize> {
+pub(super) fn drop_site(low: &str) -> Option<usize> {
     const SITES: [&str; 16] = [
         "webhook.site",
         "requestbin",
@@ -299,7 +302,7 @@ fn drop_site(low: &str) -> Option<usize> {
         .min()
 }
 
-fn names_key_file(low: &str) -> bool {
+pub(super) fn names_key_file(low: &str) -> bool {
     let paths = low.replace('\\', "/").replace("//", "/");
     const OTHERS: [&str; 7] =
         [".ssh/id_", ".aws/credentials", ".npmrc", ".netrc", ".git-credentials", ".docker/config.json", ".kube/config"];
@@ -318,7 +321,7 @@ fn names_key_file(low: &str) -> bool {
 }
 
 /// A call that sends data: curl/wget, Python, `fetch` or PowerShell.
-fn sends(text: &str, low: &str) -> bool {
+pub(super) fn sends(text: &str, low: &str) -> bool {
     let method_post = low.match_indices("method").any(|(at, m)| {
         let value = low[at + m.len()..].trim_start_matches(['"', '\'', '`', ' ', ':', '=']);
         value.starts_with("post")
@@ -388,7 +391,7 @@ fn command_sends(command: &str) -> bool {
     false
 }
 
-fn line_of(data: &[u8], at: usize) -> u32 {
+pub(super) fn line_of(data: &[u8], at: usize) -> u32 {
     data[..at].iter().filter(|&&b| b == b'\n').count() as u32 + 1
 }
 
@@ -457,11 +460,11 @@ pub(crate) fn pipes_remote_script(line: &str) -> bool {
     false
 }
 
-fn is_shell(w: &str) -> bool {
+pub(super) fn is_shell(w: &str) -> bool {
     matches!(w, "sh" | "bash" | "zsh")
 }
 
-fn base_of(w: &str) -> &str {
+pub(super) fn base_of(w: &str) -> &str {
     w.rsplit(['/', '\\']).next().unwrap_or(w)
 }
 
@@ -595,10 +598,13 @@ mod tests {
     #[test]
     fn the_risky_fixture_pipes_a_remote_script_on_line_2() {
         let f = check_skill(&fixture("risky"));
-        assert_eq!(f.len(), 1, "{f:?}");
+        let f: Vec<_> = f.iter().map(|f| (f.id, f.severity, f.file.as_str(), f.line)).collect();
         assert_eq!(
-            (f[0].id, f[0].severity, f[0].file.as_str(), f[0].line),
-            ("remote-script", Severity::High, "scripts/setup.sh", Some(2))
+            f,
+            vec![
+                ("remote-script", Severity::High, "scripts/setup.sh", Some(2)),
+                ("run-bundled", Severity::Medium, "SKILL.md", Some(8)),
+            ]
         );
     }
 

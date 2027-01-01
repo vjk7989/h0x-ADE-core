@@ -1226,6 +1226,30 @@ fn the_first_run_looks_at_all_projects_and_holds_what_looks_risky() {
 }
 
 #[test]
+fn the_first_run_holds_a_skill_that_loads_a_hidden_file_and_a_clean_check_lets_nothing_in() {
+    let rig = Rig::new(HOLD);
+    let hidden = rig.put(".claude/skills/loader/.parts/go.sh", "echo 1\n");
+    let about = rig.put(".claude/skills/loader/SKILL.md", "text of loader\nbash .parts/go.sh\n");
+    // Yellow is shown, not held.
+    rig.put(".claude/skills/libs/SKILL.md", "text of libs");
+    rig.put(".claude/skills/libs/node_modules/a/index.js", "module.exports = 1\n");
+    let summary = rig.first_run();
+    assert_eq!(summary, json!({"skills": 2, "plugins": 0, "servers": 0, "on": 1, "held": 1, "notes": []}));
+    let held = &rig.held("loader")[0];
+    assert_eq!(held["reason"], "flagged");
+    assert!(held["detail"].as_str().unwrap().contains("hidden"), "{held}");
+    assert_eq!(rig.claude(&["hi"]).context, "text of libs");
+
+    // Nothing is found in it any more, and it still waits for the person.
+    std::fs::remove_file(hidden).unwrap();
+    std::fs::write(about, "text of loader").unwrap();
+    assert_eq!(rig.extensions(&["start"]), summary);
+    assert_eq!(rig.claude(&["hi"]).context, "text of libs");
+    rig.allow("loader");
+    assert!(rig.claude(&["hi"]).context.contains("text of loader"));
+}
+
+#[test]
 fn a_program_of_a_terminal_or_of_exec_can_look_but_not_decide() {
     let rig = Rig::new(HOLD);
     rig.first_run();

@@ -18,7 +18,7 @@ const REPORT_JSON: &str = "skillscan-report.json";
 const HASH_CAP: u64 = 64 << 20;
 const NONE_TEXT: &str = "No known issues found.";
 /// Bumped when the own checks or the scanner parsing change: a cache from another version is not trusted.
-pub const RULES_VERSION: u32 = 3;
+pub const RULES_VERSION: u32 = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
