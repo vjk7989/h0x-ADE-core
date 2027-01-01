@@ -166,7 +166,7 @@ fn sessions_list_live_and_finished_real_terminals() {
     let done = run(&s, &["true"]);
     wait_until("true ends", || get(&s, &done)["state"] == "finished");
     let call = core(&s);
-    let Reply::Sessions(all) = b.execute(&call, &me(), Command::Sessions, now_ms()) else { panic!() };
+    let Reply::Sessions(all, _) = b.execute(&call, &me(), Command::Sessions, now_ms()) else { panic!() };
     let find = |a: &str| all.iter().find(|x| x.address == a).unwrap_or_else(|| panic!("{a} in {all:?}"));
     assert!(find(&live).live, "{all:?}");
     assert!(!find(&live).folder.is_empty(), "{all:?}");
