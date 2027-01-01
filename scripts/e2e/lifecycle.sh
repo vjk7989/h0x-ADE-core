@@ -996,6 +996,8 @@ if [ -n "${U_ARCHIVE:-}" ]; then
     if case_u u53 0.1.53; then e_check U53; fi
     end_case
     # What people have today, with the core before the last and the last one.
+    if CORE_OLD=0.1.36 case_u u61 0.1.61; then e_check U61; fi
+    end_case
     if CORE_OLD=0.1.34 case_u u56 0.1.56; then e_check U56; fi
     end_case
     if CORE_OLD=0.1.35 case_u u56b 0.1.56; then e_check U56B; fi
