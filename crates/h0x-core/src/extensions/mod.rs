@@ -3,11 +3,13 @@
 
 pub mod calls;
 pub mod check;
+pub mod clean;
 pub mod decisions;
 pub mod digest;
 pub mod launch;
 pub mod mcp;
 pub mod plugins;
+pub mod report;
 pub mod skills;
 #[cfg(test)]
 mod tests;
@@ -108,13 +110,17 @@ pub struct Item {
 impl Item {
     /// The same item at the same place, whatever its contents.
     pub fn key(&self) -> String {
-        let kind = match self.kind {
-            Kind::Skill => "skill",
-            Kind::Plugin => "plugin",
-            Kind::Mcp => "mcp",
-        };
-        format!("{kind}|{}|{}", self.place, self.name)
+        key_of(self.kind, &self.place, &self.name)
     }
+}
+
+fn key_of(kind: Kind, place: &str, name: &str) -> String {
+    let kind = match kind {
+        Kind::Skill => "skill",
+        Kind::Plugin => "plugin",
+        Kind::Mcp => "mcp",
+    };
+    format!("{kind}|{place}|{name}")
 }
 
 /// Everything found, and what could not be read.
@@ -211,7 +217,7 @@ pub fn look(places: &Places, state: &std::path::Path, limit: Option<Duration>) -
         readers.into_iter().flat_map(|r| r.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))).collect()
     });
     digests.sort_by_key(|(at, _)| *at);
-    let items = found
+    let mut items: Vec<Looked> = found
         .items
         .into_iter()
         .zip(digests)
@@ -220,5 +226,18 @@ pub fn look(places: &Places, state: &std::path::Path, limit: Option<Duration>) -
             Looked { item, digest, verdict }
         })
         .collect();
+    // A name that an allowed item takes first is not switched off for one that may not run.
+    let allowed: Vec<&Item> =
+        items.iter().filter(|l| l.verdict == decisions::Verdict::Allowed).map(|l| &l.item).collect();
+    let hidden: Vec<Vec<String>> = items
+        .iter()
+        .map(|l| match l.verdict {
+            decisions::Verdict::Allowed => Vec::new(),
+            _ => skills::hidden_names(places, &l.item, &allowed),
+        })
+        .collect();
+    for (looked, hidden) in items.iter_mut().zip(hidden) {
+        looked.item.names.skills.retain(|name| !hidden.contains(name));
+    }
     Seen { items, loaded, notes: found.notes, servers_unknown: found.servers_unknown }
 }

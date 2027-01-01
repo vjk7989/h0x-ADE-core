@@ -865,7 +865,7 @@ fn row_12_without_a_list_that_can_be_read_everything_stays_off() {
     let mut during = rig.claude(&["hi"]);
     assert!(during.use_skill("notes", false) && rig.played("helper") && rig.played("hook"), "{}", during.err);
 
-    let newer = std::fs::read_to_string(rig.decisions()).unwrap().replacen("\"version\":1", "\"version\":2", 1);
+    let newer = std::fs::read_to_string(rig.decisions()).unwrap().replacen("\"version\":1", "\"version\":3", 1);
     for (list, line, state) in [
         (Some("{\"version\":1"), "could not be read", "broken"),
         (Some(""), "could not be read", "broken"),
@@ -887,6 +887,30 @@ fn row_12_without_a_list_that_can_be_read_everything_stays_off() {
             assert_eq!(std::fs::read_to_string(rig.decisions()).unwrap(), text, "the file is kept");
         }
     }
+}
+
+#[test]
+fn a_tool_list_counts_only_while_the_setting_is_on() {
+    let rig = Rig::new(HOLD);
+    rig.servers(".claude.json", &[("helper", rig.program("tools/one.txt", "helper"))]);
+    rig.first_run();
+    let mut list = read_json(&rig.decisions());
+    for entry in list["entries"].as_object_mut().unwrap().values_mut().filter(|entry| entry["name"] == "helper") {
+        entry["tools"] = json!(["read"]);
+    }
+    list["version"] = json!(2);
+    std::fs::write(rig.decisions(), list.to_string()).unwrap();
+
+    let claude = rig.claude(&["hi"]);
+    assert!(rig.played("helper") && claude.err.is_empty(), "the server itself starts: {}", claude.err);
+    assert_eq!(claude.call("mcp__helper__read", json!({})), "");
+    assert_eq!(claude.call("mcp__helper__write", json!({})), "deny");
+    let before = std::fs::read(rig.decisions()).unwrap();
+    std::fs::write(rig.config(), "extension_hold = false\n").unwrap();
+    assert_eq!(claude.call("mcp__helper__write", json!({})), "", "switched off during the session");
+    assert!(std::fs::read(rig.decisions()).unwrap() == before, "nothing is counted");
+    std::fs::write(rig.config(), HOLD).unwrap();
+    assert_eq!(claude.call("mcp__helper__write", json!({})), "deny", "and on again");
 }
 
 /// The names end up in the settings as they are on disk.
@@ -1258,6 +1282,7 @@ fn a_program_of_a_terminal_or_of_exec_can_look_but_not_decide() {
     let held = &rig.held("notes")[0];
     let (key, digest) = (held["key"].as_str().unwrap(), held["digest"].as_str().unwrap());
     let before = std::fs::read(rig.decisions()).unwrap();
+    let folder = text(&rig.home);
     for way in ["terminal", "exec"] {
         let run = |args: &[&str]| {
             if way == "terminal" {
@@ -1268,7 +1293,7 @@ fn a_program_of_a_terminal_or_of_exec_can_look_but_not_decide() {
             assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
             rig.ran(&task)
         };
-        for words in [&["start"][..], &["allow", key, digest], &["block", key], &["undo", key]] {
+        for words in [&["start"][..], &["allow", key, digest], &["block", key], &["undo", key], &["report", &folder]] {
             let ran = run(&[&["--json", "extensions"], words].concat());
             assert!(ran.code != Some(0) && ran.err.contains("not from a terminal"), "{way} {words:?}: {}", ran.err);
         }

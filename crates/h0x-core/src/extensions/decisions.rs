@@ -3,7 +3,7 @@
 use super::digest::{self, Digest};
 use super::{Item, Kind, UNSEEN};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, TryLockError};
 use std::io::{self, Read};
 use std::path::Path;
@@ -13,6 +13,12 @@ pub const FILE: &str = "extensions.json";
 const LOCK_FILE: &str = "extensions.lock";
 const LOCK_WAIT: Duration = Duration::from_secs(2);
 const VERSION: u32 = 1;
+/// A file with tool lists: a core that doesn't know them must not read it, or it would allow every tool.
+const LIMITS: u32 = 2;
+const NEWER: &str = "this list was written by a newer Hyper-0x";
+const MAX_ASKED: usize = 50;
+const MAX_TOOLS: usize = 500;
+const MAX_TOOL_NAME: usize = 128;
 const MAX_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_FILES: usize = 200;
 const MAX_CHANGED: usize = 20;
@@ -39,6 +45,9 @@ pub struct Line {
     pub place: String,
     pub reason: Reason,
     pub action: Action,
+    /// The fingerprint of the held contents, if one was taken.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digest: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
@@ -66,6 +75,12 @@ pub struct Entry {
     pub before: Option<Before>,
     /// Unix seconds.
     pub decided: u64,
+    /// The only tools an MCP server may be asked to use; none means all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools: Option<BTreeSet<String>>,
+    /// Tools that were stopped and not decided, the newest last.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub asked: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
@@ -87,6 +102,8 @@ pub enum Reason {
     Changed,
     Flagged,
     Unchecked,
+    /// Only in the log: a tool that is not on the server's list.
+    Tool,
 }
 
 /// An entry as it was before the last decision.
@@ -97,6 +114,10 @@ pub struct Before {
     pub blocked: bool,
     pub reviewed: bool,
     pub held: Option<Held>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools: Option<BTreeSet<String>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub asked: Vec<String>,
 }
 
 #[derive(PartialEq, Debug)]
@@ -208,6 +229,69 @@ pub fn stop(
     })
 }
 
+/// A call of a tool that is not on the list of the servers in `keys`: counted and remembered, and
+/// nothing goes on hold. `tool` is none when its name can't be told.
+pub fn stop_tool(state: &Path, keys: &[String], tool: Option<&str>, now: u64) -> Result<(), String> {
+    change(state, |store| {
+        let tool = tool.filter(|name| tool_name(name));
+        for key in keys {
+            let Some(entry) = store.entries.get_mut(key) else { continue };
+            let Some(tool) = tool.filter(|name| entry.tools.as_ref().is_some_and(|list| !list.contains(*name))) else {
+                continue;
+            };
+            entry.asked.retain(|name| name != tool);
+            entry.asked.push(tool.to_owned());
+            let extra = entry.asked.len().saturating_sub(MAX_ASKED);
+            entry.asked.drain(..extra);
+        }
+        store.blocks += 1;
+        if let Some(entry) = keys.first().and_then(|key| store.entries.get(key)) {
+            let line = Line {
+                time: now,
+                kind: entry.kind,
+                name: entry.name.clone(),
+                place: entry.place.clone(),
+                reason: Reason::Tool,
+                action: Action::Stopped,
+                digest: entry.allowed.clone(),
+            };
+            log(store, line);
+        }
+        Ok(())
+    })
+}
+
+/// The whole tool list of an allowed server that has one; none allows all its tools again.
+pub fn set_tools(state: &Path, key: &str, tools: Option<&[String]>, now: u64) -> Result<(), String> {
+    if tools.is_some_and(|list| list.len() > MAX_TOOLS) {
+        return Err(format!("a list can hold at most {MAX_TOOLS} tools"));
+    }
+    if tools.is_some_and(|list| !list.iter().all(|name| tool_name(name))) {
+        return Err("a tool's name can only hold letters, digits, _ . and -, at most 128".to_owned());
+    }
+    change(state, |store| {
+        let entry = store.entries.get_mut(key).ok_or_else(|| unknown(key))?;
+        let allowed = entry.allowed.is_some() && !entry.blocked && entry.held.is_none();
+        if entry.kind != Kind::Mcp || entry.tools.is_none() || !allowed {
+            return Err(format!("\"{}\" is not an allowed server with a tool list", entry.name));
+        }
+        entry.before = Some(snapshot(entry));
+        entry.tools = tools.map(|list| list.iter().cloned().collect());
+        match &entry.tools {
+            Some(list) => entry.asked.retain(|name| !list.contains(name)),
+            None => entry.asked.clear(),
+        }
+        entry.reviewed = true;
+        entry.decided = now;
+        Ok(())
+    })
+}
+
+fn tool_name(name: &str) -> bool {
+    (1..=MAX_TOOL_NAME).contains(&name.len())
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+}
+
 /// The first run. `items` carry why an item looks red, if it does.
 pub fn start(
     state: &Path,
@@ -218,6 +302,8 @@ pub fn start(
     let path = state.join(FILE);
     let mut store = match read(&path) {
         Ok(store) => store.unwrap_or_else(empty),
+        // Setting it aside would forget what was blocked and listed.
+        Err(why) if why.ends_with(NEWER) => return Err(why),
         Err(_) => {
             set_aside(&path, now)?;
             empty()
@@ -270,7 +356,7 @@ pub fn start(
             }
         }
     }
-    save(&path, &store)?;
+    save(&path, &mut store)?;
     Ok(summary)
 }
 
@@ -301,24 +387,52 @@ pub fn flag(state: &Path, found: &[(String, String, String)], now: u64) -> Resul
 
 /// All or nothing: each item must still be held with exactly the fingerprint that was shown.
 pub fn allow(state: &Path, items: &[(String, String)], now: u64) -> Result<(), String> {
+    allow_limited(state, items, &[], now)
+}
+
+/// `allow`, where the servers in `tools_only` start with an empty tool list. A list that is there
+/// already stays either way.
+pub fn allow_limited(state: &Path, items: &[(String, String)], tools_only: &[String], now: u64) -> Result<(), String> {
     change(state, |store| {
         for (key, digest) in items {
-            let Some(entry) = store.entries.get_mut(key) else {
-                return Err(unknown(key));
-            };
-            let Some(held) = entry.held.clone().filter(|h| h.digest.as_ref() == Some(digest)) else {
-                return Err(format!("\"{}\" is not on hold with these contents; look at it again", entry.name));
-            };
-            entry.before = Some(snapshot(entry));
-            entry.allowed = held.digest;
-            entry.files = held.files;
-            entry.blocked = false;
-            entry.reviewed = true;
-            entry.held = None;
-            entry.decided = now;
+            allow_in(store, key, digest, now)?;
+        }
+        for key in tools_only {
+            let entry = store.entries.get_mut(key).ok_or_else(|| unknown(key))?;
+            if entry.kind != Kind::Mcp {
+                return Err(format!("\"{}\" is not an MCP server: it has no tools to list", entry.name));
+            }
+            entry.tools.get_or_insert_default();
         }
         Ok(())
     })
+}
+
+/// Allows a copy the app made and the person approved, in one write: it was never on hold by itself,
+/// so nothing is counted or logged.
+pub fn allow_copy(state: &Path, item: &Item, digest: &Result<Digest, String>, now: u64) -> Result<(), String> {
+    let version = &digest.as_ref().map_err(Clone::clone)?.value;
+    change(state, |store| {
+        record(store, item, digest, Reason::New, None, now);
+        allow_in(store, &item.key(), version, now)
+    })
+}
+
+fn allow_in(store: &mut Store, key: &str, digest: &str, now: u64) -> Result<(), String> {
+    let Some(entry) = store.entries.get_mut(key) else {
+        return Err(unknown(key));
+    };
+    let Some(held) = entry.held.clone().filter(|h| h.digest.as_deref() == Some(digest)) else {
+        return Err(format!("\"{}\" is not on hold with these contents; look at it again", entry.name));
+    };
+    entry.before = Some(snapshot(entry));
+    entry.allowed = held.digest;
+    entry.files = held.files;
+    entry.blocked = false;
+    entry.reviewed = true;
+    entry.held = None;
+    entry.decided = now;
+    Ok(())
 }
 
 pub fn block(state: &Path, key: &str, now: u64) -> Result<(), String> {
@@ -347,6 +461,8 @@ pub fn undo(state: &Path, key: &str, now: u64) -> Result<(), String> {
         entry.blocked = before.blocked;
         entry.reviewed = before.reviewed;
         entry.held = before.held;
+        entry.tools = before.tools;
+        entry.asked = before.asked;
         entry.decided = now;
         Ok(())
     })
@@ -358,7 +474,13 @@ fn count(store: &mut Store, key: &str, action: Action, now: u64) {
     let Some(entry) = store.entries.get(key) else { return };
     let Some(held) = &entry.held else { return };
     let (kind, name, place) = (entry.kind, entry.name.clone(), entry.place.clone());
-    store.log.push(Line { time: now, kind, name, place, reason: held.reason, action });
+    let digest = held.digest.clone();
+    let line = Line { time: now, kind, name, place, reason: held.reason, action, digest };
+    log(store, line);
+}
+
+fn log(store: &mut Store, line: Line) {
+    store.log.push(line);
     let extra = store.log.len().saturating_sub(MAX_LOG);
     store.log.drain(..extra);
 }
@@ -415,6 +537,8 @@ fn fresh(item: &Item) -> Entry {
         held: None,
         before: None,
         decided: 0,
+        tools: None,
+        asked: Vec::new(),
     }
 }
 
@@ -425,6 +549,8 @@ fn snapshot(entry: &Entry) -> Before {
         blocked: entry.blocked,
         reviewed: entry.reviewed,
         held: entry.held.clone(),
+        tools: entry.tools.clone(),
+        asked: entry.asked.clone(),
     }
 }
 
@@ -455,8 +581,16 @@ fn read(path: &Path) -> Result<Option<Store>, String> {
     if bytes.len() as u64 > MAX_BYTES {
         return Err(failed("over 16 MB".into()));
     }
+    // Looked at first: a newer file may hold things this one can't read.
+    #[derive(Deserialize)]
+    struct Head {
+        version: u32,
+    }
+    if serde_json::from_slice::<Head>(&bytes).is_ok_and(|head| head.version > LIMITS) {
+        return Err(failed(NEWER.into()));
+    }
     let store: Store = serde_json::from_slice(&bytes).map_err(|e| failed(e.to_string()))?;
-    if store.version != VERSION {
+    if !matches!(store.version, VERSION | LIMITS) {
         return Err(failed(format!("version {} is not known here", store.version)));
     }
     Ok(Some(store))
@@ -492,12 +626,16 @@ fn change<T>(state: &Path, edit: impl FnOnce(&mut Store) -> Result<T, String>) -
     let path = state.join(FILE);
     let mut store = read(&path)?.unwrap_or_else(empty);
     let out = edit(&mut store)?;
-    save(&path, &store)?;
+    save(&path, &mut store)?;
     Ok(out)
 }
 
-fn save(path: &Path, store: &Store) -> Result<(), String> {
+fn save(path: &Path, store: &mut Store) -> Result<(), String> {
     let failed = |why: String| format!("{}: {why}", path.display());
+    let limits =
+        store.entries.values().any(|e| e.tools.is_some() || e.before.as_ref().is_some_and(|b| b.tools.is_some()))
+            || store.log.iter().any(|line| line.reason == Reason::Tool);
+    store.version = if limits { LIMITS } else { VERSION };
     let bytes = serde_json::to_vec(store).map_err(|e| failed(e.to_string()))?;
     // A larger file would be read as broken.
     if bytes.len() as u64 > MAX_BYTES {

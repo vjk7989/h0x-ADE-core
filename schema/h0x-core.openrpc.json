@@ -257,6 +257,164 @@
         ],
         "type": "object"
       },
+      "ExtensionCleanFile": {
+        "properties": {
+          "lines": {
+            "items": {
+              "$ref": "#/components/schemas/ExtensionCleanLine"
+            },
+            "type": "array"
+          },
+          "more": {
+            "description": "Lines not shown.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "path": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "lines",
+          "more"
+        ],
+        "type": "object"
+      },
+      "ExtensionCleanKeepResult": {
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "title",
+          "name",
+          "path"
+        ],
+        "type": "object"
+      },
+      "ExtensionCleanLine": {
+        "properties": {
+          "added": {
+            "description": "Not in the original in this form.",
+            "type": "boolean"
+          },
+          "line": {
+            "description": "In the original; an added line has the number of the line before it, plus one.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "removed": {
+            "description": "Not in the copy in this form.",
+            "type": "boolean"
+          },
+          "text": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "line",
+          "text",
+          "removed",
+          "added"
+        ],
+        "type": "object"
+      },
+      "ExtensionCleanResult": {
+        "properties": {
+          "as_is": {
+            "description": "Files that go into the copy unchanged and are not shown line by line.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "digest": {
+            "description": "The copy's contents.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "files": {
+            "description": "The copy's text files: `SKILL.md` first, then the other changed ones.",
+            "items": {
+              "$ref": "#/components/schemas/ExtensionCleanFile"
+            },
+            "type": "array"
+          },
+          "left_out": {
+            "items": {
+              "$ref": "#/components/schemas/ExtensionLeftOut"
+            },
+            "type": "array"
+          },
+          "more_as_is": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "more_files": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "more_left_out": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "name": {
+            "description": "The copy's name.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "offered": {
+            "type": "boolean"
+          },
+          "reason": {
+            "description": "Why no copy is offered.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "source_digest": {
+            "description": "The held contents the copy was made from.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "offered",
+          "files",
+          "more_files",
+          "as_is",
+          "more_as_is",
+          "left_out",
+          "more_left_out"
+        ],
+        "type": "object"
+      },
       "ExtensionCounts": {
         "properties": {
           "plugins": {
@@ -393,11 +551,76 @@
         ],
         "type": "object"
       },
+      "ExtensionLeftOut": {
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "why": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "why"
+        ],
+        "type": "object"
+      },
+      "ExtensionLimited": {
+        "properties": {
+          "asked": {
+            "description": "Tools that were stopped and not decided, the newest last.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "digest": {
+            "description": "The allowed contents.",
+            "type": "string"
+          },
+          "key": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "place": {
+            "type": "string"
+          },
+          "project": {
+            "type": "boolean"
+          },
+          "tools": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "key",
+          "name",
+          "place",
+          "project",
+          "tools",
+          "asked",
+          "digest"
+        ],
+        "type": "object"
+      },
       "ExtensionLine": {
         "properties": {
           "action": {
             "description": "`held` (put on hold) or `stopped` (a use was stopped).",
             "type": "string"
+          },
+          "digest": {
+            "description": "The fingerprint of the held contents, if one was taken.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "kind": {
             "description": "`skill`, `plugin` or `mcp`.",
@@ -410,7 +633,7 @@
             "type": "string"
           },
           "reason": {
-            "description": "`new`, `changed`, `flagged` or `unchecked`.",
+            "description": "`new`, `changed`, `flagged`, `unchecked` or `tool` (a tool that is not on the server's list).",
             "type": "string"
           },
           "time": {
@@ -463,6 +686,13 @@
             },
             "type": "array"
           },
+          "limited": {
+            "description": "Allowed MCP servers that may only be asked for the tools on their list.",
+            "items": {
+              "$ref": "#/components/schemas/ExtensionLimited"
+            },
+            "type": "array"
+          },
           "log": {
             "description": "The last blocks, newest first.",
             "items": {
@@ -499,8 +729,20 @@
           "unreviewed",
           "held",
           "blocked",
+          "limited",
           "log",
           "recent"
+        ],
+        "type": "object"
+      },
+      "ExtensionReportResult": {
+        "properties": {
+          "path": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "path"
         ],
         "type": "object"
       },
@@ -512,6 +754,11 @@
           },
           "key": {
             "type": "string"
+          },
+          "tools_only": {
+            "default": false,
+            "description": "Only for an MCP server: allow it with an empty tool list.",
+            "type": "boolean"
           }
         },
         "required": [
@@ -3243,6 +3490,178 @@
         "name": "result",
         "schema": {
           "$ref": "#/components/schemas/Empty"
+        }
+      }
+    },
+    {
+      "description": "Set the whole tool list of an allowed MCP server that has one, or `null` to allow all its tools again. The Hyper-0x app only, not from a terminal. Local only.",
+      "errors": [
+        {
+          "code": -32000,
+          "data": {
+            "kind": "refused"
+          },
+          "message": "refused"
+        },
+        {
+          "code": -32602,
+          "data": {
+            "kind": "invalid_params"
+          },
+          "message": "invalid_params"
+        }
+      ],
+      "name": "extensions.tools",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "The server's `key`.",
+          "name": "key",
+          "required": true,
+          "schema": {
+            "description": "The server's `key`.",
+            "type": "string"
+          }
+        },
+        {
+          "description": "The whole list; `null` allows all tools again. It has to be given.",
+          "name": "tools",
+          "required": true,
+          "schema": {
+            "description": "The whole list; `null` allows all tools again. It has to be given.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/Empty"
+        }
+      }
+    },
+    {
+      "description": "Write the block log with what the items hold as one HTML file into an existing folder; nothing is overwritten or sent. The Hyper-0x app only, not from a terminal. Local only.",
+      "errors": [
+        {
+          "code": -32000,
+          "data": {
+            "kind": "refused"
+          },
+          "message": "refused"
+        }
+      ],
+      "name": "extensions.report",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "The app's version, for the report's header.",
+          "name": "app_version",
+          "required": false,
+          "schema": {
+            "default": "",
+            "description": "The app's version, for the report's header.",
+            "type": "string"
+          }
+        },
+        {
+          "description": "An existing folder, as a full path.",
+          "name": "folder",
+          "required": true,
+          "schema": {
+            "description": "An existing folder, as a full path.",
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/ExtensionReportResult"
+        }
+      }
+    },
+    {
+      "description": "A preview of a cleaned copy of a held skill, made by fixed rules, or why none is offered; nothing is changed. The Hyper-0x app only, not from a terminal. Local only.",
+      "errors": [
+        {
+          "code": -32000,
+          "data": {
+            "kind": "refused"
+          },
+          "message": "refused"
+        }
+      ],
+      "name": "extensions.clean",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "The item's `key` from `extensions list --json`.",
+          "name": "key",
+          "required": true,
+          "schema": {
+            "description": "The item's `key` from `extensions list --json`.",
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/ExtensionCleanResult"
+        }
+      }
+    },
+    {
+      "description": "Put the previewed cleaned copy beside the original as `<name>-clean` and allow it; the original stays on hold. The Hyper-0x app only, not from a terminal. Local only.",
+      "errors": [
+        {
+          "code": -32000,
+          "data": {
+            "kind": "refused"
+          },
+          "message": "refused"
+        }
+      ],
+      "name": "extensions.clean_keep",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "`digest` of the preview.",
+          "name": "digest",
+          "required": true,
+          "schema": {
+            "description": "`digest` of the preview.",
+            "type": "string"
+          }
+        },
+        {
+          "name": "key",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "description": "`source_digest` of the preview.",
+          "name": "source_digest",
+          "required": true,
+          "schema": {
+            "description": "`source_digest` of the preview.",
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/ExtensionCleanKeepResult"
         }
       }
     },

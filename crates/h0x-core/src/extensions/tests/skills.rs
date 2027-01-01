@@ -1,4 +1,4 @@
-use super::{Tmp, link, named, names};
+use super::{SPOTS, Tmp, link, named, names, spot_key, spot_pairs};
 use crate::extensions::{Found, Item, Places, Source, place_of, skills};
 use std::path::PathBuf;
 
@@ -219,5 +219,146 @@ fn nested_looks_below_the_folder_only() {
     let whole = t.at("outside").to_string_lossy().into_owned();
     for name in ["deploy".to_owned(), "../outside:deploy".to_owned(), format!("{whole}:deploy")] {
         assert_eq!(skills::nested(&t.places(), &name), Ok(Vec::new()), "{name}");
+    }
+}
+
+/// The names `held` is hidden under while only `allowed` may run.
+fn hidden(places: &Places, held: &Item, allowed: &Item) -> Vec<String> {
+    skills::hidden_names(places, held, &[allowed])
+}
+
+#[test]
+fn of_one_name_only_an_earlier_allowed_item_hides_a_later_one() {
+    let t = Tmp::new();
+    for spot in SPOTS {
+        t.put(spot, "x");
+    }
+    let places = t.places();
+    let found = find(&places).items;
+    assert_eq!(found.len(), 4);
+    let at = |spot: &str| found.iter().find(|item| item.key() == spot_key(&t, spot)).unwrap();
+    for (first, later) in spot_pairs() {
+        assert_eq!(hidden(&places, at(later), at(first)), ["same"], "{first} before {later}");
+        assert!(hidden(&places, at(first), at(later)).is_empty(), "{later} before {first}");
+    }
+    for spot in SPOTS {
+        assert!(hidden(&places, at(spot), at(spot)).is_empty(), "{spot} by itself");
+        assert!(skills::hidden_names(&places, at(spot), &[]).is_empty(), "{spot} with nothing allowed");
+    }
+    let all: Vec<&Item> = found.iter().collect();
+    assert_eq!(skills::hidden_names(&places, at(SPOTS[3]), &all), ["same"], "once, however many hide it");
+}
+
+#[test]
+fn an_item_is_hidden_only_under_the_very_same_name() {
+    let named = |name: &str| format!("---\nname: {name}\n---\nx");
+    let umlaut = "Gr\u{f6}\u{df}e pr\u{fc}fen";
+    let cases: [(&str, String, &str, String, &[&str]); 10] = [
+        ("same", "x".to_owned(), "same", "x".to_owned(), &["same"]),
+        ("same", named("'same'"), "same", "x".to_owned(), &["same"]),
+        (umlaut, "x".to_owned(), umlaut, "x".to_owned(), &[umlaut]),
+        ("same", "x".to_owned(), "Same", "x".to_owned(), &[]),
+        ("same", "x".to_owned(), "other", named("SAME"), &[]),
+        ("a b", "x".to_owned(), "a-b", "x".to_owned(), &[]),
+        // The held one's other name can still be loaded.
+        ("same", "x".to_owned(), "same", named("other"), &["same"]),
+        ("same", "x".to_owned(), "other", named("same"), &["same"]),
+        // The folder is the name that counts, measured with Claude Code 2.1.358.
+        ("same", named("other"), "same", "x".to_owned(), &["same"]),
+        ("other", named("same"), "same", "x".to_owned(), &[]),
+    ];
+    for (allowed, allowed_text, held, held_text, want) in cases {
+        let t = Tmp::new();
+        t.put(&format!("home/.claude/skills/{allowed}/SKILL.md"), &allowed_text);
+        t.put(&format!("proj/.claude/skills/{held}/SKILL.md"), &held_text);
+        let found = find(&t.places()).items;
+        let (held, allowed): (Vec<&Item>, Vec<&Item>) = found.iter().partition(|item| item.project);
+        let got = hidden(&t.places(), held[0], allowed[0]);
+        assert_eq!(got, want, "{:?} beside {:?}", held[0].names.skills, allowed[0].names.skills);
+    }
+
+    let t = Tmp::new();
+    for path in
+        ["home/.claude/commands/git/push.md", "proj/.claude/commands/git/push.md", "proj/.claude/commands/push.md"]
+    {
+        t.put(path, "x");
+    }
+    let found = find(&t.places()).items;
+    let allowed = found.iter().find(|item| !item.project).unwrap();
+    for held in found.iter().filter(|item| item.project) {
+        let want: &[&str] = if held.name == "git:push" { &["git:push"] } else { &[] };
+        assert_eq!(hidden(&t.places(), held, allowed), want, "{}", held.name);
+    }
+}
+
+/// Claude Code shows these beside the others, so they neither hide one nor are hidden.
+#[test]
+fn added_nested_and_plugin_skills_and_two_of_one_rank_hide_nothing() {
+    let t = Tmp::new();
+    t.put("home/.claude/skills/same/SKILL.md", "x");
+    t.put("repo/.git/HEAD", "x");
+    for path in [
+        "repo/.claude/skills/same/SKILL.md",
+        "repo/app/.claude/skills/same/SKILL.md",
+        "repo/app/.claude/commands/same.md",
+        "more/.claude/skills/same/SKILL.md",
+        "more/.claude/commands/same.md",
+        "repo/app/sub/.claude/skills/same/SKILL.md",
+    ] {
+        t.put(path, "x");
+    }
+    let places = Places { cwd: t.at("repo/app"), add_dirs: vec![PathBuf::from("../../more")], ..t.places() };
+    let mut found = find(&places).items;
+    found.extend(skills::nested(&places, "same").unwrap());
+    assert_eq!(found.len(), 7);
+    let key = |path: &str| format!("skill|{}|same", place_of(&t.at(path)));
+    let at = |path: &str| found.iter().find(|item| item.key() == key(path)).unwrap_or_else(|| panic!("no {path}"));
+    let personal = at("home/.claude/skills/same");
+    let command = at("repo/app/.claude/commands/same.md");
+    let outside =
+        ["more/.claude/skills/same", "more/.claude/commands/same.md", "repo/app/sub/.claude/skills/same"].map(at);
+    for item in outside {
+        assert!(hidden(&places, item, personal).is_empty(), "{} is hidden", item.place);
+        assert!(hidden(&places, command, item).is_empty(), "{} hides", item.place);
+    }
+    let (top, here) = (at("repo/.claude/skills/same"), at("repo/app/.claude/skills/same"));
+    assert!(hidden(&places, top, here).is_empty() && hidden(&places, here, top).is_empty());
+    assert_eq!(hidden(&places, command, top), ["same"], "a folder above in the repository is the project's too");
+
+    let t = Tmp::new();
+    t.put("home/.claude/skills/same/SKILL.md", "x");
+    t.put("proj/.claude/skills/same/SKILL.md", "x");
+    t.put("proj/.claude/skills/same/.claude-plugin/plugin.json", "{\"name\": \"same\"}");
+    t.put("proj/.claude/commands/same.md", "x");
+    let found = find(&t.places()).items;
+    let plugin = found.iter().find(|item| !item.names.plugins.is_empty()).unwrap();
+    for other in found.iter().filter(|item| item.names.plugins.is_empty()) {
+        assert!(hidden(&t.places(), plugin, other).is_empty() && hidden(&t.places(), other, plugin).is_empty());
+    }
+}
+
+#[test]
+fn the_order_holds_however_the_folders_are_written() {
+    let t = Tmp::new();
+    for spot in &SPOTS[1..] {
+        t.put(&spot.replace("home/.claude", "conf"), "x");
+    }
+    t.put("conf/skills/same/SKILL.md", "x");
+    let forward = |path: PathBuf| PathBuf::from(path.to_string_lossy().replace('\\', "/"));
+    let mut ways = vec![t.at("proj"), forward(t.at("proj")), t.at("proj/../proj"), t.at("proj/")];
+    if link(&t.at("proj"), &t.at("linked")) {
+        ways.push(t.at("linked"));
+    }
+    for cwd in ways {
+        for conf in [t.at("conf"), forward(t.at("conf")), t.at("proj/../conf")] {
+            let places = Places { cwd: cwd.clone(), config_dir: Some(conf), ..t.places() };
+            let found = find(&places).items;
+            assert_eq!(found.len(), 4, "{places:?}");
+            let allowed = found.iter().find(|i| !i.project && matches!(i.source, Source::Folder(_))).unwrap();
+            for held in found.iter().filter(|item| item.key() != allowed.key()) {
+                assert_eq!(hidden(&places, held, allowed), ["same"], "{places:?}: {}", held.place);
+                assert!(hidden(&places, allowed, held).is_empty(), "{places:?}: {}", held.place);
+            }
+        }
     }
 }

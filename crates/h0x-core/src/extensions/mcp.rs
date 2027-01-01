@@ -321,6 +321,8 @@ fn arguments<'a>(program: &str, rest: &'a [String]) -> Vec<(&'a str, Takes)> {
 /// The files and folders that `command`, `args` and `headersHelper` name, and whether any of them
 /// depends on the start folder.
 fn files(places: &Places, cwd: &Path, entry: &Map<String, Value>) -> (Vec<PathBuf>, bool) {
+    // The paths are part of the fingerprint: the same through a link.
+    let cwd = &PathBuf::from(place_of(cwd));
     let mut run: Vec<String> = Vec::new();
     for word in line_words(places, cwd, entry, "command").into_iter().chain(args(entry).map(str::to_owned)) {
         let line = run.last().is_some_and(|flag| {

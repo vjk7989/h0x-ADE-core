@@ -32,6 +32,8 @@ pub struct ExtensionList {
     pub held: Vec<ExtensionItem>,
     /// Blocked by the person.
     pub blocked: Vec<ExtensionItem>,
+    /// Allowed MCP servers that may only be asked for the tools on their list.
+    pub limited: Vec<ExtensionLimited>,
     /// The last blocks, newest first.
     pub log: Vec<ExtensionLine>,
     /// The last decisions that can be undone, newest first.
@@ -69,6 +71,19 @@ pub struct ExtensionItem {
 }
 
 #[derive(Serialize, JsonSchema)]
+pub struct ExtensionLimited {
+    pub key: String,
+    pub name: String,
+    pub place: String,
+    pub project: bool,
+    pub tools: Vec<String>,
+    /// Tools that were stopped and not decided, the newest last.
+    pub asked: Vec<String>,
+    /// The allowed contents.
+    pub digest: String,
+}
+
+#[derive(Serialize, JsonSchema)]
 pub struct ExtensionLine {
     /// Unix seconds.
     pub time: u64,
@@ -77,12 +92,15 @@ pub struct ExtensionLine {
     pub kind: Kind,
     pub name: String,
     pub place: String,
-    /// `new`, `changed`, `flagged` or `unchecked`.
+    /// `new`, `changed`, `flagged`, `unchecked` or `tool` (a tool that is not on the server's list).
     #[schemars(with = "String")]
     pub reason: Reason,
     /// `held` (put on hold) or `stopped` (a use was stopped).
     #[schemars(with = "String")]
     pub action: Action,
+    /// The fingerprint of the held contents, if one was taken.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub digest: Option<String>,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -121,6 +139,19 @@ pub struct ExtensionAllowParams {
 pub struct ExtensionShown {
     pub key: String,
     pub digest: String,
+    /// Only for an MCP server: allow it with an empty tool list.
+    #[serde(default)]
+    pub tools_only: bool,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[schemars(extend("required" = ["key", "tools"]))]
+pub struct ExtensionToolsParams {
+    /// The server's `key`.
+    pub key: String,
+    /// The whole list; `null` allows all tools again. It has to be given.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub tools: Option<Vec<String>>,
 }
 
 #[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
@@ -139,6 +170,7 @@ pub fn list(state: &Path, config: &Path) -> ExtensionList {
         unreviewed: 0,
         held: Vec::new(),
         blocked: Vec::new(),
+        limited: Vec::new(),
         log: Vec::new(),
         recent: Vec::new(),
     };
@@ -167,6 +199,7 @@ pub fn list(state: &Path, config: &Path) -> ExtensionList {
             place: line.place,
             reason: line.reason,
             action: line.action,
+            digest: line.digest,
         })
         .collect();
     for (key, entry) in &store.entries {
@@ -187,13 +220,24 @@ pub fn list(state: &Path, config: &Path) -> ExtensionList {
             if entry.kind == Kind::Mcp || is_there(Path::new(&entry.place)) {
                 list.held.push(row(key, entry, held.time));
             }
-        } else if entry.allowed.is_some() {
+        } else if let Some(digest) = &entry.allowed {
             match entry.kind {
                 Kind::Skill => list.allowed.skills += 1,
                 Kind::Plugin => list.allowed.plugins += 1,
                 Kind::Mcp => list.allowed.servers += 1,
             }
             list.unreviewed += usize::from(!entry.reviewed);
+            if let Some(tools) = &entry.tools {
+                list.limited.push(ExtensionLimited {
+                    key: key.clone(),
+                    name: entry.name.clone(),
+                    place: entry.place.clone(),
+                    project: entry.project,
+                    tools: tools.iter().cloned().collect(),
+                    asked: entry.asked.clone(),
+                    digest: digest.clone(),
+                });
+            }
         }
     }
     list.held.sort_by_key(|item| Reverse(item.time));
@@ -223,13 +267,7 @@ fn row(key: &str, entry: &Entry, time: u64) -> ExtensionItem {
 
 /// The first run, and "check again": everything Claude Code would load for this person.
 pub fn start(state: &Path) -> Result<ExtensionStartResult, String> {
-    let home = super::home().ok_or("no home folder")?;
-    let set = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
-    let (config_dir, plugin_root) = (set("CLAUDE_CONFIG_DIR"), set("CLAUDE_CODE_PLUGIN_CACHE_DIR"));
-    let places = launch::places_from(&[], home.clone(), config_dir, plugin_root, home);
-    let mut found = super::find(&places);
-    mcp::local(&places, &mut found);
-    project_plugins(&places, &mut found);
+    let found = find_all(&personal_places()?);
     let reported: HashMap<String, String> = last_report(state)
         .skills
         .iter()
@@ -256,6 +294,22 @@ pub fn start(state: &Path) -> Result<ExtensionStartResult, String> {
         held: summary.held,
         notes: found.notes,
     })
+}
+
+/// Where this person's own setup is.
+pub fn personal_places() -> Result<Places, String> {
+    let home = super::home().ok_or("no home folder")?;
+    let set = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
+    let (config_dir, plugin_root) = (set("CLAUDE_CONFIG_DIR"), set("CLAUDE_CODE_PLUGIN_CACHE_DIR"));
+    Ok(launch::places_from(&[], home.clone(), config_dir, plugin_root, home))
+}
+
+/// Everything Claude Code would load for this person, the projects its files name included.
+pub(super) fn find_all(places: &Places) -> Found {
+    let mut found = super::find(places);
+    mcp::local(places, &mut found);
+    project_plugins(places, &mut found);
+    found
 }
 
 /// Plugins installed for one project are only found from that project.
@@ -337,8 +391,13 @@ pub fn flag(state: &Path, report: &Report) {
 }
 
 pub fn allow(state: &Path, items: Vec<ExtensionShown>) -> Result<(), String> {
+    let tools_only: Vec<String> = items.iter().filter(|item| item.tools_only).map(|item| item.key.clone()).collect();
     let items: Vec<_> = items.into_iter().map(|item| (item.key, item.digest)).collect();
-    decisions::allow(state, &items, now())
+    decisions::allow_limited(state, &items, &tools_only, now())
+}
+
+pub fn set_tools(state: &Path, params: &ExtensionToolsParams) -> Result<(), String> {
+    decisions::set_tools(state, &params.key, params.tools.as_deref(), now())
 }
 
 pub fn block(state: &Path, key: &str) -> Result<(), String> {

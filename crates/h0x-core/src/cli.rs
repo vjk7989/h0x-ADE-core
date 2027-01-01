@@ -256,6 +256,8 @@ enum ExtensionsAction {
     Block(crate::extensions::calls::ExtensionKeyParams),
     /// Take back the last decision on an item.
     Undo(crate::extensions::calls::ExtensionKeyParams),
+    /// Write the block log as one HTML file into an existing folder.
+    Report(crate::extensions::report::ExtensionReportParams),
 }
 
 #[derive(Subcommand)]
@@ -770,6 +772,13 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
             }
             ExtensionsAction::Block(p) => Out { json: call("extensions.block", to(&p))?, human: "blocked".into() },
             ExtensionsAction::Undo(p) => Out { json: call("extensions.undo", to(&p))?, human: "undone".into() },
+            ExtensionsAction::Report(mut p) => {
+                // The core's own folder is not the caller's; an empty one is left for it to refuse.
+                p.folder = std::path::absolute(&p.folder).unwrap_or(p.folder);
+                let r = call("extensions.report", to(&p))?;
+                let human = error_text(r["path"].as_str().unwrap_or_default());
+                Out { json: r, human }
+            }
         },
         Cmd::Hold { socket } => {
             crate::holder::run(socket).map_err(|e| RpcError::internal(e.to_string()))?;
@@ -1484,6 +1493,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("extensions allow", "extensions.allow"),
     ("extensions block", "extensions.block"),
     ("extensions undo", "extensions.undo"),
+    ("extensions report", "extensions.report"),
     ("schema", "rpc.discover"),
     ("server start", "server.status"),
     ("server status", "server.status"),
@@ -1495,7 +1505,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("machine rename", "machine.rename"),
     ("machine rm", "machine.rm"),
 ];
-/// Methods with no command: handshake, `terminal.restart_agent`, `terminal.sleep` and `terminal.wake` (the app calls them), opaque document storage, the rules-only `route` (its hidden command reads stdin, not a request), `text.redact` and the hooks' `terminal.vouch`.
+/// Methods with no command: handshake, `terminal.restart_agent`, `terminal.sleep`, `terminal.wake` and the clean-copy and tool-list calls (the app calls them), opaque document storage, the rules-only `route` (its hidden command reads stdin, not a request), `text.redact` and the hooks' `terminal.vouch`.
 pub const API_ONLY: &[&str] = &[
     "hello",
     "doc.get",
@@ -1509,6 +1519,9 @@ pub const API_ONLY: &[&str] = &[
     "terminal.restart_agent",
     "terminal.sleep",
     "terminal.wake",
+    "extensions.clean",
+    "extensions.clean_keep",
+    "extensions.tools",
 ];
 
 #[cfg(test)]

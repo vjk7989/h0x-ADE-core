@@ -31,6 +31,37 @@ pub fn find(places: &Places, found: &mut Found) {
     }
 }
 
+/// Of one name Claude Code loads only the first of: a personal skill folder, a project one, a
+/// personal command file, a project one. Added, nested and plugin skills are outside this order.
+fn rank(places: &Places, item: &Item) -> Option<u8> {
+    let (path, below, first) = match &item.source {
+        Source::Folder(path) => (path, "skills", 0),
+        Source::File(path) => (path, "commands", 2),
+        Source::Text { .. } => return None,
+    };
+    if item.kind != Kind::Skill || !item.names.plugins.is_empty() {
+        return None;
+    }
+    if path.starts_with(places.claude().join(below)) {
+        return Some(first);
+    }
+    let project = project_folders(places).iter().any(|dir| path.starts_with(dir.join(".claude").join(below)));
+    project.then_some(first + 1)
+}
+
+/// The names under which Claude Code never loads `item`, because an allowed one comes before it.
+pub(super) fn hidden_names(places: &Places, item: &Item, allowed: &[&Item]) -> Vec<String> {
+    let Some(own) = rank(places, item) else { return Vec::new() };
+    let mut names = item.names.skills.clone();
+    names.retain(|name| {
+        allowed.iter().any(|other| {
+            // Claude Code goes by the folder; the `name:` inside only adds a second way to call it.
+            other.name == *name && rank(places, other).is_some_and(|rank| rank < own)
+        })
+    });
+    names
+}
+
 /// A skill Claude loaded later from a folder below `cwd`: `deploy` or `apps/web:deploy`.
 pub fn nested(places: &Places, name: &str) -> Result<Vec<Item>, String> {
     let (prefix, wanted) = match name.split_once(':') {

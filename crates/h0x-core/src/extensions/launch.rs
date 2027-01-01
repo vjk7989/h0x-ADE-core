@@ -133,14 +133,15 @@ pub fn record(state: &Path, seen: &Seen, now: u64) -> Option<String> {
             Verdict::Blocked => {}
         }
     }
+    let allowed: Vec<&Item> = seen.items.iter().filter(|l| l.verdict == Verdict::Allowed).map(|l| &l.item).collect();
     let mut said = None;
     if !held.is_empty() || !back.is_empty() {
         said = match decisions::hold(state, &held, &back, now) {
             Ok(new) => {
                 held.retain(|(item, ..)| new.contains(&item.key()));
-                held_line(&held, "")
+                held_line(&held, &allowed, "")
             }
-            Err(why) => held_line(&held, &format!(" (this could not be saved: {})", without_controls(&why))),
+            Err(why) => held_line(&held, &allowed, &format!(" (this could not be saved: {})", without_controls(&why))),
         };
     }
     let lines: Vec<String> = said.into_iter().chain(late_line(&late)).collect();
@@ -169,7 +170,7 @@ fn late_line(late: &[&Item]) -> Option<String> {
     Some(format!("Hyper-0x: not checked in time, so off in this session: {names}. Start Claude again to check them."))
 }
 
-fn held_line(held: &[HeldItem], tail: &str) -> Option<String> {
+fn held_line(held: &[HeldItem], allowed: &[&Item], tail: &str) -> Option<String> {
     if held.is_empty() {
         return None;
     }
@@ -182,8 +183,12 @@ fn held_line(held: &[HeldItem], tail: &str) -> Option<String> {
                 Reason::Changed => "changed",
                 Reason::Flagged => "looks dangerous",
                 Reason::Unchecked => "couldn't be checked",
+                Reason::Tool => "a tool is not allowed",
             };
-            format!("{} ({why})", called(item))
+            // Switching a name off takes every skill of that name with it.
+            let shared = allowed.iter().any(|other| other.names.skills.iter().any(|n| item.names.skills.contains(n)));
+            let also = if shared { "; your allowed one of that name is off too" } else { "" };
+            format!("{} ({why}{also})", called(item))
         })
         .collect();
     if held.len() > NAMES_SHOWN {

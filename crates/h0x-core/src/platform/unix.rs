@@ -968,6 +968,16 @@ pub async fn termination() {
     }
 }
 
+/// Seconds east of UTC on this computer at the Unix time `secs`.
+pub fn utc_offset(secs: u64) -> i64 {
+    let time = secs as libc::time_t;
+    // SAFETY: `localtime_r` reads `time` and only writes `tm`, which may start as zeros.
+    unsafe {
+        let mut tm: libc::tm = std::mem::zeroed();
+        if libc::localtime_r(&time, &mut tm).is_null() { 0 } else { tm.tm_gmtoff as i64 }
+    }
+}
+
 pub fn hostname() -> String {
     let mut buf = [0u8; 256];
     unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) };

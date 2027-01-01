@@ -1,8 +1,8 @@
 use super::launch::{allow, first_run};
-use super::{Tmp, link};
+use super::{SPOTS, Tmp, allow_spot, link, spot_key, spot_pairs};
 use crate::extensions::check::check;
 use crate::extensions::decisions::{self, Action, Loaded, Store};
-use crate::extensions::{Places, UNSEEN, place_of};
+use crate::extensions::{Places, UNSEEN, launch, look, place_of};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
@@ -321,4 +321,101 @@ fn a_server_found_in_no_file_leaves_the_entry_of_a_file_alone() {
     // And allowing the name does not allow other contents in the file.
     std::fs::write(&config, json!({"mcpServers": {"helper": {"command": "b"}}}).to_string()).unwrap();
     denied(&t, &tool("mcp__helper__run"), "its contents changed");
+}
+
+/// Every way to use the skill `same`.
+fn uses_of_same() -> [Value; 3] {
+    let slash =
+        json!({"hook_event_name": "PreToolUse", "tool_name": "SlashCommand", "tool_input": {"command": "/same x"}});
+    [skill("same"), typed("same"), slash]
+}
+
+#[test]
+fn a_held_skill_stops_its_name_unless_an_allowed_one_comes_first() {
+    for (first, later) in spot_pairs() {
+        for (allowed, held, stopped) in [(first, later, false), (later, first, true)] {
+            let t = Tmp::new();
+            allow_spot(&t, allowed);
+            t.put(held, "x");
+            let blocks = store(&t).blocks;
+            for event in uses_of_same() {
+                if stopped {
+                    denied(&t, &event, "\"same\" is on hold because it is new");
+                } else {
+                    assert_eq!(ask(&t, &event), None, "{allowed} allowed, {held} on hold: {event}");
+                }
+            }
+            assert_eq!(store(&t).blocks - blocks, if stopped { 3 } else { 0 }, "{allowed} allowed, {held} on hold");
+        }
+    }
+}
+
+#[test]
+fn a_change_during_the_session_decides_by_the_skill_that_comes_first() {
+    for (first, later) in spot_pairs() {
+        let t = Tmp::new();
+        allow_spot(&t, first);
+        allow_spot(&t, later);
+        let all = |want: Option<&str>| {
+            for event in uses_of_same() {
+                match want {
+                    Some(part) => denied(&t, &event, part),
+                    None => assert_eq!(ask(&t, &event), None, "{first} before {later}: {event}"),
+                }
+            }
+            // The next start would do the same.
+            let off = launch::off(&look(&t.places(), &t.at("state"), None)).skills;
+            assert_eq!(off.contains(&"same".to_owned()), want.is_some(), "{first} before {later}");
+        };
+        all(None);
+        t.put(later, "changed");
+        all(None);
+        t.put(first, "changed");
+        all(Some("its contents changed"));
+        t.put(first, "x");
+        all(None);
+        std::fs::remove_file(t.at(first)).unwrap();
+        all(Some("its contents changed"));
+        t.put(later, "x");
+        all(None);
+        t.put(first, "x");
+        decisions::block(&t.at("state"), &spot_key(&t, first), 160).unwrap();
+        all(Some("The user blocked"));
+    }
+}
+
+#[test]
+fn a_held_skill_of_an_added_or_nested_folder_is_stopped_beside_an_allowed_one() {
+    for allowed in SPOTS {
+        let t = Tmp::new();
+        allow_spot(&t, allowed);
+        t.put("more/.claude/skills/same/SKILL.md", "x");
+        t.put("proj/sub/.claude/skills/same/SKILL.md", "x");
+        let places = Places { add_dirs: vec![t.at("more")], ..t.places() };
+        for event in uses_of_same() {
+            let (decision, reason) = ask_from(&t, &places, &event).unwrap_or_else(|| panic!("{allowed}: {event}"));
+            assert!(decision == "deny" && reason.contains("it is new"), "{allowed}: {reason}");
+        }
+        // By the name that Claude Code gives the nested one.
+        denied(&t, &skill("sub:same"), "it is new");
+        denied(&t, &typed("sub:same"), "it is new");
+    }
+}
+
+#[test]
+fn a_held_skill_is_stopped_only_under_the_name_nobody_else_has() {
+    for (folder, name) in [("other", "same"), ("same", "other")] {
+        let t = Tmp::new();
+        allow_spot(&t, SPOTS[0]);
+        t.put(&format!("proj/.claude/skills/{folder}/SKILL.md"), format!("---\nname: {name}\n---\nx"));
+        assert_eq!(ask(&t, &skill("same")), None, "{folder}");
+        denied(&t, &skill("other"), "it is new");
+        assert_eq!(ask(&t, &skill("Same")), None, "another name, which nobody has");
+        assert_eq!(launch::off(&look(&t.places(), &t.at("state"), None)).skills, ["other"], "{folder}");
+    }
+    let t = Tmp::new();
+    allow_spot(&t, SPOTS[2]);
+    t.put("proj/.claude/skills/Same/SKILL.md", "x");
+    assert_eq!(ask(&t, &skill("same")), None);
+    denied(&t, &skill("Same"), "it is new");
 }

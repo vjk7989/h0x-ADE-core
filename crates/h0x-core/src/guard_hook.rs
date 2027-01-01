@@ -903,14 +903,15 @@ fn target(action: &Action, keys: &[String]) -> Option<String> {
 }
 
 /// Characters that show as nothing or reorder what is around them: format characters, line and
-/// paragraph separators, fillers and tags. Not the emoji joiner or the variation selectors.
+/// paragraph separators, fillers, tags and the further variation selectors, which can spell out a
+/// text. Not the emoji joiner or U+FE00..U+FE0F.
 pub(crate) fn invisible(c: char) -> bool {
     matches!(c, '\u{AD}' | '\u{600}'..='\u{605}' | '\u{61C}' | '\u{6DD}' | '\u{70F}' | '\u{890}'..='\u{891}'
         | '\u{8E2}' | '\u{115F}'..='\u{1160}' | '\u{17B4}'..='\u{17B5}' | '\u{180E}' | '\u{200B}'..='\u{200C}'
         | '\u{200E}'..='\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{206F}'
         | '\u{3164}' | '\u{FEFF}' | '\u{FFA0}' | '\u{FFF9}'..='\u{FFFB}' | '\u{110BD}' | '\u{110CD}'
         | '\u{13430}'..='\u{1343F}' | '\u{1BCA0}'..='\u{1BCA3}' | '\u{1D173}'..='\u{1D17A}'
-        | '\u{E0000}'..='\u{E007F}')
+        | '\u{E0000}'..='\u{E007F}' | '\u{E0100}'..='\u{E01EF}')
 }
 
 /// Holds characters that can disguise what is shown.

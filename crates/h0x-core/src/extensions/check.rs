@@ -22,7 +22,7 @@ pub fn check(places: &Places, state: &Path, event: &Value) -> Option<Answer> {
         "PreToolUse" => match event["tool_name"].as_str()? {
             "Skill" => event["tool_input"]["skill"].as_str()?,
             "SlashCommand" => event["tool_input"]["command"].as_str()?.split_whitespace().next()?,
-            tool if tool.starts_with("mcp__") => return Some(server(places, state, tool).map(deny)),
+            tool if tool.starts_with("mcp__") => return Some(server(places, state, tool, true).map(deny)),
             _ => return Some(None),
         },
         _ => return Some(None),
@@ -33,7 +33,7 @@ pub fn check(places: &Places, state: &Path, event: &Value) -> Option<Answer> {
     }
     // An MCP server's prompt is a command too.
     Some(if name.starts_with("mcp__") {
-        server(places, state, name).map(deny)
+        server(places, state, name, false).map(deny)
     } else {
         // The person typed this one: there is nobody else to ask.
         skill(places, state, name, event["cwd"].as_str())
@@ -77,12 +77,23 @@ fn skill(places: &Places, state: &Path, name: &str, cwd: Option<&str>) -> Answer
             }
         }
     }
-    judge(state, &items).map(deny)
+    let loaded = decisions::load(state);
+    // One that Claude Code never loads under this name does not decide.
+    if items.len() > 1 {
+        let allowed: Vec<Item> = items
+            .iter()
+            .filter(|item| decisions::verdict(&loaded, item, &digest::of(&item.source)) == Verdict::Allowed)
+            .cloned()
+            .collect();
+        let allowed: Vec<&Item> = allowed.iter().collect();
+        items.retain(|item| !skills::hidden_names(places, item, &allowed).iter().any(|n| n == name));
+    }
+    judge(state, &loaded, &items).map(deny)
 }
 
 /// `tool` is `mcp__<server>__<tool>`. Both parts can hold `__`, so the found names are compared
-/// with its start.
-fn server(places: &Places, state: &Path, tool: &str) -> Option<String> {
+/// with its start. `call` is false for a server's prompt, which no tool list covers.
+fn server(places: &Places, state: &Path, tool: &str, call: bool) -> Option<String> {
     let mut found = Found::default();
     mcp::find(places, &mut found);
     plugins::find(places, &mut found);
@@ -95,8 +106,12 @@ fn server(places: &Places, state: &Path, tool: &str) -> Option<String> {
         Kind::Mcp => tool.starts_with(&format!("mcp__{}__", spelled(&item.name))),
         _ => item.names.plugins.iter().any(|id| tool.starts_with(&format!("mcp__plugin_{}_", spelled(plugin_of(id))))),
     });
+    let judged = |items: &[Item]| {
+        let loaded = decisions::load(state);
+        judge(state, &loaded, items).or_else(|| call.then(|| unlisted(state, &loaded, items, tool)).flatten())
+    };
     if !items.is_empty() {
-        return judge(state, &items);
+        return judged(&items);
     }
     let rest = tool.strip_prefix("mcp__").unwrap_or(tool);
     let name = rest.split_once("__").map_or(rest, |(server, _)| server);
@@ -115,12 +130,46 @@ fn server(places: &Places, state: &Path, tool: &str) -> Option<String> {
         names: Names::default(),
         source: Source::Text { text: format!("unseen:{name}"), files: Vec::new() },
     };
-    judge(state, &[unseen])
+    judged(&[unseen])
+}
+
+/// An allowed server with a tool list only gets calls of the tools on it. Plugins have no list.
+fn unlisted(state: &Path, loaded: &Loaded, items: &[Item], tool: &str) -> Option<String> {
+    // `judge` lets nothing pass without a list that was read.
+    let Loaded::Ready(store) = loaded else { return None };
+    let mut names = HashSet::new();
+    let mut limited = Vec::new();
+    for item in items.iter().filter(|item| item.kind == Kind::Mcp) {
+        let name = tool.strip_prefix(&format!("mcp__{}__", spelled(&item.name))).unwrap_or_default();
+        names.insert(name);
+        let key = item.key();
+        if let Some(list) = store.entries.get(&key).and_then(|entry| entry.tools.as_ref()) {
+            limited.push((key, item, list));
+        }
+    }
+    // Two servers can fit one call, each leaving another tool's name.
+    let name = names.iter().next().copied().filter(|_| names.len() == 1);
+    limited.retain(|(_, _, list)| name.is_none_or(|name| !list.contains(name)));
+    let server = shown(&limited.first()?.1.name);
+    let keys: Vec<String> = limited.into_iter().map(|(key, ..)| key).collect();
+    // Denied whether or not it could be recorded.
+    let _ = decisions::stop_tool(state, &keys, name, now());
+    let what = match name {
+        Some(name) => format!("The tool \"{}\" of the MCP server \"{server}\" is", shown(name)),
+        None => format!("Hyper-0x can't tell which tool of the MCP server \"{server}\" this is, so it is"),
+    };
+    Some(format!(
+        "{what} not on the list of allowed tools. Only the user can allow it, in Hyper-0x Settings, 0x Modes. \
+         Don't work around this."
+    ))
+}
+
+fn now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |time| time.as_secs())
 }
 
 /// The first item that may not run decides, and only that one is recorded: the hook has little time.
-fn judge(state: &Path, items: &[Item]) -> Option<String> {
-    let loaded = decisions::load(state);
+fn judge(state: &Path, loaded: &Loaded, items: &[Item]) -> Option<String> {
     for item in items {
         let digest = digest::of(&item.source);
         let kind = match item.kind {
@@ -128,7 +177,7 @@ fn judge(state: &Path, items: &[Item]) -> Option<String> {
             Kind::Plugin => "plugin",
             Kind::Mcp => "MCP server",
         };
-        match decisions::verdict(&loaded, item, &digest) {
+        match decisions::verdict(loaded, item, &digest) {
             Verdict::Allowed => {}
             Verdict::Blocked => {
                 return Some(format!(
@@ -137,11 +186,10 @@ fn judge(state: &Path, items: &[Item]) -> Option<String> {
                 ));
             }
             Verdict::Held(reason) => {
-                let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |time| time.as_secs());
                 // Denied whether or not the use could be recorded. Before the first run there is no list,
                 // and one with only this item would look like a finished one.
                 if !matches!(loaded, Loaded::Missing) {
-                    let _ = decisions::stop(state, item, &digest, reason, now);
+                    let _ = decisions::stop(state, item, &digest, reason, now());
                 }
                 return Some(held(kind, &item.name, reason, item.place == UNSEEN));
             }
@@ -157,6 +205,7 @@ fn held(kind: &str, name: &str, reason: Reason, unseen: bool) -> String {
         Reason::Changed => "its contents changed",
         Reason::Flagged => "it looks dangerous",
         Reason::Unchecked => "it couldn't be checked",
+        Reason::Tool => "that tool is not allowed",
     };
     format!(
         "The {kind} \"{}\" is on hold because {why}. Only the user can allow it, in Hyper-0x Settings, 0x Modes. \

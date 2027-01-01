@@ -394,8 +394,9 @@ fn the_log_has_no_command_value_or_finding_text() {
         server.source = Source::Text { text: "hidden-entry hidden-value".to_owned(), files: Vec::new() };
         server
     };
+    let red = contents(&[("hidden-file", "1")]).map(|found| Digest { value: "1f".to_owned(), ..found });
     let first = [
-        (server("red"), contents(&[("hidden-file", "1")]), Some("hidden-finding".to_owned())),
+        (server("red"), red, Some("hidden-finding".to_owned())),
         (server("unread"), Err("hidden-detail".to_owned()), None),
         (server("later"), version("1"), None),
     ];
@@ -410,7 +411,7 @@ fn the_log_has_no_command_value_or_finding_text() {
     let text = serde_json::to_string(&log).unwrap();
     assert!(!text.contains("hidden"), "{text}");
     let Value::Object(line) = serde_json::to_value(&log[0]).unwrap() else { panic!("{text}") };
-    assert_eq!(line.keys().collect::<Vec<_>>(), ["action", "kind", "name", "place", "reason", "time"]);
+    assert_eq!(line.keys().collect::<Vec<_>>(), ["action", "digest", "kind", "name", "place", "reason", "time"]);
 }
 
 #[test]
@@ -442,7 +443,7 @@ fn a_file_that_cannot_be_used_allows_nothing_and_is_kept() {
     start(&t.at("good"), &[(skill("a"), version("1"), None)], 1).unwrap();
     let good = saved(&t.at("good"));
     let mut newer: Value = serde_json::from_slice(&good).unwrap();
-    newer["version"] = json!(2);
+    newer["version"] = json!(3);
     newer["extra"] = json!(true);
     let mut cut = good;
     cut.truncate(cut.len() - 1);
@@ -472,6 +473,21 @@ fn a_file_that_cannot_be_used_allows_nothing_and_is_kept() {
         }
         assert!(saved(state) == bytes, "{name}");
 
+        // What a newer version wrote is never replaced: it holds decisions this one can't read.
+        if name == "newer" {
+            let refused = start(state, &[(skill("a"), version("1"), None)], 5).unwrap_err();
+            assert!(refused.contains("newer"), "{refused}");
+            assert!(saved(state) == bytes, "{name}");
+            assert_eq!(now(state, &a, &version("1")), Verdict::Held(Reason::Unchecked), "{name}");
+            assert_eq!(
+                fs::read_dir(state)
+                    .unwrap()
+                    .filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().contains("broken"))
+                    .count(),
+                0
+            );
+            continue;
+        }
         // Switching on starts afresh beside it.
         start(state, &[(skill("a"), version("1"), None)], 5).unwrap();
         assert_eq!(now(state, &a, &version("1")), Verdict::Allowed, "{name}");

@@ -470,12 +470,13 @@ The skill and MCP blocker: what is on hold, and what you allow or keep off
 Usage: h0x-core extensions [OPTIONS] <COMMAND>
 
 Commands:
-  list   What is on hold, blocked, logged and recently decided
-  start  Look at everything now; what changed or looks risky goes on hold
-  allow  Allow items on hold, each as its `key` and `digest` from `list --json`
-  block  Keep an item off
-  undo   Take back the last decision on an item
-  help   Print this message or the help of the given subcommand(s)
+  list    What is on hold, blocked, logged and recently decided
+  start   Look at everything now; what changed or looks risky goes on hold
+  allow   Allow items on hold, each as its `key` and `digest` from `list --json`
+  block   Keep an item off
+  undo    Take back the last decision on an item
+  report  Write the block log as one HTML file into an existing folder
+  help    Print this message or the help of the given subcommand(s)
 
 Options:
       --json  JSON output even in a terminal
@@ -518,6 +519,21 @@ Options:
 What is on hold, blocked, logged and recently decided
 
 Usage: h0x-core extensions list [OPTIONS]
+
+Options:
+      --json  JSON output even in a terminal
+  -h, --help  Print help
+```
+
+## h0x-core extensions report
+
+```text
+Write the block log as one HTML file into an existing folder
+
+Usage: h0x-core extensions report [OPTIONS] <FOLDER>
+
+Arguments:
+  <FOLDER>  An existing folder, as a full path
 
 Options:
       --json  JSON output even in a terminal

@@ -2,7 +2,7 @@
 //! params and results are in `api/types.rs`; `run` and the waits have their
 //! own files.
 
-use crate::extensions::calls;
+use crate::extensions::{calls, clean, report};
 use crate::holder_proto as proto;
 use crate::rpc::{RpcError, methods};
 use crate::runtime::{Core, now_ms};
@@ -111,6 +111,18 @@ methods! { Ctx<'_>;
         errors ["refused"];
     "extensions.undo" => extensions_undo, calls::ExtensionKeyParams => Empty,
         "Take back the last decision on an item. The Hyper-0x app only, not from a terminal. Local only.",
+        errors ["refused"];
+    "extensions.tools" => extensions_tools, calls::ExtensionToolsParams => Empty,
+        "Set the whole tool list of an allowed MCP server that has one, or `null` to allow all its tools again. The Hyper-0x app only, not from a terminal. Local only.",
+        errors ["refused", "invalid_params"];
+    "extensions.report" => extensions_report, report::ExtensionReportParams => report::ExtensionReportResult,
+        "Write the block log with what the items hold as one HTML file into an existing folder; nothing is overwritten or sent. The Hyper-0x app only, not from a terminal. Local only.",
+        errors ["refused"];
+    "extensions.clean" => extensions_clean, calls::ExtensionKeyParams => clean::ExtensionCleanResult,
+        "A preview of a cleaned copy of a held skill, made by fixed rules, or why none is offered; nothing is changed. The Hyper-0x app only, not from a terminal. Local only.",
+        errors ["refused"];
+    "extensions.clean_keep" => extensions_clean_keep, clean::ExtensionCleanKeepParams => clean::ExtensionCleanKeepResult,
+        "Put the previewed cleaned copy beside the original as `<name>-clean` and allow it; the original stays on hold. The Hyper-0x app only, not from a terminal. Local only.",
         errors ["refused"];
     "terminal.list" => terminal_list, ListParams => ListResult,
         "Live terminals (all with `all`), optionally filtered by labels.",
@@ -446,6 +458,43 @@ async fn extensions_undo(core: Ctx<'_>, p: calls::ExtensionKeyParams) -> Result<
     from_the_app(core).await?;
     let state = core.paths.state.clone();
     blocking(move || calls::undo(&state, &p.key).map(|()| Empty {}).map_err(refused)).await
+}
+
+async fn extensions_tools(core: Ctx<'_>, p: calls::ExtensionToolsParams) -> Result<Empty, RpcError> {
+    from_the_app(core).await?;
+    let state = core.paths.state.clone();
+    blocking(move || calls::set_tools(&state, &p).map(|()| Empty {}).map_err(refused)).await
+}
+
+async fn extensions_report(
+    core: Ctx<'_>,
+    p: report::ExtensionReportParams,
+) -> Result<report::ExtensionReportResult, RpcError> {
+    from_the_app(core).await?;
+    let state = core.paths.state.clone();
+    blocking(move || calls::personal_places().and_then(|places| report::write(&state, &places, &p)).map_err(refused))
+        .await
+}
+
+async fn extensions_clean(
+    core: Ctx<'_>,
+    p: calls::ExtensionKeyParams,
+) -> Result<clean::ExtensionCleanResult, RpcError> {
+    from_the_app(core).await?;
+    let state = core.paths.state.clone();
+    blocking(move || calls::personal_places().map(|places| clean::preview(&state, &places, &p.key)).map_err(refused))
+        .await
+}
+
+async fn extensions_clean_keep(
+    core: Ctx<'_>,
+    p: clean::ExtensionCleanKeepParams,
+) -> Result<clean::ExtensionCleanKeepResult, RpcError> {
+    from_the_app(core).await?;
+    let state = core.paths.state.clone();
+    let now = crate::runtime::now_ms() / 1000;
+    blocking(move || calls::personal_places().and_then(|places| clean::keep(&state, &places, &p, now)).map_err(refused))
+        .await
 }
 
 fn refused(why: String) -> RpcError {

@@ -75,8 +75,8 @@ fn held_blocked_and_recent_items_are_in_their_own_lists_newest_first() {
     let row = json!({"key": key, "kind": "mcp", "name": "a", "place": "servers.json", "project": true, "digest": digests[0],
         "reason": "new", "detail": "", "changed": [], "time": 200, "stops": 0, "undo": false});
     assert_eq!(all["held"][2], row);
-    let line =
-        json!({"time": 250, "kind": "mcp", "name": "c", "place": "servers.json", "reason": "new", "action": "held"});
+    let line = json!({"time": 250, "kind": "mcp", "name": "c", "place": "servers.json", "reason": "new",
+        "action": "held", "digest": digests[2]});
     assert_eq!(all["log"][0], line);
 
     decisions::allow(&state, &[(key, digests[0].clone())], 400).unwrap();
@@ -106,7 +106,8 @@ fn a_thousand_items_are_all_listed_and_only_twenty_decisions() {
     decisions::hold(&t.at("state"), &held, &[], 200).unwrap();
     assert_eq!(list(&t)["held"].as_array().unwrap().len(), 1_000);
     for (n, (item, digest)) in items.iter().take(21).enumerate() {
-        let shown = ExtensionShown { key: item.key(), digest: digest.as_ref().unwrap().value.clone() };
+        let shown =
+            ExtensionShown { key: item.key(), digest: digest.as_ref().unwrap().value.clone(), tools_only: false };
         calls::allow(&t.at("state"), vec![shown]).unwrap();
         assert_eq!(list(&t)["recent"].as_array().unwrap().len(), (n + 1).min(20));
     }
@@ -142,7 +143,8 @@ fn a_refused_decision_names_the_item_and_changes_nothing() {
     let digest = hold(&t, &server("a"), 200);
     let state = t.at("state");
     let before = list(&t);
-    let shown = |name: &str, digest: &str| ExtensionShown { key: server(name).key(), digest: digest.into() };
+    let shown =
+        |name: &str, digest: &str| ExtensionShown { key: server(name).key(), digest: digest.into(), tools_only: false };
     for items in [vec![shown("a", "")], vec![shown("a", &digest), shown("b", &digest)], vec![shown("", &digest)]] {
         assert!(calls::allow(&state, items).is_err());
     }
@@ -193,7 +195,7 @@ fn a_scan_puts_an_allowed_skill_on_hold_once_and_leaves_a_reviewed_one() {
     assert_eq!((&row["reason"], &row["detail"], &all["blocks"]), (&json!("flagged"), &json!("Looks odd"), &json!(1)));
 
     let text = |value: &Value| value.as_str().unwrap().to_owned();
-    let shown = ExtensionShown { key: text(&row["key"]), digest: text(&row["digest"]) };
+    let shown = ExtensionShown { key: text(&row["key"]), digest: text(&row["digest"]), tools_only: false };
     calls::allow(&t.at("state"), vec![shown]).unwrap();
     calls::flag(&t.at("state"), &red);
     assert_eq!(list(&t)["held"], json!([]), "the person has looked at these contents");
@@ -223,7 +225,7 @@ fn a_server_found_in_no_file_is_listed_and_can_be_allowed_and_undone() {
     assert_eq!(json!([row["kind"], row["name"], row["place"], row["reason"]]), wanted);
     let text = |value: &Value| value.as_str().unwrap().to_owned();
     let key = text(&row["key"]);
-    let shown = ExtensionShown { key: key.clone(), digest: text(&row["digest"]) };
+    let shown = ExtensionShown { key: key.clone(), digest: text(&row["digest"]), tools_only: false };
     calls::allow(&t.at("state"), vec![shown]).unwrap();
     assert!(passes());
     calls::undo(&t.at("state"), &key).unwrap();

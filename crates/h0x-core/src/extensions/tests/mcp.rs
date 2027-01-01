@@ -1,4 +1,4 @@
-use super::{Tmp, named, names};
+use super::{Tmp, link, named, names};
 use crate::extensions::{Found, Kind, Places, Source, decisions, digest, mcp, place_of};
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -508,4 +508,44 @@ fn no_value_of_a_variable_or_header_reaches_the_decisions() {
     }
     let saved = std::fs::read_to_string(state.join(decisions::FILE)).unwrap();
     assert!(saved.contains("web") && !saved.contains("value-"), "{saved}");
+}
+
+#[test]
+fn a_project_opened_through_a_link_keeps_the_decision_about_its_script() {
+    let t = Tmp::new();
+    std::fs::create_dir(t.at("far")).unwrap();
+    if !link(&t.at("proj"), &t.at("far/linked")) {
+        return;
+    }
+    let cases = [
+        ("./server.js", "proj/server.js"),
+        ("${CLAUDE_PROJECT_DIR}/server.js", "proj/server.js"),
+        ("./srv/run.js", "proj/srv/run.js"),
+        ("../x.js", "x.js"),
+    ];
+    for (n, (arg, script)) in cases.into_iter().enumerate() {
+        t.put("proj/.mcp.json", one("s", &json!({ "command": "node", "args": [arg] })));
+        for (first, second) in [("proj", "far/linked"), ("far/linked", "proj")] {
+            t.put(script, "one");
+            let state = t.at(&format!("state {n} {}", first.len()));
+            let look = |cwd: &str| {
+                let item = find(&t, &Places { cwd: t.at(cwd), ..t.places() }).items.remove(0);
+                let digest = digest::of(&item.source);
+                (item, digest)
+            };
+            let verdicts = || {
+                [first, second, first].map(|cwd| {
+                    let (item, digest) = look(cwd);
+                    decisions::verdict(&decisions::load(&state), &item, &digest)
+                })
+            };
+            let (item, digest) = look(first);
+            decisions::hold(&state, &[(&item, &digest, decisions::Reason::New)], &[], 1).unwrap();
+            decisions::allow(&state, &[(item.key(), digest.unwrap().value)], 2).unwrap();
+            assert_eq!(verdicts(), [decisions::Verdict::Allowed; 3], "{arg}, first in {first}");
+            t.put(script, "two");
+            let held = decisions::Verdict::Held(decisions::Reason::Changed);
+            assert_eq!(verdicts(), [held; 3], "{arg} changed, first in {first}");
+        }
+    }
 }

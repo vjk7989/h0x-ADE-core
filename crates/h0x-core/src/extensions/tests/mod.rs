@@ -1,13 +1,17 @@
 mod calls;
 mod check;
+mod clean;
 mod decisions;
 mod digest;
 mod launch;
 mod mcp;
 mod plugins;
+mod report;
 mod skills;
+mod tools;
 
-use super::{Item, Places, place_of};
+use super::decisions::Verdict;
+use super::{Item, Places, find, place_of};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -61,6 +65,50 @@ fn link(target: &Path, at: &Path) -> bool {
     let folder = at.parent().unwrap().join(target).is_dir();
     let made = if folder { symlink_dir(target, at) } else { symlink_file(target, at) };
     made.is_ok()
+}
+
+/// Puts on hold what is not allowed of all that a start in `places` finds. Folders above the temporary one may hold
+/// servers of their own: those are left alone.
+fn hold_found(t: &Tmp, places: &Places, now: u64) -> Vec<Item> {
+    let mut items = find(places).items;
+    items.retain(|item| item.place.starts_with(&place_of(&t.0)));
+    let digests: Vec<_> = items.iter().map(|item| super::digest::of(&item.source)).collect();
+    let loaded = super::decisions::load(&t.at("state"));
+    let on_hold = |(item, digest)| match super::decisions::verdict(&loaded, item, digest) {
+        Verdict::Held(reason) => Some((item, digest, reason)),
+        _ => None,
+    };
+    let held: Vec<_> = items.iter().zip(&digests).filter_map(on_hold).collect();
+    super::decisions::hold(&t.at("state"), &held, &[], now).unwrap();
+    items
+}
+
+/// Where a skill called `same` can be; of these Claude Code 2.1.358 loads only the first.
+const SPOTS: [&str; 4] = [
+    "home/.claude/skills/same/SKILL.md",
+    "proj/.claude/skills/same/SKILL.md",
+    "home/.claude/commands/same.md",
+    "proj/.claude/commands/same.md",
+];
+
+fn spot_key(t: &Tmp, spot: &str) -> String {
+    format!("skill|{}|same", place_of(&t.at(spot.trim_end_matches("/SKILL.md"))))
+}
+
+/// Writes the skill at `spot` and allows it. What else is there and not allowed goes on hold.
+fn allow_spot(t: &Tmp, spot: &str) {
+    t.put(spot, "x");
+    hold_found(t, &t.places(), 100);
+    let state = t.at("state");
+    let super::decisions::Loaded::Ready(store) = super::decisions::load(&state) else { panic!("no decisions") };
+    let key = spot_key(t, spot);
+    let digest = store.entries[&key].held.as_ref().unwrap().digest.clone().unwrap();
+    super::decisions::allow(&state, &[(key, digest)], 150).unwrap();
+}
+
+/// Each two spots, the one that comes first before the other.
+fn spot_pairs() -> Vec<(&'static str, &'static str)> {
+    (0..4).flat_map(|first| (first + 1..4).map(move |later| (SPOTS[first], SPOTS[later]))).collect()
 }
 
 fn names(items: &[Item]) -> Vec<&str> {

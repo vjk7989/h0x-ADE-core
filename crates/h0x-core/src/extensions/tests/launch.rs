@@ -1,4 +1,5 @@
-use super::Tmp;
+use super::{SPOTS, Tmp, allow_spot, spot_key, spot_pairs};
+use crate::extensions::calls;
 use crate::extensions::decisions::{self, Loaded, Reason, Verdict};
 use crate::extensions::{Item, Kind, Looked, Names, Places, Seen, Source, digest, find, launch, look, place_of};
 use crate::shim::{ANCHORED, TOO_LONG};
@@ -521,4 +522,86 @@ fn an_item_too_big_to_read_stays_allowed_until_a_size_or_date_changes() {
     size(2);
     dated(2_000_000);
     held_then_allowed(400);
+}
+
+/// The skill names this start switches off, each once.
+fn off_names(t: &Tmp, places: &Places) -> Vec<String> {
+    let mut names = launch::off(&seen(t, places)).skills;
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// Switching a name off takes every skill of that name, the allowed one too.
+#[test]
+fn a_held_skill_switches_its_name_off_unless_an_allowed_one_comes_first() {
+    for (first, later) in spot_pairs() {
+        for (allowed, held, off) in [(first, later, false), (later, first, true)] {
+            let t = Tmp::new();
+            allow_spot(&t, allowed);
+            t.put(held, "x");
+            let case = format!("{allowed} allowed, {held} on hold");
+            assert_eq!(off_names(&t, &t.places()), vec!["same"; usize::from(off)], "{case}");
+            let mut args = words(&["--settings", "{}", "hi"]);
+            apply(&t, &t.places(), &mut args, false, NEW_ENOUGH).unwrap();
+            let wanted = if off { json!({"skillOverrides": {"same": "off"}}) } else { json!({}) };
+            assert_eq!(inline(&args[1]), wanted, "{case}");
+
+            // On hold and told in both cases.
+            let said = record(&t, &t.places(), 200).unwrap();
+            assert!(said.contains("skill \"same\" (new"), "{case}: {said}");
+            assert_eq!(said.contains("your allowed one of that name is off too"), off, "{case}: {said}");
+            let list = serde_json::to_value(calls::list(&t.at("state"), &t.at("config.toml"))).unwrap();
+            let rows = list["held"].as_array().unwrap();
+            assert_eq!(rows.len(), 1, "{case}");
+            assert_eq!(rows[0]["key"], spot_key(&t, held), "{case}");
+        }
+    }
+}
+
+#[test]
+fn an_earlier_skill_that_may_not_run_or_is_gone_hides_nothing() {
+    for (first, later) in spot_pairs() {
+        let t = Tmp::new();
+        allow_spot(&t, first);
+        t.put(later, "x");
+        let off = || off_names(&t, &t.places());
+        assert!(off().is_empty(), "{first} before {later}");
+        decisions::block(&t.at("state"), &spot_key(&t, first), 160).unwrap();
+        assert_eq!(off(), ["same"], "{first} blocked before {later}");
+        decisions::undo(&t.at("state"), &spot_key(&t, first), 161).unwrap();
+        assert!(off().is_empty(), "{first} no longer blocked");
+        t.put(first, "changed");
+        assert_eq!(off(), ["same"], "{first} changed before {later}");
+        std::fs::remove_file(t.at(first)).unwrap();
+        assert_eq!(off(), ["same"], "{first} gone before {later}");
+        t.put(first, "x");
+        assert!(off().is_empty(), "{first} as it was allowed");
+    }
+}
+
+#[test]
+fn a_blocked_skill_behind_an_allowed_one_leaves_the_name_on() {
+    for (first, later) in spot_pairs() {
+        let t = Tmp::new();
+        allow_spot(&t, first);
+        allow_spot(&t, later);
+        decisions::block(&t.at("state"), &spot_key(&t, later), 160).unwrap();
+        assert!(off_names(&t, &t.places()).is_empty(), "{first} before {later}");
+        assert!(seen(&t, &t.places()).items.iter().any(|looked| looked.verdict == Verdict::Blocked));
+    }
+}
+
+#[test]
+fn a_held_skill_of_an_added_folder_always_switches_its_name_off() {
+    for allowed in SPOTS {
+        for added in ["more/.claude/skills/same/SKILL.md", "more/.claude/commands/same.md"] {
+            let t = Tmp::new();
+            allow_spot(&t, allowed);
+            t.put(added, "x");
+            let places = Places { add_dirs: vec![t.at("more")], ..t.places() };
+            assert_eq!(off_names(&t, &places), ["same"], "{allowed} allowed, {added} on hold");
+            assert!(off_names(&t, &t.places()).is_empty(), "without the added folder");
+        }
+    }
 }

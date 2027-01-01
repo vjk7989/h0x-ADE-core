@@ -1151,6 +1151,28 @@ pub async fn termination() {
     std::future::pending::<()>().await
 }
 
+/// Seconds east of UTC on this computer at the Unix time `secs`.
+pub fn utc_offset(secs: u64) -> i64 {
+    use windows_sys::Win32::System::Time::{
+        FileTimeToSystemTime, SystemTimeToFileTime, SystemTimeToTzSpecificLocalTime,
+    };
+    // FILETIME counts 100 ns steps from 1601.
+    let ticks = secs.saturating_add(11_644_473_600).saturating_mul(10_000_000);
+    let utc = FILETIME { dwLowDateTime: ticks as u32, dwHighDateTime: (ticks >> 32) as u32 };
+    // SAFETY: each call reads and writes only the values passed to it.
+    unsafe {
+        let (mut parts, mut there, mut local): (SYSTEMTIME, SYSTEMTIME, FILETIME) = (zeroed(), zeroed(), zeroed());
+        if FileTimeToSystemTime(&utc, &mut parts) == 0
+            || SystemTimeToTzSpecificLocalTime(null(), &parts, &mut there) == 0
+            || SystemTimeToFileTime(&there, &mut local) == 0
+        {
+            return 0;
+        }
+        let local = u64::from(local.dwHighDateTime) << 32 | u64::from(local.dwLowDateTime);
+        (local as i64 - ticks as i64) / 10_000_000
+    }
+}
+
 pub fn hostname() -> String {
     std::env::var("COMPUTERNAME").unwrap_or_else(|_| "windows".into()).to_lowercase()
 }
