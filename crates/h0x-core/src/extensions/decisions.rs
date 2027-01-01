@@ -313,6 +313,16 @@ pub fn start(
     items: &[(Item, Result<Digest, String>, Option<String>)],
     now: u64,
 ) -> Result<Summary, String> {
+    start_with(state, items, false, now)
+}
+
+/// `start`; with `hold_all`, what has no decision yet goes on hold too.
+pub fn start_with(
+    state: &Path,
+    items: &[(Item, Result<Digest, String>, Option<String>)],
+    hold_all: bool,
+    now: u64,
+) -> Result<Summary, String> {
     let _lock = lock(state)?;
     let path = state.join(FILE);
     let mut store = match read(&path) {
@@ -356,7 +366,7 @@ pub fn start(
         let red = red.as_deref().filter(|_| !(same && known.is_some_and(|e| e.reviewed)));
         match (red, digest) {
             (None, Ok(_)) if same => summary.on += 1,
-            (None, Ok(digest)) if allowed.is_none() && !digest.is_partial() => {
+            (None, Ok(digest)) if !hold_all && allowed.is_none() && !digest.is_partial() => {
                 let entry = store.entries.entry(key).or_insert_with(|| fresh(item));
                 entry.allowed = Some(digest.value.clone());
                 entry.files = kept(&digest.files);
@@ -366,7 +376,13 @@ pub fn start(
             _ => {
                 let reason = match (red, digest) {
                     (Some(_), _) => Reason::Flagged,
-                    (None, Ok(digest)) if !digest.is_partial() => Reason::Changed,
+                    (None, Ok(digest)) if !digest.is_partial() => {
+                        if allowed.is_none() {
+                            Reason::New
+                        } else {
+                            Reason::Changed
+                        }
+                    }
                     (None, _) => Reason::Unchecked,
                 };
                 if record(&mut store, item, digest, reason, red, now) {

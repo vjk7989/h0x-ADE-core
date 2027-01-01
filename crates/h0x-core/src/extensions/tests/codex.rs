@@ -752,3 +752,49 @@ fn a_server_whose_files_were_not_found_in_time_is_off_and_not_put_on_hold() {
     assert!(line.contains("Start Codex again") && !line.contains("too many"), "{line}");
     assert_eq!(store(&t), before);
 }
+
+#[test]
+fn a_relative_program_allowed_in_one_project_asks_again_in_the_next() {
+    for entry in [server("tool", "command", "node") + "args = [\"run.js\"]\n", server("tool", "command", "./run.js")] {
+        let t = Tmp::new();
+        first_check(&t);
+        for folder in ["proj", "next"] {
+            t.put(&format!("{folder}/run.js"), "same");
+        }
+        t.put("home/.codex/config.toml", &entry);
+        let start = |folder: &str| start_in(&t, folder, &[], &[]);
+        assert_eq!(servers_off(&start("proj")), ["tool"], "{entry}");
+        allow(&t, "tool");
+        assert_eq!(start("proj").made, Ok(Vec::new()), "{entry}");
+        // The folder may hold other files that the program loads.
+        let next = start("next");
+        assert_eq!(servers_off(&next), ["tool"], "{entry}");
+        assert!(next.said.contains("MCP server \"tool\" (new"), "{}", next.said);
+        allow(&t, "tool");
+        for folder in ["next", "proj"] {
+            assert_eq!(start(folder).made, Ok(Vec::new()), "{entry} in {folder}");
+        }
+    }
+}
+
+#[test]
+fn no_line_of_a_codex_start_speaks_of_agents() {
+    let t = Tmp::new();
+    t.put("proj/.git/HEAD", "");
+    t.put("proj/.claude/agents/one.md", "---\nname: one\n---\n");
+    skill(&t, "home/.agents/skills/notes");
+    let lines = |why: &str, part: &str| {
+        let said = start(&t, &[]).said;
+        let ours: Vec<&str> = said.lines().filter(|line| line.contains("Hyper-0x:")).collect();
+        assert!(ours.len() == 1 && ours[0].contains(part), "{why}: {said}");
+        assert!(!ours[0].to_lowercase().contains("agent"), "{why}: {said}");
+    };
+    lines("no list", "everything it checks is off");
+    t.put("state/extensions.json", "{");
+    lines("a broken list", "everything it checks is off");
+    std::fs::remove_dir_all(t.at("state")).unwrap();
+    std::fs::rename(t.at("home/.agents"), t.at("later")).unwrap();
+    first_check(&t);
+    std::fs::rename(t.at("later"), t.at("home/.agents")).unwrap();
+    lines("a new skill", "skill \"notes\" (new)");
+}

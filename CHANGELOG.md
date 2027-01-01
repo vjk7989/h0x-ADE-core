@@ -4,7 +4,7 @@
 
 ### Added
 
-- Skill and MCP blocker: with `extension_hold = true`, new or changed skills, agent files, plugins and MCP servers stay off in Claude Code started in a Hyper-0x ADE terminal until you allow them; Codex's skills and MCP servers are checked at its start. `h0x-core extensions list|start|allow|block|undo`; only the Hyper-0x app can decide.
+- Skill and MCP blocker: with `extension_hold = true`, new or changed skills, agent files, plugins and MCP servers stay off in Claude Code started in a Hyper-0x ADE terminal until you allow them; Codex's skills and MCP servers are checked at its start. `h0x-core extensions list|start|allow|block|undo`; only the Hyper-0x app can decide. `start --hold-all` holds everything new.
 - The blocker covers Claude Code's agent files (`.claude/agents/*.md`) too: one that is not allowed is denied for that start, and `--agent` naming it is not started.
 - Blocked items report: `h0x-core extensions report <folder>` (`extensions.report`) writes the block log, with what the items hold, as one HTML file. Nothing is sent.
 - Cleaned copy of a held skill (`extensions.clean`, `extensions.clean_keep`, app only): fixed rules take the marked parts out of a copy, you review it, and the original stays on hold.

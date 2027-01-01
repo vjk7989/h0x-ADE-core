@@ -246,7 +246,7 @@ enum ExtensionsAction {
     /// What is on hold, blocked, logged and recently decided.
     List,
     /// Look at everything now; what changed or looks risky goes on hold.
-    Start,
+    Start(crate::extensions::calls::ExtensionStartParams),
     /// Allow items on hold, each as its `key` and `digest` from `list --json`.
     Allow {
         #[arg(required = true, value_name = "KEY DIGEST")]
@@ -758,8 +758,20 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
                 let human = describe_extensions(&r);
                 Out { json: r, human }
             }
-            ExtensionsAction::Start => {
-                let r = call("extensions.start", json!({}))?;
+            ExtensionsAction::Start(p) => {
+                // A running core of an older build would allow what is new without a word.
+                if p.hold_all
+                    && !call("hello", json!({}))?["features"]
+                        .as_array()
+                        .is_some_and(|all| all.iter().any(|f| f == crate::api::HOLD_ALL))
+                {
+                    return Err(RpcError::new(
+                        "unsupported",
+                        "unknown command: the running core is older and does not have --hold-all; nothing was changed",
+                        "run `h0x-core server restart`",
+                    ));
+                }
+                let r = call("extensions.start", to(&p))?;
                 let agents = r["agents"].as_u64().map_or_else(String::new, |n| format!(", {n} agents"));
                 let human = format!(
                     "{} skills, {} plugins, {} MCP servers{agents}: {} on, {} on hold",

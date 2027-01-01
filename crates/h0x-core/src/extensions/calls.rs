@@ -147,6 +147,14 @@ pub struct ExtensionStartResult {
     pub notes: Vec<String>,
 }
 
+#[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
+pub struct ExtensionStartParams {
+    /// New items go on hold too, instead of being allowed as they are.
+    #[arg(long)]
+    #[serde(default)]
+    pub hold_all: bool,
+}
+
 #[derive(Serialize, Deserialize, JsonSchema)]
 pub struct ExtensionAllowParams {
     pub items: Vec<ExtensionShown>,
@@ -290,7 +298,16 @@ fn row(key: &str, entry: &Entry, time: u64) -> ExtensionItem {
 
 /// The first run, and "check again": everything Claude Code or Codex would load for this person.
 pub fn start(state: &Path) -> Result<ExtensionStartResult, String> {
-    let found = find_all(&personal_places()?);
+    start_with(state, false)
+}
+
+pub fn start_with(state: &Path, hold_all: bool) -> Result<ExtensionStartResult, String> {
+    let mut found = find_all(&personal_places()?);
+    // What was blocked in it is not known any more.
+    let lost = matches!(decisions::load(state), Loaded::Broken(_));
+    if lost {
+        found.notes.insert(0, "The earlier list couldn't be read, so everything is on hold until you allow it.".into());
+    }
     let reported: HashMap<String, String> = last_report(state)
         .skills
         .iter()
@@ -309,7 +326,7 @@ pub fn start(state: &Path) -> Result<ExtensionStartResult, String> {
         })
         .collect();
     let agents = items.iter().filter(|(item, ..)| item.kind == Kind::Agent && !item.project).count();
-    let summary = decisions::start(state, &items, now())?;
+    let summary = decisions::start_with(state, &items, hold_all || lost, now())?;
     Ok(ExtensionStartResult {
         skills: summary.skills,
         plugins: summary.plugins,

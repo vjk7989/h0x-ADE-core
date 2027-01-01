@@ -20,10 +20,11 @@ pub const LOOK_LIMIT: Duration = Duration::from_secs(5);
 const HOLD_SINCE: [u32; 3] = [2, 1, 129];
 const NAMES_SHOWN: usize = 5;
 const NAME_LENGTH: usize = 60;
-const UNREAD: &str = "Hyper-0x: your list of allowed skills and MCP servers could not be read, so all of them are \
-                      off. Open Settings, 0x Modes.";
-const NOT_MADE: &str = "Hyper-0x: your list of allowed skills and MCP servers has not been made yet, so all of them \
-                        are off. Open Settings, 0x Modes.";
+// Codex says these too, so they name no kind.
+const UNREAD: &str = "Hyper-0x: your blocker list could not be read, so everything it checks is off. Open Settings, \
+                      0x Modes.";
+const NOT_MADE: &str = "Hyper-0x: your blocker list has not been made yet, so everything it checks is off. Open \
+                        Settings, 0x Modes.";
 
 /// A config that can't be loaded counts as on.
 pub fn on(config: &Path) -> bool {
@@ -243,7 +244,7 @@ pub fn apply(
     switch(args, places, seen, real, state, managed, version).map_err(|reason| {
         let count = seen.items.iter().filter(|l| l.verdict != Verdict::Allowed).count().max(1);
         format!(
-            "Hyper-0x: Claude Code was not started: {count} skills, plugins, agents or MCP servers are on hold and could \
+            "Hyper-0x: Claude Code was not started: {count} skills, agents, plugins or MCP servers are on hold and could \
              not be switched off ({reason})."
         )
     })

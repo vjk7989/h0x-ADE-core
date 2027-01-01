@@ -1,7 +1,7 @@
 use super::Tmp;
 use crate::extensions::decisions::{
-    Action, Entry, FILE, Loaded, Reason, Store, Summary, Verdict, allow, block, flag, hold, load, start, stop, undo,
-    verdict,
+    Action, Entry, FILE, Loaded, Reason, Store, Summary, Verdict, allow, block, flag, hold, load, start, start_with,
+    stop, undo, verdict,
 };
 use crate::extensions::digest::{self, Digest};
 use crate::extensions::{Item, Kind, Names, Places, Source, look};
@@ -725,4 +725,137 @@ fn every_item_read_at_the_same_time_keeps_its_own_digest() {
             looked.item.name
         );
     }
+}
+
+// ---- A start that holds everything new ----
+
+#[test]
+fn a_start_that_holds_all_puts_on_hold_what_nobody_decided_and_keeps_the_rest() {
+    let t = Tmp::new();
+    let state = t.at("state");
+    let why = || Some("looks red".to_owned());
+    let known = [
+        (skill("as it was"), version("1"), None),
+        (skill("changed"), version("1"), None),
+        (skill("off"), version("1"), None),
+        (skill("looked at"), version("1"), why()),
+    ];
+    start(&state, &known, 1).unwrap();
+    allow(&state, &[shown(&known[3].0, &known[3].1)], 2).unwrap();
+    block(&state, &known[2].0.key(), 2).unwrap();
+    let mut brought = skill("brought");
+    brought.project = true;
+    let items = [
+        (skill("as it was"), version("1"), None),
+        (skill("changed"), version("2"), None),
+        (skill("off"), version("1"), None),
+        (skill("looked at"), version("1"), why()),
+        (skill("new"), version("1"), None),
+        (item(Kind::Mcp, "new server"), version("1"), None),
+        (item(Kind::Agent, "new agent"), version("1"), None),
+        (item(Kind::Plugin, "red"), version("1"), why()),
+        (skill("unread"), unread(), None),
+        (skill("too big"), sizes("1"), None),
+        (brought, version("1"), None),
+    ];
+    let summary = start_with(&state, &items, true, 3).unwrap();
+    assert_eq!(summary, Summary { skills: 7, plugins: 1, servers: 1, on: 2, held: 8 });
+    let verdicts: Vec<Verdict> = items.iter().map(|(item, contents, _)| now(&state, item, contents)).collect();
+    let held = Verdict::Held;
+    assert_eq!(
+        verdicts,
+        [
+            Verdict::Allowed,
+            held(Reason::Changed),
+            Verdict::Blocked,
+            Verdict::Allowed,
+            held(Reason::New),
+            held(Reason::New),
+            held(Reason::New),
+            held(Reason::Flagged),
+            held(Reason::Unchecked),
+            held(Reason::Unchecked),
+            held(Reason::New),
+        ]
+    );
+    assert!(!ready(&state).entries.contains_key(&items[10].0.key()), "what a project brought waits for its start");
+    for (at, reason) in [(4, Reason::New), (7, Reason::Flagged), (9, Reason::Unchecked)] {
+        let entry = entry(&state, &items[at].0);
+        assert_eq!((entry.allowed, entry.held.map(|h| (h.reason, h.time))), (None, Some((reason, 3))), "{at}");
+    }
+
+    // A second start of either kind decides nothing.
+    let before = saved(&state);
+    for hold_all in [false, true] {
+        assert_eq!(start_with(&state, &items, hold_all, 4).unwrap(), summary, "{hold_all}");
+        assert!(saved(&state) == before, "{hold_all}: the list changed");
+    }
+
+    let (new, other) = (&items[4], &items[5]);
+    allow(&state, &[shown(&new.0, &new.1)], 5).unwrap();
+    block(&state, &other.0.key(), 5).unwrap();
+    for hold_all in [true, false] {
+        let summary = start_with(&state, &items, hold_all, 6).unwrap();
+        assert_eq!((summary.on, summary.held), (3, 7), "{hold_all}");
+        assert_eq!(now(&state, &new.0, &new.1), Verdict::Allowed, "{hold_all}");
+        assert_eq!(now(&state, &other.0, &other.1), Verdict::Blocked, "{hold_all}");
+    }
+    for (item, contents, _) in [new, other] {
+        undo(&state, &item.key(), 7).unwrap();
+        assert_eq!(now(&state, item, contents), Verdict::Held(Reason::New));
+    }
+    assert_eq!(
+        start_with(&state, &items, false, 8).unwrap(),
+        summary,
+        "on hold, not new: a plain start allows nothing"
+    );
+}
+
+#[test]
+fn a_start_that_does_not_hold_all_is_the_start_of_before() {
+    let t = Tmp::new();
+    let items = [
+        (skill("a"), version("1"), None),
+        (item(Kind::Plugin, "red"), version("1"), Some("looks red".to_owned())),
+        (item(Kind::Mcp, "unread"), unread(), None),
+    ];
+    let (plain, without) = (t.at("plain"), t.at("without"));
+    for time in [1, 2] {
+        assert_eq!(start_with(&without, &items, false, time).unwrap(), start(&plain, &items, time).unwrap());
+        assert!(saved(&without) == saved(&plain));
+    }
+    assert_eq!(now(&without, &items[0].0, &items[0].1), Verdict::Allowed);
+    for hold_all in [false, true] {
+        let state = t.at(&format!("nothing {hold_all}"));
+        assert_eq!(start_with(&state, &[], hold_all, 1).unwrap(), Summary::default());
+        assert!(ready(&state).entries.is_empty());
+    }
+    // What was allowed by a plain start stays allowed.
+    let on = start_with(&plain, &items, true, 3).unwrap();
+    assert_eq!((on.on, on.held), (1, 2));
+}
+
+#[test]
+fn a_start_that_cannot_write_says_so_and_leaves_the_list() {
+    let t = Tmp::new();
+    let state = t.at("state");
+    start(&state, &[(skill("a"), version("1"), None)], 1).unwrap();
+    block(&state, &skill("a").key(), 2).unwrap();
+    let before = saved(&state);
+    let more = [(skill("a"), version("1"), None), (skill("b"), version("1"), None)];
+    fs::remove_file(state.join("extensions.lock")).unwrap();
+    fs::create_dir(state.join("extensions.lock")).unwrap();
+    for hold_all in [false, true] {
+        let why = start_with(&state, &more, hold_all, 3).unwrap_err();
+        assert!(why.contains("extensions.lock"), "{why}");
+        assert!(saved(&state) == before, "{hold_all}");
+    }
+    assert_eq!(fs::read_dir(&state).unwrap().count(), 2, "nothing is left behind");
+    fs::remove_dir(state.join("extensions.lock")).unwrap();
+    assert_eq!(start_with(&state, &more, true, 4).unwrap().held, 2);
+    assert_eq!(now(&state, &more[0].0, &more[0].1), Verdict::Blocked);
+
+    let file = t.put("file", "x");
+    assert!(start_with(&file, &more, true, 5).is_err());
+    assert_eq!(fs::read_to_string(file).unwrap(), "x");
 }

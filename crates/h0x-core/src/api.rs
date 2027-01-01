@@ -16,7 +16,9 @@ use std::time::Duration;
 
 pub const GENERATION: u32 = 1;
 pub const FEATURES: &[&str] =
-    &["framed", "attach", "events", "status", "shell", "resize_notifications", "automatic_input"];
+    &["framed", "attach", "events", "status", "shell", "resize_notifications", "automatic_input", HOLD_ALL];
+/// `extensions.start` takes `hold_all`. A core without it ignores the field and allows what is new.
+pub(crate) const HOLD_ALL: &str = "extension_hold_all";
 pub const FINISHED_LINES: usize = 1000;
 /// Terminal identity variables replaced by the core's defaults unless explicitly overridden.
 pub const IDENTITY_VARS: &[&str] = &["TERM", "TERM_PROGRAM", "TERM_PROGRAM_VERSION", "COLORTERM"];
@@ -100,8 +102,8 @@ methods! { Ctx<'_>;
     "extensions.list" => extensions_list, Empty => calls::ExtensionList,
         "The skill and MCP blocker on this machine: what is on hold, what the person blocked, the block log and the last decisions. Local only.",
         errors ["refused"];
-    "extensions.start" => extensions_start, Empty => calls::ExtensionStartResult,
-        "Look at every skill, agent file, plugin and MCP server (the first run, and checking again): new ones are allowed as they are, changed or risky ones go on hold. The Hyper-0x app only, not from a terminal. Local only.",
+    "extensions.start" => extensions_start, calls::ExtensionStartParams => calls::ExtensionStartResult,
+        "Look at every skill, agent file, plugin and MCP server (the first run, and checking again): new ones are allowed as they are, changed or risky ones go on hold; with `hold_all`, new ones go on hold too. The Hyper-0x app only, not from a terminal. Local only.",
         errors ["refused"];
     "extensions.allow" => extensions_allow, calls::ExtensionAllowParams => Empty,
         "Allow items on hold with exactly the contents that were shown; all or none. The Hyper-0x app only, not from a terminal. Local only.",
@@ -433,10 +435,13 @@ async fn extensions_list(core: Ctx<'_>, _: Empty) -> Result<calls::ExtensionList
     blocking(move || Ok(calls::list(&state, &config))).await
 }
 
-async fn extensions_start(core: Ctx<'_>, _: Empty) -> Result<calls::ExtensionStartResult, RpcError> {
+async fn extensions_start(
+    core: Ctx<'_>,
+    p: calls::ExtensionStartParams,
+) -> Result<calls::ExtensionStartResult, RpcError> {
     from_the_app(core).await?;
     let state = core.paths.state.clone();
-    blocking(move || calls::start(&state).map_err(refused)).await
+    blocking(move || calls::start_with(&state, p.hold_all).map_err(refused)).await
 }
 
 async fn extensions_allow(core: Ctx<'_>, p: calls::ExtensionAllowParams) -> Result<Empty, RpcError> {

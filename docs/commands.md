@@ -61,7 +61,7 @@ More
                               "block" in config.toml; install puts it in Hyper-0x's own folder
   skills scan|report|quarantine|install   check skills and MCP configs an agent can use
                               (SkillSpector + own checks, offline); quarantine moves a skill aside
-  extensions list|start|allow|block|undo   skill and MCP blocker: what is on hold and what you
+  extensions list|start|allow|block|undo   skill, agent and MCP blocker: what is on hold and what you
                               allow or keep off; only the Hyper-0x app can decide
   connect                     the API over stdin/stdout (ssh box h0x-core connect)
   schema                      the API as JSON Schema, for app builders
@@ -548,8 +548,9 @@ Look at everything now; what changed or looks risky goes on hold
 Usage: h0x-core extensions start [OPTIONS]
 
 Options:
-      --json  JSON output even in a terminal
-  -h, --help  Print help
+      --hold-all  New items go on hold too, instead of being allowed as they are
+      --json      JSON output even in a terminal
+  -h, --help      Print help
 ```
 
 ## h0x-core extensions undo

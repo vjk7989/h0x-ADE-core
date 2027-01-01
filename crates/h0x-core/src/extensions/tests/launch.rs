@@ -605,3 +605,32 @@ fn a_held_skill_of_an_added_folder_always_switches_its_name_off() {
         }
     }
 }
+
+#[test]
+fn a_relative_program_allowed_in_one_project_asks_again_in_the_next() {
+    for entry in [json!({"command": "node", "args": ["run.js"]}), json!({"command": "./run.js"})] {
+        let t = Tmp::new();
+        first_run(&t, &t.places());
+        for folder in ["proj", "next"] {
+            t.put(&format!("{folder}/run.js"), "same");
+        }
+        t.put("home/.claude.json", json!({"mcpServers": {"tool": entry}}).to_string());
+        let start = |folder: &str| {
+            let places = Places { cwd: t.at(folder), ..t.places() };
+            let mut args = words(&["--settings", "{}"]);
+            let said = record(&t, &places, 200).unwrap_or_default();
+            apply(&t, &places, &mut args, false, NEW_ENOUGH).unwrap();
+            (inline(&args[1])["deniedMcpServers"] != Value::Null, said)
+        };
+        assert!(start("proj").0, "{entry}");
+        allow(&t, "tool");
+        assert_eq!(start("proj"), (false, String::new()), "{entry}");
+        // The folder may hold other files that the program loads.
+        let (off, said) = start("next");
+        assert!(off && said.contains("MCP server \"tool\" (new"), "{entry}: {said}");
+        allow(&t, "tool");
+        for folder in ["next", "proj"] {
+            assert_eq!(start(folder), (false, String::new()), "{entry} in {folder}");
+        }
+    }
+}

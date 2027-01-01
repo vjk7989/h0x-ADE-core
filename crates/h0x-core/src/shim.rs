@@ -312,7 +312,7 @@ pub fn run(name: &str, mut args: Vec<OsString>) -> i32 {
             });
             if held && asked.is_none() {
                 eprintln!(
-                    "Hyper-0x: Claude Code was not started: skills, plugins and MCP servers could not be checked (the home or current folder was not found)."
+                    "Hyper-0x: Claude Code was not started: skills, agents, plugins and MCP servers could not be checked (the home or current folder was not found)."
                 );
                 return 1;
             }
@@ -449,7 +449,9 @@ fn add_hooks(args: &mut [OsString], real: &Path, ours: Option<bool>, depth: u32,
         if mode == Mode::On {
             eprintln!("Hyper-0x: this Claude Code session is NOT checked ({reason}).");
         } else if asked.is_some() {
-            eprintln!("Hyper-0x: skills and MCP servers are checked only at the start of this session ({reason}).");
+            eprintln!(
+                "Hyper-0x: skills, agents, plugins and MCP servers are checked only at the start of this session ({reason})."
+            );
         }
     }
 }

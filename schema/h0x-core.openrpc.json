@@ -3406,7 +3406,7 @@
       }
     },
     {
-      "description": "Look at every skill, agent file, plugin and MCP server (the first run, and checking again): new ones are allowed as they are, changed or risky ones go on hold. The Hyper-0x app only, not from a terminal. Local only.",
+      "description": "Look at every skill, agent file, plugin and MCP server (the first run, and checking again): new ones are allowed as they are, changed or risky ones go on hold; with `hold_all`, new ones go on hold too. The Hyper-0x app only, not from a terminal. Local only.",
       "errors": [
         {
           "code": -32000,
@@ -3418,7 +3418,18 @@
       ],
       "name": "extensions.start",
       "paramStructure": "by-name",
-      "params": [],
+      "params": [
+        {
+          "description": "New items go on hold too, instead of being allowed as they are.",
+          "name": "hold_all",
+          "required": false,
+          "schema": {
+            "default": false,
+            "description": "New items go on hold too, instead of being allowed as they are.",
+            "type": "boolean"
+          }
+        }
+      ],
       "result": {
         "name": "result",
         "schema": {
