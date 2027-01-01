@@ -501,22 +501,28 @@ fn refused(why: String) -> RpcError {
     RpcError::new("refused", why, "see `h0x-core extensions list`")
 }
 
-/// Deciding what may run is the person's: never a program of a terminal, or one the core runs for it.
+/// Deciding what may run is the person's: taken only from a program the app itself started.
 async fn from_the_app(core: Ctx<'_>) -> Result<(), RpcError> {
-    const NOT_HERE: &str = "this can only be done in the Hyper-0x app, not from a terminal";
-    let no = || refused(NOT_HERE.into());
+    let no = || refused("this can only be done in the Hyper-0x app, not from a terminal".into());
     let Some(peer) = core.peer.filter(|_| !from_afar(core)) else { return Err(no()) };
     let mut programs: Vec<u32> =
         core.lock().reg.terminals.values().filter(|t| t.is_live()).filter_map(|t| t.pid).filter(|p| *p > 1).collect();
-    // One whose parents are gone still has its terminal's session.
-    if crate::platform::session_of(peer).is_some_and(|session| programs.contains(&session)) {
-        return Err(no());
-    }
-    // `exec` runs its program under the core, outside any terminal.
-    programs.push(std::process::id());
-    blocking(move || match programs.iter().any(|&program| crate::platform::descends_from(peer, program)) {
-        true => Err(no()),
-        false => Ok(()),
+    blocking(move || {
+        use crate::platform::{app_parent, descends_from, in_terminal_job, session_of};
+        let Some(app) = app_parent(peer) else { return Err(no()) };
+        let callers = [peer, app];
+        // One whose parents are gone still has its terminal's session, or on Windows its job.
+        let in_session = callers.iter().any(|&c| session_of(c).is_some_and(|session| programs.contains(&session)));
+        // Not even its own parent seen: then no look at the parents can be trusted.
+        if in_session || in_terminal_job(&callers, &programs) || !descends_from(peer, app) {
+            return Err(no());
+        }
+        // `exec` runs its program under the core, outside any terminal.
+        programs.push(std::process::id());
+        match callers.iter().any(|&c| programs.iter().any(|&program| descends_from(c, program))) {
+            true => Err(no()),
+            false => Ok(()),
+        }
     })
     .await
 }

@@ -302,7 +302,7 @@ async fn connection(
     // It ends when it closes, can't be written to, or stopped reading so long
     // that its replies passed `MAX_CONTROL`.
     let result = tokio::select! {
-        result = read_frames(&core, &conn, &mut read) => result,
+        result = read_frames(&core, &conn, peer, &mut read) => result,
         _ = &mut writer => Ok(()),
         () = conn.overflowed.notified() => {
             let _ = writeln!(io::stderr(), "core: a client stopped reading its replies: disconnected");
@@ -436,7 +436,7 @@ async fn write_frames(core: Arc<Core>, conn: Arc<Conn>, mut write: Writer) -> io
     }
 }
 
-async fn read_frames(core: &Arc<Core>, conn: &Arc<Conn>, read: &mut Reader) -> io::Result<()> {
+async fn read_frames(core: &Arc<Core>, conn: &Arc<Conn>, peer: Option<u32>, read: &mut Reader) -> io::Result<()> {
     let u16_at = |p: &[u8], i: usize| u16::from_le_bytes([p[i], p[i + 1]]);
     // Execs running for this connection by request id: they end when it
     // closes, or when it gives up on one (`$/cancelRequest`).
@@ -467,7 +467,7 @@ async fn read_frames(core: &Arc<Core>, conn: &Arc<Conn>, read: &mut Reader) -> i
                 let (core, conn) = (core.clone(), conn.clone());
                 let task = tokio::spawn(async move {
                     let handled =
-                        SEND_CANCELLED.scope(cancelled, handle(&core, Some(&conn), None, None, &payload)).await;
+                        SEND_CANCELLED.scope(cancelled, handle(&core, Some(&conn), None, peer, &payload)).await;
                     if let Some(reply) = &handled.reply {
                         conn.with(|out| {
                             out.control(wire::encode(0, wire::DATA, reply.to_string().as_bytes()));

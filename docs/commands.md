@@ -62,7 +62,7 @@ More
   skills scan|report|quarantine|install   check skills and MCP configs an agent can use
                               (SkillSpector + own checks, offline); quarantine moves a skill aside
   extensions list|start|allow|block|undo   skill and MCP blocker: what is on hold and what you
-                              allow or keep off; deciding works only outside terminals
+                              allow or keep off; only the Hyper-0x app can decide
   connect                     the API over stdin/stdout (ssh box h0x-core connect)
   schema                      the API as JSON Schema, for app builders
 

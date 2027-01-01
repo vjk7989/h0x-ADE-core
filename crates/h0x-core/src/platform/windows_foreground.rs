@@ -23,6 +23,15 @@ pub(super) fn in_front(job: HANDLE, root: u32) -> u32 {
     newest_child(root, &unsafe { job_processes(job) }).unwrap_or(root)
 }
 
+/// The parent of `pid`, if it is alive and is the app. One that started after
+/// `pid` only took over the id of the parent that ended.
+pub(super) fn app_parent(pid: u32) -> Option<u32> {
+    let child = unsafe { about(pid) }?;
+    let parent = unsafe { about(child.parent) }?;
+    let is_app = parent.name.eq_ignore_ascii_case("h0x-ade.exe") && parent.started <= child.started;
+    (is_app && super::pid_alive(parent.pid)).then_some(parent.pid)
+}
+
 /// A known shell root's newest child, console hosts aside (Windows starts
 /// them for console programs; they are never what a person is using).
 fn newest_child(root: u32, procs: &[Proc]) -> Option<u32> {

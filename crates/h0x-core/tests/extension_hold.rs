@@ -13,13 +13,16 @@ mod inside;
 
 use h0x_core::extensions::place_of;
 use h0x_core::shim::{MARKER, claude_settings};
+use h0x_core::wire;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Write;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::mpsc::Receiver;
+use std::time::{Duration, Instant};
 
 const BIN: &str = env!("CARGO_BIN_EXE_h0x-core");
 const HOLD: &str = "extension_hold = true\n";
@@ -28,9 +31,14 @@ const CLAUDE: &str = if cfg!(windows) { "claude.exe" } else { "claude" };
 /// The one program the tests start: as `claude` it notes its words and environment; `play FILE` is a
 /// server's or plugin's program and makes each file that FILE names; `with FILE` runs a command with
 /// only the environment in FILE and what a terminal gives; `later FILE` does so when its own parent,
-/// `away FILE`, is gone.
+/// `away FILE`, is gone. A copy named as the app is the app: `run PROGRAM ARGS` starts a program as its
+/// child and ends like it; `leave PROGRAM ARGS` does so from a second process once the first has ended,
+/// `leave-new` also in a session of its own; `orphan CORE REQUEST` asks over a `connect` whose parent
+/// has ended.
 const STAND_IN: &str = r#"
-use std::process::Command;
+use std::io::{BufRead, Read, Write};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 const KEPT: [&str; 11] = [
     "H0X_TERMINAL_ID", "H0X_SCOPE", "H0X_TERMINAL_SOCKET", "H0X_CORE_EXE",
     "SystemRoot", "SystemDrive", "windir", "ComSpec", "PATHEXT", "USERNAME", "USER",
@@ -53,6 +61,32 @@ fn main() {
             std::thread::sleep(std::time::Duration::from_millis(500));
             with(&words[1]);
         }
+        Some("copy") => {
+            std::fs::copy(&words[1], &words[2]).unwrap();
+        }
+        Some("stay") => std::thread::sleep(Duration::from_secs(100)),
+        Some("run") => std::process::exit(run(&words[1..])),
+        Some("leave") => leave(&words[1..], false),
+        Some("leave-new") => leave(&words[1..], true),
+        Some("late") => {
+            // The input ends with the parent.
+            std::io::stdin().read_to_end(&mut Vec::new()).unwrap();
+            std::thread::sleep(Duration::from_millis(300));
+            println!("exit {}", run(&words[1..]));
+        }
+        Some("connect") => drop(Command::new(&words[1]).arg("connect").spawn().unwrap()),
+        Some("orphan") => {
+            let mut parent = Command::new(std::env::current_exe().unwrap());
+            parent.args(["connect", &words[1]]).stdin(Stdio::piped()).stdout(Stdio::piped());
+            let mut parent = parent.spawn().unwrap();
+            let (mut input, output) = (parent.stdin.take().unwrap(), parent.stdout.take().unwrap());
+            parent.wait().unwrap();
+            writeln!(input, "{}", words[2]).unwrap();
+            let mut reply = String::new();
+            std::io::BufReader::new(output).read_line(&mut reply).unwrap();
+            print!("{reply}");
+            std::process::exit(reply.contains("\"error\":{") as i32);
+        }
         _ => {
             let Ok(got) = std::env::var("STAND_IN_GOT") else { return };
             let env: Vec<String> = std::env::vars().map(|(name, value)| format!("{name}={value}")).collect();
@@ -60,6 +94,28 @@ fn main() {
             std::fs::write(got, words.join("\0")).unwrap();
         }
     }
+}
+fn run(words: &[String]) -> i32 {
+    Command::new(&words[0]).args(&words[1..]).status().unwrap().code().unwrap_or(1)
+}
+#[cfg(unix)]
+extern "C" {
+    fn setsid() -> i32;
+}
+fn leave(words: &[String], new: bool) {
+    let mut cmd = Command::new(std::env::current_exe().unwrap());
+    cmd.arg("late").args(words).stdin(Stdio::piped());
+    #[cfg(unix)]
+    if new {
+        use std::os::unix::process::CommandExt;
+        unsafe { cmd.pre_exec(|| { setsid(); Ok(()) }) };
+    }
+    #[cfg(windows)]
+    if new {
+        // Its own process group and a console without a window.
+        std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0200);
+    }
+    cmd.spawn().unwrap();
 }
 fn with(file: &str) {
     let text = std::fs::read_to_string(file).unwrap();
@@ -80,7 +136,9 @@ fn with(file: &str) {
             }
         };
     }
-    let out = cmd.stdin(std::process::Stdio::null()).output().unwrap();
+    let start = Instant::now();
+    let out = cmd.stdin(Stdio::null()).output().unwrap();
+    std::fs::write(format!("{file}.took"), start.elapsed().as_millis().to_string()).unwrap();
     std::fs::write(format!("{file}.out"), out.stdout).unwrap();
     std::fs::write(format!("{file}.err"), out.stderr).unwrap();
     std::fs::write(format!("{file}.new"), out.status.code().map_or("none".into(), |c| c.to_string())).unwrap();
@@ -107,6 +165,30 @@ fn stand_in() -> &'static str {
     })
 }
 
+/// `from` under another name, as a real file. Copied by another program: a file this one has open
+/// for writing could not be started while another test starts something.
+fn copied(from: &str, to: &Path) -> PathBuf {
+    // One kind of slash.
+    let to: PathBuf = to.components().collect();
+    std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+    let made = Command::new(stand_in()).args(["copy", from, to.to_str().unwrap()]).status().unwrap();
+    assert!(made.success(), "{}", to.display());
+    // Its first start may be slow, as above.
+    let first = Command::new(&to).arg("help").env_remove("STAND_IN_GOT").output().unwrap();
+    assert!(first.status.success(), "{}", to.display());
+    to
+}
+
+fn program_file(name: &str) -> String {
+    format!("{name}{}", std::env::consts::EXE_SUFFIX)
+}
+
+/// The app, as far as the core can tell: a program with its file name.
+fn app() -> &'static Path {
+    static MADE: OnceLock<PathBuf> = OnceLock::new();
+    MADE.get_or_init(|| copied(stand_in(), &Path::new(stand_in()).with_file_name(program_file("h0x-ade"))))
+}
+
 // ---- The computer: a core of its own, a home, a project and the launcher ----
 
 #[cfg(unix)]
@@ -125,6 +207,7 @@ struct Ran {
     code: Option<i32>,
     out: String,
     err: String,
+    took: Duration,
 }
 
 /// What a start of `claude` came to. Without `words` Claude was not started.
@@ -227,14 +310,24 @@ impl Rig {
         self.state().join("extensions.json")
     }
 
-    /// `h0x-core <args>` as the app runs it: outside every terminal.
+    /// `h0x-core <args>` outside every terminal, as a plain shell runs it.
     fn core(&self, args: &[&str]) -> Command {
+        self.outside(Path::new(BIN), args)
+    }
+
+    fn outside(&self, program: &Path, args: &[&str]) -> Command {
         #[cfg(unix)]
-        let mut cmd = self.s.cmd();
-        #[cfg(unix)]
-        cmd.args(args);
+        let mut cmd = self.s.program(program);
         #[cfg(windows)]
-        let mut cmd = self.s.cmd(args);
+        let mut cmd = Command::new(program);
+        #[cfg(windows)]
+        for (name, value) in self.s.cmd(&[]).get_envs() {
+            match value {
+                Some(value) => cmd.env(name, value),
+                None => cmd.env_remove(name),
+            };
+        }
+        cmd.args(args);
         cmd.envs(environment(&self.s.root, &self.home)).stdin(Stdio::null());
         for name in ["CLAUDE_CONFIG_DIR", "CLAUDE_CODE_PLUGIN_CACHE_DIR", "CLAUDE_PROJECT_DIR", "CLAUDECODE"] {
             cmd.env_remove(name);
@@ -242,8 +335,14 @@ impl Rig {
         cmd
     }
 
+    /// Looking as anyone, deciding as the app.
     fn extensions(&self, args: &[&str]) -> Value {
-        let out = self.core(&[&["--json", "extensions"], args].concat()).output().unwrap();
+        let words = [&["--json", "extensions"], args].concat();
+        let mut cmd = match args {
+            ["list"] => self.core(&words),
+            _ => self.outside(app(), &[&["run", BIN], &words[..]].concat()),
+        };
+        let out = cmd.output().unwrap();
         assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
         serde_json::from_slice(&out.stdout).unwrap()
     }
@@ -271,7 +370,8 @@ impl Rig {
     fn ran(&self, task: &Path) -> Ran {
         let read =
             |what: &str| String::from_utf8_lossy(&std::fs::read(task.with_extension(what)).unwrap()).into_owned();
-        Ran { code: read("code").parse().ok(), out: read("out"), err: read("err").trim_end().to_owned() }
+        let took = Duration::from_millis(read("took").parse().unwrap());
+        Ran { code: read("code").parse().ok(), out: read("out"), err: read("err").trim_end().to_owned(), took }
     }
 
     /// The stand-in, with `words`, in a terminal of this core.
@@ -1322,4 +1422,371 @@ fn a_program_that_a_terminal_left_behind_cannot_decide_either() {
     let ran = rig.ran(&task);
     assert!(ran.code != Some(0), "{}", ran.out);
     assert_eq!(rig.held("notes").len(), 1);
+}
+
+// ---- Who may decide: only a child of the app ----
+
+const NOT_HERE: &str = "this can only be done in the Hyper-0x app, not from a terminal";
+const AT_MOST: Duration = Duration::from_secs(5);
+
+/// A core with the skill `notes` on hold.
+struct Waiting {
+    rig: Rig,
+    key: String,
+    digest: String,
+}
+
+impl Waiting {
+    fn new() -> Waiting {
+        let rig = Rig::new(HOLD);
+        rig.first_run();
+        rig.put("work/app/.claude/skills/notes/SKILL.md", "text of notes");
+        rig.claude(&["hi"]);
+        let held = rig.held("notes").remove(0);
+        let part = |name: &str| held[name].as_str().unwrap().to_owned();
+        Waiting { key: part("key"), digest: part("digest"), rig }
+    }
+
+    fn words<'a>(&'a self, action: &'a str) -> Vec<&'a str> {
+        let mut words = vec!["--json", "extensions", action];
+        match action {
+            "list" => {}
+            "allow" => words.extend([self.key.as_str(), &self.digest]),
+            _ => words.push(&self.key),
+        }
+        words
+    }
+
+    fn params(&self, action: &str) -> Value {
+        match action {
+            "list" | "start" => json!({}),
+            "allow" => json!({"items": [{"key": self.key, "digest": self.digest}]}),
+            "report" => json!({"folder": self.rig.home}),
+            "clean_keep" => json!({"key": self.key, "source_digest": "0", "digest": "0"}),
+            "tools" => json!({"key": self.key, "tools": null}),
+            _ => json!({"key": self.key}),
+        }
+    }
+
+    /// Allows and takes it back; `decide` makes the call.
+    fn taken(&self, what: &str, mut decide: impl FnMut(&str)) {
+        for (action, left) in [("allow", 0), ("undo", 1)] {
+            decide(action);
+            assert_eq!(self.rig.held("notes").len(), left, "{what}: {action}");
+        }
+    }
+
+    fn taken_over(&self, what: &str, line: &mut Line) {
+        self.taken(what, |action| {
+            let reply = line.call(&format!("extensions.{action}"), self.params(action));
+            assert!(reply["error"].is_null(), "{what}: {action}: {reply}");
+        });
+    }
+
+    /// Everyone can look. Allowing is refused in time with the one line, and nothing changes.
+    /// Each row: what it is, the program, and its words before the core's own.
+    fn all_refused(&self, rows: &[(&str, &Path, &[&str])], run: impl Fn(&Path, &[&str]) -> Ran) {
+        let mut wrong = Vec::new();
+        for &(what, program, before) in rows {
+            let ask = |action: &str| {
+                let request = json!({
+                    "jsonrpc": "2.0", "id": 1, "method": format!("extensions.{action}"), "params": self.params(action),
+                });
+                match before {
+                    ["orphan", ..] => run(program, &[before, &[request.to_string().as_str()]].concat()),
+                    _ => run(program, &[before, &self.words(action)].concat()),
+                }
+            };
+            let looked = ask("list");
+            if code(&looked) != Some(0) || !looked.out.contains("\"notes\"") {
+                wrong.push(format!("{what}: cannot look: {:?} {}", looked.code, looked.err));
+            }
+            let before = std::fs::read(self.rig.decisions()).unwrap();
+            let ran = ask("allow");
+            let said = if ran.err.is_empty() { &ran.out } else { &ran.err };
+            let said: Value = serde_json::from_str(said).unwrap_or_default();
+            if code(&ran) == Some(0) || said["error"]["message"] != NOT_HERE {
+                wrong.push(format!("{what}: not refused: {:?} {} {}", ran.code, ran.out, ran.err));
+            }
+            if ran.took >= AT_MOST {
+                wrong.push(format!("{what}: after {:?}", ran.took));
+            }
+            if std::fs::read(self.rig.decisions()).unwrap() != before {
+                wrong.push(format!("{what}: the list changed"));
+                self.rig.extensions(&["undo", &self.key]);
+            }
+        }
+        assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+        assert_eq!(self.rig.held("notes").len(), 1);
+    }
+}
+
+/// How the core's program ended, also when a process in between has noted it.
+fn code(ran: &Ran) -> Option<i32> {
+    match ran.out.lines().last().and_then(|line| line.strip_prefix("exit ")) {
+        Some(code) => code.parse().ok(),
+        None => ran.code,
+    }
+}
+
+fn ended(mut cmd: Command) -> Ran {
+    let start = Instant::now();
+    let out = cmd.output().unwrap();
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).trim_end().to_owned();
+    Ran { code: out.status.code(), out: text(&out.stdout), err: text(&out.stderr), took: start.elapsed() }
+}
+
+/// One long connection, as the app keeps it: `h0x-core connect` with frames.
+struct Line {
+    program: Child,
+    input: Option<ChildStdin>,
+    replies: Receiver<Value>,
+    id: u64,
+}
+
+impl Line {
+    fn of_the_app(rig: &Rig) -> Line {
+        Line::open(rig.outside(app(), &["run", BIN, "connect"]), json!({"framed": true}))
+    }
+
+    fn open(mut cmd: Command, hello: Value) -> Line {
+        cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+        let mut program = cmd.spawn().unwrap();
+        let mut input = program.stdin.take().unwrap();
+        let mut output = BufReader::new(program.stdout.take().unwrap());
+        writeln!(input, "{}", json!({"jsonrpc": "2.0", "id": 0, "method": "hello", "params": hello})).unwrap();
+        let (send, replies) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut line = String::new();
+            output.read_line(&mut line).unwrap();
+            let _ = send.send(serde_json::from_str(&line).unwrap_or_default());
+            let mut header = [0; wire::HEADER];
+            while output.read_exact(&mut header).is_ok() {
+                let (channel, kind, size) = wire::decode_header(&header).unwrap();
+                let mut body = vec![0; size];
+                if output.read_exact(&mut body).is_err() {
+                    break;
+                }
+                if (channel, kind) == (0, wire::DATA) {
+                    let _ = send.send(serde_json::from_slice(&body).unwrap());
+                }
+            }
+        });
+        let line = Line { program, input: Some(input), replies, id: 0 };
+        // It may have to start the core first.
+        let hello = line.replies.recv_timeout(Duration::from_secs(20)).expect("an answer to hello");
+        assert_eq!(hello["result"]["framed"], true, "{hello}");
+        line
+    }
+
+    fn call(&mut self, method: &str, params: Value) -> Value {
+        self.id += 1;
+        let request = json!({"jsonrpc": "2.0", "id": self.id, "method": method, "params": params}).to_string();
+        self.input.as_mut().unwrap().write_all(&wire::encode(0, wire::DATA, request.as_bytes())).unwrap();
+        let start = Instant::now();
+        loop {
+            let left = AT_MOST.saturating_sub(start.elapsed());
+            let reply = self.replies.recv_timeout(left).unwrap_or_else(|e| panic!("{method}: no answer: {e}"));
+            // The core may ask something itself.
+            if reply["id"] == self.id && reply["method"].is_null() {
+                return reply;
+            }
+        }
+    }
+
+    /// The program ends at once; the connection it started goes on.
+    fn end_program(&mut self) {
+        let _ = self.program.kill();
+        self.program.wait().unwrap();
+    }
+}
+
+impl Drop for Line {
+    fn drop(&mut self) {
+        drop(self.input.take());
+        self.end_program();
+    }
+}
+
+#[test]
+fn what_runs_in_a_terminal_can_look_but_not_decide_under_any_name() {
+    let waiting = Waiting::new();
+    let rig = &waiting.rig;
+    let other = copied(BIN, &rig.at("tools").join(program_file("notes")));
+    let bundle = copied(stand_in(), &rig.at("Hyper-0x ADE.app/Contents/MacOS").join(program_file("HyperOx")));
+    let rows: [(&str, &Path, &[&str]); 4] = [
+        ("typed", Path::new(BIN), &[]),
+        ("the core under another name", &other, &[]),
+        ("a program named like the app", app(), &["run", BIN]),
+        ("a program named like the Mac app", &bundle, &["run", BIN]),
+    ];
+    waiting.all_refused(&rows, |program, args| rig.in_terminal(program, args, &[]));
+}
+
+/// The terminal stays open; only the processes between it and the call are gone.
+#[test]
+fn what_a_terminal_started_and_left_behind_can_look_but_not_decide() {
+    let waiting = Waiting::new();
+    let rig = &waiting.rig;
+    let other = copied(BIN, &rig.at("tools").join(program_file("notes")));
+    let (shell, other) = (Path::new(stand_in()), other.to_str().unwrap());
+    let rows: [(&str, &Path, &[&str]); 4] = [
+        ("the shell that started it has ended", shell, &["leave", other]),
+        ("its own parent has ended", shell, &["orphan", other]),
+        ("with a session of its own", shell, &["leave-new", other]),
+        ("its parent, named like the app, has ended", app(), &["orphan", BIN]),
+    ];
+    waiting.all_refused(&rows, |program, args| rig.in_terminal(program, args, &[]));
+}
+
+/// From its parents alone it looks like the app whose launcher has ended.
+#[test]
+fn a_program_named_like_the_app_that_a_terminal_left_behind_cannot_decide() {
+    let waiting = Waiting::new();
+    let rows: [(&str, &Path, &[&str]); 1] = [("left behind", app(), &["leave", BIN])];
+    waiting.all_refused(&rows, |program, args| waiting.rig.in_terminal(program, args, &[]));
+}
+
+#[test]
+fn a_plain_program_outside_the_app_can_look_but_not_decide() {
+    let waiting = Waiting::new();
+    let rig = &waiting.rig;
+    let named = |path: &str| copied(stand_in(), &rig.at("tools").join(program_file(path)));
+    let (longer, before) = (named("h0x-ade-notes"), named("not-h0x-ade"));
+    let (folder, no_bundle) = (named("h0x-ade/notes"), named("HyperOx"));
+    let run: &[&str] = &["run", BIN];
+    #[cfg_attr(windows, allow(unused_mut))]
+    let mut rows: Vec<(&str, &Path, &[&str])> = vec![
+        ("no one between", Path::new(BIN), &[]),
+        ("another program", Path::new(stand_in()), run),
+        ("a longer name", &longer, run),
+        ("a name that ends like the app's", &before, run),
+        ("a folder named like the app", &folder, run),
+        ("the Mac name outside an app bundle", &no_bundle, run),
+        ("its parent has ended", Path::new(stand_in()), &["orphan", BIN]),
+        ("its parent, named like the app, has ended", app(), &["orphan", BIN]),
+    ];
+    #[cfg(unix)]
+    let link = rig.at("links").join("h0x-ade");
+    #[cfg(unix)]
+    {
+        std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(stand_in(), &link).unwrap();
+        rows.push(("a shell", Path::new("/bin/sh"), &["-c", "\"$0\" \"$@\"; exit $?", BIN]));
+        rows.push(("a link named like the app", &link, run));
+    }
+    waiting.all_refused(&rows, |program, args| ended(rig.outside(program, args)));
+}
+
+/// The first word of a program is its own claim.
+#[cfg(unix)]
+#[test]
+fn a_program_that_only_calls_itself_the_app_cannot_decide() {
+    use std::os::unix::process::CommandExt;
+    let waiting = Waiting::new();
+    let rows: [(&str, &Path, &[&str]); 1] = [("a first word", Path::new(stand_in()), &["run", BIN])];
+    waiting.all_refused(&rows, |program, args| {
+        let mut cmd = waiting.rig.outside(program, args);
+        cmd.arg0(app());
+        ended(cmd)
+    });
+}
+
+#[test]
+fn every_deciding_method_is_for_the_app_only() {
+    let waiting = Waiting::new();
+    let rig = &waiting.rig;
+    let before = std::fs::read(rig.decisions()).unwrap();
+    let actions = ["start", "allow", "block", "undo", "report", "clean", "clean_keep", "tools"];
+    let mut plain = Line::open(rig.core(&["connect"]), json!({"framed": true}));
+    let mut wrong = Vec::new();
+    for action in actions {
+        let reply = plain.call(&format!("extensions.{action}"), waiting.params(action));
+        if reply["error"]["message"] != NOT_HERE {
+            wrong.push(format!("{action}: {reply}"));
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+    assert!(plain.call("extensions.list", json!({}))["result"]["held"].is_array());
+    assert!(std::fs::read(rig.decisions()).unwrap() == before, "the list changed");
+
+    let mut line = Line::of_the_app(rig);
+    for action in actions {
+        let reply = line.call(&format!("extensions.{action}"), waiting.params(action));
+        assert_ne!(reply["error"]["message"], NOT_HERE, "{action}");
+    }
+}
+
+#[test]
+fn the_app_decides_from_any_folder_and_when_its_launcher_has_ended() {
+    let waiting = Waiting::new();
+    let rig = &waiting.rig;
+    #[cfg(windows)]
+    let files = ["h0x-ade.exe", "upper/H0X-ADE.EXE", "My Tools \u{e9} \u{65e5}\u{672c}/h0x-ade.exe"];
+    #[cfg(target_os = "macos")]
+    let files = [
+        "h0x-ade",
+        "Hyper-0x ADE.app/Contents/MacOS/HyperOx",
+        "My Tools \u{65e5}\u{672c}/H\u{fc}per.app/Contents/MacOS/HyperOx",
+    ];
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let files = ["h0x-ade", "My Tools \u{e9} \u{65e5}\u{672c}/h0x-ade"];
+    for file in files {
+        let program = copied(stand_in(), &rig.at("apps").join(file));
+        for way in ["run", "leave", "leave-new"] {
+            let what = format!("{file} {way}");
+            waiting.taken(&what, |action| {
+                let ran = ended(rig.outside(&program, &[&[way, BIN], &waiting.words(action)[..]].concat()));
+                assert_eq!(code(&ran), Some(0), "{what}: {action}: {}", ran.err);
+            });
+        }
+    }
+}
+
+#[test]
+fn the_app_decides_over_its_long_connections_whenever_it_or_the_core_started() {
+    let waiting = Waiting::new();
+    let rig = &waiting.rig;
+    let stopped = rig.core(&["server", "stop"]).output().unwrap();
+    assert!(stopped.status.success(), "{}", String::from_utf8_lossy(&stopped.stderr));
+    let mut first = Line::of_the_app(rig);
+    waiting.taken_over("the app started the core", &mut first);
+    let terminal = rig.core(&["--json", "run", "--bg", stand_in(), "stay"]).output().unwrap();
+    assert!(terminal.status.success(), "{}", String::from_utf8_lossy(&terminal.stderr));
+    waiting.taken_over("the same connection, with a terminal open", &mut first);
+    let mut second = Line::of_the_app(rig);
+    waiting.taken_over("a second app", &mut second);
+    waiting.taken_over("the first beside it", &mut first);
+    drop(first);
+    waiting.taken_over("the second after the first ended", &mut second);
+    drop(second);
+    waiting.taken_over("the app started again", &mut Line::of_the_app(rig));
+}
+
+#[test]
+fn a_connection_whose_app_has_ended_decides_nothing_more() {
+    let waiting = Waiting::new();
+    let rig = &waiting.rig;
+    let mut line = Line::of_the_app(rig);
+    waiting.taken_over("while the app runs", &mut line);
+    let before = std::fs::read(rig.decisions()).unwrap();
+    line.end_program();
+    let reply = line.call("extensions.allow", waiting.params("allow"));
+    assert_eq!(reply["error"]["message"], NOT_HERE, "{reply}");
+    assert!(line.call("extensions.list", json!({}))["result"]["held"].is_array());
+    assert!(std::fs::read(rig.decisions()).unwrap() == before, "the list changed");
+}
+
+#[test]
+fn another_computer_cannot_decide_even_through_a_child_of_the_app() {
+    let waiting = Waiting::new();
+    let rig = &waiting.rig;
+    let before = std::fs::read(rig.decisions()).unwrap();
+    let hello = json!({"framed": true, "core": {"id": "far-1", "name": "far"}});
+    let mut line = Line::open(rig.outside(app(), &["run", BIN, "connect"]), hello);
+    for action in ["start", "allow", "undo"] {
+        let reply = line.call(&format!("extensions.{action}"), waiting.params(action));
+        assert_eq!(reply["error"]["message"], NOT_HERE, "{action}: {reply}");
+    }
+    assert!(std::fs::read(rig.decisions()).unwrap() == before, "the list changed");
 }

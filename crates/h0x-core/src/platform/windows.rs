@@ -1430,6 +1430,69 @@ fn env_block(env: &BTreeMap<String, String>) -> io::Result<Vec<u16>> {
     Ok(block)
 }
 
+/// The name the core finds a terminal's job by, from its first program's id.
+fn job_name(root: u32) -> Vec<u16> {
+    wide(format!(r"Global\h0x-core-terminal-{root}").as_ref())
+}
+
+/// The job of a new terminal. Everything it starts goes with it: killed when the
+/// job's last handle closes (us, or the holder dying). Breakaway lets h0x-core's
+/// own core and holders, started from inside, outlive it.
+fn terminal_job(root: u32, process: &OwnedHandle) -> io::Result<OwnedHandle> {
+    unsafe {
+        let name = job_name(root);
+        let mut job = CreateJobObjectW(null(), name.as_ptr());
+        // Still held from an earlier program with this id: never share it.
+        if !job.is_null() && GetLastError() == ERROR_ALREADY_EXISTS {
+            CloseHandle(job);
+            job = CreateJobObjectW(null(), null());
+        }
+        if job.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let job = OwnedHandle::from_raw_handle(job as RawHandle);
+        let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = zeroed();
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK;
+        check(SetInformationJobObject(
+            job.as_raw_handle() as HANDLE,
+            JobObjectExtendedLimitInformation,
+            (&raw const limits).cast(),
+            size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        ))?;
+        check(AssignProcessToJobObject(job.as_raw_handle() as HANDLE, process.as_raw_handle() as HANDLE))?;
+        Ok(job)
+    }
+}
+
+/// Whether one of `pids` is in the job of a terminal whose first program is in
+/// `roots`, also when its parents are gone. An older holder's job has no name.
+/// Anything unreadable: true.
+pub fn in_terminal_job(pids: &[u32], roots: &[u32]) -> bool {
+    const QUERY: u32 = 0x0004; // JOB_OBJECT_QUERY
+    roots.iter().any(|&root| unsafe {
+        let job = OpenJobObjectW(QUERY, 0, job_name(root).as_ptr());
+        if job.is_null() {
+            return GetLastError() != ERROR_FILE_NOT_FOUND;
+        }
+        let job = OwnedHandle::from_raw_handle(job as RawHandle);
+        pids.iter().any(|&pid| {
+            let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if process.is_null() {
+                return true;
+            }
+            let process = OwnedHandle::from_raw_handle(process as RawHandle);
+            let mut inside = 0;
+            let asked = IsProcessInJob(process.as_raw_handle() as HANDLE, job.as_raw_handle() as HANDLE, &mut inside);
+            asked == 0 || inside != 0
+        })
+    })
+}
+
+/// The parent of `pid`, if it is alive and is the app.
+pub fn app_parent(pid: u32) -> Option<u32> {
+    super::windows_foreground::app_parent(pid)
+}
+
 pub fn spawn_pty(
     argv: &[String],
     env: &BTreeMap<String, String>,
@@ -1465,23 +1528,6 @@ pub fn spawn_pty(
             return Err(io::Error::other(format!("CreatePseudoConsole failed: {hr:#x}")));
         }
         let console = Arc::new(PseudoConsole(std::sync::Mutex::new(Some(hpc as usize))));
-
-        // Everything it starts goes with it: killed when the job's last handle
-        // closes (us, or the holder dying). Breakaway lets h0x-core's own core and
-        // holders, started from inside, outlive it.
-        let job = CreateJobObjectW(null(), null());
-        if job.is_null() {
-            return Err(io::Error::last_os_error());
-        }
-        let job = OwnedHandle::from_raw_handle(job as RawHandle);
-        let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = zeroed();
-        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK;
-        check(SetInformationJobObject(
-            job.as_raw_handle() as HANDLE,
-            JobObjectExtendedLimitInformation,
-            (&raw const limits).cast(),
-            size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-        ))?;
 
         let mut n = 0usize;
         InitializeProcThreadAttributeList(null_mut(), 1, 0, &mut n);
@@ -1525,11 +1571,13 @@ pub fn spawn_pty(
         let handle = OwnedHandle::from_raw_handle(pi.hProcess as RawHandle);
         let thread = OwnedHandle::from_raw_handle(pi.hThread as RawHandle);
         // Unjobbed, it would outlive the core: end it, still suspended, instead.
-        if let Err(e) = check(AssignProcessToJobObject(job.as_raw_handle() as HANDLE, handle.as_raw_handle() as HANDLE))
-        {
-            TerminateProcess(handle.as_raw_handle() as HANDLE, 1);
-            return Err(e);
-        }
+        let job = match terminal_job(pi.dwProcessId, &handle) {
+            Ok(job) => job,
+            Err(e) => {
+                TerminateProcess(handle.as_raw_handle() as HANDLE, 1);
+                return Err(e);
+            }
+        };
         ResumeThread(thread.as_raw_handle() as HANDLE);
         // The console holds its own ends now.
         drop((in_r, out_w));
