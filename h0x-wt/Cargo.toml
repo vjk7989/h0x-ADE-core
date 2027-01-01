@@ -86,7 +86,7 @@ log = "0.4.31"
 # 0.1.30 added the `enabled!` macro `src/trace/emit.rs::Span::drop` uses to
 # elide span emission when the subscriber doesn't care. Older versions only
 # expose the per-level macros and dispatcher checks.
-tracing = "0.1.35"
+tracing = { version = "0.1.35", default-features = false, features = ["std"] }
 # Compatibility shim: forward `log::*` macros into `tracing`. ~100 call sites
 # across the codebase keep using `log::debug!` etc.; only the routing layer
 # moved.
@@ -152,7 +152,7 @@ schemars = { version = "1.2.1", features = ["derive"] }
 # SHA-256 is used for persistent cache keys (e.g., summary diff hashes in
 # `.git/wt/cache/summary/`). stdlib's `DefaultHasher` is not guaranteed
 # stable across Rust versions, so we need a deterministic algorithm on disk.
-sha2 = "0.11"
+sha2 = { version = "0.11", default-features = false }
 # Wordlists for the `codename` template filter. PINNED EXACT — bumping this
 # can silently shift every existing user's codename-derived worktree path,
 # orphaning their on-disk worktrees. Coordinate any version change as a
@@ -190,7 +190,7 @@ reflink-copy = "0.1"
 dirs = "7.0"
 
 [dev-dependencies]
-insta = { version = "1.47.2", features = ["yaml", "redactions", "filters"] }
+insta = { version = "1.47.2", features = ["yaml"] }
 rstest = "0.27"
 tempfile = "3.27"
 toml = "1.0"
