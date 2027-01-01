@@ -119,7 +119,6 @@ toml_edit = { version = "0.25", features = ["serde"] }
 tree-sitter-bash = { version = "0.25.1", optional = true }
 tree-sitter-highlight = { version = "0.27", optional = true }
 unicode-width = "0.2.1"
-wrap-ansi = "0.1"
 supports-hyperlinks = "3"
 once_cell = "1.21.4"
 which = "8.0.2"

@@ -8,7 +8,8 @@ use super::highlighting::bash_token_style;
 use tree_sitter_highlight::{HighlightConfiguration, HighlightEvent, Highlighter};
 
 // Import canonical implementations from parent module
-use super::{terminal_width, truncate_visible, visual_width};
+use super::{AnsiStrip, terminal_width, truncate_visible, visual_width};
+use unicode_width::UnicodeWidthStr;
 
 /// How a gutter line that exceeds the available width is fitted.
 ///
@@ -160,23 +161,96 @@ pub fn format_with_gutter(content: &str, max_width: Option<usize>) -> String {
     lines.join("\n")
 }
 
+/// Columns a word takes where lines are broken; escape codes and control characters take none.
+fn break_width(text: &str) -> usize {
+    let plain = text.ansi_strip().replace(char::is_control, "");
+    // Terminals give the halfwidth kana sound marks a column; `unicode-width` does not.
+    plain.width() + plain.matches(['\u{ff9e}', '\u{ff9f}']).count()
+}
+
+/// Fills lines with the words of one line of text. A word wider than `width` is not cut.
+fn break_line(line: &str, width: usize) -> Vec<String> {
+    let mut rows = Vec::new();
+    let mut row = String::new();
+    let mut used = 0;
+    for (index, word) in line.split(' ').enumerate() {
+        let wide = break_width(word);
+        if index > 0 {
+            // Adding up word by word can only count too much: count the line again near the limit.
+            if used + wide >= width {
+                used = break_width(&row);
+            }
+            if used >= width {
+                rows.push(std::mem::take(&mut row));
+                used = 0;
+            }
+            row.push(' ');
+            used += 1;
+            if used + wide > width && wide > 0 {
+                rows.push(std::mem::take(&mut row));
+                used = 0;
+            }
+        }
+        row.push_str(word);
+        used += wide;
+    }
+    rows.push(row);
+    rows
+}
+
+/// Opens the colour and the link again on each line that continues them.
+fn carry_styles(text: &str) -> String {
+    let (mut foreground, mut background, mut link) = (None, None, "");
+    let mut out = String::with_capacity(text.len());
+    let mut start = 0;
+    for (index, row) in text.split('\n').enumerate() {
+        if index > 0 {
+            if !link.is_empty() {
+                out.push_str("\x1b]8;;\x07");
+            }
+            out.push('\n');
+            for code in [foreground, background].into_iter().flatten() {
+                out.push_str(&format!("\x1b[{code}m"));
+            }
+            if !link.is_empty() {
+                out.push_str(&format!("\x1b]8;;{link}\x07"));
+            }
+        }
+        out.push_str(row);
+        for (escape, _) in row.match_indices('\x1b') {
+            let rest = &text[start + escape + 1..];
+            if let Some(code) = rest.strip_prefix('[') {
+                let end = code
+                    .find(|c: char| !c.is_ascii_digit())
+                    .unwrap_or(code.len());
+                if code[end..].starts_with('m') {
+                    match code[..end].parse::<u8>() {
+                        Ok(39) => foreground = None,
+                        Ok(49) => background = None,
+                        Ok(code @ (40..=47 | 100..=107)) => background = Some(code),
+                        Ok(code) => foreground = Some(code),
+                        Err(_) => {}
+                    }
+                }
+            } else if let Some(url) = rest.strip_prefix("]8;;")
+                && let Some(end) = url.find('\x07')
+            {
+                link = &url[..end];
+            }
+        }
+        start += row.len() + 1;
+    }
+    out
+}
+
 /// Wrap ANSI-styled text at word boundaries, preserving styles across line breaks
 ///
-/// Uses `wrap-ansi` crate which handles ANSI escape sequences, Unicode width,
-/// and OSC 8 hyperlinks automatically.
+/// Breaks at spaces only; a word wider than the line stays whole. A continuation line opens
+/// the link and the last one-number colour code again, but not text attributes like dim, so
+/// dim is put back on continuation lines that start with a colour code.
 ///
-/// Note: wrap_ansi injects color reset codes ([39m for foreground, [49m for background)
-/// at line ends to make each line "self-contained". We strip these because:
-/// 1. We never emit [39m/[49m ourselves - all our resets use [0m (full reset)
-/// 2. These injected codes create visual discontinuity when styled text wraps
-///
-/// Additionally, wrap_ansi may split between styled content and its reset code,
-/// leaving [0m at the start of continuation lines. We strip those leading resets.
-/// (A [0m that ends a line is left in place — wrap_ansi keeps line-final resets.)
-///
-/// IMPORTANT: wrap_ansi only restores foreground colors on continuation lines,
-/// not text attributes like dim. We detect this and prepend dim (\x1b[2m) to
-/// continuation lines that start with a color code, ensuring consistent dimming.
+/// Codes that reset one colour ([39m, [49m) are removed: all our resets use [0m. A [0m that
+/// starts a line is removed too.
 ///
 /// Leading indentation is preserved: if the input starts with spaces, continuation
 /// lines will have the same indentation (wrapping happens within the remaining width).
@@ -202,19 +276,13 @@ pub fn wrap_styled_text(styled: &str, max_width: usize) -> Vec<String> {
         return vec![styled.to_string()];
     }
 
-    // wrap_ansi returns a string with '\n' at wrap points, preserving ANSI styles
-    // Preserve leading whitespace (wrap_ansi's default trims it)
-    let options = wrap_ansi::WrapOptions::builder()
-        .trim_whitespace(false)
-        .build();
-    let wrapped = wrap_ansi::wrap_ansi(content, content_width, Some(options));
+    let wrapped = content
+        .replace("\r\n", "\n")
+        .split('\n')
+        .map(|line| carry_styles(&break_line(line, content_width).join("\n")))
+        .collect::<Vec<_>>()
+        .join("\n");
 
-    if wrapped.is_empty() {
-        return vec![String::new()];
-    }
-
-    // Strip color reset codes injected by wrap_ansi - we never emit these ourselves,
-    // so any occurrence is an artifact that creates visual discontinuity
     let cleaned = wrapped
         .replace("\x1b[39m", "") // reset foreground to default
         .replace("\x1b[49m", ""); // reset background to default
@@ -223,7 +291,7 @@ pub fn wrap_styled_text(styled: &str, max_width: usize) -> Vec<String> {
     // When wrap happens between styled text and its [0m reset, the reset
     // ends up at the start of the next line. Strip leading resets.
     //
-    // Also fix missing dim on continuation lines: wrap_ansi restores colors
+    // Also fix missing dim on continuation lines: colors are restored
     // but not text attributes like dim. If a line starts with a color code
     // (e.g., \x1b[32m) but no dim (\x1b[2m), prepend dim to maintain consistency.
     let lines: Vec<_> = cleaned.lines().collect();
@@ -233,8 +301,8 @@ pub fn wrap_styled_text(styled: &str, max_width: usize) -> Vec<String> {
         let trimmed = line.strip_prefix("\x1b[0m").unwrap_or(line);
 
         // For continuation lines (not first), check if we need to restore dim.
-        // wrap_ansi restores foreground colors (\x1b[3Xm where X is 0-7 or 8;...)
-        // but drops text attributes like dim (\x1b[2m).
+        // Foreground colors are restored (\x1b[3Xm where X is 0-7),
+        // but not text attributes like dim (\x1b[2m).
         //
         // We restore dim for lines that start with a color code. This is safe
         // because format_bash_with_gutter_impl always starts lines with dim,
@@ -622,7 +690,7 @@ mod tests {
         assert_snapshot!(result[0], @"[1mbold text[0m here");
     }
 
-    /// wrap_ansi's injected [39m]/[49m] resets are stripped (we use [0m] only).
+    /// The [39m]/[49m] resets are stripped (we use [0m] only).
     #[test]
     fn test_wrap_styled_text_strips_injected_resets() {
         let styled = "some colored text";
@@ -631,7 +699,7 @@ mod tests {
         assert!(!result[0].contains("\u{1b}[49m"));
     }
 
-    /// Continuation lines after wrap restore dim styling (wrap_ansi drops it).
+    /// Continuation lines after wrap restore dim styling.
     #[test]
     fn test_wrap_styled_text_restores_dim_on_continuation() {
         let dim = "\x1b[2m";
@@ -646,6 +714,38 @@ mod tests {
         assert!(result[0].starts_with("\x1b[2m\x1b[32m"));
         for line in result.iter().skip(1) {
             assert!(line.starts_with("\x1b[2m\x1b[32m") || line.starts_with("\x1b[2m"));
+        }
+    }
+
+    /// Lines this narrow are not broken, and a wide letter stays.
+    #[test]
+    fn test_wrap_styled_text_keeps_wide_letters_at_width_one() {
+        assert_eq!(wrap_styled_text("日本", 1), vec!["日本"]);
+        assert_eq!(wrap_styled_text("日本 日本", 1), vec!["日本 日本"]);
+    }
+
+    /// The halfwidth kana sound mark takes a column of its own.
+    #[test]
+    fn test_wrap_styled_text_counts_the_halfwidth_sound_mark() {
+        assert_eq!(wrap_styled_text("abcdefg ｶﾞ", 10), vec!["abcdefg ｶﾞ"]);
+        assert_eq!(wrap_styled_text("abcdefgh ｶﾞ", 10), vec!["abcdefgh ", "ｶﾞ"]);
+    }
+
+    /// Scripts whose letters join lose none of them.
+    #[test]
+    fn test_wrap_styled_text_keeps_the_letters_of_joined_scripts() {
+        let styled = "हिन्दी हिन्दी हिन्दी لا لا لا لا لا لا";
+        let result = wrap_styled_text(styled, 10);
+        assert!(result.len() > 1);
+        assert_eq!(result.concat().replace(' ', ""), styled.replace(' ', ""));
+    }
+
+    /// A very long line comes to an end, with or without blanks.
+    #[test]
+    fn test_wrap_styled_text_ends_on_very_long_lines() {
+        for styled in ["x".repeat(100_000), "x ".repeat(50_000)] {
+            let result = wrap_styled_text(&styled, 80);
+            assert_eq!(result.concat().replace(' ', ""), styled.replace(' ', ""));
         }
     }
 
