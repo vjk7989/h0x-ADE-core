@@ -4088,3 +4088,15 @@ fn a_running_panel_whose_address_is_gone_is_not_called_no_panel() {
         no_panel(&pair_running(&h.paths, T).unwrap_err());
     }
 }
+
+#[test]
+fn the_core_sees_the_lock_a_serving_panel_holds() {
+    let root = std::env::temp_dir().join(format!("h0x-core-panel-awake-{}", crate::platform::random_hex()));
+    let bridge = Bridge::at(root.join("bridge"), Default::default());
+    let config = root.join("config.toml");
+    let live = hold_panel(&bridge, "127.0.0.1:8377").unwrap();
+    assert!(crate::bridge::remote_running(&config));
+    drop(live);
+    assert!(!crate::bridge::remote_running(&config));
+    std::fs::remove_dir_all(root).unwrap();
+}

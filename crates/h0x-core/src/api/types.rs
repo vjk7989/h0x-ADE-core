@@ -146,7 +146,8 @@ pub struct StatusResult {
     pub holders: Vec<HolderInfo>,
     pub live: usize,
     pub finished: usize,
-    /// A sleep block is held now: `keep_awake` is on and a terminal is working.
+    /// A sleep block is held now: `keep_awake` is on and a terminal is working or remote access
+    /// (the web panel, a chat bot) runs.
     pub keep_awake: bool,
     /// Why nothing keeps the machine awake although `keep_awake` is on, or why that setting can't be read.
     #[serde(default, skip_serializing_if = "Option::is_none")]

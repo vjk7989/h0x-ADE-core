@@ -1553,7 +1553,7 @@
             ]
           },
           "keep_awake": {
-            "description": "A sleep block is held now: `keep_awake` is on and a terminal is working.",
+            "description": "A sleep block is held now: `keep_awake` is on and a terminal is working or remote access\n(the web panel, a chat bot) runs.",
             "type": "boolean"
           },
           "keep_awake_problem": {

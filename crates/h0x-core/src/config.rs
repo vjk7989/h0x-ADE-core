@@ -30,7 +30,8 @@ pub struct Config {
     pub headless: Option<String>,
     /// Scrollback kept per live terminal, in MB (default 3.6).
     pub history_mb: Option<f64>,
-    /// Keep the machine from sleeping while a terminal's status is `working` (default off).
+    /// Keep the machine from sleeping while a terminal's status is `working` or remote access
+    /// (`bridge web`, `bridge run`) runs (default off).
     /// The display and the screen lock are not affected.
     /// A stuck `working` agent keeps the machine awake until it reports `done` or this is
     /// turned off: there is no time limit.

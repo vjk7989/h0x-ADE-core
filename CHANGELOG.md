@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- With `keep_awake = true`, the computer also stays awake while the web panel or the Telegram bot runs, so it can still be reached when no agent is working. A Telegram bot already running counts after a restart.
+
 ## [0.1.37] - 2027-01-01
 
 An edited message in Claude Code no longer leaves the old one on the screen.

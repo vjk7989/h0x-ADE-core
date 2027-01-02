@@ -389,17 +389,14 @@ fn panel_lock(bridge: &Bridge, origin: &str) -> Option<std::fs::File> {
     std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(path).ok()
 }
 
-/// Locks it, retrying past a `pair --link` that is looking at this moment.
+/// Locks it, retrying past a `pair --link` or the core looking at this moment.
 fn hold_panel(bridge: &Bridge, origin: &str) -> Option<std::fs::File> {
     let file = panel_lock(bridge, origin)?;
-    for _ in 0..40 {
-        if crate::platform::try_lock(&file) {
-            return Some(file);
-        }
-        std::thread::sleep(Duration::from_millis(25));
+    let held = super::hold(file);
+    if held.is_none() {
+        eprintln!("bridge: could not lock the panel record; `bridge pair --link` will not find this panel");
     }
-    eprintln!("bridge: could not lock the panel record; `bridge pair --link` will not find this panel");
-    None
+    held
 }
 
 /// The base and mode the panel recorded, live or not.

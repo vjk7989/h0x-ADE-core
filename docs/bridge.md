@@ -6,6 +6,8 @@ It is built into core and doesn't depend on any one transport. There are two tod
 
 [Back to the README](../README.md) · [Security](security.md) · [Commands](commands.md)
 
+With `keep_awake = true` in `config.toml`, this machine does not go to sleep while the web panel or the Telegram bot runs on it, so it stays reachable (the display still turns off and the screen still locks). The block ends within a few seconds after the last of them stops, unless an agent is working; `h0x-core server status` says when it is held. A bot started before this version counts after a restart.
+
 ## Telegram setup
 
 1. In Telegram, talk to @BotFather: send `/newbot`, pick a name, and copy the token it gives you.

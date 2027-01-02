@@ -1,5 +1,6 @@
-//! `keep_awake`: while any live terminal's root status is `working`, the machine may not go to
-//! sleep. Only system sleep is blocked: the display still turns off and the screen still locks.
+//! `keep_awake`: while any live terminal's root status is `working`, or remote access (the web
+//! panel, a chat bot) runs, the machine may not go to sleep. Only system sleep is blocked: the
+//! display still turns off and the screen still locks.
 
 use crate::runtime::Core;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -53,9 +54,9 @@ impl<I: Inhibitor> KeepAwake<I> {
         Self { inhibitor, held: false, took: false }
     }
 
-    /// `enabled`: the setting. `working`: some live terminal's root status is `working`.
-    pub fn update(&mut self, enabled: bool, working: bool) {
-        let want = enabled && working;
+    /// `enabled`: the setting. `busy`: an agent is working or remote access runs.
+    pub fn update(&mut self, enabled: bool, busy: bool) {
+        let want = enabled && busy;
         if want && !self.held {
             self.took = self.inhibitor.hold();
         } else if want && self.took && !self.inhibitor.alive() {
@@ -218,6 +219,11 @@ impl Inhibitor for Os {
     }
 }
 
+/// An agent works, or the machine must stay reachable. With the setting off, nothing is looked at.
+fn busy(config: &std::path::Path, enabled: bool, working: bool) -> bool {
+    working || enabled && crate::bridge::remote_running(config)
+}
+
 impl Core {
     /// Follows the setting and the terminals: on each tick, hold or release.
     pub async fn watch_awake(self: Arc<Self>) {
@@ -251,7 +257,7 @@ impl Core {
                 .terminals
                 .values()
                 .any(|t| t.is_live() && t.status.as_ref().is_some_and(|s| s.state == "working"));
-            awake.update(enabled, working);
+            awake.update(enabled, busy(&self.paths.config, enabled, working));
             tokio::time::sleep(Duration::from_secs(2)).await;
         }
     }
@@ -408,6 +414,51 @@ mod tests {
         awake.update(true, true);
         assert!(awake.holding());
         assert_eq!(log(&fake), ["release", "hold"]);
+    }
+
+    #[test]
+    fn a_running_bot_or_panel_holds_the_block_and_its_end_releases_it() {
+        let root = std::env::temp_dir().join(format!("h0x-core-awake-{}", crate::platform::random_hex()));
+        let config = root.join("config.toml");
+        let bridge = crate::bridge::Bridge::at(root.join("bridge"), Default::default());
+        assert!(!busy(&config, true, false), "no bridge folder");
+        let fake = Fake::default();
+        let mut awake = KeepAwake::new(fake.clone());
+        for _ in 0..2 {
+            let bot = bridge.hold_telegram().unwrap();
+            assert!(!busy(&config, false, false), "the setting is off");
+            awake.update(false, busy(&config, false, false));
+            assert!(log(&fake).is_empty());
+            awake.update(true, busy(&config, true, false));
+            assert!(awake.holding(), "no agent works, the bot runs");
+            // Closing the file is what the system does for a process that crashed or was killed.
+            drop(bot);
+            awake.update(true, busy(&config, true, false));
+            assert_eq!(log(&fake), ["hold", "release"]);
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn files_left_behind_and_other_locks_are_not_remote_access() {
+        let root = std::env::temp_dir().join(format!("h0x-core-awake-{}", crate::platform::random_hex()));
+        let config = root.join("config.toml");
+        let dir = root.join("bridge");
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["bridge-web.json", "bridge-web-127.0.0.1-8377.lock", "bridge-telegram.lock"] {
+            std::fs::write(dir.join(name), "{}").unwrap();
+        }
+        let open =
+            |name: &str| std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join(name));
+        let state = open("state.lock").unwrap();
+        assert!(crate::platform::try_lock(&state));
+        assert!(!busy(&config, true, false), "nobody holds a bridge's lock");
+        assert!(busy(&config, true, true), "an agent still counts");
+        let panel = open("bridge-web-127.0.0.1-8377.lock").unwrap();
+        assert!(crate::platform::try_lock(&panel));
+        assert!(busy(&config, true, false), "a panel holds its lock");
+        drop((state, panel));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(unix)]

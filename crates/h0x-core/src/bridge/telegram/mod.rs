@@ -980,6 +980,10 @@ pub fn run(paths: &Paths) -> Result<(), RpcError> {
         eprintln!("bridge: no usable OS secret store; the bot token is in an owner-only file");
     }
     let api = Api::new(token.clone())?;
+    let live = bridge.hold_telegram();
+    if live.is_none() {
+        eprintln!("bridge: could not lock the bot record; `keep_awake` will not see this bot");
+    }
     // Who we are, so commands for other bots in a chat are left alone.
     let mut failures = 0;
     let own = loop {
