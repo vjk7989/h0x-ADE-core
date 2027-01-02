@@ -26,6 +26,8 @@ pub struct Core {
     pub stop: Notify,
     /// Set by `server.restart`: on stop, hand over instead of ending programs.
     pub restart: std::sync::atomic::AtomicBool,
+    /// Programs from before this core's start were found running.
+    pub took_over: std::sync::atomic::AtomicBool,
     pub paths: Paths,
     pub state: Mutex<State>,
     /// Woken on every lifecycle change; waiters re-check what they need.
@@ -250,6 +252,7 @@ impl Core {
             started: Instant::now(),
             stop: Notify::new(),
             restart: Default::default(),
+            took_over: Default::default(),
             registry_writer: RegistryWriter::new(paths.state.join("terminals.json"))?,
             paths,
             state: Mutex::new(State { reg, docs, docs_unread, machines, peers, ..Default::default() }),
@@ -458,6 +461,7 @@ impl Core {
                 }
             }
         }
+        self.took_over.store(!adopted.is_empty() || !silent.is_empty(), std::sync::atomic::Ordering::SeqCst);
         let mut st = self.lock();
         let unowned = st.reg.terminals.values().filter(|t| t.is_live() && !adopted.contains(&t.id()));
         // A silent holder may run whatever no other one answers for.

@@ -5,6 +5,7 @@ mod clean;
 mod codex;
 mod decisions;
 mod digest;
+mod kept;
 mod launch;
 mod mcp;
 mod plugins;

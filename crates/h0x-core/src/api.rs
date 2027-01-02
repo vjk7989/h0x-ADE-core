@@ -2,7 +2,7 @@
 //! params and results are in `api/types.rs`; `run` and the waits have their
 //! own files.
 
-use crate::extensions::{calls, clean, report};
+use crate::extensions::{calls, clean, kept, report};
 use crate::holder_proto as proto;
 use crate::rpc::{RpcError, methods};
 use crate::runtime::{Core, now_ms};
@@ -99,6 +99,15 @@ methods! { Ctx<'_>;
     "skills.scan" => skills_scan, SkillsScanParams => SkillsScanResult,
         "Check the skills and MCP servers for an agent that is starting in this live terminal, in the background: returns at once. Does nothing (`started: false`) when the `skill_scan` setting is not true, the caller is not vouched, or a scan is already running. The report is saved on this machine (`h0x-core skills report`). Local only.",
         errors [];
+    "extensions.watch" => extensions_watch, calls::ExtensionWatchParams => kept::Watched,
+        "Have the core keep the blocker's switch and decisions: a looser change of either that did not come through the app is put back, and `extensions list` says so in `changed`. `last` is the answer of an earlier call, for a core that was restarted: it only makes things stricter. With `seen` unchanged, `last` is left out. The Hyper-0x app only, not from a terminal. Local only.",
+        errors ["refused"];
+    "extensions.switch" => extensions_switch, calls::ExtensionSwitchParams => Empty,
+        "Switch the blocker on or off (`extension_hold` in config.toml), which also answers what was changed outside. The Hyper-0x app only, not from a terminal. Local only.",
+        errors ["refused"];
+    "extensions.current" => extensions_current, Empty => kept::Current,
+        "Whether the blocker is on, after putting back what was loosened outside the app, and whether the app switched it off on this core. Local only.",
+        errors ["refused"];
     "extensions.list" => extensions_list, Empty => calls::ExtensionList,
         "The skill and MCP blocker on this machine: what is on hold, what the person blocked, the block log and the last decisions. Local only.",
         errors ["refused"];
@@ -425,6 +434,34 @@ async fn vouch_ok(core: Ctx<'_>, terminal: &str, scope: &str) -> bool {
         (Some(program), Some(peer)) => crate::platform::descends_from(peer, program),
         _ => false,
     }
+}
+
+async fn extensions_watch(core: Ctx<'_>, p: calls::ExtensionWatchParams) -> Result<kept::Watched, RpcError> {
+    from_the_app(core).await?;
+    let (state, config, id) = (core.paths.state.clone(), core.paths.config.clone(), core.info.id.clone());
+    blocking(move || kept::watch(&state, &config, &id, p.last, p.seen.as_deref()).map_err(refused)).await
+}
+
+async fn extensions_switch(core: Ctx<'_>, p: calls::ExtensionSwitchParams) -> Result<Empty, RpcError> {
+    from_the_app(core).await?;
+    let (state, config, id) = (core.paths.state.clone(), core.paths.config.clone(), core.info.id.clone());
+    blocking(move || kept::switch(&state, &config, &id, p.on).map(|()| Empty {}).map_err(refused)).await
+}
+
+/// How long after its start a core that took over running terminals keeps the question waiting for
+/// the app to be back.
+const APP_BACK: std::time::Duration = std::time::Duration::from_secs(5);
+
+async fn extensions_current(core: Ctx<'_>, _: Empty) -> Result<kept::Current, RpcError> {
+    if from_afar(core) {
+        return Err(refused("the blocker is only asked about on its own computer".into()));
+    }
+    let took_over = core.took_over.load(std::sync::atomic::Ordering::SeqCst);
+    while took_over && !kept::armed(&core.paths.state) && core.started.elapsed() < APP_BACK {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let (state, config) = (core.paths.state.clone(), core.paths.config.clone());
+    blocking(move || Ok(kept::current(&state, &config))).await
 }
 
 async fn extensions_list(core: Ctx<'_>, _: Empty) -> Result<calls::ExtensionList, RpcError> {

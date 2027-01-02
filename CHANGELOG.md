@@ -9,6 +9,7 @@
 - Blocked items report: `h0x-core extensions report <folder>` (`extensions.report`) writes the block log, with what the items hold, as one HTML file. Nothing is sent.
 - Cleaned copy of a held skill (`extensions.clean`, `extensions.clean_keep`, app only): fixed rules take the marked parts out of a copy, you review it, and the original stays on hold.
 - Tool lists for MCP servers: a server can be allowed with a list of its tools (`extensions.allow` with `tools_only`, `extensions.tools`, app only); a call of any other tool is stopped and listed as asked for. Once a list is in use, an older core can't read the file and keeps everything off.
+- While the app uses a core, the blocker's switch and decisions change through the app only (`extensions.switch`, `extensions.watch`, `extensions.current`): a looser `extension_hold` or list written elsewhere is put back within seconds and the app asks about it. Databases, logs, tables and notes that a server keeps its data in no longer put it on hold.
 
 ## [0.1.36] - 2026-12-31
 

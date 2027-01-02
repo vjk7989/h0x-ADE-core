@@ -2,7 +2,7 @@
 
 use super::decisions::{self, Action, Entry, Loaded, Reason, Verdict};
 use super::plugins::{self, is_there, read_start};
-use super::{Found, Item, Kind, Places, Source, codex, digest, launch, mcp, place_of, project};
+use super::{Found, Item, Kind, Places, Source, codex, digest, kept, launch, mcp, place_of, project};
 use crate::skillscan::Finding;
 use crate::skillscan::cache::{Color, Report, ReportFinding, color_of, last_report};
 use crate::skillscan::checks::{check_one, check_skill, pipes_remote_script};
@@ -23,6 +23,9 @@ const WHY_CHARS: usize = 200;
 pub struct ExtensionList {
     /// New and changed items are kept off (`extension_hold`, or a config.toml that can't be read).
     pub on: bool,
+    /// What was changed outside the app; it was put back.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub changed: Option<kept::Changed>,
     /// `ok`, `missing` (never started) or `broken`.
     pub state: String,
     pub error: Option<String>,
@@ -192,9 +195,25 @@ pub struct ExtensionKeyParams {
     pub key: String,
 }
 
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct ExtensionWatchParams {
+    /// `last` of an earlier answer, as it was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last: Option<Value>,
+    /// `seen` of an earlier answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seen: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct ExtensionSwitchParams {
+    pub on: bool,
+}
+
 pub fn list(state: &Path, config: &Path) -> ExtensionList {
     let mut list = ExtensionList {
-        on: launch::on(config),
+        on: kept::on(state, config),
+        changed: kept::changed(state),
         state: "ok".into(),
         error: None,
         blocks: Some(0),

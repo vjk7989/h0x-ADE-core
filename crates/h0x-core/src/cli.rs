@@ -1518,7 +1518,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("machine rename", "machine.rename"),
     ("machine rm", "machine.rm"),
 ];
-/// Methods with no command: handshake, `terminal.restart_agent`, `terminal.sleep`, `terminal.wake` and the clean-copy and tool-list calls (the app calls them), opaque document storage, the rules-only `route` (its hidden command reads stdin, not a request), `text.redact` and the hooks' `terminal.vouch`.
+/// Methods with no command: handshake, `terminal.restart_agent`, `terminal.sleep`, `terminal.wake` and the clean-copy, tool-list and switch calls (the app and the launchers call them), opaque document storage, the rules-only `route` (its hidden command reads stdin, not a request), `text.redact` and the hooks' `terminal.vouch`.
 pub const API_ONLY: &[&str] = &[
     "hello",
     "doc.get",
@@ -1535,6 +1535,9 @@ pub const API_ONLY: &[&str] = &[
     "extensions.clean",
     "extensions.clean_keep",
     "extensions.tools",
+    "extensions.watch",
+    "extensions.switch",
+    "extensions.current",
 ];
 
 #[cfg(test)]

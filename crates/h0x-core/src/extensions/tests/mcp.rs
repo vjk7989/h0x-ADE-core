@@ -417,8 +417,8 @@ fn a_file_that_a_command_line_runs_counts_whatever_its_ending() {
         ("bash < x.log", "x.log"),
         ("cat x.log | sh", "x.log"),
         ("cmd /c python x.log", "x.log"),
-        ("tool play x.txt", "x.txt"),
-        ("tool play x.md", "x.md"),
+        ("ruby x.txt", "x.txt"),
+        ("bash x.md", "x.md"),
         ("echo x >> x.sh; bash x.sh", "x.sh"),
         ("bash build.sh > x.log && sh x.log", "x.log"),
         ("tee x.sh | sh x.sh", "x.sh"),
@@ -427,11 +427,7 @@ fn a_file_that_a_command_line_runs_counts_whatever_its_ending() {
         (whole.as_str(), "x.log"),
     ];
     if cfg!(windows) {
-        rows.extend([
-            (r"dash a\x.log", "a/x.log"),
-            (r"DASH.EXE A\X.LOG", "a/x.log"),
-            (r"tool play .\a\x.txt", "a/x.txt"),
-        ]);
+        rows.extend([(r"dash a\x.log", "a/x.log"), (r"DASH.EXE A\X.LOG", "a/x.log"), (r"python .\a\x.txt", "a/x.txt")]);
     }
     let mut entries: Vec<(Value, &str)> = Vec::new();
     for (line, file) in rows {
@@ -446,10 +442,111 @@ fn a_file_that_a_command_line_runs_counts_whatever_its_ending() {
     entries.extend([
         (json!({ "command": "dash", "args": ["my notes/x.log"] }), "my notes/x.log"),
         (json!({ "command": "timeout", "args": ["5", "bash", "x.log"] }), "x.log"),
-        (json!({ "command": "tool", "args": ["play", "x.txt"] }), "x.txt"),
+        (json!({ "command": "python", "args": ["x.txt"] }), "x.txt"),
     ]);
     let missed: Vec<_> = entries.iter().filter(|(entry, file)| !follows(&t, entry, &format!("proj/{file}"))).collect();
     assert!(missed.is_empty(), "{missed:#?}");
+}
+
+#[test]
+fn a_text_file_that_an_unlisted_program_plays_does_not_count() {
+    let t = Tmp::new();
+    for (line, file) in [("tool play x.txt", "x.txt"), ("tool play x.md", "x.md"), ("tool --file=x.txt", "x.txt")] {
+        for entry in both_ways(line) {
+            assert!(!follows(&t, &entry, &format!("proj/{file}")), "{entry}");
+        }
+    }
+    // A script ending still does.
+    for entry in both_ways("tool play x.sh") {
+        assert!(follows(&t, &entry, "proj/x.sh"), "{entry}");
+    }
+}
+
+#[test]
+fn a_runner_with_a_subcommand_or_the_value_of_a_flag_first_still_runs_its_text_file() {
+    let t = Tmp::new();
+    let mut missed = Vec::new();
+    for (line, file) in [
+        ("uv run x.txt", "x.txt"),
+        ("deno run x.md", "x.md"),
+        ("bun run x.txt", "x.txt"),
+        ("python -X dev x.txt", "x.txt"),
+        ("java -cp lib x.txt", "x.txt"),
+        ("bash -o pipefail x.txt", "x.txt"),
+    ] {
+        missed.extend(both_ways(line).into_iter().filter(|entry| !follows(&t, entry, &format!("proj/{file}"))));
+    }
+    assert!(missed.is_empty(), "{missed:#?}");
+}
+
+/// Whether the fingerprint differs between two contents of `file`.
+fn differs(t: &Tmp, entry: &Value, file: &str, [one, two]: [&str; 2]) -> bool {
+    t.put(file, one);
+    let before = value(t, entry);
+    t.put(file, two);
+    value(t, entry) != before
+}
+
+#[test]
+fn a_json_file_counts_from_the_moment_it_says_what_to_start() {
+    let t = Tmp::new();
+    let notes = [r#"{"notes": [1, {"text": "command"}]}"#, r#"{"notes": []}"#];
+    let starts = [
+        r#"{"command": "x"}"#,
+        r#"{"a": [{"b": {"c": {"ARGS": []}}}]}"#,
+        r#"{"preCommand": null}"#,
+        r#"{"mcpServers": {}}"#,
+        r#"[[{"hooks": 1}]]"#,
+    ];
+    for line in ["server --file notes.json", "npx server notes.json", "server --file=notes.json"] {
+        for entry in both_ways(line) {
+            let differs = |contents| differs(&t, &entry, "proj/notes.json", contents);
+            assert!(!differs(notes), "{entry}");
+            assert!(!differs(["", "[]"]), "{entry}: empty");
+            for text in starts {
+                assert!(differs([notes[0], text]), "{entry}: {text}");
+            }
+            assert!(differs([r#"{"command": "x"}"#, r#"{"command": "y"}"#]), "{entry}");
+            assert!(differs([notes[0], "{"]), "{entry}: not readable as JSON");
+        }
+    }
+}
+
+#[test]
+fn a_json_file_that_is_a_config_or_is_loaded_counts_whatever_it_says() {
+    let t = Tmp::new();
+    for (line, file) in [
+        ("server --file my-config.json", "my-config.json"),
+        ("server Settings.JSON", "Settings.JSON"),
+        ("server --file package.json", "package.json"),
+        ("server --file manifest.json", "manifest.json"),
+        ("server --config notes.json", "notes.json"),
+        ("server --config=notes.json", "notes.json"),
+        ("node -r ./notes.json server.js", "notes.json"),
+        ("node notes.json", "notes.json"),
+        ("cat notes.json | sh", "notes.json"),
+    ] {
+        for entry in both_ways(line) {
+            assert!(differs(&t, &entry, &format!("proj/{file}"), ["[1]", "[2]"]), "{entry}");
+        }
+    }
+}
+
+#[test]
+fn databases_and_logs_in_a_folder_a_server_runs_from_are_left_out_and_nothing_else_is() {
+    let t = Tmp::new();
+    for (command, args) in [("uv", ["--directory", "srv", "run", "s"]), ("tool", ["serve", "now", "-C", "srv"])] {
+        let entry = json!({ "command": command, "args": args });
+        for file in ["x.db", "deep/x.SQLITE3", "x.db-wal", "x.db-shm", "x.db-journal", "deep/out.log"] {
+            let file = format!("proj/srv/{file}");
+            assert!(!follows(&t, &entry, &file), "{entry}: {file}");
+            std::fs::remove_file(t.at(&file)).unwrap();
+        }
+        // The last one is a folder that only has such a name.
+        for file in ["a.js", "a.txt", "a.md", "a.csv", "a.json", "a.jsonl", "a.dbx", "lib.db/a.js"] {
+            assert!(follows(&t, &entry, &format!("proj/srv/{file}")), "{entry}: {file}");
+        }
+    }
 }
 
 #[test]
@@ -466,6 +563,13 @@ fn a_file_that_a_server_only_works_on_changes_nothing() {
         ("node server.js --db notes.db > x.log", "x.log"),
         ("echo x > notes.txt", "notes.txt"),
         ("bash build.sh >> notes.txt", "notes.txt"),
+        ("server --file notes.txt", "notes.txt"),
+        ("npx server --memory notes.md", "notes.md"),
+        ("python server.py notes.jsonl", "notes.jsonl"),
+        ("server --file=notes.NDJSON", "notes.NDJSON"),
+        ("server all.xlsx", "all.xlsx"),
+        ("server one.docx", "one.docx"),
+        ("server --out one.pdf", "one.pdf"),
     ] {
         for entry in both_ways(line) {
             assert!(!follows(&t, &entry, &format!("proj/{file}")), "{entry}");

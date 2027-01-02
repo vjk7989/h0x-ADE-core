@@ -288,7 +288,7 @@ pub(super) fn sealed(text: &str, files: Vec<PathBuf>, root: &str, deadline: Inst
         let place = place_of(&file);
         let Some(name) = place.strip_prefix(root).and_then(|rest| rest.strip_prefix('/')) else { continue };
         let source = if file.is_dir() { Source::Folder(file) } else { Source::File(file) };
-        match digest::of_until(&source, Some(deadline)) {
+        match digest::of_server(&source, deadline) {
             Ok(digest) => {
                 named.insert(name.to_owned(), digest.value.into());
             }

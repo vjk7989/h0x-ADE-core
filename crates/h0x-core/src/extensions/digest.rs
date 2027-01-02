@@ -1,6 +1,6 @@
 //! The fingerprint of one item: equal only for equal contents.
 
-use super::Source;
+use super::{Source, mcp};
 use sha2::{Digest as _, Sha256};
 use std::collections::BTreeMap;
 use std::fs::{self, File, Metadata};
@@ -36,10 +36,19 @@ pub fn of(source: &Source) -> Result<Digest, String> {
 
 /// `of`, given up with `LATE` at `deadline`.
 pub fn of_until(source: &Source, deadline: Option<Instant>) -> Result<Digest, String> {
-    let mut sizes = Walk { sizes: true, deadline, ..Walk::default() };
+    walked(source, deadline, false)
+}
+
+/// `of_until` for what a server runs from.
+pub fn of_server(source: &Source, deadline: Instant) -> Result<Digest, String> {
+    walked(source, Some(deadline), true)
+}
+
+fn walked(source: &Source, deadline: Option<Instant>, server: bool) -> Result<Digest, String> {
+    let mut sizes = Walk { sizes: true, deadline, server, ..Walk::default() };
     let end = match sizes.source(source) {
         Ok(()) if !sizes.over => {
-            let mut walk = Walk { deadline, ..Walk::default() };
+            let mut walk = Walk { deadline, server, ..Walk::default() };
             match walk.source(source) {
                 Ok(()) => return Ok(walk.digest(source)),
                 end => end,
@@ -88,6 +97,8 @@ struct Walk {
     bytes: u64,
     /// Too big for the contents to be read.
     over: bool,
+    /// A server's folder: the databases and logs in it change with every run.
+    server: bool,
     /// The folders being walked, resolved: a link back into one of them is not walked again.
     open: Vec<PathBuf>,
 }
@@ -117,6 +128,7 @@ impl Walk {
             Source::Waiting(_) => return Err(Halt::Late),
             Source::Unread(why) => return Err(Halt::Bad(why.clone())),
             Source::Text { files, .. } => {
+                self.server = true;
                 for path in files {
                     let mut name = name_of(path)?;
                     if cfg!(windows) {
@@ -227,6 +239,9 @@ impl Walk {
             let path = folder.join(&file_name);
             let name = name_of(Path::new(&file_name))?;
             if name == ".DS_Store" && is_finder_file(&path) {
+                continue;
+            }
+            if self.server && mcp::records(&name) && fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file()) {
                 continue;
             }
             self.entry(&path, format!("{prefix}{name}"), depth)?;

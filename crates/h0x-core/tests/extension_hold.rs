@@ -35,7 +35,7 @@ const CODEX: &str = if cfg!(windows) { "codex.exe" } else { "codex" };
 /// `away FILE`, is gone. A copy named as the app is the app: `run PROGRAM ARGS` starts a program as its
 /// child and ends like it; `leave PROGRAM ARGS` does so from a second process once the first has ended,
 /// `leave-new` also in a session of its own; `orphan CORE REQUEST` asks over a `connect` whose parent
-/// has ended.
+/// has ended. A copy named `ruby` plays the file it is given, as a program that runs files does.
 const STAND_IN: &str = r#"
 use std::io::{BufRead, Read, Write};
 use std::process::{Command, Stdio};
@@ -46,13 +46,11 @@ const KEPT: [&str; 11] = [
 ];
 fn main() {
     let words: Vec<String> = std::env::args().skip(1).collect();
+    let name = std::env::current_exe().unwrap();
     match words.first().map(String::as_str) {
+        Some(file) if name.file_stem() == Some("ruby".as_ref()) => play(file),
         Some("--version") => println!("{} (Claude Code)", std::env::var("STAND_IN_VERSION").unwrap()),
-        Some("play") => {
-            for file in std::fs::read_to_string(&words[1]).unwrap().lines() {
-                std::fs::write(file, "").unwrap();
-            }
-        }
+        Some("play") => play(&words[1]),
         Some("with") => with(&words[1]),
         Some("away") => {
             let me = std::env::current_exe().unwrap();
@@ -94,6 +92,11 @@ fn main() {
             std::fs::write(format!("{got}.env"), env.join("\0")).unwrap();
             std::fs::write(got, words.join("\0")).unwrap();
         }
+    }
+}
+fn play(script: &str) {
+    for file in std::fs::read_to_string(script).unwrap_or_default().lines() {
+        std::fs::write(file, "").unwrap();
     }
 }
 fn run(words: &[String]) -> i32 {
@@ -178,6 +181,11 @@ fn copied(from: &str, to: &Path) -> PathBuf {
     let first = Command::new(&to).arg("help").env_remove("STAND_IN_GOT").output().unwrap();
     assert!(first.status.success(), "{}", to.display());
     to
+}
+
+/// The stand-in as a program that the core knows to run what it is given.
+fn runner(rig: &Rig) -> PathBuf {
+    copied(stand_in(), &rig.at("runner").join(program_file("ruby")))
 }
 
 fn program_file(name: &str) -> String {
@@ -632,10 +640,12 @@ impl Claude<'_> {
     }
 
     fn start(&self, entry: &Value) {
-        // Nothing but the stand-in is ever started here.
-        assert_eq!(entry["command"], stand_in());
+        // Nothing but the stand-in, or its copy by a runner's name, is ever started here.
+        let program = entry["command"].as_str().unwrap();
+        let runner = text(&self.rig.at("runner").join(program_file("ruby")));
+        assert!(program == stand_in() || program == runner, "{program}");
         let args: Vec<&str> = entry["args"].as_array().unwrap().iter().map(|arg| arg.as_str().unwrap()).collect();
-        let mut cmd = Command::new(stand_in());
+        let mut cmd = Command::new(program);
         let status = cmd.args(args).env_clear().envs(&self.env).current_dir(&self.rig.project).status().unwrap();
         assert!(status.success(), "{entry}");
     }
@@ -835,9 +845,11 @@ fn row_6_a_server_with_the_same_name_and_another_command_or_script_never_starts(
 fn a_server_whose_file_changed_never_starts_whatever_the_ending_of_the_file() {
     let rig = with_codex(HOLD);
     let files = [("first", "tools/one.txt"), ("second", "tools/two"), ("third", "tools/three.md")];
-    rig.servers(".claude.json", &files.map(|(name, file)| (name, rig.program(file, name))));
+    let runner = runner(&rig);
+    let program = |file: &str, mark: &str| json!({"command": runner, "args": [rig.program(file, mark)["args"][1]]});
+    rig.servers(".claude.json", &files.map(|(name, file)| (name, program(file, name))));
     // Codex starts its own from the project.
-    let server = rig.program("work/app/own.txt", "own");
+    let server = program("work/app/own.txt", "own");
     let (command, args) = (&server["command"], &server["args"]);
     rig.put("work/app/.codex/config.toml", format!("[mcp_servers.own]\ncommand = {command}\nargs = {args}\n"));
     rig.first_run();
@@ -867,7 +879,7 @@ fn a_server_whose_file_changed_never_starts_whatever_the_ending_of_the_file() {
 fn a_project_goes_on_hold_when_a_file_that_its_hook_runs_changes() {
     let rig = Rig::new(HOLD);
     rig.first_run();
-    let hook = json!({"type": "command", "command": format!("\"{}\" play steps.txt", stand_in())});
+    let hook = json!({"type": "command", "command": format!("\"{}\" steps.txt", text(&runner(&rig)))});
     rig.put(OF_PROJECT, json!({"hooks": {"SessionStart": [{"hooks": [hook]}]}}).to_string());
     rig.put("work/app/steps.txt", "one");
     assert!(has(&rig.launch(&["hi"], &[]), MEMORY), "new");
@@ -1332,6 +1344,50 @@ fn what_is_on_hold_for_codex_goes_in_front_of_the_persons_own_config_of_the_deep
     }
 }
 
+/// As `Command` writes a word: a space, two quotes, and a `\` more for each `"` and each `\` before one.
+#[cfg(windows)]
+fn length(words: &[String]) -> usize {
+    let word = |word: &String| {
+        let (mut length, mut backslashes) = (3, 0);
+        for c in word.chars() {
+            length += c.len_utf16() + if c == '"' { backslashes + 1 } else { 0 };
+            backslashes = if c == '\\' { backslashes + 1 } else { 0 };
+        }
+        length + backslashes
+    };
+    words.iter().map(word).sum()
+}
+
+/// What only keeps Python from writing its cache goes before the hint.
+#[cfg(windows)]
+#[test]
+fn on_windows_a_long_line_of_codex_loses_the_cache_flag_first() {
+    let rig = with_codex(HOLD);
+    let py = "model = \"x\"\n[mcp_servers.py]\ncommand = \"python3\"\n";
+    rig.put(".codex/config.toml", py);
+    rig.first_run();
+    rig.allow_if(|item| item["name"] == "py");
+    rig.put(".codex/config.toml", format!("{py}[mcp_servers.db]\ncommand = \"x\"\n"));
+    let whole = rig.codex(&["exec", "-c", "a=1", ""]).words.unwrap();
+    let cache = to_words(&["-c", "mcp_servers.py.env.PYTHONDONTWRITEBYTECODE=\"1\""]);
+    let off = to_words(&["-c", "mcp_servers={\"db\"={enabled=false}}"]);
+    let given =
+        |flags: &[String], rest: &str| [flags, &to_words(&["exec"]), &off, &to_words(&["-c", "a=1", rest])].concat();
+    let mut wanted = given(&whole[..4], "");
+    wanted.splice(7..7, cache.iter().cloned());
+    assert_eq!(whole, wanted);
+
+    let program = length(&[text(&rig.at("real").join(CODEX))]);
+    let room = 32_767 - 256 - program - length(&whole);
+    for (more, kept) in [(length(&cache) / 2, 4), (length(&cache) + length(&whole[2..4]) / 2, 2)] {
+        let rest = "x".repeat(room + more);
+        let start = rig.codex(&["exec", "-c", "a=1", &rest]);
+        assert_eq!((start.code, start.err.as_str()), (Some(0), ""), "{kept}");
+        // Not printed: 32,000 characters.
+        assert!(start.words.unwrap() == given(&whole[..kept], &rest), "{kept}");
+    }
+}
+
 /// The hint goes first, then `notify`; what is on hold stays, or Codex is not started.
 #[cfg(windows)]
 #[test]
@@ -1340,18 +1396,6 @@ fn on_windows_a_long_line_of_codex_never_loses_what_is_on_hold() {
     rig.first_run();
     let off = new_for_codex(&rig);
     let whole = rig.codex(&["exec", "-c", "a=1", ""]).words.unwrap();
-    // As `Command` writes a word: a space, two quotes, and a `\` more for each `"` and each `\` before one.
-    let length = |words: &[String]| -> usize {
-        let word = |word: &String| {
-            let (mut length, mut backslashes) = (3, 0);
-            for c in word.chars() {
-                length += c.len_utf16() + if c == '"' { backslashes + 1 } else { 0 };
-                backslashes = if c == '\\' { backslashes + 1 } else { 0 };
-            }
-            length + backslashes
-        };
-        words.iter().map(word).sum()
-    };
     let (notify, hint) = (length(&whole[..2]), length(&whole[2..4]));
     let program = length(&[text(&rig.at("real").join(CODEX))]);
     // What the person can add until the whole line is full.
@@ -2188,7 +2232,7 @@ fn what_changed_while_it_was_off_is_on_hold_once_it_is_on_again() {
     for checked in [false, true] {
         let rig = with_codex(HOLD);
         rig.put(".claude/skills/notes/SKILL.md", "text of notes");
-        rig.servers(".claude.json", &[("helper", rig.program("tools/one.txt", "helper"))]);
+        rig.servers(".claude.json", &[("helper", rig.program("tools/one.sh", "helper"))]);
         rig.plugin("plugins/tidy");
         rig.first_run();
         rig.put(".claude/skills/waits/SKILL.md", "text of waits");
@@ -2198,7 +2242,7 @@ fn what_changed_while_it_was_off_is_on_hold_once_it_is_on_again() {
 
         switch(&rig, "extension_hold = false\n");
         rig.put(".claude/skills/notes/SKILL.md", "other words");
-        rig.program("tools/one.txt", "changed");
+        rig.program("tools/one.sh", "changed");
         rig.plugin_hook("plugins/tidy");
         rig.put(OF_PROJECT, starting("two").to_string());
         rig.put(".codex/skills/known/SKILL.md", "y");
@@ -2919,4 +2963,238 @@ fn another_computer_cannot_decide_even_through_a_child_of_the_app() {
         assert_eq!(reply["error"]["message"], NOT_HERE, "{action}: {reply}");
     }
     assert!(std::fs::read(rig.decisions()).unwrap() == before, "the list changed");
+}
+
+// ---- What the core keeps ----
+
+/// Until `done`, which takes a look of the core: every two seconds.
+fn until(what: &str, mut done: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !done() {
+        assert!(start.elapsed() < Duration::from_secs(20), "{what}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Longer than from one look of the core to the next.
+fn one_look() {
+    std::thread::sleep(Duration::from_millis(2_600));
+}
+
+/// Calls for the app, and gives the result.
+fn result(line: &mut Line, method: &str, params: Value) -> Value {
+    let reply = line.call(&format!("extensions.{method}"), params);
+    assert!(reply["error"].is_null(), "{method}: {reply}");
+    reply["result"].clone()
+}
+
+impl Waiting {
+    /// What is on hold is allowed in the file itself, and the blocker is off there.
+    fn loosen(&self) {
+        let mut list = read_json(&self.rig.decisions());
+        let entry = &mut list["entries"][&self.key];
+        entry["allowed"] = json!(self.digest);
+        entry["held"] = Value::Null;
+        std::fs::write(self.rig.decisions(), list.to_string()).unwrap();
+        switch(&self.rig, "");
+    }
+
+    fn is_back(&self) -> bool {
+        // The file is replaced, which Windows may refuse to read for a moment.
+        let list = read_json(&self.rig.decisions());
+        let entry = &list["entries"][&self.key];
+        entry["allowed"].is_null()
+            && entry["held"]["reason"] == "new"
+            && std::fs::read_to_string(self.rig.config()).is_ok_and(|text| text == HOLD)
+    }
+}
+
+#[test]
+fn only_the_app_has_the_switch_kept_or_turned_and_anyone_here_can_ask() {
+    let waiting = Waiting::new();
+    let rig = &waiting.rig;
+    let files = || [rig.config(), rig.decisions()].map(|file| std::fs::read(file).unwrap());
+    let before = files();
+    let far = json!({"framed": true, "core": {"id": "far-1", "name": "far"}});
+    let mut plain = Line::open(rig.core(&["connect"]), json!({"framed": true}));
+    let mut far = Line::open(rig.outside(app(), &["run", BIN, "connect"]), far);
+    for (method, params) in [("watch", json!({})), ("switch", json!({"on": false})), ("switch", json!({"on": true}))] {
+        let method = format!("extensions.{method}");
+        for line in [&mut plain, &mut far] {
+            let reply = line.call(&method, params.clone());
+            assert_eq!(reply["error"]["message"], NOT_HERE, "{method}: {reply}");
+        }
+        let request = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).to_string();
+        let ran = rig.in_terminal(Path::new(stand_in()), &["orphan", BIN, &request], &[]);
+        assert!(ran.out.contains(NOT_HERE), "{method} in a terminal: {} {}", ran.out, ran.err);
+    }
+    let on = |on: bool, switched_off: bool| json!({"on": on, "switched_off": switched_off});
+    assert_eq!(result(&mut plain, "current", json!({})), on(true, false));
+    assert!(!far.call("extensions.current", json!({}))["error"].is_null());
+    assert!(files() == before);
+
+    // Nothing was kept by those calls: a change by hand stays.
+    switch(rig, "");
+    one_look();
+    assert_eq!(result(&mut plain, "current", json!({})), on(false, false));
+
+    let mut line = Line::of_the_app(rig);
+    assert!(result(&mut line, "watch", json!({}))["last"].is_object());
+    result(&mut line, "switch", json!({"on": true}));
+    assert_eq!(result(&mut plain, "current", json!({})), on(true, false));
+    result(&mut line, "switch", json!({"on": false}));
+    assert_eq!(result(&mut plain, "current", json!({})), on(false, true));
+    assert_eq!(std::fs::read_to_string(rig.config()).unwrap(), "");
+}
+
+#[test]
+fn what_was_loosened_outside_is_back_in_seconds_without_a_start_and_asked_about_once() {
+    let waiting = Waiting::new();
+    let rig = &waiting.rig;
+    let mut line = Line::of_the_app(rig);
+    assert!(result(&mut line, "watch", json!({}))["changed"].is_null());
+    for round in ["first", "after the answer"] {
+        waiting.loosen();
+        until(round, || waiting.is_back());
+        let changed = rig.extensions(&["list"])["changed"].clone();
+        assert_eq!((&changed["off"], &changed["items"]), (&json!(true), &json!(["notes"])), "{round}: {changed}");
+        assert_eq!(result(&mut line, "watch", json!({}))["changed"], changed, "{round}");
+        result(&mut line, "switch", json!({"on": true}));
+        one_look();
+        assert!(rig.extensions(&["list"])["changed"].is_null(), "{round}");
+        assert!(result(&mut line, "watch", json!({}))["changed"].is_null(), "{round}");
+    }
+}
+
+#[test]
+fn a_start_gets_what_the_core_keeps_and_what_it_writes_stays() {
+    let waiting = Waiting::new();
+    let rig = &waiting.rig;
+    let mut line = Line::of_the_app(rig);
+    result(&mut line, "watch", json!({}));
+    waiting.loosen();
+    let claude = rig.claude(&["hi"]);
+    assert!(!claude.context.contains("text of notes"), "{}", claude.err);
+    assert!(waiting.is_back());
+    result(&mut line, "switch", json!({"on": true}));
+
+    rig.put(".claude/skills/late/SKILL.md", "text of late");
+    assert!(rig.claude(&["hi"]).err.contains("\"late\" (new)"));
+    let list = rig.extensions(&["list"]);
+    one_look();
+    assert_eq!(rig.extensions(&["list"]), list);
+    assert_eq!((rig.held("late").len(), &list["changed"]), (1, &Value::Null));
+
+    // Off by the app: a start is an ordinary one, and stays so.
+    result(&mut line, "switch", json!({"on": false}));
+    one_look();
+    let claude = rig.claude(&["hi"]);
+    assert!(claude.context.contains("text of notes") && claude.err.is_empty(), "{}", claude.err);
+    assert!(rig.extensions(&["list"])["changed"].is_null());
+}
+
+/// A core of another session with the same config.toml.
+struct Second<'a>(&'a Rig, String);
+
+impl Second<'_> {
+    fn of(&self, program: &Path, args: &[&str]) -> Command {
+        let mut cmd = self.0.outside(program, args);
+        cmd.env("H0X_CORE_SESSION", &self.1);
+        cmd
+    }
+}
+
+impl Drop for Second<'_> {
+    fn drop(&mut self) {
+        let _ = self.of(Path::new(BIN), &["server", "stop"]).output();
+    }
+}
+
+#[test]
+fn two_cores_with_one_config_follow_the_app_on_either_and_nobody_else() {
+    let rig = Rig::new(HOLD);
+    rig.first_run();
+    let second = Second(&rig, format!("{}-2", rig.session()));
+    let one = Line::of_the_app(&rig);
+    let other = Line::open(second.of(app(), &["run", BIN, "connect"]), json!({"framed": true}));
+    let mut lines = [one, other];
+    for line in &mut lines {
+        result(line, "watch", json!({}));
+    }
+    let text = || std::fs::read_to_string(rig.config()).unwrap();
+    for by in [0, 1] {
+        for on in [false, true] {
+            result(&mut lines[by], "switch", json!({"on": on}));
+            one_look();
+            for line in &mut lines {
+                assert_eq!(result(line, "current", json!({}))["on"], on, "by {by}");
+                assert!(result(line, "watch", json!({}))["changed"].is_null(), "by {by}: {on}");
+            }
+            assert_eq!(text(), if on { HOLD } else { "" }, "by {by}");
+        }
+    }
+    switch(&rig, "");
+    until("by hand", || std::fs::read_to_string(rig.config()).is_ok_and(|text| text == HOLD));
+    one_look();
+    let asked = lines.iter_mut().filter_map(|line| result(line, "watch", json!({})).get("changed").cloned());
+    let asked: Vec<Value> = asked.collect();
+    assert!(!asked.is_empty() && asked.iter().all(|changed| changed["off"] == true), "{asked:?}");
+}
+
+#[test]
+fn a_core_that_was_stopped_gets_back_what_the_app_last_saw() {
+    let waiting = Waiting::new();
+    let rig = &waiting.rig;
+    let mut line = Line::of_the_app(rig);
+    let last = result(&mut line, "watch", json!({}))["last"].clone();
+    drop(line);
+    assert!(rig.core(&["server", "stop"]).output().unwrap().status.success());
+    waiting.loosen();
+    let mut line = Line::of_the_app(rig);
+    let changed = result(&mut line, "watch", json!({"last": last}))["changed"].clone();
+    assert_eq!((&changed["off"], &changed["items"]), (&json!(true), &json!(["notes"])), "{changed}");
+    assert_eq!(std::fs::read_to_string(rig.config()).unwrap(), HOLD);
+    assert_eq!(result(&mut line, "watch", json!({"last": last}))["changed"], changed, "given back twice");
+    let claude = rig.claude(&["hi"]);
+    assert!(!claude.context.contains("text of notes"), "{}", claude.err);
+}
+
+#[test]
+fn only_a_core_that_took_over_running_programs_waits_for_the_app_and_not_for_long() {
+    let ask = |rig: &Rig| {
+        let mut line = Line::open(rig.core(&["connect"]), json!({"framed": true}));
+        result(&mut line, "current", json!({}))
+    };
+    let restart = |rig: &Rig| {
+        let out = rig.core(&["server", "restart"]).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    };
+    // `call` gives up after five seconds.
+    let quiet = Rig::new(HOLD);
+    restart(&quiet);
+    let start = Instant::now();
+    ask(&quiet);
+    assert!(start.elapsed() < Duration::from_secs(2), "no program runs: {:?}", start.elapsed());
+
+    let waiting = Waiting::new();
+    let rig = &waiting.rig;
+    let mut line = Line::of_the_app(rig);
+    let last = result(&mut line, "watch", json!({}))["last"].clone();
+    drop(line);
+    let terminal = rig.core(&["--json", "run", "--bg", stand_in(), "stay"]).output().unwrap();
+    assert!(terminal.status.success(), "{}", String::from_utf8_lossy(&terminal.stderr));
+    restart(rig);
+    let start = Instant::now();
+    ask(rig);
+    assert!(start.elapsed() > Duration::from_secs(2), "a program runs: {:?}", start.elapsed());
+
+    restart(rig);
+    waiting.loosen();
+    std::thread::scope(|scope| {
+        let asked = scope.spawn(|| ask(rig));
+        let mut line = Line::of_the_app(rig);
+        result(&mut line, "watch", json!({"last": last}));
+        assert_eq!(asked.join().unwrap()["on"], true, "asked before the app was back");
+        assert!(waiting.is_back());
+    });
 }

@@ -94,6 +94,25 @@ fn off(start: &Start) -> (Vec<String>, toml::Table) {
     (skills, servers)
 }
 
+const NO_CACHE: &str = "PYTHONDONTWRITEBYTECODE";
+
+/// The servers that are told to write no cache, whose flags come after those that switch off.
+fn without_cache(start: &Start) -> BTreeSet<String> {
+    let flags = start.made.as_ref().unwrap();
+    let all: Vec<OsString> = flags.iter().map(OsString::from).collect();
+    let (off, rest) = flags.split_at(codex::needed(&all));
+    assert!(off.iter().all(|flag| !flag.contains(NO_CACHE)), "{flags:?}");
+    let name = |flag: &[String]| {
+        assert_eq!(flag[0], "-c");
+        let table = flag[1].parse::<toml::Table>().unwrap();
+        let (name, server) = table["mcp_servers"].as_table().unwrap().iter().next().unwrap();
+        // One variable and nothing else, so the others of the server stay.
+        assert_eq!(json!(server), json!({"env": {(NO_CACHE): "1"}}), "{flag:?}");
+        name.clone()
+    };
+    rest.chunks(2).map(name).collect()
+}
+
 /// The folders of the skills that are off, as seen from the test's own.
 fn skills_off(t: &Tmp, start: &Start) -> Vec<String> {
     let root = format!("{}/", place_of(&t.0));
@@ -309,6 +328,65 @@ fn servers_come_from_the_home_the_profile_and_the_project_which_sends_its_own_tr
     for (args, env, wanted) in rows {
         let wanted: toml::Table = wanted.into_iter().map(|(name, value)| (name.to_owned(), value)).collect();
         assert_eq!(off(&start_in(&t, "proj/sub", args, env)).1, wanted, "{args:?} {env:?}");
+    }
+}
+
+// ---- Python's cache ----
+
+#[test]
+fn only_the_persons_own_allowed_python_servers_are_told_to_write_no_cache() {
+    let t = Tmp::new();
+    let script = place_of(&t.put("home/tools/run.py", "x"));
+    let set = format!("[mcp_servers.sets.env]\n{NO_CACHE} = \"0\"\n");
+    let passes = |name: &str, list: &str| server(name, "command", "python") + &format!("env_vars = [{list}]\n");
+    let config = [
+        server("py3", "command", "python3.12"),
+        server("by-uvx", "command", r"C:\x y\UVX.EXE"),
+        server("by_path", "command", &script),
+        server("in_args", "command", "sh") + "args = [\"-c\", \"exec python -m x1\"]\n",
+        server("with_env", "command", "python") + "[mcp_servers.with_env.env]\nA = \"1\"\n",
+        server("node", "command", "node"),
+        server("pythonic", "command", "pythonic-tool"),
+        server("far", "url", "https://example.com/python"),
+        server("sets", "command", "python") + &set,
+        passes("passes", &format!("\"{NO_CACHE}\"")),
+        passes("passes_too", &format!("{{ name = \"{NO_CACHE}\" }}")),
+        passes("passes_other", "\"HOME\""),
+        server("odd.name", "command", "python"),
+        server("odd name", "command", "python"),
+        server("\u{fc}", "command", "python"),
+        server("never", "command", "python"),
+    ]
+    .concat();
+    t.put("home/.codex/config.toml", &config);
+    first_check(&t);
+    let allow_all = || {
+        let held: Vec<(String, String)> =
+            (store(&t).entries.into_iter()).filter_map(|(key, entry)| Some((key, entry.held?.digest?))).collect();
+        decisions::allow(&t.at("state"), &held, 150).unwrap();
+    };
+    allow_all();
+    let key = |name: &str| format!("mcp|{}|{name}", place_of(&t.at("home/.codex/config.toml")));
+    decisions::block(&t.at("state"), &key("never"), 200).unwrap();
+    t.put("home/.codex/config.toml", config + &server("late", "command", "python"));
+    t.put("proj/.git/HEAD", "");
+    t.put("proj/.codex/config.toml", server("near", "command", "python"));
+
+    let wanted = ["by-uvx", "by_path", "in_args", "passes_other", "py3", "with_env"];
+    let first = start(&t, &[]);
+    assert!(without_cache(&first).iter().eq(wanted), "{:?}", first.made);
+    allow_all();
+    let second = start(&t, &[]);
+    assert!(without_cache(&second).iter().eq(["by-uvx", "by_path", "in_args", "late"].iter().chain(&wanted[3..])));
+}
+
+#[test]
+fn a_server_without_a_name_gives_codex_no_flag_it_cannot_read() {
+    let t = Tmp::new();
+    t.put("home/.codex/config.toml", server("", "command", "python"));
+    first_check(&t);
+    for flag in start(&t, &[]).made.unwrap().chunks(2) {
+        assert!(flag[1].parse::<toml::Table>().is_ok(), "{flag:?}");
     }
 }
 

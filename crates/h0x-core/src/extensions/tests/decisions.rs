@@ -13,7 +13,7 @@ use std::time::Duration;
 
 type Contents = Result<Digest, String>;
 
-fn item(kind: Kind, name: &str) -> Item {
+pub(super) fn item(kind: Kind, name: &str) -> Item {
     Item {
         kind,
         name: name.to_owned(),
@@ -24,7 +24,7 @@ fn item(kind: Kind, name: &str) -> Item {
     }
 }
 
-fn skill(name: &str) -> Item {
+pub(super) fn skill(name: &str) -> Item {
     item(Kind::Skill, name)
 }
 
@@ -33,7 +33,7 @@ fn contents(files: &[(&str, &str)]) -> Contents {
     Ok(Digest { value: format!("{files:?}"), files })
 }
 
-fn version(text: &str) -> Contents {
+pub(super) fn version(text: &str) -> Contents {
     contents(&[("SKILL.md", text)])
 }
 
@@ -51,7 +51,7 @@ fn shown(item: &Item, contents: &Contents) -> (String, String) {
     (item.key(), contents.as_ref().ok().unwrap().value.clone())
 }
 
-fn ready(state: &Path) -> Store {
+pub(super) fn ready(state: &Path) -> Store {
     match load(state) {
         Loaded::Ready(store) => store,
         other => panic!("{other:?}"),
@@ -62,11 +62,11 @@ fn entry(state: &Path, item: &Item) -> Entry {
     ready(state).entries[&item.key()].clone()
 }
 
-fn now(state: &Path, item: &Item, contents: &Contents) -> Verdict {
+pub(super) fn now(state: &Path, item: &Item, contents: &Contents) -> Verdict {
     verdict(&load(state), item, contents)
 }
 
-fn saved(state: &Path) -> Vec<u8> {
+pub(super) fn saved(state: &Path) -> Vec<u8> {
     fs::read(state.join(FILE)).unwrap()
 }
 

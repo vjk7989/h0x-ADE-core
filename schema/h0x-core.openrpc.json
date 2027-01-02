@@ -74,6 +74,41 @@
         ],
         "type": "object"
       },
+      "Changed": {
+        "description": "What was changed outside the app and not answered yet.",
+        "properties": {
+          "items": {
+            "description": "Names of the items that were put back, at most 20.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "more": {
+            "description": "How many more there are.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "off": {
+            "description": "The blocker was switched off.",
+            "type": "boolean"
+          },
+          "time": {
+            "description": "Unix seconds.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "off",
+          "items",
+          "more",
+          "time"
+        ],
+        "type": "object"
+      },
       "Children": {
         "enum": [
           "any",
@@ -115,6 +150,23 @@
           "path",
           "branch",
           "new_branch"
+        ],
+        "type": "object"
+      },
+      "Current": {
+        "properties": {
+          "on": {
+            "description": "The blocker is on.",
+            "type": "boolean"
+          },
+          "switched_off": {
+            "description": "The app switched it off on this core.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "on",
+          "switched_off"
         ],
         "type": "object"
       },
@@ -704,6 +756,17 @@
               "integer",
               "null"
             ]
+          },
+          "changed": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Changed"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What was changed outside the app; it was put back."
           },
           "error": {
             "type": [
@@ -2667,6 +2730,32 @@
         ],
         "type": "object"
       },
+      "Watched": {
+        "properties": {
+          "changed": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Changed"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What was changed outside the app and waits for an answer."
+          },
+          "last": {
+            "description": "What is kept, to be given back to the next core; left out when `seen` is the caller's."
+          },
+          "seen": {
+            "description": "Names what is kept now.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "seen"
+        ],
+        "type": "object"
+      },
       "Worktree": {
         "description": "One checkout of a repository.",
         "properties": {
@@ -3392,6 +3481,98 @@
         "name": "result",
         "schema": {
           "$ref": "#/components/schemas/SkillsScanResult"
+        }
+      }
+    },
+    {
+      "description": "Have the core keep the blocker's switch and decisions: a looser change of either that did not come through the app is put back, and `extensions list` says so in `changed`. `last` is the answer of an earlier call, for a core that was restarted: it only makes things stricter. With `seen` unchanged, `last` is left out. The Hyper-0x app only, not from a terminal. Local only.",
+      "errors": [
+        {
+          "code": -32000,
+          "data": {
+            "kind": "refused"
+          },
+          "message": "refused"
+        }
+      ],
+      "name": "extensions.watch",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "`last` of an earlier answer, as it was.",
+          "name": "last",
+          "required": false,
+          "schema": {
+            "description": "`last` of an earlier answer, as it was."
+          }
+        },
+        {
+          "description": "`seen` of an earlier answer.",
+          "name": "seen",
+          "required": false,
+          "schema": {
+            "description": "`seen` of an earlier answer.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/Watched"
+        }
+      }
+    },
+    {
+      "description": "Switch the blocker on or off (`extension_hold` in config.toml), which also answers what was changed outside. The Hyper-0x app only, not from a terminal. Local only.",
+      "errors": [
+        {
+          "code": -32000,
+          "data": {
+            "kind": "refused"
+          },
+          "message": "refused"
+        }
+      ],
+      "name": "extensions.switch",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "on",
+          "required": true,
+          "schema": {
+            "type": "boolean"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/Empty"
+        }
+      }
+    },
+    {
+      "description": "Whether the blocker is on, after putting back what was loosened outside the app, and whether the app switched it off on this core. Local only.",
+      "errors": [
+        {
+          "code": -32000,
+          "data": {
+            "kind": "refused"
+          },
+          "message": "refused"
+        }
+      ],
+      "name": "extensions.current",
+      "paramStructure": "by-name",
+      "params": [],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/Current"
         }
       }
     },

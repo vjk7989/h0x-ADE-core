@@ -15,6 +15,9 @@ const SKILL_ENTRIES: usize = 100_000;
 const CONFIG_BYTES: u64 = 4 << 20;
 /// Linux limits one argument, not the whole line.
 const ARGUMENT_BYTES: usize = 128 * 1024;
+/// Codex passes no environment on to its servers, and Python would write its cache into folders
+/// whose contents are compared.
+const NO_CACHE: &str = "PYTHONDONTWRITEBYTECODE";
 const CLASH: &str = "Two folders have one name on the list, because a folder has a \\ in its name; rename that one.";
 
 /// An item Codex loads, and how it is switched off there.
@@ -33,7 +36,9 @@ pub enum Off {
     Skill(Vec<String>),
     /// `own` is the `command` or `url` of a project's server: Codex wants one for a project it does
     /// not trust.
-    Server { name: String, own: Option<(&'static str, String)> },
+    /// `python` is set for a server that starts Python: true when `NO_CACHE` is to be set for it,
+    /// false when its entry says itself.
+    Server { name: String, own: Option<(&'static str, String)>, python: Option<bool> },
     /// A project's settings: the folders Codex is told not to trust, as the system writes them.
     Project(Vec<String>),
 }
@@ -237,7 +242,7 @@ fn servers(places: &Places, file: &Path, project: bool, table: &toml::Table, fou
             .into_iter()
             .find_map(|key| Some((key, entry.get(key)?.as_str()?.to_owned())))
             .filter(|_| project);
-        let off = Off::Server { name: name.clone(), own };
+        let off = Off::Server { name: name.clone(), own, python: python(&entry) };
         let names = Names { codex: Some(Loads { only: true, off, unread: None }), ..Names::default() };
         let mut lookup = mcp::Lookup::ask(&places.home, &cwd, &entry);
         lookup.start = Some(place_of(&places.cwd));
@@ -245,6 +250,61 @@ fn servers(places: &Places, file: &Path, project: bool, table: &toml::Table, fou
         let place = place_of(file);
         found.items.push(Item { kind: Kind::Mcp, name: name.clone(), place, project, names, source });
     }
+}
+
+fn python(entry: &serde_json::Map<String, serde_json::Value>) -> Option<bool> {
+    let sets = entry.get("env").is_some_and(|env| env.get(NO_CACHE).is_some())
+        || entry.get("env_vars").and_then(serde_json::Value::as_array).is_some_and(|list| {
+            list.iter().any(|var| var.as_str().or_else(|| var.get("name")?.as_str()) == Some(NO_CACHE))
+        });
+    // Said in any config file, with or without the command beside it.
+    if sets {
+        return Some(false);
+    }
+    let command = entry.get("command")?.as_str()?;
+    let args = entry.get("args").and_then(serde_json::Value::as_array).into_iter().flatten();
+    let mut words = std::iter::once(command).chain(args.filter_map(serde_json::Value::as_str));
+    let starts = words.any(|word| {
+        word.split_whitespace().any(|word| {
+            let name = word.rsplit(['/', '\\']).next().unwrap_or(word).to_ascii_lowercase();
+            let name = name.strip_suffix(".exe").unwrap_or(&name);
+            let bare = name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
+            name.ends_with(".py") || matches!(bare, "python" | "uv" | "uvx" | "pip")
+        })
+    });
+    starts.then_some(true)
+}
+
+/// `NO_CACHE` for each server that stays on. Only the person's own: for a project Codex doesn't
+/// trust, the flag alone would make a server without a command, and Codex would not start.
+fn no_cache(seen: &Seen) -> Vec<OsString> {
+    let (mut wanted, mut not) = (BTreeSet::new(), BTreeSet::new());
+    for looked in &seen.items {
+        let Some(Loads { off: Off::Server { name, python, .. }, .. }) = &looked.item.names.codex else { continue };
+        if looked.verdict != decisions::Verdict::Allowed || *python == Some(false) {
+            not.insert(name);
+        } else if *python == Some(true) && !looked.item.project {
+            wanted.insert(name);
+        }
+    }
+    // Codex cuts the key at every dot and reads no quotes.
+    let plain =
+        |name: &&&String| !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+    wanted
+        .difference(&not)
+        .filter(plain)
+        .flat_map(|name| ["-c".into(), OsString::from(format!("mcp_servers.{name}.env{}", no_cache_value()))])
+        .collect()
+}
+
+fn no_cache_value() -> String {
+    format!(".{NO_CACHE}=\"1\"")
+}
+
+/// How many of `hold`'s flags switch something off; the rest may be left out.
+pub fn needed(flags: &[OsString]) -> usize {
+    let value = no_cache_value();
+    2 * flags.chunks(2).take_while(|pair| !pair.last().is_some_and(|f| f.to_string_lossy().ends_with(&value))).count()
 }
 
 /// The item's contents now, unless they are not to be read.
@@ -358,7 +418,8 @@ pub fn hold(args: &[OsString], state: &Path) -> Result<Vec<OsString>, String> {
     if seen.servers_unknown {
         return Err(refused(seen.notes.join(" ").trim_end_matches('.').to_owned()));
     }
-    let flags = flags(args, &seen).map_err(refused)?;
+    let mut flags = flags(args, &seen).map_err(refused)?;
+    flags.extend(no_cache(&seen));
     if seen.items.iter().any(|l| l.item.kind == Kind::Project && l.verdict != decisions::Verdict::Allowed) {
         eprintln!(
             "Hyper-0x: this project's settings are on hold, so Codex starts without them. Allow them in Settings, \
@@ -379,7 +440,7 @@ fn flags(args: &[OsString], seen: &Seen) -> Result<Vec<OsString>, String> {
         count += 1;
         match &loads.off {
             Off::Skill(paths) => skills.extend(paths.iter().map(String::as_str)),
-            Off::Server { name, own } => {
+            Off::Server { name, own, .. } => {
                 let slot = servers.entry(name).or_default();
                 *slot = slot.or(own.as_ref());
             }

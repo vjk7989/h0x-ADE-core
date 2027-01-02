@@ -6,7 +6,7 @@ use crate::extensions::check::check;
 use crate::extensions::decisions::{self, Loaded, Reason, Store, Verdict};
 use crate::extensions::digest::Digest;
 use crate::extensions::report::{self, ExtensionReportParams};
-use crate::extensions::{Item, Kind, Looked, Places, Seen, calls, digest, find, launch, look, place_of, project};
+use crate::extensions::{Item, Kind, Looked, Places, Seen, calls, digest, find, kept, launch, look, place_of, project};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsString;
@@ -794,7 +794,7 @@ fn a_file_that_a_projects_command_runs_counts_whatever_its_ending() {
     let (claude, codex) = (".claude/settings.json", ".codex/config.toml");
     for (line, file) in [
         ("dash x.log", "x.log"),
-        ("tool play x.txt", "x.txt"),
+        ("ruby x.txt", "x.txt"),
         ("cat x.log | sh", "x.log"),
         ("cd a && bash x.log", "a/x.log"),
     ] {
@@ -807,6 +807,15 @@ fn a_file_that_a_projects_command_runs_counts_whatever_its_ending() {
     }
     let status = json!({"statusLine": {"type": "command", "command": "tool --log x.log | grep ."}});
     assert!(!runs(claude, &status.to_string(), "x.log"), "a log it writes");
+}
+
+#[test]
+fn a_database_in_a_folder_that_a_projects_server_runs_from_is_left_out() {
+    let text = "[mcp_servers.s]\ncommand = \"uv\"\nargs = [\"--directory\", \"srv\", \"run\", \"s\"]";
+    assert!(runs(".codex/config.toml", text, "srv/a.py"));
+    for file in ["srv/x.db", "srv/x.db-wal", "srv/out.log"] {
+        assert!(!runs(".codex/config.toml", text, file), "{file}");
+    }
 }
 
 #[test]
@@ -975,6 +984,32 @@ fn list_check_and_start_agree_after_every_sequence_of_four_steps() {
     }
     let shortest = wrong.iter().take(8).map(String::as_str).collect::<Vec<_>>().join("\n");
     assert!(wrong.is_empty(), "{} places differ (0 is the main folder), the shortest first:\n{shortest}", wrong.len());
+}
+
+/// A core that keeps the list, and one that does not, write the same for the same steps.
+#[test]
+fn a_kept_list_is_the_same_after_every_two_steps() {
+    use Step::{Allow, Block, Change, Check, Start, Undo};
+    let steps = [Allow(0), Block(0), Undo(0), Allow(1), Block(1), Undo(1), Change(0), Change(1), Check, Start(1)];
+    let pair = Pair::new();
+    let (state, config) = (pair.t.at("state"), pair.t.at("config.toml"));
+    let walk = |keeps: bool| -> Vec<Vec<u8>> {
+        let _ = std::fs::remove_file(pair.file());
+        pair.check([0, 0], false);
+        if keeps {
+            kept::watch(&state, &config, "core", None, None).unwrap();
+        }
+        let (mut has, mut lists) = ([0, 0], Vec::new());
+        for step in steps.into_iter().flat_map(|one| steps.into_iter().flat_map(move |two| [one, two])) {
+            pair.take(&mut has, step);
+            kept::look(&state, &config);
+            assert_eq!(kept::changed(&state), None, "step {}: {step:?}", lists.len());
+            lists.push(std::fs::read(pair.file()).unwrap());
+        }
+        lists
+    };
+    let (plain, keeps) = (walk(false), walk(true));
+    assert_eq!(plain.iter().zip(&keeps).position(|(one, other)| one != other), None, "the first step that differs");
 }
 
 #[test]

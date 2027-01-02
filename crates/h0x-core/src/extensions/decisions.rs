@@ -1,7 +1,7 @@
 //! What the person allowed, blocked and has on hold, kept in `<state>/extensions.json`.
 
 use super::digest::{self, Digest};
-use super::{Agent, Item, Kind, UNSEEN, project};
+use super::{Agent, Item, Kind, UNSEEN, kept, project};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, TryLockError};
@@ -17,11 +17,11 @@ const VERSION: u32 = 1;
 const LIMITS: u32 = 2;
 /// A file with a project's settings in it.
 const PROJECTS: u32 = 3;
-const NEWER: &str = "this list was written by a newer Hyper-0x";
+pub(super) const NEWER: &str = "this list was written by a newer Hyper-0x";
 const MAX_ASKED: usize = 50;
 const MAX_TOOLS: usize = 500;
 const MAX_TOOL_NAME: usize = 128;
-const MAX_BYTES: u64 = 16 * 1024 * 1024;
+pub(super) const MAX_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_FILES: usize = 200;
 const MAX_CHANGED: usize = 20;
 const MAX_LOG: usize = 200;
@@ -369,6 +369,7 @@ pub fn start_with(
     now: u64,
 ) -> Result<Summary, String> {
     let _lock = lock(state)?;
+    kept::restore(state)?;
     let path = state.join(FILE);
     // Only where there was no list at all: one that can't be used is not a first check.
     let (mut store, first) = match read(&path) {
@@ -440,7 +441,7 @@ pub fn start_with(
             (None, Ok(digest)) if first && !hold_all && !digest.is_partial() => {
                 let entry = store.entries.entry(key).or_insert_with(|| fresh(item));
                 entry.allowed = Some(digest.value.clone());
-                entry.files = kept(&digest.files);
+                entry.files = recorded(&digest.files);
                 entry.decided = now;
                 summary.on += 1;
             }
@@ -463,7 +464,8 @@ pub fn start_with(
             }
         }
     }
-    save(&path, &mut store)?;
+    let bytes = save(&path, &mut store)?;
+    kept::keep(state, store, bytes);
     Ok(summary)
 }
 
@@ -637,12 +639,16 @@ fn record(
         let lines = project::lines(&item.source);
         detail = std::iter::once(detail).filter(|d| !d.is_empty()).chain(lines).collect::<Vec<_>>().join("\n");
     }
-    let files = digest.as_ref().map(|d| kept(&d.files)).unwrap_or_default();
+    let files = digest.as_ref().map(|d| recorded(&d.files)).unwrap_or_default();
+    // The entry has room for one hold: contents that lose theirs as risky are no longer allowed.
+    if entry.held.as_ref().is_some_and(|h| h.reason == Reason::Flagged && h.digest == entry.allowed) {
+        entry.allowed = None;
+    }
     entry.held = Some(Held { digest: version.cloned(), files, reason, detail, changed, time: now, stops: 0 });
     true
 }
 
-fn empty() -> Store {
+pub(super) fn empty() -> Store {
     Store { version: VERSION, blocks: 0, entries: BTreeMap::new(), log: Vec::new() }
 }
 
@@ -677,7 +683,7 @@ fn snapshot(entry: &Entry) -> Before {
     }
 }
 
-fn kept(files: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+fn recorded(files: &BTreeMap<String, String>) -> BTreeMap<String, String> {
     if files.len() > MAX_FILES { BTreeMap::new() } else { files.clone() }
 }
 
@@ -687,6 +693,11 @@ fn unknown(key: &str) -> String {
 
 /// `None` when there is no file; an error when there is one that can't be used.
 fn read(path: &Path) -> Result<Option<Store>, String> {
+    bytes(path)?.map(|bytes| parse(path, &bytes)).transpose()
+}
+
+/// The file as it is, cut off just over the limit.
+pub(super) fn bytes(path: &Path) -> Result<Option<Vec<u8>>, String> {
     let failed = |why: String| format!("{}: {why}", path.display());
     match fs::symlink_metadata(path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -701,6 +712,11 @@ fn read(path: &Path) -> Result<Option<Store>, String> {
     File::open(path)
         .and_then(|file| file.take(MAX_BYTES + 1).read_to_end(&mut bytes))
         .map_err(|e| failed(e.to_string()))?;
+    Ok(Some(bytes))
+}
+
+pub(super) fn parse(path: &Path, bytes: &[u8]) -> Result<Store, String> {
+    let failed = |why: String| format!("{}: {why}", path.display());
     if bytes.len() as u64 > MAX_BYTES {
         return Err(failed("over 16 MB".into()));
     }
@@ -709,18 +725,18 @@ fn read(path: &Path) -> Result<Option<Store>, String> {
     struct Head {
         version: u32,
     }
-    if serde_json::from_slice::<Head>(&bytes).is_ok_and(|head| head.version > PROJECTS) {
+    if serde_json::from_slice::<Head>(bytes).is_ok_and(|head| head.version > PROJECTS) {
         return Err(failed(NEWER.into()));
     }
-    let store: Store = serde_json::from_slice(&bytes).map_err(|e| failed(e.to_string()))?;
+    let store: Store = serde_json::from_slice(bytes).map_err(|e| failed(e.to_string()))?;
     if !matches!(store.version, VERSION | LIMITS | PROJECTS) {
         return Err(failed(format!("version {} is not known here", store.version)));
     }
-    Ok(Some(store))
+    Ok(store)
 }
 
 /// Held until the file is dropped.
-fn lock(state: &Path) -> Result<File, String> {
+pub(super) fn lock(state: &Path) -> Result<File, String> {
     let path = state.join(LOCK_FILE);
     let failed = |why: String| format!("{}: {why}", path.display());
     crate::platform::private_dir(state).map_err(|e| failed(e.to_string()))?;
@@ -746,14 +762,17 @@ fn lock(state: &Path) -> Result<File, String> {
 /// Reads, changes and writes under the lock. Nothing is written when either step fails.
 fn change<T>(state: &Path, edit: impl FnOnce(&mut Store) -> Result<T, String>) -> Result<T, String> {
     let _lock = lock(state)?;
+    kept::restore(state)?;
     let path = state.join(FILE);
     let mut store = read(&path)?.unwrap_or_else(empty);
     let out = edit(&mut store)?;
-    save(&path, &mut store)?;
+    let bytes = save(&path, &mut store)?;
+    kept::keep(state, store, bytes);
     Ok(out)
 }
 
-fn save(path: &Path, store: &mut Store) -> Result<(), String> {
+/// Returns what was written.
+pub(super) fn save(path: &Path, store: &mut Store) -> Result<Vec<u8>, String> {
     let failed = |why: String| format!("{}: {why}", path.display());
     let limits =
         store.entries.values().any(|e| e.tools.is_some() || e.before.as_ref().is_some_and(|b| b.tools.is_some()))
@@ -771,7 +790,8 @@ fn save(path: &Path, store: &mut Store) -> Result<(), String> {
     if bytes.len() as u64 > MAX_BYTES {
         return Err(failed("would be over 16 MB".into()));
     }
-    crate::paths::write_atomic_unique(path, &bytes).map_err(|e| failed(e.to_string()))
+    crate::paths::write_atomic_unique(path, &bytes).map_err(|e| failed(e.to_string()))?;
+    Ok(bytes)
 }
 
 /// Renames a file that can't be used, never over an earlier one.

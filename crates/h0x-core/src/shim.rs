@@ -346,12 +346,15 @@ pub fn run(name: &str, mut args: Vec<OsString>) -> i32 {
     let mut guard = Guard::Off;
     let mut held = false;
     let mut project_out = false;
+    // The core is asked first and once: it puts back what was loosened, before any file is read.
+    let core_says = OnceCell::new();
+    let blocker_on = |config: &Path| *core_says.get_or_init(core_says_on) || holding::on(config);
     if crate::client::vouched() {
-        fire_skill_scan(name);
+        fire_skill_scan(name, &blocker_on);
         if name == "claude" {
             // An update loads nothing, and must work when Claude Code is too old for the hold.
             let updates = args.first().is_some_and(|a| a == "update" || a == "upgrade");
-            let paths = Paths::from_env().ok().filter(|p| !updates && holding::on(&p.config));
+            let paths = Paths::from_env().ok().filter(|p| !updates && blocker_on(&p.config));
             held = paths.is_some();
             let asked = paths.as_ref().and_then(|paths| {
                 let places = holding::places(&args)?;
@@ -386,7 +389,7 @@ pub fn run(name: &str, mut args: Vec<OsString>) -> i32 {
                 let system = system_codex_config();
                 flags.extend(codex_hint(&args, home.as_deref(), &system, cwd.as_deref(), hint));
             }
-            let paths = Paths::from_env().ok().filter(|p| !codex::loads_nothing(&args) && holding::on(&p.config));
+            let paths = Paths::from_env().ok().filter(|p| !codex::loads_nothing(&args) && blocker_on(&p.config));
             held = paths.is_some();
             let off = match paths.map(|paths| codex::hold(&args, &paths.state)).transpose() {
                 Ok(off) => off.unwrap_or_default(),
@@ -398,15 +401,20 @@ pub fn run(name: &str, mut args: Vec<OsString>) -> i32 {
             // Codex keeps only the `-c` of the deepest subcommand that has one, so what is on hold goes
             // there, before the person's: a later table replaces ours. Ours are not in `args` yet.
             let at = hold_position(&args);
+            let needed = codex::needed(&off);
             args.splice(at..at, off.iter().cloned());
             args.splice(0..0, flags.iter().cloned());
+            // The flags that switch nothing off go first when the line is too long.
+            if cfg!(windows) && off.len() > needed && !fits_command_line(&real, &args) {
+                args.drain(flags.len() + at + needed..flags.len() + at + off.len());
+            }
             // Windows limits the whole line: the hint is what goes when it does not fit.
             if cfg!(windows) && flags.len() > ours && !fits_command_line(&real, &args) {
                 args.drain(ours..flags.len());
                 flags.truncate(ours);
             }
             // Then `notify`: what is on hold matters more.
-            if !off.is_empty() {
+            if needed > 0 {
                 if cfg!(windows) && !fits_command_line(&real, &args) {
                     args.drain(..flags.len());
                 }
@@ -967,6 +975,14 @@ fn from_reply(reply: Result<serde_json::Value, String>) -> Guard {
     }
 }
 
+/// Whether the core has the blocker on; false without an answer. A core that just took over waits
+/// up to 5 s for the app before it answers.
+fn core_says_on() -> bool {
+    let limit = std::time::Duration::from_secs(6);
+    crate::client::ask_local("extensions.current", json!({}), SCAN_CONNECT_LIMIT, limit)
+        .is_ok_and(|reply| reply["on"] == true)
+}
+
 /// How long the launch may wait for the core to take the "check my skills" request.
 const SCAN_CONNECT_LIMIT: std::time::Duration = std::time::Duration::from_millis(100);
 const SCAN_LIMIT: std::time::Duration = std::time::Duration::from_millis(200);
@@ -974,10 +990,10 @@ const SCAN_LIMIT: std::time::Duration = std::time::Duration::from_millis(200);
 /// Ask the core to check the skills and MCP configs in the background (`skills.scan`). Sent only from a
 /// vouched terminal and only when `skill_scan` is on, or `extension_hold` for Claude; waits at most 200 ms; every
 /// error is ignored.
-fn fire_skill_scan(name: &str) {
+fn fire_skill_scan(name: &str, blocker_on: &dyn Fn(&Path) -> bool) {
     let Ok(paths) = Paths::from_env() else { return };
     let scan = crate::config::load(&paths.config).is_ok_and(|c| c.skill_scan == Some(true));
-    let hold = name == "claude" && holding::on(&paths.config);
+    let hold = name == "claude" && blocker_on(&paths.config);
     if !(scan || hold) {
         return;
     }

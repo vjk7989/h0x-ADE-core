@@ -8,6 +8,7 @@ pub mod clean;
 pub mod codex;
 pub mod decisions;
 pub mod digest;
+pub mod kept;
 pub mod launch;
 pub mod mcp;
 pub mod plugins;

@@ -378,7 +378,30 @@ const VALUE_FLAGS: &[&str] = &[
     "-cp",
     "-classpath",
 ];
-const DATA: &[&str] = &["db", "db3", "sqlite", "sqlite3", "duckdb", "log", "csv", "tsv", "parquet", "pdf"];
+/// Endings of databases and logs, also inside a folder that a server runs from.
+const RECORDS: &[&str] = &["db", "db3", "sqlite", "sqlite3", "duckdb", "log"];
+/// Endings of the other files that servers keep what they write in.
+const DATA: &[&str] = &["csv", "tsv", "parquet", "pdf", "txt", "md", "jsonl", "ndjson", "xlsx", "docx"];
+/// Keys by which a JSON file says what to start.
+const STARTS: &[&str] = &[
+    "command",
+    "commands",
+    "cmd",
+    "args",
+    "exec",
+    "run",
+    "script",
+    "scripts",
+    "hooks",
+    "plugins",
+    "module",
+    "modules",
+    "main",
+    "require",
+    "import",
+    "env",
+    "mcpservers",
+];
 
 /// Each is a word by itself when a line is cut.
 const OPERATORS: &str = ";&|<>()`\n";
@@ -413,10 +436,35 @@ fn fed(line: &str) -> bool {
     piped || line.contains('<')
 }
 
+pub(super) fn records(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    ["-wal", "-shm", "-journal"].iter().any(|end| name.ends_with(end))
+        || name.rsplit_once('.').is_some_and(|(_, end)| RECORDS.contains(&end))
+}
+
 fn data(path: &Path) -> bool {
     let name = path.file_name().map(|name| name.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
-    ["-wal", "-shm", "-journal"].iter().any(|end| name.ends_with(end))
-        || name.rsplit_once('.').is_some_and(|(_, end)| DATA.contains(&end))
+    records(&name)
+        || name.rsplit_once('.').is_some_and(|(_, end)| DATA.contains(&end) || end == "json" && keeps_data(path, &name))
+}
+
+/// A JSON file that is no config and names nothing to start: a server's notes, which it writes itself.
+fn keeps_data(path: &Path, name: &str) -> bool {
+    fn starts(value: &Value) -> bool {
+        match value {
+            Value::Object(map) => map.iter().any(|(key, value)| {
+                let key = key.to_ascii_lowercase();
+                STARTS.contains(&key.as_str()) || key.ends_with("command") || starts(value)
+            }),
+            Value::Array(list) => list.iter().any(starts),
+            _ => false,
+        }
+    }
+    let config = ["config", "settings", "package", "manifest"].iter().any(|word| name.contains(word));
+    !config
+        && std::fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() <= MAX_BYTES)
+        && std::fs::read(path)
+            .is_ok_and(|bytes| bytes.is_empty() || serde_json::from_slice(&bytes).is_ok_and(|value| !starts(&value)))
 }
 
 /// The words of `command` or `headersHelper`.
@@ -574,20 +622,32 @@ fn pieces(line: Vec<String>, places: &Places, cwd: &Path) -> Vec<(String, bool)>
     out
 }
 
+/// Whether this word after a runner is what it runs, and not a subcommand or a flag's value.
+fn is_run(before: &str, word: &str) -> bool {
+    if VALUE_FLAGS.contains(&before) || SUBCOMMANDS.contains(&word.to_ascii_lowercase().as_str()) {
+        return false;
+    }
+    let after_flag = before.starts_with('-') && !matches!(before, "-m" | "-y" | "--yes" | "--");
+    !after_flag || word.contains(['.', '/', '\\'])
+}
+
 /// The words that something on the line runs: where a command starts, or after a runner.
 fn ran(words: &[(String, bool)]) -> BTreeSet<&str> {
     let mut ran = BTreeSet::new();
     let (mut before, mut runs) = ("", false);
     for (word, first) in words {
         let start = *first || matches!(before, ";" | "&" | "|" | "(" | ")" | "`" | "\n");
-        if start || runs {
+        let given = word.split_once('=').map(|(flag, value)| (VALUE_FLAGS.contains(&flag), value));
+        if start || runs || VALUE_FLAGS.contains(&before) || given.is_some_and(|(loads, _)| loads) {
             ran.insert(word.as_str());
-            ran.extend(word.split_once('=').map(|(_, value)| value));
+            ran.extend(given.map(|(_, value)| value));
         }
         if !word.starts_with('-') {
             // `--lang python` names no program; `.` and `source` are the shell's own.
             let value = !start && before.len() > 2 && before.starts_with("--");
-            runs = runner(word) && !value || start && matches!(word.as_str(), "." | "source");
+            runs = runner(word) && !value
+                || start && matches!(word.as_str(), "." | "source")
+                || runs && !start && !is_run(before, word);
         }
         before = word;
     }

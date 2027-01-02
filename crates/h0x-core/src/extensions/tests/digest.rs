@@ -370,3 +370,16 @@ fn a_file_without_read_rights_and_a_pipe_are_errors() {
     assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
     assert!(error(&Source::Folder(t.at("p"))).contains("pipe"));
 }
+
+#[test]
+fn a_database_or_log_in_a_skill_folder_counts_like_every_file() {
+    let t = Tmp::new();
+    t.put("s/SKILL.md", "x");
+    for name in ["x.db", "x.db-wal", "out.log", "notes.txt", "notes.json"] {
+        let before = folder(&t.at("s")).value;
+        t.put(&format!("s/{name}"), "1");
+        let with = folder(&t.at("s")).value;
+        t.put(&format!("s/{name}"), "2");
+        assert!(with != before && folder(&t.at("s")).value != with, "{name}");
+    }
+}

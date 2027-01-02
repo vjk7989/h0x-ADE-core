@@ -113,6 +113,15 @@ pub fn serve() -> io::Result<()> {
         crate::remote::start_all(&core);
         tokio::spawn(core.clone().watch_foreground());
         tokio::spawn(core.clone().watch_awake());
+        let (state, config) = (core.paths.state.clone(), core.paths.config.clone());
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                // Waited for, so that two looks never run at once.
+                let (state, config) = (state.clone(), config.clone());
+                let _ = tokio::task::spawn_blocking(move || crate::extensions::kept::look(&state, &config)).await;
+            }
+        });
         tokio::spawn(crate::safeagents::sweeper(core.paths.state.clone()));
         tokio::spawn(crate::safe_who::watch(core.clone()));
         tokio::spawn(core.clone().save_when_due());
@@ -148,6 +157,10 @@ pub fn serve() -> io::Result<()> {
 /// Finish queued registry work before the runtime cancels its tasks (which still own Core).
 pub(crate) async fn finish(core: &Core) -> io::Result<()> {
     core.save_if_dirty();
+    // One more look before this core, and what it keeps, is gone.
+    let (state, config) = (core.paths.state.clone(), core.paths.config.clone());
+    let look = tokio::task::spawn_blocking(move || crate::extensions::kept::look(&state, &config));
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(3), look).await;
     if core.restart.load(std::sync::atomic::Ordering::SeqCst) {
         core.handover().await?;
     }

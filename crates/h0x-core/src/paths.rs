@@ -28,8 +28,6 @@ impl Paths {
         let (state_home, config_home) = crate::platform::data_dirs();
         let state = xdg("XDG_STATE_HOME", state_home).join("h0x-core").join(&session);
         let config = xdg("XDG_CONFIG_HOME", config_home).join("h0x-core").join("config.toml");
-        // Where sockets go (Windows: the named pipe namespace), and their name prefix.
-        let (run, prefix) = crate::platform::endpoints(&state);
         // H0X_CORE_SOCKET, else `socket` in config, else the runtime dir. The holder sits beside it.
         let chosen = std::env::var_os("H0X_CORE_SOCKET")
             .filter(|v| !v.is_empty())
@@ -37,7 +35,11 @@ impl Paths {
             .or_else(|| crate::config::load(&config).ok()?.socket.map(PathBuf::from));
         let (socket, holder_socket) = match chosen {
             Some(socket) => (socket.clone(), socket.with_extension("holder.sock")),
-            None => (run.join(format!("{prefix}{session}.sock")), run.join(format!("{prefix}{session}.holder.sock"))),
+            None => {
+                let socket = Paths::default_socket(&state);
+                let holder = socket.with_extension("holder.sock");
+                (socket, holder)
+            }
         };
         // Holders listen on `<holder_socket minus .sock>.<id>.sock`: the longest path.
         let longest = holder_socket.as_os_str().len() + 1 + HOLDER_ID;
@@ -52,6 +54,13 @@ impl Paths {
             ));
         }
         Ok(Paths { socket, holder_socket, config, state })
+    }
+
+    /// The socket of the session whose state folder is `state`, when nothing names another.
+    pub fn default_socket(state: &Path) -> PathBuf {
+        // Where sockets go (Windows: the named pipe namespace), and their name prefix.
+        let (run, prefix) = crate::platform::endpoints(state);
+        run.join(format!("{prefix}{}.sock", state.file_name().unwrap_or_default().to_string_lossy()))
     }
 
     /// This core's shim folder (`shim::ensure` fills it); only its own terminals get it on PATH.
