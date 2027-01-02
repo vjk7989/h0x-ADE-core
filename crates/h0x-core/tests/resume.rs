@@ -13,6 +13,13 @@ fn executable_at(path: &std::path::Path, body: &str) {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
+/// The `--settings` the shim adds for a person who made no choice about the full-screen view.
+fn added() -> String {
+    let mut settings: serde_json::Value = serde_json::from_str(&h0x_core::shim::claude_settings(true)).unwrap();
+    settings["tui"] = "fullscreen".into();
+    settings.to_string()
+}
+
 /// Types `launch` into a kept shell with a fake `claude` on PATH, loses the holder, and returns
 /// each run of the fake (its arguments) once the replacement shell has had time to take a line.
 /// `label` is set on the terminal before the loss; `shell` replaces the configured shell.
@@ -73,7 +80,7 @@ fn a_lost_claude_resumes_its_session_with_its_kept_flags_and_no_prompt() {
     let runs = lose(&format!("claude --session-id {ID} --model x 'secret prompt'"), None, None);
     assert_eq!(runs.len(), 2, "{runs:?}");
     // The shim adds exactly its `--settings` (a vouched terminal, no settings of the person's), then only the resume words.
-    let settings = h0x_core::shim::claude_settings(true);
+    let settings = added();
     assert_eq!(runs[1], format!("--settings {settings} --resume {ID}"), "{runs:?}");
 }
 
@@ -176,7 +183,7 @@ fn restart_agent_types_the_resume_line_exactly_once_with_no_launch_flags() {
     std::fs::write(&quit, "").unwrap();
     std::thread::sleep(std::time::Duration::from_millis(1500));
     let runs = runs(&log);
-    let settings = h0x_core::shim::claude_settings(true);
+    let settings = added();
     assert_eq!(runs.len(), 2, "{runs:?}");
     assert_eq!(runs[1], format!("--settings {settings} --resume {ID}"), "{runs:?}");
 }

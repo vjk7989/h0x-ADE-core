@@ -1728,3 +1728,190 @@ fn a_terminal_that_floods_never_keeps_a_quiet_one_beside_it_waiting() {
     let _ = link.kill();
     let _ = link.wait();
 }
+
+// ---- RD-2: the end of a terminal asks its programs first ----
+
+/// `<exe> <how> <dir>`: notes its pid in `<dir>/pid` once it is up, and `<dir>/closed` when it is asked
+/// to close. `polite` then writes a lot and ends with 7, `deaf` stays, `loud` is deaf and never stops
+/// writing, `parent` is polite and left a deaf program without this console behind (in `<dir>/child`).
+const STAND_IN: &str = r#"
+use std::{io::Write, os::windows::process::CommandExt, path::PathBuf, sync::OnceLock, time::Duration};
+static ARGS: OnceLock<(String, PathBuf)> = OnceLock::new();
+extern "system" {
+    fn SetConsoleCtrlHandler(handler: unsafe extern "system" fn(u32) -> i32, add: i32) -> i32;
+}
+unsafe extern "system" fn asked(event: u32) -> i32 {
+    if event != 2 {
+        return 0;
+    }
+    let (how, dir) = ARGS.get().unwrap();
+    std::fs::write(dir.join("closed"), "").unwrap();
+    while how == "deaf" || how == "loud" {
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    let mut text: String = (0..2000).map(|n| format!("goodbye {n}\r\n")).collect();
+    text += "LAST WORDS\r\n";
+    std::io::stdout().write_all(text.as_bytes()).unwrap();
+    std::process::exit(7)
+}
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let (how, dir) = (args[1].clone(), PathBuf::from(&args[2]));
+    std::fs::create_dir_all(&dir).unwrap();
+    ARGS.set((how.clone(), dir.clone())).unwrap();
+    unsafe { SetConsoleCtrlHandler(asked, 1) };
+    if how == "parent" {
+        let child = dir.join("child");
+        let exe = std::env::current_exe().unwrap();
+        std::process::Command::new(exe).arg("deaf").arg(&child).creation_flags(8).spawn().unwrap();
+        while !child.join("pid").exists() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    std::fs::write(dir.join("new"), std::process::id().to_string()).unwrap();
+    std::fs::rename(dir.join("new"), dir.join("pid")).unwrap();
+    while how == "loud" {
+        let _ = std::io::stdout().write_all("loud and louder\r\n".repeat(500).as_bytes());
+    }
+    std::thread::sleep(Duration::from_secs(120));
+}
+"#;
+
+/// A session whose core has a home of its own, and the stand-in above.
+struct Ending {
+    s: Session,
+    exe: String,
+}
+
+impl Ending {
+    fn new() -> Ending {
+        let s = Session::new();
+        let source = s.file("stand_in.rs", STAND_IN);
+        let exe = s.root.join("stand in.exe");
+        let built = Command::new("rustc").args(["--edition", "2021", "-o"]).arg(&exe).arg(source).output().unwrap();
+        assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+        let started = cmd(&s.name, &s.root)
+            .args(["server", "start"])
+            .env("HOME", &s.root)
+            .env("USERPROFILE", &s.root)
+            .env("CLAUDE_CONFIG_DIR", s.root.join("claude-home"))
+            .output()
+            .unwrap();
+        assert!(started.status.success(), "{started:?}");
+        Ending { s, exe: exe.display().to_string() }
+    }
+
+    /// A terminal running the stand-in, up: its address and pid. Its notes are in `name`.
+    fn start(&self, how: &str, name: &str) -> (String, u64) {
+        let t = self.s.bg(&[&self.exe, how, self.s.root.join(name).to_str().unwrap()]);
+        (t, self.pid(name))
+    }
+
+    fn pid(&self, name: &str) -> u64 {
+        let file = self.s.root.join(name).join("pid");
+        wait_until(&format!("{name} is up"), || file.exists());
+        std::fs::read_to_string(file).unwrap().parse().unwrap()
+    }
+
+    fn asked(&self, name: &str) -> bool {
+        self.s.root.join(name).join("closed").exists()
+    }
+
+    fn killing(&self, t: &str) -> std::process::Child {
+        let mut kill = cmd(&self.s.name, &self.s.root);
+        kill.args(["kill", t]).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+        kill.spawn().unwrap()
+    }
+}
+
+/// Windows itself ends a program 5 s after it was asked: sooner was our doing.
+const OURS: Duration = Duration::from_millis(4_500);
+
+fn killed(kill: std::process::Child) {
+    let out = kill.wait_with_output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let record: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!((&record["state"], &record["reason"]), (&json!("finished"), &json!("killed")), "{record}");
+}
+
+#[test]
+fn a_kill_asks_the_program_and_keeps_all_its_last_output() {
+    let e = Ending::new();
+    let (t, pid) = e.start("polite", "polite");
+    killed(e.killing(&t));
+    assert!(e.asked("polite") && !alive(pid));
+    let text = e.s.out(&["read", &t, "--lines", "3000"]).1;
+    assert!(text.contains("LAST WORDS"), "{text}");
+    assert!(text.contains("goodbye 1000") && text.contains("goodbye 1999"), "{text}");
+}
+
+#[test]
+fn programs_deaf_to_the_close_are_gone_in_time_while_other_terminals_answer() {
+    let e = Ending::new();
+    let other = e.s.bg(&["cmd", "/q"]);
+    e.s.shows(&other, ">");
+    let (deaf, deaf_pid) = e.start("deaf", "deaf");
+    let (loud, loud_pid) = e.start("loud", "loud");
+    let start = Instant::now();
+    let mut kills = vec![e.killing(&deaf), e.killing(&loud)];
+    wait_until("both are asked", || e.asked("deaf") && e.asked("loud"));
+    e.s.json(&["send", &other, "echo still %OS% here"]);
+    e.s.shows(&other, "still Windows_NT here");
+    kills.drain(..).for_each(killed);
+    let took = start.elapsed();
+    assert!(took < OURS, "{took:?}");
+    wait_until("both are gone", || !alive(deaf_pid) && !alive(loud_pid));
+    assert_eq!(e.s.json(&["get", &other])["state"], "live");
+}
+
+#[test]
+fn two_kills_at_once_and_a_kill_right_after_the_start_end_as_one() {
+    let e = Ending::new();
+    for how in ["polite", "deaf"] {
+        let (t, pid) = e.start(how, how);
+        let kills = [e.killing(&t), e.killing(&t)];
+        kills.into_iter().for_each(killed);
+        assert!(!alive(pid), "{how}");
+    }
+    for n in 0..3 {
+        let t = e.s.bg(&[&e.exe, "deaf", e.s.root.join(format!("new-{n}")).to_str().unwrap()]);
+        let pid = e.s.json(&["get", &t])["pid"].as_u64().unwrap();
+        killed(e.killing(&t));
+        assert!(!alive(pid), "{n}");
+    }
+}
+
+/// The program goes when asked; what it left behind without the console hears nothing of it.
+#[test]
+fn what_a_program_that_ended_by_itself_left_behind_is_gone_too() {
+    let e = Ending::new();
+    let (t, pid) = e.start("parent", "parent");
+    let child = e.pid("parent/child");
+    killed(e.killing(&t));
+    assert!(!alive(pid));
+    wait_until("the one left behind is gone", || !alive(child));
+    assert!(!e.asked("parent/child"));
+}
+
+#[test]
+fn sleep_and_server_stop_ask_first_and_leave_nothing() {
+    let e = Ending::new();
+    let (polite, polite_pid) = e.start("polite", "polite");
+    let (deaf, deaf_pid) = e.start("deaf", "deaf");
+    sleep(&e.s, &[&polite, &deaf]);
+    for t in [&polite, &deaf] {
+        assert_asleep(&e.s, t);
+    }
+    assert!(e.asked("polite") && e.asked("deaf"));
+    wait_until("both are gone", || !alive(polite_pid) && !alive(deaf_pid));
+    let shell = wake(&e.s, &polite);
+    assert_eq!(answers(&e.s, &polite, "'awake'"), "awake");
+
+    let (_, last) = e.start("polite", "last");
+    let (_, stubborn) = e.start("deaf", "stubborn");
+    let (_, parent) = e.start("parent", "parent");
+    let child = e.pid("parent/child");
+    e.s.json(&["server", "stop"]);
+    assert!(e.asked("last") && e.asked("stubborn") && e.asked("parent"));
+    wait_until("nothing left", || ![shell, last, stubborn, parent, child].into_iter().any(alive));
+}

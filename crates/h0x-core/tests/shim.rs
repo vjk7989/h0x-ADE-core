@@ -16,6 +16,10 @@ use std::process::{Command, Output};
 const BIN: &str = env!("CARGO_BIN_EXE_h0x-core");
 const SEP: &str = if cfg!(windows) { ";" } else { ":" };
 
+/// A person who made their choice about Claude's full-screen view: nothing is added to their
+/// `--settings`, and no home of this machine is read for it.
+const CHOSEN: (&str, &str) = ("CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN", "1");
+
 /// One test's folders: `shim` (marker, the program as `claude`), `bait` (marker, a `claude` that
 /// must never run) and `real` (where the fake goes; a space in its name on Windows).
 struct Rig {
@@ -87,7 +91,7 @@ impl Rig {
     /// The shim run inside a terminal of a core of its own (so the core vouches).
     fn vouched(&self, exit: &str, args: &[&str], extra: &[(&str, &str)]) -> Output {
         let path = self.path();
-        let mut env = vec![("PATH", path.as_str()), ("FAKE_EXIT", exit)];
+        let mut env = vec![("PATH", path.as_str()), ("FAKE_EXIT", exit), CHOSEN];
         env.extend_from_slice(extra);
         #[cfg(unix)]
         {
@@ -814,7 +818,7 @@ fn fake_with_base(rig: &Rig) {
 #[cfg(unix)]
 fn in_session(rig: &Rig, s: &common::Session, program: &Path, args: &[&str], extra: &[(&str, &str)]) -> Output {
     let path = rig.path();
-    let mut env = vec![("PATH", path.as_str()), ("FAKE_EXIT", "0")];
+    let mut env = vec![("PATH", path.as_str()), ("FAKE_EXIT", "0"), CHOSEN];
     env.extend_from_slice(extra);
     common::in_terminal_as(s, program.to_str().unwrap(), args, b"", None, &env)
 }
@@ -1141,7 +1145,8 @@ impl Hooked {
     fn run(&self, version: &str, args: &[&str]) -> (Vec<String>, String) {
         let path = self.rig.path();
         let user = self.s.root.join("claude-home");
-        let env = [("PATH", path.as_str()), ("FAKE_VERSION", version), ("CLAUDE_CONFIG_DIR", user.to_str().unwrap())];
+        let config = ("CLAUDE_CONFIG_DIR", user.to_str().unwrap());
+        let env = [("PATH", path.as_str()), ("FAKE_VERSION", version), config, CHOSEN];
         let out = common::in_terminal_as(&self.s, self.rig.shim.to_str().unwrap(), args, b"", None, &env);
         let err = String::from_utf8_lossy(&out.stderr).trim_end().to_owned();
         assert!(out.status.success(), "{err}");
@@ -1388,8 +1393,8 @@ impl Hooked {
     fn run_with(&self, args: &[&str], extra: &[(&str, &str)]) -> (Vec<String>, String) {
         let path = self.rig.path();
         let user = self.s.root.join("claude-home");
-        let mut env =
-            vec![("PATH", path.as_str()), ("FAKE_VERSION", "2.1.358"), ("CLAUDE_CONFIG_DIR", user.to_str().unwrap())];
+        let config = ("CLAUDE_CONFIG_DIR", user.to_str().unwrap());
+        let mut env = vec![("PATH", path.as_str()), ("FAKE_VERSION", "2.1.358"), config, CHOSEN];
         env.extend_from_slice(extra);
         let shim = self.rig.shim.to_str().unwrap();
         let out = common::in_terminal_as(&self.s, shim, args, b"", Some(&self.rig.root), &env);
@@ -1803,6 +1808,9 @@ fn main() {
     let me = std::env::current_exe().unwrap();
     let beside = |name: &str| me.with_file_name(name);
     if words[0] != "--version" {
+        let var = |name| std::env::var(name).ok();
+        let vars = [var("CLAUDE_CODE_NO_FLICKER"), var("CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN")];
+        std::fs::write(beside("vars"), format!("{:?} {:?}", vars[0], vars[1])).unwrap();
         return std::fs::write(beside("got"), words.join("\0")).unwrap();
     }
     let mut asked = std::fs::OpenOptions::new().create(true).append(true).open(beside("asked")).unwrap();
@@ -1871,14 +1879,21 @@ impl Native {
 
     /// The words `claude` got when the shim was started with `args` in a terminal, and the shim's stderr.
     fn run(&self, args: &[&str], extra: &[(&str, &str)]) -> (Vec<String>, String) {
+        let mut env = self.home();
+        env.push((CHOSEN.0.into(), CHOSEN.1.into()));
+        env.extend(extra.iter().map(|(name, value)| ((*name).to_owned(), (*value).to_owned())));
+        self.start(&self.rig.root, args, env.into_iter().map(|(name, value)| (name, Some(value))).collect())
+    }
+
+    /// `run` in `folder` with just `env` changed (None removes a variable).
+    fn start(&self, folder: &Path, args: &[&str], env: Vec<(String, Option<String>)>) -> (Vec<String>, String) {
         let got = self.rig.real.join("got");
         let _ = std::fs::remove_file(&got);
-        let mut env = self.home();
-        env.push(("PATH".into(), self.rig.path()));
-        env.push(("FAKE_VERSION".into(), "2.1.358".into()));
-        env.extend(extra.iter().map(|(name, value)| ((*name).to_owned(), (*value).to_owned())));
+        let ours = [("PATH", self.rig.path()), ("FAKE_VERSION", "2.1.358".to_owned())];
+        let mut all: Vec<_> = ours.map(|(name, value)| (name.to_owned(), Some(value))).into();
+        all.extend(env);
         let ask = self.s.root.join("ask.json");
-        let what = serde_json::json!({"program": &self.rig.shim, "args": args, "env": env});
+        let what = serde_json::json!({"program": &self.rig.shim, "args": args, "env": all, "cwd": folder});
         std::fs::write(&ask, what.to_string()).unwrap();
 
         let me = std::env::current_exe().unwrap();
@@ -1941,10 +1956,17 @@ fn starts_what_the_ask_file_says() {
     let Some(file) = std::env::var_os("H0X_TEST_ASK").map(PathBuf::from) else { return };
     let ask: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
     let args: Vec<String> = serde_json::from_value(ask["args"].clone()).unwrap();
-    let env: Vec<(String, String)> = serde_json::from_value(ask["env"].clone()).unwrap();
+    let env: Vec<(String, Option<String>)> = serde_json::from_value(ask["env"].clone()).unwrap();
     let mut cmd = Command::new(ask["program"].as_str().unwrap());
     // Set when an agent runs the tests.
-    let out = cmd.args(args).env_remove("CLAUDECODE").envs(env).output().unwrap();
+    cmd.args(args).current_dir(ask["cwd"].as_str().unwrap()).env_remove("CLAUDECODE");
+    for (name, value) in env {
+        match value {
+            Some(value) => cmd.env(name, value),
+            None => cmd.env_remove(name),
+        };
+    }
+    let out = cmd.output().unwrap();
     let said = serde_json::json!({"code": out.status.code(), "err": String::from_utf8_lossy(&out.stderr)});
     std::fs::write(file.with_extension("said"), said.to_string()).unwrap();
 }
@@ -2669,7 +2691,7 @@ fn only_a_zero_switches_the_hint_off_and_the_token_saver_text_never_depends_on_i
                 out("codex").display(),
                 out("done").display()
             );
-            let mut env = serde_json::json!({"CODEX_HOME": home});
+            let mut env = serde_json::json!({"CODEX_HOME": home, "CLAUDE_CONFIG_DIR": home});
             if let Some(value) = value {
                 env["H0X_SESSIONS_HINT"] = value.into();
             }
@@ -2690,8 +2712,10 @@ fn only_a_zero_switches_the_hint_off_and_the_token_saver_text_never_depends_on_i
                 std::fs::read_to_string(out(name)).unwrap().lines().map(str::to_owned).collect()
             };
             for (name, saver) in [("claude0", false), ("claude1", true)] {
-                let mut want =
-                    vec!["[--settings]".to_owned(), format!("[{}]", claude_settings(saver)), "[hi]".to_owned()];
+                // Nobody made a choice about the full-screen view here.
+                let mut settings: serde_json::Value = serde_json::from_str(&claude_settings(saver)).unwrap();
+                settings["tui"] = "fullscreen".into();
+                let mut want = vec!["[--settings]".to_owned(), format!("[{settings}]"), "[hi]".to_owned()];
                 want.extend(hint.then(|| told.to_string()));
                 assert_eq!(read(name), want, "{what}, Token Saver: {saver}");
             }
@@ -2741,7 +2765,6 @@ fn a_core_that_is_late_broken_or_gone_starts_codex_soon_and_without_the_hint() {
 }
 
 /// Everything below `dir`: when it was changed and what it holds.
-#[cfg(unix)]
 fn snapshot(dir: &Path) -> std::collections::BTreeMap<PathBuf, (std::time::SystemTime, Vec<u8>)> {
     let mut all = std::collections::BTreeMap::new();
     let mut open = vec![dir.to_path_buf()];
@@ -3307,4 +3330,397 @@ fn memory_hooks_run_while_their_file_is_there_and_end_quietly_once_it_is_gone() 
     assert_eq!(run_all(), phases.map(|phase| (Some(0), phase.to_owned(), String::new())));
     std::fs::remove_dir_all(&dir).unwrap();
     assert_eq!(run_all(), phases.map(|_| (Some(0), String::new(), String::new())));
+}
+
+// ---- RD-1: Claude's full-screen view, asked for only where the person made no choice ----
+
+const NO_FLICKER: &str = "CLAUDE_CODE_NO_FLICKER";
+
+fn json(text: &str) -> serde_json::Value {
+    serde_json::from_str(text).unwrap_or_else(|e| panic!("{e}: {text}"))
+}
+
+fn fullscreen(mut settings: serde_json::Value) -> serde_json::Value {
+    settings["tui"] = "fullscreen".into();
+    settings
+}
+
+fn put(file: &Path, text: impl AsRef<[u8]>) {
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(file, text).unwrap();
+}
+
+impl Native {
+    /// `run` in `cwd` for a person whose environment says nothing about the view, but for `changes`
+    /// (None removes a variable).
+    fn undecided_in(&self, cwd: &Path, args: &[&str], changes: &[(&str, Option<&str>)]) -> (Vec<String>, String) {
+        let mut env: Vec<(String, Option<String>)> = self.home().into_iter().map(|(n, v)| (n, Some(v))).collect();
+        env.extend([CHOSEN.0, NO_FLICKER].map(|name| (name.to_owned(), None)));
+        env.extend(changes.iter().map(|(name, value)| ((*name).to_owned(), value.map(str::to_owned))));
+        self.start(cwd, args, env)
+    }
+
+    fn undecided(&self, args: &[&str], changes: &[(&str, Option<&str>)]) -> (Vec<String>, String) {
+        self.undecided_in(&self.rig.root, args, changes)
+    }
+
+    /// The settings `word` stands for, on the line or in a file of ours.
+    fn holds(&self, word: &str) -> serde_json::Value {
+        let word = word.strip_prefix("--settings=").unwrap_or(word);
+        if word.starts_with('{') { json(word) } else { self.private(word) }
+    }
+
+    /// Whether a plain start asks for the view. All else Claude gets must be as ever, and the two
+    /// variables as the person has them.
+    fn goes_fullscreen(&self, changes: &[(&str, Option<&str>)]) -> bool {
+        let (got, err) = self.undecided(&["a b"], changes);
+        assert_eq!((got.len(), got[0].as_str(), got[2].as_str(), err.as_str()), (3, "--settings", "a b", ""));
+        let theirs = |name: &str| changes.iter().rev().find(|c| c.0 == name).and_then(|c| c.1);
+        let want = format!("{:?} {:?}", theirs(NO_FLICKER), theirs(CHOSEN.0));
+        assert_eq!(std::fs::read_to_string(self.rig.real.join("vars")).unwrap(), want);
+        let (settings, ours) = (json(&got[1]), json(&claude_settings(true)));
+        let asked = settings.get("tui").is_some();
+        assert_eq!(settings, if asked { fullscreen(ours) } else { ours }, "{changes:?}");
+        asked
+    }
+
+    fn user_settings(&self) -> PathBuf {
+        self.s.root.join("claude-home").join("settings.json")
+    }
+
+    fn folder_settings(&self, name: &str) -> PathBuf {
+        self.rig.root.join(".claude").join(name)
+    }
+}
+
+#[test]
+fn a_person_without_a_choice_gets_the_full_screen_view_beside_all_our_hooks() {
+    for &batch in installs() {
+        for guard in [None, Some("on"), Some("watch")] {
+            let h = Native::new("screen-all", guard, batch);
+            let dir = memory_in(&h, "memory");
+            for saver in ["1", "0"] {
+                let mut env = memory_on(&dir).to_vec();
+                env.push(("H0X_TOKEN_SAVER", saver));
+                let changes: Vec<_> = env.iter().map(|(name, value)| (*name, Some(*value))).collect();
+                let words = ["a b", "50% & \"c\""];
+                let (chosen, said) = h.run(&words, &env);
+                let (got, err) = h.undecided(&words, &changes);
+                let tag = format!("batch: {batch}, guard {guard:?}, saver {saver}");
+                assert_eq!(
+                    (got.len(), got[0].as_str(), &got[2..], err),
+                    (4, "--settings", &chosen[2..], said),
+                    "{tag}"
+                );
+                let settings = json(&got[1]);
+                assert_eq!(settings, fullscreen(json(&chosen[1])), "{tag}");
+                if guard.is_some() {
+                    assert_guarded(&settings, &BOTH);
+                }
+                assert!(got[1].contains("hook.mjs") && settings["hooks"]["SessionStart"].is_array(), "{tag}");
+                assert_eq!(settings["hooks"]["PostToolUse"].is_array(), saver == "1", "{tag}");
+            }
+        }
+    }
+}
+
+#[test]
+fn either_variable_is_a_choice_even_empty_or_0_and_ours_is_never_set() {
+    let h = Native::new("screen-variable", None, false);
+    assert!(h.goes_fullscreen(&[]));
+    for name in [NO_FLICKER, CHOSEN.0] {
+        for value in ["", "0", "1"] {
+            assert!(!h.goes_fullscreen(&[(name, Some(value))]), "{name}={value}");
+        }
+    }
+}
+
+#[test]
+fn a_tui_of_any_value_in_user_folder_or_local_settings_is_a_choice_but_not_a_nested_one() {
+    let h = Native::new("screen-saved", None, false);
+    let places = [h.user_settings(), h.folder_settings("settings.json"), h.folder_settings("settings.local.json")];
+    for file in &places {
+        for value in ["\"default\"", "\"fullscreen\"", "null", "5"] {
+            put(file, format!("{{\"model\": \"m\", \"tui\": {value}}}"));
+            assert!(!h.goes_fullscreen(&[]), "{}: {value}", file.display());
+        }
+        put(
+            file,
+            r#"{"env": {"tui": "default"}, "list": [{"tui": "default"}], "TUI": "default", "note": "\"tui\":1"}"#,
+        );
+    }
+    assert!(h.goes_fullscreen(&[]), "no file has it as a key of its own");
+}
+
+#[test]
+fn a_settings_or_state_file_that_cannot_be_read_counts_as_a_choice() {
+    let h = Native::new("screen-broken", None, false);
+    let state = h.s.root.join("claude-home").join(".claude.json");
+    for file in [h.user_settings(), h.folder_settings("settings.json"), h.folder_settings("settings.local.json"), state]
+    {
+        for text in ["", "{\"model\": "] {
+            put(&file, text);
+            assert!(!h.goes_fullscreen(&[]), "{}: {text:?}", file.display());
+        }
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        assert!(!h.goes_fullscreen(&[]), "a folder in the place of {}", file.display());
+        std::fs::remove_dir(&file).unwrap();
+        // Notepad's byte order mark is not broken.
+        put(&file, "\u{feff}{}\r\n");
+        assert!(h.goes_fullscreen(&[]), "{}", file.display());
+    }
+}
+
+#[test]
+fn a_view_claude_gave_up_by_itself_is_not_asked_for_again_however_long_its_state_file() {
+    let h = Native::new("screen-given-up", None, false);
+    let state = h.s.root.join("claude-home").join(".claude.json");
+    let long = "x".repeat(8 << 20);
+    let nested = r#""projects": {"C:\\p": {"fullscreenAutoDisabled": true}}"#;
+    for (text, asked) in [
+        (r#"{"fullscreenAutoDisabled": true}"#.to_owned(), false),
+        (r#"{"fullscreenAutoDisabled": {"strikes": 2}}"#.to_owned(), false),
+        (format!("{{{nested}, \"history\": \"{long}\"}}"), true),
+        (format!("{{{nested}, \"history\": \"{long}\", \"fullscreenAutoDisabled\": true}}"), false),
+    ] {
+        put(&state, &text);
+        assert_eq!(h.goes_fullscreen(&[]), asked, "{}", &text[..40.min(text.len())]);
+    }
+}
+
+#[test]
+fn the_choice_is_looked_for_where_claude_config_dir_says_and_at_home_without_it() {
+    let h = Native::new("screen-config-dir", None, false);
+    let moved = h.rig.root.join("Zo\u{eb} \u{65e5}\u{672c} dir");
+    let at_home = [h.s.root.join(".claude").join("settings.json"), h.s.root.join(".claude.json")];
+    let there = [moved.join("settings.json"), moved.join(".claude.json")];
+    let set = [("CLAUDE_CONFIG_DIR", Some(moved.to_str().unwrap()))];
+    let (unset, empty) = ([("CLAUDE_CONFIG_DIR", None)], [("CLAUDE_CONFIG_DIR", Some(""))]);
+    let chosen = r#"{"tui": "default", "fullscreenAutoDisabled": true}"#;
+    for file in &at_home {
+        assert!(h.goes_fullscreen(&unset) && h.goes_fullscreen(&empty));
+        put(file, chosen);
+        assert!(!h.goes_fullscreen(&unset) && !h.goes_fullscreen(&empty), "{}", file.display());
+        assert!(h.goes_fullscreen(&set), "{} is not the one Claude reads", file.display());
+        std::fs::remove_file(file).unwrap();
+    }
+    for file in &there {
+        put(file, chosen);
+        assert!(!h.goes_fullscreen(&set), "{}", file.display());
+        assert!(h.goes_fullscreen(&unset), "{} is not the one Claude reads", file.display());
+        std::fs::remove_file(file).unwrap();
+    }
+}
+
+/// Git Bash and others set `HOME`; Claude on Windows goes by `USERPROFILE`.
+#[test]
+fn a_choice_is_found_under_home_and_under_userprofile_when_they_differ() {
+    let h = Native::new("screen-homes", None, false);
+    let (home, profile) = (h.s.root.join("home a"), h.s.root.join("Zo\u{eb}"));
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&profile).unwrap();
+    let env = |at: Option<&'static str>| {
+        [("CLAUDE_CONFIG_DIR", None), ("HOME", at), ("USERPROFILE", Some(profile.to_str().unwrap()))]
+    };
+    let apart =
+        [("CLAUDE_CONFIG_DIR", None), ("HOME", home.to_str()), ("USERPROFILE", Some(profile.to_str().unwrap()))];
+    assert!(h.goes_fullscreen(&apart) && h.goes_fullscreen(&env(None)));
+    for dir in [&home, &profile] {
+        for (file, text) in [
+            (dir.join(".claude").join("settings.json"), r#"{"tui": "default"}"#),
+            (dir.join(".claude.json"), r#"{"fullscreenAutoDisabled": true}"#),
+        ] {
+            put(&file, text);
+            assert!(!h.goes_fullscreen(&apart), "{}", file.display());
+            if dir == &profile {
+                assert!(!h.goes_fullscreen(&env(None)) && !h.goes_fullscreen(&env(Some(""))), "{}", file.display());
+            }
+            std::fs::remove_file(&file).unwrap();
+        }
+    }
+    let homeless = [("CLAUDE_CONFIG_DIR", None), ("HOME", None), ("USERPROFILE", None)];
+    assert!(!h.goes_fullscreen(&homeless), "without a home nobody knows whether there was a choice");
+}
+
+#[test]
+fn a_tui_in_the_persons_own_settings_wins_and_without_one_only_it_is_added() {
+    for &batch in installs() {
+        let h = Native::new("screen-theirs", None, batch);
+        let base = "\"model\":\"Zo\u{eb} & 50% C:\\\\x\",\"permissions\":{\"allow\":[\"Bash(git *)\"]},\"env\":{\"tui\":\"1\"}";
+        let file = h.rig.root.join("my Zo\u{eb} \u{65e5}\u{672c} settings.json");
+        let path = file.to_str().unwrap();
+        let joined_path = format!("--settings={path}");
+        for tui in ["", ",\"tui\":\"default\"", ",\"tui\":null", ",\"tui\":5"] {
+            let text = format!("{{{base}{tui}}}");
+            std::fs::write(&file, &text).unwrap();
+            let joined = format!("--settings={text}");
+            let forms: [(&[&str], usize); 4] = [
+                (&["--settings", &text, "x y"], 1),
+                (&[&joined, "x y"], 0),
+                (&["--settings", path, "x y"], 1),
+                (&[&joined_path, "x y"], 0),
+            ];
+            for (args, at) in forms {
+                let chosen = h.run(args, &[]);
+                let (mut got, err) = h.undecided(args, &[]);
+                let tag = format!("batch: {batch}, {args:?}");
+                assert_eq!(err, "", "{tag}");
+                if tui.is_empty() {
+                    let settings = h.holds(&got[at]);
+                    assert_eq!(settings, fullscreen(h.holds(&chosen.0[at])), "{tag}");
+                    assert_eq!((&settings["env"]["tui"], settings["hooks"].is_object()), (&"1".into(), true), "{tag}");
+                    assert_eq!(got[at].starts_with("--settings="), at == 0, "{tag}");
+                    got[at] = chosen.0[at].clone();
+                }
+                assert_eq!(got, chosen.0, "{tag}");
+            }
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), text, "their file stays");
+        }
+    }
+}
+
+#[test]
+fn of_several_settings_any_tui_counts_and_only_the_last_gets_ours() {
+    let h = Native::new("screen-several", None, false);
+    let (with, without) = (r#"{"tui":"default"}"#, r#"{"model":"m"}"#);
+    let joined = format!("--settings={without}");
+    for args in [["--settings", with, "--settings", without], ["--settings", without, "--settings", with]] {
+        assert_eq!(h.undecided(&args, &[]), h.run(&args, &[]), "{args:?}");
+    }
+    let (got, err) = h.undecided(&["--settings", r#"{"model":"first"}"#, &joined], &[]);
+    assert_eq!((got[1].as_str(), err.as_str()), (r#"{"model":"first"}"#, ""));
+    let last = h.holds(&got[2]);
+    assert_eq!((&last["tui"], &last["model"]), (&"fullscreen".into(), &"m".into()));
+
+    // Behind `--` it is a prompt.
+    let prompt = ["--", "--settings", with, CHOSEN.0];
+    let (got, err) = h.undecided(&prompt, &[]);
+    assert_eq!((got[0].as_str(), json(&got[1])), ("--settings", fullscreen(json(&claude_settings(true)))));
+    assert_eq!((&got[2..], err.as_str()), (&prompt.map(str::to_owned)[..], ""));
+
+    // A Claude started by a Claude with the words of the first: nothing twice.
+    let word = got[1].clone();
+    assert_eq!(h.undecided(&["--settings", &word, "x"], &[]).0, ["--settings", &word, "x"]);
+}
+
+#[test]
+fn settings_of_theirs_that_cannot_be_read_or_moved_are_passed_on_as_given() {
+    let h = Native::new("screen-unreadable", None, false);
+    let root = h.rig.root.to_str().unwrap();
+    let rules = h.rig.root.join("rules.json");
+    std::fs::write(&rules, r#"{"permissions":{"deny":["Read(/secrets/**)"]}}"#).unwrap();
+    let rows: [&[&str]; 8] = [
+        &["--settings"],
+        &["--settings", "--", "x"],
+        &["--settings", "", "x"],
+        &["--settings", "gone.json", "x"],
+        &["--settings", "{\"model\":}", "x"],
+        &["--settings", "[]", "x"],
+        &["--settings", root, "x"],
+        &["--settings", rules.to_str().unwrap(), "x"],
+    ];
+    for args in rows {
+        let want = args.iter().map(|a| (*a).to_owned()).collect::<Vec<_>>();
+        assert_eq!(h.undecided(args, &[]), (want, String::new()), "{args:?}");
+    }
+}
+
+#[test]
+fn a_claude_the_core_does_not_vouch_for_is_not_asked_for_the_view() {
+    let h = Native::new("screen-unvouched", None, false);
+    for change in [
+        ("H0X_TERMINAL_ID", None),
+        ("H0X_TERMINAL_ID", Some("")),
+        ("H0X_SCOPE", Some("another")),
+        ("H0X_TERMINAL_SOCKET", None),
+    ] {
+        assert_eq!(h.undecided(&["a b"], &[change]), (vec!["a b".to_owned()], String::new()), "{change:?}");
+        assert_eq!(std::fs::read_to_string(h.rig.real.join("vars")).unwrap(), "None None", "{change:?}");
+    }
+}
+
+#[test]
+fn a_codex_gets_the_same_words_whatever_was_chosen_for_claude() {
+    for &batch in installs() {
+        let h = native_codex("screen-codex", batch);
+        let (home, data) = (h.s.root.join("codex-home"), h.s.root.join("data"));
+        let env = [("CODEX_HOME", home.to_str().unwrap()), ("ProgramData", data.to_str().unwrap())];
+        for args in [&["say \"hi\" & 100%"][..], &["--settings", "{}"]] {
+            let (got, err) = h.undecided(args, &env.map(|(name, value)| (name, Some(value))));
+            assert!(got[1].starts_with("notify=[") && !got.concat().contains("fullscreen"), "{got:?}");
+            assert_eq!((got, err), h.run(args, &env), "batch: {batch}");
+            assert_eq!(std::fs::read_to_string(h.rig.real.join("vars")).unwrap(), "None Some(\"1\")");
+        }
+    }
+}
+
+/// Windows limits the whole line. However long the prompt, Claude starts and keeps every hook it
+/// has without the view; the view is there while it fits.
+#[test]
+fn on_a_full_line_the_view_is_what_goes_and_the_hooks_stay() {
+    for &batch in installs() {
+        for guard in [None, Some("on")] {
+            let h = Native::new("screen-long", guard, batch);
+            let dir = memory_in(&h, "memory");
+            let env = memory_on(&dir);
+            let changes = env.map(|(name, value)| (name, Some(value)));
+            let same = |count: usize| {
+                let prompt = "x".repeat(count);
+                let (chosen, said) = h.run(&[&prompt], &env);
+                let (got, err) = h.undecided(&[&prompt], &changes);
+                let tag = format!("batch: {batch}, guard {guard:?}, {count}");
+                assert_eq!((got.len(), got[2].len(), err), (3, count, said), "{tag}");
+                let (mut settings, want) = (h.holds(&got[1]), h.holds(&chosen[1]));
+                let tui = settings.as_object_mut().unwrap().remove("tui");
+                assert_eq!(settings, want, "{tag}: the hooks stay");
+                assert!(tui.as_ref().is_none_or(|t| t == "fullscreen"), "{tag}");
+                (chosen[1].clone(), got[1].clone(), tui.is_some())
+            };
+            let (plain, _, asked) = same(1);
+            assert!(asked && plain.contains("hook.mjs"));
+            let full = room(&h, batch, &fullscreen(json(&plain)).to_string());
+            let (_, word, asked) = same(full);
+            assert!(asked && word.starts_with('{'), "batch: {batch}: at the limit it is on the line");
+            same(full + 1);
+            same(room(&h, batch, &plain));
+            same(room(&h, batch, &plain) + 1);
+            if !cfg!(windows) {
+                continue;
+            }
+            // No file of ours can be written: only the view goes.
+            let folder = h.state().join("claude-settings");
+            let _ = std::fs::remove_dir_all(&folder);
+            std::fs::write(&folder, "").unwrap();
+            let (chosen, word, asked) = same(full + 1);
+            assert_eq!((word, asked), (chosen, false), "batch: {batch}, guard {guard:?}");
+        }
+    }
+}
+
+#[test]
+fn a_folder_with_spaces_and_other_letters_is_looked_in_and_no_file_of_claudes_is_written() {
+    let h = Native::new("screen-folder", None, false);
+    let project = h.rig.root.join("R&D Zo\u{eb} \u{65e5}\u{672c} 50%");
+    std::fs::create_dir_all(&project).unwrap();
+    let asked = || {
+        let (got, err) = h.undecided_in(&project, &["x"], &[]);
+        assert_eq!((got.len(), err.as_str()), (3, ""), "{got:?}");
+        json(&got[1]).get("tui").is_some()
+    };
+    assert!(asked());
+    let claude_home = h.s.root.join("claude-home");
+    for none in [&claude_home, &project.join(".claude"), &h.s.root.join(".claude"), &h.s.root.join(".claude.json")] {
+        assert!(!none.exists(), "{} was made", none.display());
+    }
+    let local = project.join(".claude").join("settings.local.json");
+    put(&h.user_settings(), "{ \"model\": \"m\" }\n");
+    put(&claude_home.join(".claude.json"), "{\"numStartups\": 3}");
+    put(&project.join(".claude").join("settings.json"), "{}");
+    for (text, want) in [("\u{feff}{}", true), ("{\"tui\": \"default\"}", false)] {
+        put(&local, text);
+        let before = (snapshot(&claude_home), snapshot(&project));
+        assert_eq!(asked(), want, "{text}");
+        assert!((snapshot(&claude_home), snapshot(&project)) == before, "{text}: their files changed");
+    }
 }
