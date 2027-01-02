@@ -133,18 +133,28 @@ fn numbered(lines: std::ops::Range<usize>) -> Vec<u8> {
     lines.map(|n| format!("line {n:05} {}\r\n", "x".repeat(170))).collect::<String>().into_bytes()
 }
 
-/// The numbers of the lines in what a viewer that reads everything is sent.
-fn lines_read(conn: &Conn, channel: u32) -> Vec<usize> {
+/// What a viewer that reads everything is sent.
+fn bytes_read(conn: &Conn, channel: u32) -> Vec<u8> {
     let mut bytes = Vec::new();
     conn.with(|out| {
         out.resume(channel);
         while let Some(frame) = out.next_frame() {
             out.credit(channel, frame.len());
-            bytes.extend_from_slice(&frame[wire::HEADER..]);
+            if frame[4] == wire::DATA {
+                bytes.extend_from_slice(&frame[wire::HEADER..]);
+            }
         }
     });
-    let text = String::from_utf8_lossy(&bytes);
+    bytes
+}
+
+fn line_numbers(text: &str) -> Vec<usize> {
     text.split("line ").skip(1).map(|rest| rest[..5].parse().unwrap()).collect()
+}
+
+/// The numbers of the lines in what a viewer that reads everything is sent.
+fn lines_read(conn: &Conn, channel: u32) -> Vec<usize> {
+    line_numbers(&String::from_utf8_lossy(&bytes_read(conn, channel)))
 }
 
 #[test]
@@ -198,6 +208,136 @@ fn a_size_too_small_to_draw_in_changes_nothing() {
     assert!(observer.outbox().next_frame().is_none(), "nor does an observer");
     core.viewer_resize(&viewer, channel, 2, 1);
     assert_eq!((size(), resizes()), (((2, 1), (2, 1)), 1), "the smallest that counts");
+    drop(core);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// The line numbers on a viewer's own terminal and in its scroll-back, once it read everything.
+fn shown(conn: &Conn, channel: u32, screen: &mut ghostty_vt::Terminal) -> Vec<usize> {
+    screen.write(&bytes_read(conn, channel));
+    line_numbers(&screen.plain_text())
+}
+
+/// Viewers that read 100 lines, then none of the next ones (more than `MAX_PENDING`), then all.
+fn after_a_flood(observe: bool, history: usize) -> Vec<usize> {
+    let (core, id, _frames, root) = core_with_screen(256 << 20);
+    let viewer = Arc::new(Conn::default());
+    let channel = core.attach(&viewer, id, AttachRequest { observe, ..person(history, (200, 24)) }).unwrap();
+    let mut screen = ghostty_vt::Terminal::new(200, 24, 256 << 20);
+    core.output(&mut core.lock(), id, &numbered(0..100));
+    assert!(shown(&viewer, channel, &mut screen).into_iter().eq(0..100));
+    for start in (100..LINES).step_by(100) {
+        core.output(&mut core.lock(), id, &numbered(start..start + 100));
+    }
+    let seen = shown(&viewer, channel, &mut screen);
+    drop(core);
+    std::fs::remove_dir_all(root).unwrap();
+    seen
+}
+
+#[test]
+fn a_viewer_that_fell_behind_has_no_gap_within_its_history() {
+    let mut wrong = Vec::new();
+    // The last is more than `MAX_PENDING` holds.
+    for (observe, history) in [(false, 10_000), (true, 10_000), (false, LINES)] {
+        let seen = after_a_flood(observe, history);
+        let last = &seen[seen.len().saturating_sub(history)..];
+        if let Some(gap) = last.windows(2).find(|two| two[1] != two[0] + 1) {
+            wrong.push(format!("observe {observe}, history {history}: line {} follows line {}", gap[1], gap[0]));
+        } else if (last.len(), last.last()) != (history, Some(&(LINES - 1))) {
+            wrong.push(format!("observe {observe}, history {history}: {} lines to {:?}", last.len(), last.last()));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn a_viewer_that_fell_behind_sees_no_line_twice() {
+    for observe in [false, true] {
+        let seen = after_a_flood(observe, LINES);
+        let twice = seen.windows(2).find(|two| two[1] <= two[0]);
+        assert_eq!(twice, None, "observe {observe}");
+    }
+}
+
+#[test]
+fn a_viewer_that_asked_for_no_history_gets_only_the_screen_when_it_fell_behind() {
+    let (core, id, _frames, root) = core_with_screen(256 << 20);
+    let viewer = Arc::new(Conn::default());
+    let channel = core.attach(&viewer, id, person(0, (200, 24))).unwrap();
+    core.output(&mut core.lock(), id, &numbered(0..LINES));
+    let read = lines_read(&viewer, channel);
+    drop(core);
+    std::fs::remove_dir_all(root).unwrap();
+    assert!(read.iter().copied().eq(LINES - 23..LINES), "{} lines from {:?}", read.len(), read.first());
+}
+
+#[test]
+fn a_size_change_keeps_the_lines_an_observer_had_not_read_yet() {
+    let (core, id, _frames, root) = core_with_screen(256 << 20);
+    let typist = Arc::new(Conn::default());
+    let typing = core.attach(&typist, id, person(0, (200, 24))).unwrap();
+    let observer = Arc::new(Conn::default());
+    let watch = AttachRequest { observe: true, resize_notifications: true, ..person(1000, (200, 24)) };
+    let watching = core.attach(&observer, id, watch).unwrap();
+    let mut screen = ghostty_vt::Terminal::new(200, 24, 256 << 20);
+    shown(&observer, watching, &mut screen);
+    core.output(&mut core.lock(), id, &numbered(0..500));
+    core.viewer_resize(&typist, typing, 190, 24);
+    core.prepare_repaints(&observer);
+    let seen = shown(&observer, watching, &mut screen);
+    drop(core);
+    std::fs::remove_dir_all(root).unwrap();
+    assert!(seen.iter().copied().eq(0..500), "{} of 500 lines, from {:?}", seen.len(), seen.first());
+}
+
+/// The size on record, the screen's, and how many changes the program was told since the last call.
+fn told(core: &Core, id: u32, frames: &std::sync::mpsc::Receiver<Vec<u8>>) -> ((u16, u16), (u16, u16), usize) {
+    let st = core.lock();
+    let t = &st.reg.terminals[&id];
+    ((t.cols, t.rows), st.screens[&id].size(), frames.try_iter().filter(|f| f[0] == proto::RESIZE).count())
+}
+
+#[test]
+fn a_terminal_keeps_its_size_when_the_last_typing_viewer_leaves() {
+    let (core, id, frames, root) = core_with_screen(1 << 20);
+    let observer = Arc::new(Conn::default());
+    let watching = core.attach(&observer, id, AttachRequest { observe: true, ..person(0, (50, 10)) }).unwrap();
+    assert_eq!(told(&core, id, &frames), ((200, 24), (200, 24), 0), "only watched");
+    let viewer = Arc::new(Conn::default());
+    let channel = core.attach(&viewer, id, person(0, (100, 30))).unwrap();
+    assert_eq!(told(&core, id, &frames), ((100, 30), (100, 30), 1));
+    core.detach(&viewer, Some(channel));
+    assert_eq!(told(&core, id, &frames), ((100, 30), (100, 30), 0), "it closed its view");
+    core.attach(&viewer, id, person(0, (100, 30))).unwrap();
+    core.detach(&viewer, None);
+    assert_eq!(told(&core, id, &frames), ((100, 30), (100, 30), 0), "it came back and its line dropped");
+    core.detach(&observer, Some(watching));
+    assert_eq!(told(&core, id, &frames), ((100, 30), (100, 30), 0), "the observer left too");
+    drop(core);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_viewer_too_narrow_to_count_leaves_the_size_as_it_was() {
+    let (core, id, frames, root) = core_with_screen(1 << 20);
+    let viewer = Arc::new(Conn::default());
+    let channel = core.attach(&viewer, id, person(0, (1, 24))).unwrap();
+    core.detach(&viewer, Some(channel));
+    assert_eq!(told(&core, id, &frames), ((200, 24), (200, 24), 0));
+    drop(core);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_second_viewers_leaving_gives_the_first_ones_size_back() {
+    let (core, id, frames, root) = core_with_screen(1 << 20);
+    let (first, second) = (Arc::new(Conn::default()), Arc::new(Conn::default()));
+    core.attach(&first, id, person(0, (100, 30))).unwrap();
+    let channel = core.attach(&second, id, person(0, (80, 20))).unwrap();
+    assert_eq!(told(&core, id, &frames), ((80, 20), (80, 20), 2));
+    core.detach(&second, Some(channel));
+    assert_eq!(told(&core, id, &frames), ((100, 30), (100, 30), 1));
     drop(core);
     std::fs::remove_dir_all(root).unwrap();
 }
