@@ -412,16 +412,30 @@ pub fn vouched() -> bool {
 /// up after `connect` when nobody takes the connection, and after `total` for the whole call. The
 /// error is a short reason.
 pub fn ask_local(method: &str, params: Value, connect: Duration, total: Duration) -> Result<Value, String> {
+    let Some(socket) = std::env::var_os("H0X_TERMINAL_SOCKET") else { return Err("not in a terminal".into()) };
+    ask_at(socket.into(), method, params, connect, total)
+}
+
+/// How the reason starts when no core took the connection.
+pub const UNREACHED: &str = "cannot reach the core";
+
+/// `ask_local` of the core at `socket`.
+pub fn ask_at(
+    socket: std::path::PathBuf,
+    method: &str,
+    params: Value,
+    connect: Duration,
+    total: Duration,
+) -> Result<Value, String> {
     enum Step {
         Connected,
         Done(Result<Value, String>),
     }
-    let Some(socket) = std::env::var_os("H0X_TERMINAL_SOCKET") else { return Err("not in a terminal".into()) };
     let method = method.to_string();
     let started = Instant::now();
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let stream = match platform::connect(std::path::Path::new(&socket)) {
+        let stream = match platform::connect(&socket) {
             Ok(stream) => stream,
             Err(e) => {
                 let _ = tx.send(Step::Done(Err(format!("cannot reach the core: {e}"))));
@@ -434,7 +448,7 @@ pub fn ask_local(method: &str, params: Value, connect: Duration, total: Duration
     match rx.recv_timeout(connect) {
         Ok(Step::Connected) => {}
         Ok(Step::Done(reply)) => return reply,
-        Err(_) => return Err("cannot reach the core".into()),
+        Err(_) => return Err(UNREACHED.into()),
     }
     match rx.recv_timeout(total.saturating_sub(started.elapsed())) {
         Ok(Step::Done(reply)) => reply,

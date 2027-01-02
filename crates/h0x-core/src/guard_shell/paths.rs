@@ -87,6 +87,10 @@ pub fn unresolved(text: &str, cwd: &str, place: &Place) -> String {
     }
 }
 
+/// Asked of `env` for the folders that hold our own; no real variable has such a name.
+pub const OUR_CONFIG: &str = "our config";
+pub const OUR_STATE: &str = "our state";
+
 /// Is this path, resolved, one of HyperOx's or Claude's protected files? Built once, asked often.
 pub fn guards(place: &Place, env: &dyn Fn(&str) -> Option<String>) -> impl Fn(&str) -> bool {
     let protected = Protected::new(place, env);
@@ -457,10 +461,11 @@ impl Protected {
     pub(super) fn new(place: &Place, env: &dyn Fn(&str) -> Option<String>) -> Protected {
         let home = &place.home;
         let at = |name: &str| env(name).filter(|v| !v.is_empty()).map(|v| resolve(&v, home, place));
-        let mut bases: Vec<String> = ["XDG_CONFIG_HOME", "XDG_STATE_HOME", "APPDATA", "LOCALAPPDATA"]
-            .iter()
-            .filter_map(|name| at(name))
-            .collect();
+        let mut bases: Vec<String> =
+            [OUR_CONFIG, OUR_STATE, "XDG_CONFIG_HOME", "XDG_STATE_HOME", "APPDATA", "LOCALAPPDATA"]
+                .iter()
+                .filter_map(|name| at(name))
+                .collect();
         for under in [".config", ".local/state", "AppData/Roaming", "AppData/Local", "Library/Application Support"] {
             bases.push(format!("{home}/{under}"));
         }

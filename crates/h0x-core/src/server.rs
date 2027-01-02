@@ -113,6 +113,15 @@ pub fn serve() -> io::Result<()> {
         crate::remote::start_all(&core);
         tokio::spawn(core.clone().watch_foreground());
         tokio::spawn(core.clone().watch_awake());
+        let (state, config) = (core.paths.state.clone(), core.paths.config.clone());
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                // Waited for, so that two looks never run at once.
+                let (state, config) = (state.clone(), config.clone());
+                let _ = tokio::task::spawn_blocking(move || crate::extensions::kept::look(&state, &config)).await;
+            }
+        });
         tokio::spawn(crate::safeagents::sweeper(core.paths.state.clone()));
         tokio::spawn(crate::safe_who::watch(core.clone()));
         tokio::spawn(core.clone().save_when_due());
@@ -148,6 +157,10 @@ pub fn serve() -> io::Result<()> {
 /// Finish queued registry work before the runtime cancels its tasks (which still own Core).
 pub(crate) async fn finish(core: &Core) -> io::Result<()> {
     core.save_if_dirty();
+    // One more look before this core, and what it keeps, is gone.
+    let (state, config) = (core.paths.state.clone(), core.paths.config.clone());
+    let look = tokio::task::spawn_blocking(move || crate::extensions::kept::look(&state, &config));
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(3), look).await;
     if core.restart.load(std::sync::atomic::Ordering::SeqCst) {
         core.handover().await?;
     }
@@ -302,7 +315,7 @@ async fn connection(
     // It ends when it closes, can't be written to, or stopped reading so long
     // that its replies passed `MAX_CONTROL`.
     let result = tokio::select! {
-        result = read_frames(&core, &conn, &mut read) => result,
+        result = read_frames(&core, &conn, peer, &mut read) => result,
         _ = &mut writer => Ok(()),
         () = conn.overflowed.notified() => {
             let _ = writeln!(io::stderr(), "core: a client stopped reading its replies: disconnected");
@@ -436,7 +449,7 @@ async fn write_frames(core: Arc<Core>, conn: Arc<Conn>, mut write: Writer) -> io
     }
 }
 
-async fn read_frames(core: &Arc<Core>, conn: &Arc<Conn>, read: &mut Reader) -> io::Result<()> {
+async fn read_frames(core: &Arc<Core>, conn: &Arc<Conn>, peer: Option<u32>, read: &mut Reader) -> io::Result<()> {
     let u16_at = |p: &[u8], i: usize| u16::from_le_bytes([p[i], p[i + 1]]);
     // Execs running for this connection by request id: they end when it
     // closes, or when it gives up on one (`$/cancelRequest`).
@@ -467,7 +480,7 @@ async fn read_frames(core: &Arc<Core>, conn: &Arc<Conn>, read: &mut Reader) -> i
                 let (core, conn) = (core.clone(), conn.clone());
                 let task = tokio::spawn(async move {
                     let handled =
-                        SEND_CANCELLED.scope(cancelled, handle(&core, Some(&conn), None, None, &payload)).await;
+                        SEND_CANCELLED.scope(cancelled, handle(&core, Some(&conn), None, peer, &payload)).await;
                     if let Some(reply) = &handled.reply {
                         conn.with(|out| {
                             out.control(wire::encode(0, wire::DATA, reply.to_string().as_bytes()));

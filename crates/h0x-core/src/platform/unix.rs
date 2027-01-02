@@ -370,6 +370,47 @@ fn parent_of(pid: u32) -> Option<u32> {
     }
 }
 
+/// The parent of `pid`, if it is the app. One that ended is no longer the parent.
+pub fn app_parent(pid: u32) -> Option<u32> {
+    let parent = parent_of(pid).filter(|&parent| parent > 1)?;
+    is_app(&program_of(parent)?).then_some(parent)
+}
+
+/// The program file a process runs, whatever it calls itself.
+fn program_of(pid: u32) -> Option<PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_link(format!("/proc/{pid}/exe")).ok()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        let mut path = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+        let len = unsafe { libc::proc_pidpath(pid as libc::c_int, path.as_mut_ptr().cast(), path.len() as u32) };
+        path.truncate(usize::try_from(len).ok().filter(|&len| len > 0)?);
+        Some(std::ffi::OsString::from_vec(path).into())
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+/// By file name: an update renames the whole install folder while the app runs.
+fn is_app(program: &Path) -> bool {
+    let Some(name) = program.file_name().and_then(|name| name.to_str()) else { return false };
+    // Linux marks a program whose file was replaced or removed.
+    let name = if cfg!(target_os = "linux") { name.strip_suffix(" (deleted)").unwrap_or(name) } else { name };
+    let in_bundle = || program.parent().is_some_and(|folder| folder.ends_with("Contents/MacOS"));
+    name == "h0x-ade" || cfg!(target_os = "macos") && name == "HyperOx" && in_bundle()
+}
+
+/// Terminals have no jobs here: `session_of` covers those left behind.
+pub fn in_terminal_job(_: &[u32], _: &[u32]) -> bool {
+    false
+}
+
 /// Whether a process with this pid is still running (one that is not ours counts too).
 pub fn pid_alive(pid: u32) -> bool {
     let pid = pid as libc::pid_t;
@@ -390,6 +431,11 @@ pub fn descends_from(pid: u32, root: u32) -> bool {
         }
     }
     false
+}
+
+/// The session `pid` belongs to: that of the terminal it came from, also when its parents are gone.
+pub fn session_of(pid: u32) -> Option<u32> {
+    u32::try_from(unsafe { libc::getsid(pid as libc::pid_t) }).ok()
 }
 
 pub fn exit_signal(status: &std::process::ExitStatus) -> Option<i32> {
@@ -503,6 +549,23 @@ pub fn shell_line(line: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_app_is_known_by_its_program_file() {
+        let mac = cfg!(target_os = "macos");
+        for (program, app) in [
+            ("/opt/x/h0x-ade", true),
+            ("/opt/x/h0x-ade (deleted)", cfg!(target_os = "linux")),
+            ("/A/Renamed.old/Contents/MacOS/HyperOx", mac),
+            ("/A/Contents/MacOS/more/HyperOx", false),
+            ("/A/HyperOx", false),
+            ("/opt/h0x-ade/notes", false),
+            ("/opt/x/H0X-ADE", false),
+            ("/", false),
+        ] {
+            assert_eq!(is_app(Path::new(program)), app, "{program}");
+        }
+    }
 
     #[test]
     fn a_denied_group_kill_falls_back_to_the_leader_pid_and_only_then() {
@@ -960,6 +1023,16 @@ pub async fn termination() {
     match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
         Ok(mut term) => drop(term.recv().await),
         Err(_) => std::future::pending().await,
+    }
+}
+
+/// Seconds east of UTC on this computer at the Unix time `secs`.
+pub fn utc_offset(secs: u64) -> i64 {
+    let time = secs as libc::time_t;
+    // SAFETY: `localtime_r` reads `time` and only writes `tm`, which may start as zeros.
+    unsafe {
+        let mut tm: libc::tm = std::mem::zeroed();
+        if libc::localtime_r(&time, &mut tm).is_null() { 0 } else { tm.tm_gmtoff as i64 }
     }
 }
 
