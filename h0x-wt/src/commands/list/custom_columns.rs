@@ -15,7 +15,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use ansi_str::AnsiStr;
+use h0x_wt::styling::AnsiStrip;
 use minijinja::Value;
 use h0x_wt::config::{
     ListColumnConfig, template_environment, validate_list_column_template, vars_map_to_value,

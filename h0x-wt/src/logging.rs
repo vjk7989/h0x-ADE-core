@@ -721,7 +721,7 @@ fn announce_trace_destination() {
 
 #[cfg(test)]
 mod tests {
-    use ansi_str::AnsiStr;
+    use h0x_wt::styling::AnsiStrip;
 
     use super::{
         WT_TRACE_TARGET, WtTraceFields, effective_log_max_level, event_json, format_wt_trace,

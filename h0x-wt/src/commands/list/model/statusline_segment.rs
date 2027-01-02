@@ -3,7 +3,7 @@
 //! [`StatuslineSegment`] provides a way to format statusline output with
 //! priority-based truncation when space is limited.
 
-use ansi_str::AnsiStr;
+use h0x_wt::styling::AnsiStrip;
 use unicode_width::UnicodeWidthStr;
 
 use crate::commands::list::columns::ColumnKind;

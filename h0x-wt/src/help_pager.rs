@@ -184,7 +184,7 @@ mod tests {
         let script = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(script.path(), "#!/bin/sh\n").unwrap();
         // NamedTempFile is not executable: the shell returns reserved status 126.
-        let command = shell_escape::unix::escape(script.path().to_string_lossy());
+        let command = h0x_wt::shell_exec::escape(script.path().to_string_lossy());
         assert!(!super::pipe_through_pager(&command, "help text").unwrap());
     }
 

@@ -8,7 +8,8 @@ use super::highlighting::bash_token_style;
 use tree_sitter_highlight::{HighlightConfiguration, HighlightEvent, Highlighter};
 
 // Import canonical implementations from parent module
-use super::{terminal_width, truncate_visible, visual_width};
+use super::{AnsiStrip, terminal_width, truncate_visible, visual_width};
+use unicode_width::UnicodeWidthStr;
 
 /// How a gutter line that exceeds the available width is fitted.
 ///
@@ -160,23 +161,96 @@ pub fn format_with_gutter(content: &str, max_width: Option<usize>) -> String {
     lines.join("\n")
 }
 
+/// Columns a word takes where lines are broken; escape codes and control characters take none.
+fn break_width(text: &str) -> usize {
+    let plain = text.ansi_strip().replace(char::is_control, "");
+    // Terminals give the halfwidth kana sound marks a column; `unicode-width` does not.
+    plain.width() + plain.matches(['\u{ff9e}', '\u{ff9f}']).count()
+}
+
+/// Fills lines with the words of one line of text. A word wider than `width` is not cut.
+fn break_line(line: &str, width: usize) -> Vec<String> {
+    let mut rows = Vec::new();
+    let mut row = String::new();
+    let mut used = 0;
+    for (index, word) in line.split(' ').enumerate() {
+        let wide = break_width(word);
+        if index > 0 {
+            // Adding up word by word can only count too much: count the line again near the limit.
+            if used + wide >= width {
+                used = break_width(&row);
+            }
+            if used >= width {
+                rows.push(std::mem::take(&mut row));
+                used = 0;
+            }
+            row.push(' ');
+            used += 1;
+            if used + wide > width && wide > 0 {
+                rows.push(std::mem::take(&mut row));
+                used = 0;
+            }
+        }
+        row.push_str(word);
+        used += wide;
+    }
+    rows.push(row);
+    rows
+}
+
+/// Opens the colour and the link again on each line that continues them.
+fn carry_styles(text: &str) -> String {
+    let (mut foreground, mut background, mut link) = (None, None, "");
+    let mut out = String::with_capacity(text.len());
+    let mut start = 0;
+    for (index, row) in text.split('\n').enumerate() {
+        if index > 0 {
+            if !link.is_empty() {
+                out.push_str("\x1b]8;;\x07");
+            }
+            out.push('\n');
+            for code in [foreground, background].into_iter().flatten() {
+                out.push_str(&format!("\x1b[{code}m"));
+            }
+            if !link.is_empty() {
+                out.push_str(&format!("\x1b]8;;{link}\x07"));
+            }
+        }
+        out.push_str(row);
+        for (escape, _) in row.match_indices('\x1b') {
+            let rest = &text[start + escape + 1..];
+            if let Some(code) = rest.strip_prefix('[') {
+                let end = code
+                    .find(|c: char| !c.is_ascii_digit())
+                    .unwrap_or(code.len());
+                if code[end..].starts_with('m') {
+                    match code[..end].parse::<u8>() {
+                        Ok(39) => foreground = None,
+                        Ok(49) => background = None,
+                        Ok(code @ (40..=47 | 100..=107)) => background = Some(code),
+                        Ok(code) => foreground = Some(code),
+                        Err(_) => {}
+                    }
+                }
+            } else if let Some(url) = rest.strip_prefix("]8;;")
+                && let Some(end) = url.find('\x07')
+            {
+                link = &url[..end];
+            }
+        }
+        start += row.len() + 1;
+    }
+    out
+}
+
 /// Wrap ANSI-styled text at word boundaries, preserving styles across line breaks
 ///
-/// Uses `wrap-ansi` crate which handles ANSI escape sequences, Unicode width,
-/// and OSC 8 hyperlinks automatically.
+/// Breaks at spaces only; a word wider than the line stays whole. A continuation line opens
+/// the link and the last one-number colour code again, but not text attributes like dim, so
+/// dim is put back on continuation lines that start with a colour code.
 ///
-/// Note: wrap_ansi injects color reset codes ([39m for foreground, [49m for background)
-/// at line ends to make each line "self-contained". We strip these because:
-/// 1. We never emit [39m/[49m ourselves - all our resets use [0m (full reset)
-/// 2. These injected codes create visual discontinuity when styled text wraps
-///
-/// Additionally, wrap_ansi may split between styled content and its reset code,
-/// leaving [0m at the start of continuation lines. We strip those leading resets.
-/// (A [0m that ends a line is left in place — wrap_ansi keeps line-final resets.)
-///
-/// IMPORTANT: wrap_ansi only restores foreground colors on continuation lines,
-/// not text attributes like dim. We detect this and prepend dim (\x1b[2m) to
-/// continuation lines that start with a color code, ensuring consistent dimming.
+/// Codes that reset one colour ([39m, [49m) are removed: all our resets use [0m. A [0m that
+/// starts a line is removed too.
 ///
 /// Leading indentation is preserved: if the input starts with spaces, continuation
 /// lines will have the same indentation (wrapping happens within the remaining width).
@@ -202,19 +276,13 @@ pub fn wrap_styled_text(styled: &str, max_width: usize) -> Vec<String> {
         return vec![styled.to_string()];
     }
 
-    // wrap_ansi returns a string with '\n' at wrap points, preserving ANSI styles
-    // Preserve leading whitespace (wrap_ansi's default trims it)
-    let options = wrap_ansi::WrapOptions::builder()
-        .trim_whitespace(false)
-        .build();
-    let wrapped = wrap_ansi::wrap_ansi(content, content_width, Some(options));
+    let wrapped = content
+        .replace("\r\n", "\n")
+        .split('\n')
+        .map(|line| carry_styles(&break_line(line, content_width).join("\n")))
+        .collect::<Vec<_>>()
+        .join("\n");
 
-    if wrapped.is_empty() {
-        return vec![String::new()];
-    }
-
-    // Strip color reset codes injected by wrap_ansi - we never emit these ourselves,
-    // so any occurrence is an artifact that creates visual discontinuity
     let cleaned = wrapped
         .replace("\x1b[39m", "") // reset foreground to default
         .replace("\x1b[49m", ""); // reset background to default
@@ -223,7 +291,7 @@ pub fn wrap_styled_text(styled: &str, max_width: usize) -> Vec<String> {
     // When wrap happens between styled text and its [0m reset, the reset
     // ends up at the start of the next line. Strip leading resets.
     //
-    // Also fix missing dim on continuation lines: wrap_ansi restores colors
+    // Also fix missing dim on continuation lines: colors are restored
     // but not text attributes like dim. If a line starts with a color code
     // (e.g., \x1b[32m) but no dim (\x1b[2m), prepend dim to maintain consistency.
     let lines: Vec<_> = cleaned.lines().collect();
@@ -233,8 +301,8 @@ pub fn wrap_styled_text(styled: &str, max_width: usize) -> Vec<String> {
         let trimmed = line.strip_prefix("\x1b[0m").unwrap_or(line);
 
         // For continuation lines (not first), check if we need to restore dim.
-        // wrap_ansi restores foreground colors (\x1b[3Xm where X is 0-7 or 8;...)
-        // but drops text attributes like dim (\x1b[2m).
+        // Foreground colors are restored (\x1b[3Xm where X is 0-7),
+        // but not text attributes like dim (\x1b[2m).
         //
         // We restore dim for lines that start with a color code. This is safe
         // because format_bash_with_gutter_impl always starts lines with dim,
@@ -622,7 +690,7 @@ mod tests {
         assert_snapshot!(result[0], @"[1mbold text[0m here");
     }
 
-    /// wrap_ansi's injected [39m]/[49m] resets are stripped (we use [0m] only).
+    /// The [39m]/[49m] resets are stripped (we use [0m] only).
     #[test]
     fn test_wrap_styled_text_strips_injected_resets() {
         let styled = "some colored text";
@@ -631,7 +699,7 @@ mod tests {
         assert!(!result[0].contains("\u{1b}[49m"));
     }
 
-    /// Continuation lines after wrap restore dim styling (wrap_ansi drops it).
+    /// Continuation lines after wrap restore dim styling.
     #[test]
     fn test_wrap_styled_text_restores_dim_on_continuation() {
         let dim = "\x1b[2m";
@@ -646,6 +714,38 @@ mod tests {
         assert!(result[0].starts_with("\x1b[2m\x1b[32m"));
         for line in result.iter().skip(1) {
             assert!(line.starts_with("\x1b[2m\x1b[32m") || line.starts_with("\x1b[2m"));
+        }
+    }
+
+    /// Lines this narrow are not broken, and a wide letter stays.
+    #[test]
+    fn test_wrap_styled_text_keeps_wide_letters_at_width_one() {
+        assert_eq!(wrap_styled_text("日本", 1), vec!["日本"]);
+        assert_eq!(wrap_styled_text("日本 日本", 1), vec!["日本 日本"]);
+    }
+
+    /// The halfwidth kana sound mark takes a column of its own.
+    #[test]
+    fn test_wrap_styled_text_counts_the_halfwidth_sound_mark() {
+        assert_eq!(wrap_styled_text("abcdefg ｶﾞ", 10), vec!["abcdefg ｶﾞ"]);
+        assert_eq!(wrap_styled_text("abcdefgh ｶﾞ", 10), vec!["abcdefgh ", "ｶﾞ"]);
+    }
+
+    /// Scripts whose letters join lose none of them.
+    #[test]
+    fn test_wrap_styled_text_keeps_the_letters_of_joined_scripts() {
+        let styled = "हिन्दी हिन्दी हिन्दी لا لا لا لا لا لا";
+        let result = wrap_styled_text(styled, 10);
+        assert!(result.len() > 1);
+        assert_eq!(result.concat().replace(' ', ""), styled.replace(' ', ""));
+    }
+
+    /// A very long line comes to an end, with or without blanks.
+    #[test]
+    fn test_wrap_styled_text_ends_on_very_long_lines() {
+        for styled in ["x".repeat(100_000), "x ".repeat(50_000)] {
+            let result = wrap_styled_text(&styled, 80);
+            assert_eq!(result.concat().replace(' ', ""), styled.replace(' ', ""));
         }
     }
 
@@ -749,7 +849,7 @@ mod tests {
     #[test]
     #[cfg(feature = "syntax-highlighting")]
     fn test_template_vars_inside_quotes_restored() {
-        use ansi_str::AnsiStr;
+        use crate::styling::AnsiStrip;
 
         let cmd = r#"if [ "{{ target }}" = "main" ]; then git pull && git push; fi"#;
         let result = format_bash_with_gutter_at_width(cmd, 120, LineFit::Wrap);
@@ -805,7 +905,7 @@ mod tests {
     #[test]
     #[cfg(feature = "syntax-highlighting")]
     fn test_content_containing_placeholder_substring_is_preserved() {
-        use ansi_str::AnsiStr;
+        use crate::styling::AnsiStrip;
 
         // Path with `WTC` embedded (the actual failure shape seen on Windows CI).
         let path = r"D:\tmp\.tmpOuiWTC\repo/../repo.feature";
@@ -841,5 +941,352 @@ mod tests {
             format_bash_with_gutter_at_width("function wt\n    wt $argv\nend\r", 80, LineFit::Wrap),
             format_bash_with_gutter_at_width("function wt\n    wt $argv\nend", 80, LineFit::Wrap),
         );
+    }
+
+    /// One line per wrapped line, each between quotes, with escape codes as `\e`.
+    fn wrapped(cases: &[(usize, &str)]) -> String {
+        let show = |text: &str| format!("{text:?}").replace("\\u{1b}", "\\e");
+        cases
+            .iter()
+            .map(|(width, text)| {
+                let lines = wrap_styled_text(text, *width);
+                let lines: String = lines.iter().map(|l| format!("  {}\n", show(l))).collect();
+                format!("{width} {}\n{lines}", show(text))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn wrap_styled_text_breaks_plain_text_the_same() {
+        let text = "one two three four";
+        assert_snapshot!(wrapped(&[
+            (0, text),
+            (1, text),
+            (9, text),
+            (10, text),
+            (11, text),
+            (13, text),
+            (14, text),
+            (18, text),
+            (1000, text),
+            (0, ""),
+            (10, ""),
+            (10, "aaaaaaaaaa bbbbbbbbbb"),
+            (10, "aaaaaaaaaaa b"),
+            (10, "a bbbbbbbbbbbbbbbbbbbbbbbbb c"),
+            (10, "aaaaaaaaaaaa bbbbbbbbbbbb"),
+            (12, "https://a.b/c/d/e-f-g see"),
+        ]), @r#"
+        0 "one two three four"
+          "one two three four"
+        1 "one two three four"
+          "one two three four"
+        9 "one two three four"
+          "one two three four"
+        10 "one two three four"
+          "one two "
+          "three four"
+        11 "one two three four"
+          "one two "
+          "three four"
+        13 "one two three four"
+          "one two three"
+          " four"
+        14 "one two three four"
+          "one two three "
+          "four"
+        18 "one two three four"
+          "one two three four"
+        1000 "one two three four"
+          "one two three four"
+        0 ""
+          ""
+        10 ""
+          ""
+        10 "aaaaaaaaaa bbbbbbbbbb"
+          "aaaaaaaaaa"
+          " "
+          "bbbbbbbbbb"
+        10 "aaaaaaaaaaa b"
+          "aaaaaaaaaaa"
+          " b"
+        10 "a bbbbbbbbbbbbbbbbbbbbbbbbb c"
+          "a "
+          "bbbbbbbbbbbbbbbbbbbbbbbbb"
+          " c"
+        10 "aaaaaaaaaaaa bbbbbbbbbbbb"
+          "aaaaaaaaaaaa"
+          " "
+          "bbbbbbbbbbbb"
+        12 "https://a.b/c/d/e-f-g see"
+          "https://a.b/c/d/e-f-g"
+          " see"
+        "#);
+    }
+
+    #[test]
+    fn wrap_styled_text_keeps_spaces_tabs_and_new_lines_the_same() {
+        assert_snapshot!(wrapped(&[
+            (0, "   "),
+            (10, "   "),
+            (10, "            "),
+            (12, "  lead and trail  "),
+            (13, "    one two three"),
+            (14, "    one two three"),
+            (20, "            one two three"),
+            (10, "one   two     three"),
+            (10, "one two   "),
+            (10, "aaaaaaaaaa "),
+            (10, "aaaaaaaaaa          b"),
+            (10, "one\ttwo\tthree four"),
+            (12, "\tone two three"),
+            (10, "one two\nthree four five"),
+            (40, "one\n\ntwo\n"),
+            (40, "\none"),
+            (10, "one\r\ntwo three four"),
+            (12, "  one two\n  three four five"),
+            (10, "one\u{a0}two three four"),
+        ]), @r#"
+        0 "   "
+          "   "
+        10 "   "
+          "   "
+        10 "            "
+          "            "
+        12 "  lead and trail  "
+          "  lead and "
+          "  trail  "
+        13 "    one two three"
+          "    one two three"
+        14 "    one two three"
+          "    one two "
+          "    three"
+        20 "            one two three"
+          "            one two three"
+        10 "one   two     three"
+          "one   two "
+          "    three"
+        10 "one two   "
+          "one two   "
+        10 "aaaaaaaaaa "
+          "aaaaaaaaaa"
+          " "
+        10 "aaaaaaaaaa          b"
+          "aaaaaaaaaa"
+          "          "
+          "b"
+        10 "one\ttwo\tthree four"
+          "one\ttwo\tthree"
+          " four"
+        12 "\tone two three"
+          "\tone two "
+          "three"
+        10 "one two\nthree four five"
+          "one two"
+          "three four"
+          " five"
+        40 "one\n\ntwo\n"
+          "one"
+          ""
+          "two"
+        40 "\none"
+          ""
+          "one"
+        10 "one\r\ntwo three four"
+          "one"
+          "two three "
+          "four"
+        12 "  one two\n  three four five"
+          "  one two"
+          "    three "
+          "  four five"
+        10 "one\u{a0}two three four"
+          "one\u{a0}two "
+          "three four"
+        "#);
+    }
+
+    #[test]
+    fn wrap_styled_text_measures_wide_letters_the_same() {
+        assert_snapshot!(wrapped(&[
+            (10, "日本 日本 日本 日本"),
+            (11, "日本 日本 日本 日本"),
+            (10, "日本語日本語日本語 a"),
+            (10, "a 日本語日本語日本語"),
+            (10, "éé éé éé éé"),
+            (10, "e\u{301}e\u{301} e\u{301}e\u{301} e\u{301}e\u{301} e\u{301}e\u{301}"),
+            (10, "🎉 🎉 🎉 🎉 🎉"),
+            (10, "👩\u{200d}💻 one two three"),
+            (10, "⚠\u{fe0f} one two three"),
+            (10, "↕ ↑ ↓ … — ✓ ✗ ⊘"),
+        ]), @r#"
+        10 "日本 日本 日本 日本"
+          "日本 日本 "
+          "日本 日本"
+        11 "日本 日本 日本 日本"
+          "日本 日本 "
+          "日本 日本"
+        10 "日本語日本語日本語 a"
+          "日本語日本語日本語"
+          " a"
+        10 "a 日本語日本語日本語"
+          "a "
+          "日本語日本語日本語"
+        10 "éé éé éé éé"
+          "éé éé éé "
+          "éé"
+        10 "e\u{301}e\u{301} e\u{301}e\u{301} e\u{301}e\u{301} e\u{301}e\u{301}"
+          "e\u{301}e\u{301} e\u{301}e\u{301} e\u{301}e\u{301} "
+          "e\u{301}e\u{301}"
+        10 "🎉 🎉 🎉 🎉 🎉"
+          "🎉 🎉 🎉 "
+          "🎉 🎉"
+        10 "👩\u{200d}💻 one two three"
+          "👩\u{200d}💻 one two"
+          " three"
+        10 "⚠\u{fe0f} one two three"
+          "⚠\u{fe0f} one two"
+          " three"
+        10 "↕ ↑ ↓ … — ✓ ✗ ⊘"
+          "↕ ↑ ↓ … — "
+          "✓ ✗ ⊘"
+        "#);
+    }
+
+    #[test]
+    fn wrap_styled_text_carries_colours_and_dim_over_a_break_the_same() {
+        assert_snapshot!(wrapped(&[
+            (10, "\x1b[32mone two three four\x1b[0m end"),
+            (10, "one \x1b[32mtwo three\x1b[0m four five"),
+            (10, "\x1b[42mone two three four\x1b[0m end"),
+            (10, "\x1b[31;42mone two three four\x1b[0m end"),
+            (10, "\x1b[31m\x1b[42mone two three four\x1b[0m end"),
+            (10, "\x1b[92mone two three four\x1b[39m end now"),
+            (10, "\x1b[38;5;208mone two three four\x1b[0m end"),
+            (10, "\x1b[38;2;1;2;3mone two three four\x1b[0m end"),
+            (10, "\x1b[2mone two three four\x1b[0m end"),
+            (10, "\x1b[2m\x1b[32mone two three four\x1b[0m\x1b[2m end now\x1b[0m"),
+            (10, "\x1b[1mone two three four\x1b[0m end"),
+            (10, "\x1b[1mone two three four\x1b[22m end now"),
+            (10, "\x1b[4mone two three four\x1b[24m end now"),
+            (10, "\x1b[32mone two\x1b[0m three four"),
+            (10, "\x1b[32mone two \x1b[0mthree four"),
+            (10, "\x1b[32maaaaaaaaaaaaaa\x1b[0m bbb"),
+            (10, "\x1b[0m\x1b[0mone two three four"),
+            (12, "  \x1b[2mone two three four\x1b[0m"),
+            (12, "\x1b[2m  one two three four\x1b[0m"),
+            (10, "\x1b[32mone two\nthree four five\x1b[0m end"),
+            (10, "one two three \x1b["),
+        ]), @r#"
+        10 "\e[32mone two three four\e[0m end"
+          "\e[32mone two "
+          "\e[2m\e[32mthree four\e[0m"
+          " end"
+        10 "one \e[32mtwo three\e[0m four five"
+          "one \e[32mtwo "
+          "\e[2m\e[32mthree\e[0m four"
+          " five"
+        10 "\e[42mone two three four\e[0m end"
+          "\e[42mone two "
+          "\e[42mthree four\e[0m"
+          "\e[42m end"
+        10 "\e[31;42mone two three four\e[0m end"
+          "\e[31;42mone two "
+          "three four\e[0m"
+          " end"
+        10 "\e[31m\e[42mone two three four\e[0m end"
+          "\e[31m\e[42mone two "
+          "\e[2m\e[31m\e[42mthree four\e[0m"
+          "\e[42m end"
+        10 "\e[92mone two three four\e[39m end now"
+          "\e[92mone two "
+          "\e[92mthree four"
+          " end now"
+        10 "\e[38;5;208mone two three four\e[0m end"
+          "\e[38;5;208mone two "
+          "three four\e[0m"
+          " end"
+        10 "\e[38;2;1;2;3mone two three four\e[0m end"
+          "\e[38;2;1;2;3mone two "
+          "three four\e[0m"
+          " end"
+        10 "\e[2mone two three four\e[0m end"
+          "\e[2mone two "
+          "\e[2mthree four\e[0m"
+          " end"
+        10 "\e[2m\e[32mone two three four\e[0m\e[2m end now\e[0m"
+          "\e[2m\e[32mone two "
+          "\e[2m\e[32mthree four\e[0m\e[2m"
+          "\e[2m end now\e[0m"
+        10 "\e[1mone two three four\e[0m end"
+          "\e[1mone two "
+          "\e[1mthree four\e[0m"
+          " end"
+        10 "\e[1mone two three four\e[22m end now"
+          "\e[1mone two "
+          "\e[1mthree four\e[22m"
+          "\e[22m end now"
+        10 "\e[4mone two three four\e[24m end now"
+          "\e[4mone two "
+          "\e[4mthree four\e[24m"
+          "\e[24m end now"
+        10 "\e[32mone two\e[0m three four"
+          "\e[32mone two\e[0m "
+          "three four"
+        10 "\e[32mone two \e[0mthree four"
+          "\e[32mone two "
+          "\e[2m\e[32m\e[0mthree four"
+        10 "\e[32maaaaaaaaaaaaaa\e[0m bbb"
+          "\e[32maaaaaaaaaaaaaa\e[0m"
+          " bbb"
+        10 "\e[0m\e[0mone two three four"
+          "\e[0mone two "
+          "three four"
+        12 "  \e[2mone two three four\e[0m"
+          "  \e[2mone two "
+          "  \e[2mthree four\e[0m"
+        12 "\e[2m  one two three four\e[0m"
+          "\e[2m  one two "
+          "\e[2mthree four\e[0m"
+        10 "\e[32mone two\nthree four five\e[0m end"
+          "\e[32mone two"
+          "three four"
+          " five\e[0m end"
+        10 "one two three \e["
+          "one two "
+          "three \e["
+        "#);
+    }
+
+    #[test]
+    fn wrap_styled_text_carries_links_over_a_break_the_same() {
+        assert_snapshot!(wrapped(&[
+            (10, "\x1b]8;;https://a.b\x1b\\one two three\x1b]8;;\x1b\\ four five"),
+            (10, "\x1b]8;;https://a.b\x07one two three\x1b]8;;\x07 four five"),
+            (10, "see \x1b]8;;https://a.b\x1b\\link\x1b]8;;\x1b\\ or not at all"),
+            (10, "see \x1b]8;;https://a.b\x07link\x1b]8;;\x07 or not at all"),
+            (10, "\x1b[4m\x1b]8;;https://a.b\x07one two three\x1b]8;;\x07\x1b[24m four five"),
+        ]), @r#"
+        10 "\e]8;;https://a.b\e\\one two three\e]8;;\e\\ four five"
+          "\e]8;;https://a.b\e\\one two "
+          "three\e]8;;\e\\ four"
+          " five"
+        10 "\e]8;;https://a.b\u{7}one two three\e]8;;\u{7} four five"
+          "\e]8;;https://a.b\u{7}one two \e]8;;\u{7}"
+          "\e]8;;https://a.b\u{7}three\e]8;;\u{7} four"
+          " five"
+        10 "see \e]8;;https://a.b\e\\link\e]8;;\e\\ or not at all"
+          "see \e]8;;https://a.b\e\\link\e]8;;\e\\ "
+          "or not at "
+          "all"
+        10 "see \e]8;;https://a.b\u{7}link\e]8;;\u{7} or not at all"
+          "see \e]8;;https://a.b\u{7}link\e]8;;\u{7} "
+          "or not at "
+          "all"
+        10 "\e[4m\e]8;;https://a.b\u{7}one two three\e]8;;\u{7}\e[24m four five"
+          "\e[4m\e]8;;https://a.b\u{7}one two \e]8;;\u{7}"
+          "\e[4m\e]8;;https://a.b\u{7}three\e]8;;\u{7}\e[24m four"
+          "\e[24m five"
+        "#);
     }
 }

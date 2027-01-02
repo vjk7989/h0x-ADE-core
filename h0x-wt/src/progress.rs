@@ -722,7 +722,7 @@ mod imp {
             // A width narrower than the status text truncates it to one row
             // (visible width within budget, ellipsis appended) — without this the
             // soft-wrapped second row desyncs the in-place cursor math.
-            use ansi_str::AnsiStr;
+            use crate::styling::AnsiStrip;
             use unicode_width::UnicodeWidthStr;
             let block = watchdog_block("the commit generation command", 1234, None, Some(20));
             assert_eq!(block.len(), 1);

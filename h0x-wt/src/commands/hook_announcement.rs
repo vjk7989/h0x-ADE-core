@@ -208,7 +208,7 @@ pub(crate) fn format_pipeline_summary(steps: &[SourcedStep]) -> String {
 mod tests {
     use super::*;
     use crate::commands::command_executor::PreparedCommand;
-    use ansi_str::AnsiStr;
+    use h0x_wt::styling::AnsiStrip;
     use insta::assert_snapshot;
 
     fn make_sourced_step(step: PreparedStep) -> SourcedStep {
