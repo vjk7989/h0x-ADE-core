@@ -463,8 +463,12 @@ fn keeps_data(path: &Path, name: &str) -> bool {
     let config = ["config", "settings", "package", "manifest"].iter().any(|word| name.contains(word));
     !config
         && std::fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() <= MAX_BYTES)
-        && std::fs::read(path)
-            .is_ok_and(|bytes| bytes.is_empty() || serde_json::from_slice(&bytes).is_ok_and(|value| !starts(&value)))
+        && std::fs::read(path).is_ok_and(|bytes| {
+            // Memory servers write one value on each line.
+            serde_json::Deserializer::from_slice(&bytes)
+                .into_iter()
+                .all(|value| value.is_ok_and(|value| !starts(&value)))
+        })
 }
 
 /// The words of `command` or `headersHelper`.

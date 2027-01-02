@@ -503,6 +503,14 @@ fn a_json_file_counts_from_the_moment_it_says_what_to_start() {
             let differs = |contents| differs(&t, &entry, "proj/notes.json", contents);
             assert!(!differs(notes), "{entry}");
             assert!(!differs(["", "[]"]), "{entry}: empty");
+            // One value on each line, as memory servers write them.
+            let lines = "{\"name\": \"a\"}\n{\"name\": \"b\"}\n";
+            assert!(!differs(["{\"name\": \"a\"}", lines]), "{entry}: a line more");
+            assert!(
+                differs([lines, "{\"name\": \"a\"}\n{\"command\": \"x\"}"]),
+                "{entry}: a line that starts something"
+            );
+            assert!(differs([lines, "{\"name\": \"a\"}\nx"]), "{entry}: a line that is no JSON");
             for text in starts {
                 assert!(differs([notes[0], text]), "{entry}: {text}");
             }
