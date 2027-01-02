@@ -4,7 +4,6 @@ use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 
 use anstyle::Style;
-use fs2::FileExt;
 use h0x_wt::path::format_path_for_display;
 use h0x_wt::shell::{self, Shell};
 use h0x_wt::styling::{
@@ -812,7 +811,7 @@ fn open_locked_rc_file(path: &Path) -> Result<fs::File, String> {
                 e
             )
         })?;
-    file.lock_exclusive().map_err(|e| {
+    file.lock().map_err(|e| {
         format!(
             "Failed to lock {} for writing: {}",
             format_path_for_display(path),
@@ -2189,12 +2188,12 @@ mod tests {
             .append(true)
             .open(&rc)
             .unwrap();
-        assert!(contender.try_lock_exclusive().is_err());
+        assert!(contender.try_lock().is_err());
         drop(locked);
         // A child that a concurrent test forks while `locked` is open inherits
         // the lock until it execs, so the release can take an instant to land.
         h0x_wt::testing::wait_for("the rc lock to be released", || {
-            contender.try_lock_exclusive().is_ok()
+            contender.try_lock().is_ok()
         });
     }
 
@@ -2477,5 +2476,33 @@ mod tests {
         // Restore perms so TempDir cleanup can remove the file.
         fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o644)).unwrap();
         assert!(found.unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_rc_file_lock_makes_a_second_writer_wait_until_the_file_is_closed() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let rc = dir.path().join(".zshrc");
+        fs::write(&rc, "").unwrap();
+
+        let locked = open_locked_rc_file(&rc).unwrap();
+        let contender = fs::File::open(&rc).unwrap();
+        assert!(matches!(
+            contender.try_lock(),
+            Err(fs::TryLockError::WouldBlock)
+        ));
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let second = std::thread::spawn(move || {
+            let file = open_locked_rc_file(&rc);
+            sender.send(()).unwrap();
+            file.map(drop)
+        });
+        let wait = std::time::Duration::from_millis(300);
+        assert!(receiver.recv_timeout(wait).is_err());
+        drop(locked);
+        receiver
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .unwrap();
+        second.join().unwrap().unwrap();
     }
 }

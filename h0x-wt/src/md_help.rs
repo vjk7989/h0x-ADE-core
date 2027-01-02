@@ -662,7 +662,7 @@ mod tests {
     fn test_render_markdown_in_help_console_strips_dollar() {
         // Console blocks strip `$ ` for copy-paste; web docs keep it
         let result = render_markdown_in_help("```console\n$ h0x-wt step deploy\n$ h0x-wt list\n```");
-        let stripped = ansi_str::AnsiStr::ansi_strip(&result);
+        let stripped = h0x_wt::styling::AnsiStrip::ansi_strip(&*result);
         assert!(
             !stripped.contains("$ "),
             "terminal output should not contain '$ ' prompt: {stripped}"
@@ -919,5 +919,428 @@ mod tests {
                                             if hitting resource limits.                     
              NO_COLOR                       Disable colored output (standard)
             ");
+    }
+
+    /// The table with escape codes as `\e` and `|` at the end of each line.
+    fn table(markdown: &str, width: Option<usize>) -> String {
+        render_markdown_in_help_with_width(markdown, width)
+            .replace('\x1b', "\\e")
+            .replace('\n', "|\n")
+    }
+
+    /// Three tables of our `--help` pages: links and long cells, symbols in
+    /// colour, and four columns with bold text.
+    #[test]
+    fn help_tables_look_the_same_at_common_widths() {
+        let links = r#"
+| Field | Type | Description |
+|-------|------|-------------|
+| `schema` | number | Format version; always `2` |
+| `repo` | object | `{default_branch, forge}` — the branch every `default_branch` object measures against (absent when detection failed), and forge metadata derived from the primary remote (absent when no remote URL parses; see [repo object](#repo-object)) |
+| `items` | array | One object per row: a worktree, a local branch, or a remote-only branch |"#;
+        let symbols = r#"
+| Symbol | JSON | Meaning |
+|--------|------|---------|
+| `✘` | `worktree.changes.conflicted` | Merge conflicts |
+| `↻` | `worktree.operation` `"rebase"`, `"merge"`, `"cherry_pick"`, `"revert"`, `"bisect"` | A git operation is in progress; `git status` names it |
+| `⊘` | `worktree.detached` | Detached HEAD |
+| `/` | no `worktree` object | Branch without a worktree |"#;
+        let bold = r#"
+| File | Location | Contains | Committed & shared |
+|------|----------|----------|--------------------|
+| **User config** | `~/.config/h0x-wt/config.toml` | Worktree path template, LLM commit configs, etc | ✗ |
+| **Project config** | `.config/h0x-wt.toml` | Project hooks, dev server URL | ✓ |"#;
+        let at = |width| {
+            [links, symbols, bold]
+                .map(|t| table(t, Some(width)))
+                .join("")
+        };
+        assert_snapshot!(at(60), @r#"
+        |
+         Field  Type                   Description                  |
+         ───── ────── ───────────────────────────────────────────── |
+         \e[2mschem\e[0m number Format version; always \e[2m2\e[0m                      |
+         \e[2ma\e[0m                                                          |
+         \e[2mrepo\e[0m  object \e[2m{default_branch, forge}\e[0m — the branch every    |
+                      \e[2mdefault_branch\e[0m object measures against        |
+                      (absent when detection failed), and forge     |
+                      metadata derived from the primary remote      |
+                      (absent when no remote URL parses; see repo   |
+                      object)                                       |
+         \e[2mitems\e[0m array  One object per row: a worktree, a local       |
+                      branch, or a remote-only branch               |
+        |
+         Symbo             JSON                     Meaning         |
+           l                                                        |
+         ───── ──────────────────────────── ─────────────────────── |
+         \e[31m✘\e[0m     \e[2mworktree.changes.conflicted\e[0m  Merge conflicts         |
+         \e[33m↻\e[0m     \e[2mworktree.operation\e[0m \e[2m"rebase"\e[0m, A git operation is in   |
+               \e[2m"merge"\e[0m, \e[2m"cherry_pick"\e[0m,      progress; \e[2mgit status\e[0m    |
+               \e[2m"revert"\e[0m, \e[2m"bisect"\e[0m           names it                |
+         \e[2m⊘\e[0m     \e[2mworktree.detached\e[0m            Detached HEAD           |
+         \e[2m/\e[0m     no \e[2mworktree\e[0m object           Branch without a        |
+                                            worktree                |
+        |
+            File         Location            Contains       Committ |
+                                                             ed &   |
+                                                            shared  |
+         ────────── ─────────────────── ─────────────────── ─────── |
+         User       \e[2m~/.config/h0x-wt/co\e[0m Worktree path       ✗       |
+         config     \e[2mnfig.toml\e[0m           template, LLM               |
+                                        commit configs, etc         |
+         Project    \e[2m.config/h0x-wt.toml\e[0m Project hooks, dev  ✓       |
+         config                         server URL                  |
+        "#);
+        assert_snapshot!(at(80), @r#"
+        |
+         Field  Type                             Description                            |
+         ───── ────── ───────────────────────────────────────────────────────────────── |
+         \e[2mschem\e[0m number Format version; always \e[2m2\e[0m                                          |
+         \e[2ma\e[0m                                                                              |
+         \e[2mrepo\e[0m  object \e[2m{default_branch, forge}\e[0m — the branch every \e[2mdefault_branch\e[0m object  |
+                      measures against (absent when detection failed), and forge        |
+                      metadata derived from the primary remote (absent when no remote   |
+                      URL parses; see repo object)                                      |
+         \e[2mitems\e[0m array  One object per row: a worktree, a local branch, or a remote-only  |
+                      branch                                                            |
+        |
+         Symbol             JSON                              Meaning                   |
+         ────── ──────────────────────────── ────────────────────────────────────────── |
+         \e[31m✘\e[0m      \e[2mworktree.changes.conflicted\e[0m  Merge conflicts                            |
+         \e[33m↻\e[0m      \e[2mworktree.operation\e[0m \e[2m"rebase"\e[0m, A git operation is in progress; \e[2mgit status\e[0m |
+                \e[2m"merge"\e[0m, \e[2m"cherry_pick"\e[0m,      names it                                   |
+                \e[2m"revert"\e[0m, \e[2m"bisect"\e[0m                                                      |
+         \e[2m⊘\e[0m      \e[2mworktree.detached\e[0m            Detached HEAD                              |
+         \e[2m/\e[0m      no \e[2mworktree\e[0m object           Branch without a worktree                  |
+        |
+              File           Location                 Contains            Committed &   |
+                                                                             shared     |
+         ────────────── ─────────────────── ──────────────────────────── ────────────── |
+         User config    \e[2m~/.config/h0x-wt/co\e[0m Worktree path template, LLM  ✗              |
+                        \e[2mnfig.toml\e[0m           commit configs, etc                         |
+         Project config \e[2m.config/h0x-wt.toml\e[0m Project hooks, dev server    ✓              |
+                                            URL                                         |
+        "#);
+        assert_snapshot!(at(100), @r#"
+        |
+         Field   Type                                      Description                                      |
+         ────── ────── ──────────────────────────────────────────────────────────────────────────────────── |
+         \e[2mschema\e[0m number Format version; always \e[2m2\e[0m                                                             |
+         \e[2mrepo\e[0m   object \e[2m{default_branch, forge}\e[0m — the branch every \e[2mdefault_branch\e[0m object measures against    |
+                       (absent when detection failed), and forge metadata derived from the primary remote   |
+                       (absent when no remote URL parses; see repo object)                                  |
+         \e[2mitems\e[0m  array  One object per row: a worktree, a local branch, or a remote-only branch              |
+        |
+         Symbol                  JSON                                         Meaning                       |
+         ────── ─────────────────────────────────────── ─────────────────────────────────────────────────── |
+         \e[31m✘\e[0m      \e[2mworktree.changes.conflicted\e[0m             Merge conflicts                                     |
+         \e[33m↻\e[0m      \e[2mworktree.operation\e[0m \e[2m"rebase"\e[0m, \e[2m"merge"\e[0m,   A git operation is in progress; \e[2mgit status\e[0m names it |
+                \e[2m"cherry_pick"\e[0m, \e[2m"revert"\e[0m, \e[2m"bisect"\e[0m                                                           |
+         \e[2m⊘\e[0m      \e[2mworktree.detached\e[0m                       Detached HEAD                                       |
+         \e[2m/\e[0m      no \e[2mworktree\e[0m object                      Branch without a worktree                           |
+        |
+              File                Location                        Contains               Committed & shared |
+         ────────────── ──────────────────────────── ─────────────────────────────────── ────────────────── |
+         User config    \e[2m~/.config/h0x-wt/config.toml\e[0m Worktree path template, LLM commit  ✗                  |
+                                                     configs, etc                                           |
+         Project config \e[2m.config/h0x-wt.toml\e[0m          Project hooks, dev server URL       ✓                  |
+        "#);
+        assert_snapshot!(at(120), @r#"
+        |
+         Field   Type                                                Description                                                |
+         ────── ────── ──────────────────────────────────────────────────────────────────────────────────────────────────────── |
+         \e[2mschema\e[0m number Format version; always \e[2m2\e[0m                                                                                 |
+         \e[2mrepo\e[0m   object \e[2m{default_branch, forge}\e[0m — the branch every \e[2mdefault_branch\e[0m object measures against (absent when detection |
+                       failed), and forge metadata derived from the primary remote (absent when no remote URL parses; see repo  |
+                       object)                                                                                                  |
+         \e[2mitems\e[0m  array  One object per row: a worktree, a local branch, or a remote-only branch                                  |
+        |
+         Symbol                            JSON                                                   Meaning                       |
+         ────── ─────────────────────────────────────────────────────────── ─────────────────────────────────────────────────── |
+         \e[31m✘\e[0m      \e[2mworktree.changes.conflicted\e[0m                                 Merge conflicts                                     |
+         \e[33m↻\e[0m      \e[2mworktree.operation\e[0m \e[2m"rebase"\e[0m, \e[2m"merge"\e[0m, \e[2m"cherry_pick"\e[0m,        A git operation is in progress; \e[2mgit status\e[0m names it |
+                \e[2m"revert"\e[0m, \e[2m"bisect"\e[0m                                                                                              |
+         \e[2m⊘\e[0m      \e[2mworktree.detached\e[0m                                           Detached HEAD                                       |
+         \e[2m/\e[0m      no \e[2mworktree\e[0m object                                          Branch without a worktree                           |
+        |
+              File                Location                              Contains                     Committed & shared |
+         ────────────── ──────────────────────────── ─────────────────────────────────────────────── ────────────────── |
+         User config    \e[2m~/.config/h0x-wt/config.toml\e[0m Worktree path template, LLM commit configs, etc ✗                  |
+         Project config \e[2m.config/h0x-wt.toml\e[0m          Project hooks, dev server URL                   ✓                  |
+        "#);
+    }
+
+    #[test]
+    fn tables_with_odd_cells_look_the_same() {
+        let cases = [
+            (
+                "empty cells",
+                "| A | B |\n|---|---|\n|  | 2 |\n| 1 ||\n|  |  |",
+            ),
+            ("one column", "| Name |\n|---|\n| a |\n| longer one |"),
+            ("only a header", "| A | B |\n|---|---|"),
+            ("only one row", "| A | B |"),
+            ("only the rule", "|---|---|"),
+            (
+                "rows of other lengths",
+                "| A | B |\n|---|---|\n| 1 |\n| 1 | 2 | 3 |\n| 1 | 2 |",
+            ),
+            (
+                "alignment",
+                "| Left | Mid | Right |\n|:---|:---:|---:|\n| aaaaaaa | bbbbbbb | ccccccc |\n| a | b | c |",
+            ),
+            (
+                "markup",
+                "| A | B |\n|---|---|\n| `code  two` | **bold** |\n| *it* _u_ | ~~no~~ |\n| **a `b` c** | [text](https://a.b) |\n| `open | **open |\n| a*b | snake_case_name |",
+            ),
+            (
+                "marks of other blocks",
+                "| A | B |\n|---|---|\n| # a | - b |\n| > c | 1. d |\n| --- | *** |",
+            ),
+            ("pipes", "| A | B |\n|---|---|\n| a \\| b | `\\|` |"),
+            (
+                "wide letters",
+                "| 日本 | B |\n|---|---|\n| a | 日本語 |\n| é | 🎉 |\n| e\u{301} | ⚠\u{fe0f} |",
+            ),
+            ("indented", "  | A | B |\n  |---|---|\n  | 1 | 2 |\nafter"),
+            ("no spaces", "|A|B|\n|-|-|\n|1|2|"),
+            ("two tables", "| A |\n|---|\n| 1 |\n\n| B |\n|---|\n| 2 |"),
+        ];
+        let got = cases.map(|(name, markdown)| format!("{name}\n{}", table(markdown, None)));
+        assert_snapshot!(got.join("\n"), @r"
+        empty cells
+          A   B  |
+         ─── ─── |
+             2   |
+         1       |
+                 |
+
+        one column
+            Name    |
+         ────────── |
+         a          |
+         longer one |
+
+        only a header
+          A   B  |
+         ─── ─── |
+
+        only one row
+          A   B  |
+
+        only the rule
+         ─── ─── |
+
+        rows of other lengths
+          A   B      |
+         ─── ─── ─── |
+         1           |
+         1   2   3   |
+         1   2       |
+
+        alignment
+          Left     Mid    Right  |
+         ─────── ─────── ─────── |
+         aaaaaaa bbbbbbb ccccccc |
+         a          b          c |
+
+        markup
+                A               B        |
+         ─────────────── ─────────────── |
+         \e[2mcode  two\e[0m       bold            |
+         it _u_          no              |
+         a \e[2mb\e[0m c           text            |
+         \e[2mopen | **open |\e[0m                 |
+         ab              snake_case_name |
+
+        marks of other blocks
+          A    B   |
+         ─── ───── |
+         # a  • b  |
+         > c  1. d |
+         ---       |
+
+        pipes
+          A   B      |
+         ─── ─── ─── |
+         a   b   \e[2m|\e[0m   |
+
+        wide letters
+         日本   B    |
+         ──── ────── |
+         a    日本語 |
+         é    🎉     |
+         é    ⚠️     |
+
+        indented
+          | A | B ||
+          |---|---||
+          | 1 | 2 ||
+        after|
+
+        no spaces
+          A   B  |
+         ─── ─── |
+         1   2   |
+
+        two tables
+          A  |
+         ─── |
+         1   |
+        |
+          B  |
+         ─── |
+         2   |
+        ");
+    }
+
+    #[test]
+    fn tables_too_wide_for_the_terminal_break_the_same() {
+        let long_word = "| A | B |\n|---|---|\n| aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa | b c d e f g h |";
+        let wide = "| A | B |\n|---|---|\n| 日本語日本語日本語日本語 | 日本語 日本語 日本語 |";
+        let styled =
+            "| A | B |\n|---|---|\n| `code that is too long` | **bold that is too long** x |";
+        let spaces = "| A | B |\n|---|---|\n| one two three | one  two   three four five six |";
+        let three =
+            "| One | Two | Three |\n|---|:---:|---:|\n| first cell | second cell | third cell |";
+        let cases = [
+            (long_word, 30),
+            (long_word, 20),
+            (wide, 30),
+            (wide, 21),
+            (styled, 30),
+            (styled, 20),
+            (spaces, 30),
+            (spaces, 20),
+            (three, 30),
+            (three, 20),
+            (three, 12),
+        ];
+        let got =
+            cases.map(|(markdown, width)| format!("{width}\n{}", table(markdown, Some(width))));
+        assert_snapshot!(got.join("\n"), @r"
+        30
+                A              B      |
+         ──────────────── ─────────── |
+         aaaaaaaaaaaaaaaa b c d e f g |
+         aaaaaaaaaaaaaa   h           |
+
+        20
+             A         B    |
+         ────────── ─────── |
+         aaaaaaaaaa b c d e |
+         aaaaaaaaaa f g h   |
+         aaaaaaaaaa         |
+
+        30
+               A             B        |
+         ───────────── ────────────── |
+         日本語日本語  日本語 日本語  |
+         日本語日本語  日本語         |
+
+        21
+            A         B      |
+         ─────── ─────────── |
+         日本語  日本語      |
+         日本語  日本語      |
+         日本語  日本語      |
+         日本語              |
+
+        30
+                A             B       |
+         ─────────────── ──────────── |
+         \e[2mcode that is to\e[0m bold that is |
+         \e[2mo long\e[0m          too long x   |
+
+        20
+              A        B    |
+         ─────────── ────── |
+         \e[2mcode that i\e[0m bold   |
+         \e[2ms too long\e[0m  that   |
+                     is too |
+                     long x |
+
+        30
+              A             B         |
+         ─────────── ──────────────── |
+         one two     one  two   three |
+         three       four five six    |
+
+        20
+            A        B      |
+         ─────── ────────── |
+         one two one  two   |
+         three   three four |
+                 five six   |
+
+        30
+           One      Two      Three    |
+         ──────── ──────── ────────── |
+         first    second   third cell |
+         cell       cell              |
+
+        20
+          One  Two  Three   |
+         ───── ─── ──────── |
+         first sec   third  |
+         cell  ond     cell |
+               cel          |
+                l           |
+
+        12
+         One Two |
+         ─── ─── |
+         fir sec |
+         st  ond |
+         cel cel |
+         l    l  |
+        ");
+    }
+
+    #[test]
+    fn tables_survive_any_width() {
+        let markdown = "| One | Two | Three |\n|---|---|---|\n| first `cell` | 日本語 | c |\n| 1 |";
+        for width in 0..40 {
+            render_markdown_in_help_with_width(markdown, Some(width));
+        }
+        assert_eq!(render_table(&[], None), "");
+    }
+
+    /// Cells of `h0x-wt config state` tables hold names that users choose.
+    #[test]
+    fn data_tables_show_names_with_marks_the_same() {
+        let long = format!("feature/{}", "long-".repeat(20));
+        let rows = [
+            "feature/plain",
+            "fix_a_b",
+            "a*b*c",
+            "**x**",
+            "`code`",
+            "[x](y)",
+            "a|b",
+            "日本",
+            "",
+            &long,
+        ];
+        let rows: Vec<Vec<String>> = rows
+            .iter()
+            .map(|r| vec![r.to_string(), "1d".into()])
+            .collect();
+        let result = render_data_table(&["Branch", "Age"], &rows);
+        assert_snapshot!(result.replace('\x1b', "\\e").replace('\n', "|\n"), @r"
+                                                 Branch                                          Age     |
+        ──────────────────────────────────────────────────────────────────────────────────────── ─── ─── |
+        feature/plain                                                                            1d      |
+        fix_a_b                                                                                  1d      |
+        abc                                                                                      1d      |
+        x                                                                                        1d      |
+        \e[2mcode\e[0m                                                                                     1d      |
+        x                                                                                        1d      |
+        a                                                                                        b   1d  |
+        日本                                                                                     1d      |
+                                                                                                 1d      |
+        feature/long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long- 1d      |
+        long-long-long-long-                                                                             |
+        ");
     }
 }

@@ -8,13 +8,15 @@ mod api;
 
 pub use api::Api;
 
-use super::{Bridge, Command, Kind, Notice, Reply, Sender, Session};
+use super::command::{away, prompt_hash};
+use super::{Bridge, Command, Kind, Notice, Reply, Sender, Session, redact};
 use crate::paths::Paths;
 use crate::rpc::RpcError;
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Telegram's longest message, in UTF-16 units.
 const LIMIT: usize = 4096;
@@ -29,6 +31,10 @@ const MAX_BUTTONS: usize = 40;
 const REPLY_PARTS: usize = 4;
 /// Failed `/pair`s answered in one minute, from all accounts together.
 const PAIR_ANSWERS: usize = 5;
+/// A message older than this, in seconds, runs nothing but `/lock`.
+const STALE_SECS: u64 = 120;
+/// Most notices waiting to be sent, from all chats together.
+const UNSENT: usize = 100;
 
 /// The bot's command menu (setMyCommands).
 const MENU: [(&str, &str); 8] = [
@@ -363,6 +369,13 @@ fn within(path: &str, folder: &str) -> bool {
     path == folder || path.strip_prefix(&folder).is_some_and(|rest| rest.starts_with('/'))
 }
 
+/// The line of `away` about the computer `address` is on.
+fn away_line<'a>(away: &'a [String], address: &str) -> Option<&'a String> {
+    let name = redact(address.split_once('/')?.0);
+    away.iter()
+        .find(|line| line.strip_prefix(&name).is_some_and(|how| matches!(how, " is offline" | " is not answering")))
+}
+
 /// `list`, then a message naming the computers that did not answer, if any.
 fn with_away(chat: i64, list: Out, away: &[String]) -> Vec<Out> {
     let mut out = vec![list];
@@ -522,7 +535,8 @@ impl Frontend {
     }
 
     /// Every terminal and the computers that did not answer, through the bridge's gates; else
-    /// what to tell the account instead. A selected terminal that is no longer live is forgotten.
+    /// what to tell the account instead. A selected terminal that is no longer live is forgotten,
+    /// unless its computer did not answer.
     fn sessions(
         &mut self,
         core: Core,
@@ -532,7 +546,8 @@ impl Frontend {
     ) -> Result<(Vec<Session>, Vec<String>), Vec<Out>> {
         match self.bridge.execute(&core, from, Command::Sessions, now) {
             Reply::Sessions(all, away) => {
-                self.selected.retain(|_, t| all.iter().any(|s| s.live && &s.address == t));
+                self.selected
+                    .retain(|_, t| all.iter().any(|s| s.live && &s.address == t) || away_line(&away, t).is_some());
                 Ok((all, away))
             }
             other => Err(replied(chat, other, false)),
@@ -560,13 +575,16 @@ impl Frontend {
 
     /// A tap on a session: it becomes what this account's plain text goes to.
     fn select(&mut self, core: Core, from: &Sender, chat: i64, now: u64, address: &str) -> Vec<Out> {
-        let all = match self.sessions(core, from, chat, now) {
-            Ok((all, _)) => all,
+        let (all, away) = match self.sessions(core, from, chat, now) {
+            Ok(found) => found,
             Err(said) => return said,
         };
         let say = |line: String| vec![text(chat, escape(&line))];
         match all.iter().find(|s| s.address == address) {
-            None => say("That session is gone.".into()),
+            None => match away_line(&away, address) {
+                Some(line) => say(format!("{line}; try again when it is back.")),
+                None => say("That session is gone.".into()),
+            },
             Some(s) if !s.live => say(format!("{} has finished; there is nothing to type into.", called(s))),
             Some(s) => {
                 self.selected_at_lock = self.bridge.locks().unwrap_or(u64::MAX);
@@ -601,6 +619,15 @@ impl Frontend {
         }
         let user = user.to_string();
         let ask = parse(typed);
+        // It may have waited for hours, and what it answers may have changed.
+        let age = m["date"].as_u64().map_or(0, |sent| (now / 1000).saturating_sub(sent));
+        if age > STALE_SECS && ask != Some(Ask::Do(Command::Lock)) {
+            if !self.paired(&user) {
+                return Vec::new();
+            }
+            let said = format!("That was sent {} min ago, so nothing was done. Send it again.", age / 60);
+            return vec![text(chat, said)];
+        }
         if let Some(Ask::Pair(code)) = &ask {
             let label = m["from"]["username"].as_str().or(m["from"]["first_name"].as_str()).unwrap_or_default();
             let said = match self.bridge.pair_verify("telegram", &user, label, code, now) {
@@ -642,9 +669,16 @@ impl Frontend {
                 match noticed.clone().or_else(|| self.selected.get(&from.user_id).cloned()) {
                     Some(terminal) => {
                         // Typed into the selection: a terminal the core no longer has ends it.
-                        let reply =
-                            self.bridge.execute(&core, &from, Command::Send { terminal, text: typed.into() }, now);
-                        if matches!(reply, Reply::Failed(_)) && noticed.is_none() {
+                        let command = Command::Send { terminal: terminal.clone(), text: typed.into() };
+                        let reply = self.bridge.execute(&core, &from, command, now);
+                        let offline = || {
+                            core("terminal.list", json!({"all": true}))
+                                .is_ok_and(|r| away_line(&away(&r), &terminal).is_some())
+                        };
+                        if matches!(reply, Reply::Failed(_))
+                            && noticed.is_none()
+                            && !(terminal.contains('/') && offline())
+                        {
                             self.selected.remove(&from.user_id);
                         }
                         return replied(chat, reply, false);
@@ -799,21 +833,127 @@ impl Frontend {
     }
 }
 
-/// Sends each notice to every paired Telegram account, unless locked.
-fn notices(api: Api, replies: Arc<Mutex<Replies>>) {
+/// A notice one chat has not had yet.
+struct Unsent {
+    chat: i64,
+    notice: Notice,
+    tries: u32,
+    due: Instant,
+}
+
+/// The newest unsent notice per chat and terminal, oldest first.
+#[derive(Default)]
+struct Outbox {
+    unsent: Vec<Unsent>,
+    /// Chats Telegram asked us to leave alone, and until when.
+    held: HashMap<i64, Instant>,
+}
+
+impl Outbox {
+    fn add(&mut self, chat: i64, notice: Notice) {
+        self.unsent.retain(|u| u.chat != chat || u.notice.terminal != notice.terminal);
+        if self.unsent.len() >= UNSENT {
+            let old = self.unsent.remove(0);
+            eprintln!("bridge: too many unsent notices; the one about {} was dropped", old.notice.terminal);
+        }
+        self.unsent.push(Unsent { chat, notice, tries: 0, due: Instant::now() });
+    }
+
+    /// The one to try next, and when.
+    fn soonest(&self) -> Option<(usize, Instant)> {
+        let at = |u: &Unsent| self.held.get(&u.chat).map_or(u.due, |held| u.due.max(*held));
+        self.unsent.iter().map(at).enumerate().min_by_key(|(_, at)| *at)
+    }
+}
+
+fn ask_core(paths: &Paths, method: &str, params: Value) -> Result<Value, RpcError> {
+    let stream = crate::client::connect_or_start(paths)?;
+    crate::client::call(&stream, method, params).map_err(|e| crate::client::explain_closed(paths, e))
+}
+
+/// Whether the terminal still waits for what `n` says; an error: it can't be told now.
+fn still_true(paths: &Paths, n: &Notice) -> Result<bool, String> {
+    if n.kind == Kind::Finished {
+        return Ok(true);
+    }
+    let t = match ask_core(paths, "terminal.get", json!({"terminal": n.terminal})) {
+        Ok(t) => t,
+        Err(e) if e.kind == "not_found" => return Ok(false),
+        Err(e) => return Err(e.message),
+    };
+    let state = t["status"]["state"].as_str();
+    Ok(match n.kind {
+        Kind::NeedsYou => {
+            state == Some("blocked") && prompt_hash(t["status"]["msg"].as_str().unwrap_or_default()) == n.prompt
+        }
+        Kind::Error => state == Some("error"),
+        _ => !matches!(state, Some("working" | "blocked" | "error")),
+    })
+}
+
+/// Sends what `new` brings to every paired Telegram account, unless locked,
+/// and tries again what Telegram did not take while it still counts.
+fn send_notices(bridge: Bridge, paths: Paths, api: Api, replies: Arc<Mutex<Replies>>, new: mpsc::Receiver<Notice>) {
+    // An unreadable state counts as locked: nothing goes out.
+    let chats = || notice_chats(bridge.locked().unwrap_or(true), &bridge.identities().unwrap_or_default());
+    let mut outbox = Outbox::default();
+    loop {
+        let first = match outbox.soonest() {
+            Some((_, at)) => new.recv_timeout(at.saturating_duration_since(Instant::now())),
+            None => new.recv().map_err(|_| RecvTimeoutError::Disconnected),
+        };
+        if matches!(first, Err(RecvTimeoutError::Disconnected)) {
+            return;
+        }
+        for n in first.ok().into_iter().chain(new.try_iter()) {
+            for chat in chats() {
+                outbox.add(chat, n.clone());
+            }
+        }
+        let Some((i, at)) = outbox.soonest() else { continue };
+        if at > Instant::now() {
+            continue;
+        }
+        let Unsent { chat, notice: n, .. } = &outbox.unsent[i];
+        let chat = *chat;
+        let sent = if chats().contains(&chat) {
+            still_true(&paths, n).and_then(|still| match still {
+                true => deliver(&api, &replies, notice(n, chat)),
+                false => Ok(()),
+            })
+        } else {
+            Ok(())
+        };
+        let Err(e) = sent else {
+            outbox.unsent.remove(i);
+            continue;
+        };
+        // Telegram's answers that stay the same however often it is asked.
+        if e.starts_with("sendMessage: Bad Request") || e.starts_with("sendMessage: Forbidden") {
+            eprintln!("bridge: {e}; the notice about {} was dropped", n.terminal);
+            outbox.unsent.remove(i);
+            continue;
+        }
+        eprintln!("bridge: {e}");
+        if let Some(secs) = e.split_once("retry after ").and_then(|(_, s)| s.trim().parse::<u64>().ok()) {
+            outbox.held.insert(chat, Instant::now() + Duration::from_secs(secs.min(3600)));
+        }
+        let unsent = &mut outbox.unsent[i];
+        unsent.tries += 1;
+        unsent.due = Instant::now() + backoff(unsent.tries);
+    }
+}
+
+/// Reads the events and hands each notice on, so a slow Telegram holds nothing up.
+fn notices(found: mpsc::Sender<Notice>) {
     let mut failures = 0;
     loop {
         let watched = Paths::from_env().and_then(|paths| {
             let bridge = Bridge::open(&paths)?;
             super::watch(&paths, bridge.config.notice_quiet_ms(), |n| {
                 failures = 0;
-                // An unreadable state counts as locked: nothing goes out.
-                let locked = bridge.locked().unwrap_or(true);
-                for chat in notice_chats(locked, &bridge.identities().unwrap_or_default()) {
-                    if let Err(e) = deliver(&api, &replies, notice(&n, chat)) {
-                        eprintln!("bridge: {e}");
-                    }
-                }
+                // Fails only if the sender thread is gone.
+                let _ = found.send(n);
             })
         });
         if let Err(e) = watched {
@@ -839,7 +979,11 @@ pub fn run(paths: &Paths) -> Result<(), RpcError> {
     if Bridge::secrets_in_file() {
         eprintln!("bridge: no usable OS secret store; the bot token is in an owner-only file");
     }
-    let api = Api::new(token)?;
+    let api = Api::new(token.clone())?;
+    let live = bridge.hold_telegram();
+    if live.is_none() {
+        eprintln!("bridge: could not lock the bot record; `keep_awake` will not see this bot");
+    }
     // Who we are, so commands for other bots in a chat are left alone.
     let mut failures = 0;
     let own = loop {
@@ -861,12 +1005,12 @@ pub fn run(paths: &Paths) -> Result<(), RpcError> {
     crate::platform::random_bytes(&mut start);
     let replies = Replies { last: u64::from_le_bytes(start) >> 16, ..Replies::default() };
     let replies = Arc::new(Mutex::new(replies));
-    let (for_notices, shared) = (api.clone(), replies.clone());
-    std::thread::spawn(move || notices(for_notices, shared));
-    let core = |method: &str, params: Value| {
-        let stream = crate::client::connect_or_start(paths)?;
-        crate::client::call(&stream, method, params).map_err(|e| crate::client::explain_closed(paths, e))
-    };
+    let (found, new) = mpsc::channel();
+    let (for_sender, its_paths) = (Bridge::open(paths)?, Paths::from_env()?);
+    let (its_api, shared) = (api.clone(), replies.clone());
+    std::thread::spawn(move || send_notices(for_sender, its_paths, its_api, shared, new));
+    std::thread::spawn(move || notices(found));
+    let core = |method: &str, params: Value| ask_core(paths, method, params);
     let mut front = Frontend {
         bridge,
         replies,
@@ -879,6 +1023,16 @@ pub fn run(paths: &Paths) -> Result<(), RpcError> {
     let (mut offset, mut failures) = (0, 0u32);
     eprintln!("bridge: running; stop it with ctrl+c (or kill its terminal)");
     loop {
+        // An unreadable store says nothing about the token.
+        if let Ok(stored) = front.bridge.telegram_token()
+            && stored.as_deref() != Some(token.as_str())
+        {
+            return Err(RpcError::new(
+                "bridge",
+                "the bot token was removed or replaced, so this bot stopped",
+                "to go on with the stored token: h0x-core bridge run",
+            ));
+        }
         match front.step(&api, &core, &mut offset) {
             Ok(()) => {
                 if failures > 0 {

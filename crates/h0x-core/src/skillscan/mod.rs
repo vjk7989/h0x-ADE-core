@@ -4,6 +4,7 @@ pub mod cache;
 pub mod checks;
 pub mod mcp;
 pub mod scanners;
+mod scripts;
 
 /// How bad a finding is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]

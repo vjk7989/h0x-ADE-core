@@ -664,10 +664,27 @@ pub enum ShellEscapeMode {
 pub fn shell_escape_for(mode: ShellEscapeMode, s: &str) -> String {
     match mode {
         ShellEscapeMode::Literal => s.to_string(),
-        ShellEscapeMode::Posix => {
-            shell_escape::unix::escape(std::borrow::Cow::Borrowed(s)).into_owned()
+        ShellEscapeMode::Posix => escape(std::borrow::Cow::Borrowed(s)).into_owned(),
+    }
+}
+
+/// Quote `s` for a POSIX shell; text that needs no quotes comes back borrowed.
+pub fn escape(s: std::borrow::Cow<'_, str>) -> std::borrow::Cow<'_, str> {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "-_=/,.+".contains(c);
+    if !s.is_empty() && s.chars().all(plain) {
+        return s;
+    }
+    let mut quoted = String::from("'");
+    for c in s.chars() {
+        // `!` leaves the quotes like `'`, for shells with history expansion.
+        if matches!(c, '\'' | '!') {
+            quoted.extend(['\'', '\\', c, '\'']);
+        } else {
+            quoted.push(c);
         }
     }
+    quoted.push('\'');
+    quoted.into()
 }
 
 /// Maximum lines of the bounded subprocess preview per stream. Exceeded
@@ -3825,5 +3842,113 @@ print(*counts)
             marker.starts_with("  … (2 more lines, "),
             "marker should count after1 + after2: {marker}"
         );
+    }
+
+    const ESCAPE_CASES: [&str; 36] = [
+        "",
+        "plain",
+        "azAZ09-_=/,.+",
+        "a b",
+        " ",
+        "it's",
+        "'",
+        "''",
+        "!",
+        "a!b'c",
+        "$HOME",
+        "$(id)",
+        "`id`",
+        "a\nb",
+        "a\r\nb",
+        "a\tb",
+        "é",
+        "日本",
+        "🎉",
+        r"C:\a b",
+        r"C:\a",
+        "C:/a",
+        r"\\server\share",
+        r"end\",
+        "a=b",
+        "~",
+        "~/a",
+        "a@b",
+        "a:b",
+        "a%b",
+        "a*b?[c]",
+        "a|b&c;d",
+        "<a>",
+        "{a,b}",
+        "#a",
+        "say \"hi\"",
+    ];
+
+    #[test]
+    fn escape_writes_the_same_quotes() {
+        let got = ESCAPE_CASES.map(|case| format!("{case:?} => {}", escape(case.into())));
+        insta::assert_snapshot!(got.join("\n").replace('\r', "<CR>").replace('\t', "<TAB>"), @r##"
+        "" => ''
+        "plain" => plain
+        "azAZ09-_=/,.+" => azAZ09-_=/,.+
+        "a b" => 'a b'
+        " " => ' '
+        "it's" => 'it'\''s'
+        "'" => ''\'''
+        "''" => ''\'''\'''
+        "!" => ''\!''
+        "a!b'c" => 'a'\!'b'\''c'
+        "$HOME" => '$HOME'
+        "$(id)" => '$(id)'
+        "`id`" => '`id`'
+        "a\nb" => 'a
+        b'
+        "a\r\nb" => 'a<CR>
+        b'
+        "a\tb" => 'a<TAB>b'
+        "é" => 'é'
+        "日本" => '日本'
+        "🎉" => '🎉'
+        "C:\\a b" => 'C:\a b'
+        "C:\\a" => 'C:\a'
+        "C:/a" => 'C:/a'
+        "\\\\server\\share" => '\\server\share'
+        "end\\" => 'end\'
+        "a=b" => a=b
+        "~" => '~'
+        "~/a" => '~/a'
+        "a@b" => 'a@b'
+        "a:b" => 'a:b'
+        "a%b" => 'a%b'
+        "a*b?[c]" => 'a*b?[c]'
+        "a|b&c;d" => 'a|b&c;d'
+        "<a>" => '<a>'
+        "{a,b}" => '{a,b}'
+        "#a" => '#a'
+        "say \"hi\"" => 'say "hi"'
+        "##);
+    }
+
+    #[test]
+    fn escape_borrows_only_text_that_needs_no_quotes() {
+        // `format_path_for_display` takes a borrowed result as "no quotes needed".
+        for case in ESCAPE_CASES {
+            let borrowed = matches!(escape(case.into()), std::borrow::Cow::Borrowed(_));
+            assert_eq!(borrowed, escape(case.into()) == case, "{case}");
+        }
+        assert_eq!(escape(String::from("plain").into()), "plain");
+        assert_eq!(escape(String::from("a b").into()), "'a b'");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sh_reads_escaped_text_back_unchanged() {
+        for case in ESCAPE_CASES {
+            let output = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(format!("printf %s {}", escape(case.into())))
+                .output()
+                .unwrap();
+            assert_eq!(String::from_utf8(output.stdout).unwrap(), case);
+        }
     }
 }

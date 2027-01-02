@@ -2158,3 +2158,99 @@ fn only_the_machine_that_does_not_answer_loses_its_working_statuses() {
     drop(core);
     let _ = std::fs::remove_dir_all(root);
 }
+
+/// A core that dialed in once as `desk` and is away now.
+fn desk_is_away(core: &Core) {
+    let desk = Peer { name: "desk".into(), calls_me: "mine".into(), outbox: Vec::new() };
+    core.lock().peers.insert("their-id".into(), desk);
+}
+
+#[tokio::test]
+async fn notes_that_cannot_be_saved_for_a_core_that_is_away_are_told_until_they_can() {
+    let (core, root, _) = here_with_rohan("peers-unsaved");
+    desk_is_away(&core);
+    std::fs::create_dir(root.join("peers.json")).unwrap();
+    let tell = || tell_peer(&core, &mut core.lock(), "desk/t3", &["news".into()]);
+    tell();
+    assert_eq!(core.lock().peers["their-id"].outbox.len(), 1, "it still goes out if the core stays up");
+    let list = asked(&core, "machine.list", json!({})).await.unwrap();
+    assert!(list["save_error"].is_string(), "{list}");
+    std::fs::remove_dir(root.join("peers.json")).unwrap();
+    tell();
+    let list = asked(&core, "machine.list", json!({})).await.unwrap();
+    assert!(list.get("save_error").is_none(), "{list}");
+    drop(core);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn notes_for_a_core_that_is_away_keep_the_newest_and_say_what_was_dropped() {
+    let big = "x".repeat(100_000);
+    // As many as wait for one parent here: 200, and 1 MB together.
+    for (count, text, drops) in [(200, "", false), (300, "", true), (30, big.as_str(), true)] {
+        let (core, root, _) = here_with_rohan("peer-outbox");
+        desk_is_away(&core);
+        for n in 1..=count {
+            tell_peer(&core, &mut core.lock(), "desk/t3", &[format!("note {n} {text}")]);
+        }
+        let waiting = core.lock().peers["their-id"].outbox.clone();
+        let all = serde_json::to_string(&waiting).unwrap();
+        assert!(waiting.len() <= 201 && all.len() < 2 << 20, "{count}: {} waiting, {} bytes", waiting.len(), all.len());
+        assert!(all.contains(&format!("note {count} ")), "{count}: the newest stays");
+        assert_eq!(all.contains("dropped"), drops, "{count}");
+        drop(core);
+        let _ = std::fs::remove_dir_all(root);
+    }
+}
+
+#[tokio::test]
+async fn an_agent_is_told_how_many_waiting_notes_were_dropped() {
+    for (sent, dropped) in [(200, None), (205, Some("5"))] {
+        let (core, root, machine) = here_with_rohan("notes-dropped");
+        let (id, typed) = reachable_from_rohan(&core, Some("working"), &["claude"]);
+        let (frames, _rx) = mpsc::unbounded_channel();
+        let line = Line::new(frames, &json!({}));
+        for _ in 0..sent {
+            from_machine(core.clone(), machine.clone(), line.clone(), note_from(id, "t7", "news")).await;
+        }
+        let jobs = core.jobs_rx.lock().unwrap().take().unwrap();
+        tokio::spawn(core.clone().run_jobs(jobs));
+        let frames = takes_it_up(&core, id, &typed).await;
+        let text = String::from_utf8_lossy(&frames[0][wire::HEADER..]).into_owned();
+        let said = text.lines().find(|l| l.contains("dropped"));
+        match dropped {
+            Some(count) => assert!(said.is_some_and(|l| l.contains(count)), "{sent} sent: {said:?}"),
+            None => assert_eq!(said, None, "exactly at the limit"),
+        }
+        drop(core);
+        let _ = std::fs::remove_dir_all(root);
+    }
+}
+
+#[test]
+fn a_mirror_takes_the_time_of_a_status_and_keeps_its_own_when_an_older_core_sends_none() {
+    let (core, root, machine) = here_with_rohan("status-time");
+    let id = *core.lock().reg.terminals.keys().next().unwrap();
+    let address = crate::terminals::address(id);
+    mirror_replace(&core, &machine, vec![json!({"address": address, "state": "live", "turn": 0, "status_ms": 5})]);
+    let (frames, _rx) = mpsc::unbounded_channel();
+    let line = Line::new(frames, &json!({}));
+    let mirrored = || core.lock().mirrors[&machine.id][&format!("rohan/{address}")]["status_ms"].clone();
+    let older = json!({"status": null, "records": {}, "reported": true});
+    mirror_events(&core, &machine, &line, &event_line("status", &address, older));
+    assert_eq!(mirrored(), 5, "an older core there");
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    core.subscribe(&mut core.lock(), Filter::default(), Sink::Waiter(tx));
+    core.report_status(&mut core.lock(), id, &[state_report("working")]);
+    // All of them first: what the mirror changes is told here too.
+    let told: Vec<Value> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+    for params in told {
+        let event = format!("{}\n", json!({"method": "event", "params": params}));
+        mirror_events(&core, &machine, &line, event.as_bytes());
+    }
+    let here = core.lock().reg.terminals[&id].status_ms;
+    assert_eq!(mirrored(), json!(here));
+    drop(core);
+    let _ = std::fs::remove_dir_all(root);
+}

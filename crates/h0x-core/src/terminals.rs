@@ -316,6 +316,9 @@ pub struct Registry {
     /// Notes from other machines for parents here, until typed.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub afar_notes: BTreeMap<u32, Vec<String>>,
+    /// How many of those went over the limits and are not yet told to the parent.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub afar_dropped: BTreeMap<u32, usize>,
 }
 
 #[derive(Default)]

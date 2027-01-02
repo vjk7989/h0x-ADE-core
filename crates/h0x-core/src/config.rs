@@ -30,7 +30,8 @@ pub struct Config {
     pub headless: Option<String>,
     /// Scrollback kept per live terminal, in MB (default 3.6).
     pub history_mb: Option<f64>,
-    /// Keep the machine from sleeping while a terminal's status is `working` (default off).
+    /// Keep the machine from sleeping while a terminal's status is `working` or remote access
+    /// (`bridge web`, `bridge run`) runs (default off).
     /// The display and the screen lock are not affected.
     /// A stuck `working` agent keeps the machine awake until it reports `done` or this is
     /// turned off: there is no time limit.
@@ -49,6 +50,10 @@ pub struct Config {
     /// when Agent security is available). Any other value or type is off.
     #[serde(default, deserialize_with = "raw_bool")]
     pub skill_scan: Option<bool>,
+    /// Claude Code starts with every skill, plugin and MCP server that is not allowed switched off:
+    /// only a real `true` turns it on. Any other value or type is off.
+    #[serde(default, deserialize_with = "raw_bool")]
+    pub extension_hold: Option<bool>,
     /// Agent usage telemetry to HyperOx's own receiver: only a real `true` turns it on. Any other value or type is off.
     #[serde(default, deserialize_with = "raw_bool")]
     pub telemetry: Option<bool>,
@@ -132,6 +137,65 @@ pub fn load(path: &Path) -> Result<Config, RpcError> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
         Err(e) => Err(invalid(format!("{}: {e}", path.display()))),
     }
+}
+
+/// Sets or removes one top-level boolean key of the file; no other byte changes.
+pub fn set_flag(path: &Path, key: &str, value: Option<bool>) -> Result<(), String> {
+    // A link stays a link.
+    let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let read = || match std::fs::read_to_string(&path) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.to_string()),
+    };
+    let old = read()?;
+    let new = with_flag(old.as_deref().unwrap_or_default(), key, value)?;
+    if old.as_deref().unwrap_or_default() == new {
+        return Ok(());
+    }
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    if read()? != old {
+        return Err("it changed meanwhile".into());
+    }
+    crate::paths::write_atomic_unique(&path, new.as_bytes()).map_err(|e| e.to_string())
+}
+
+fn with_flag(text: &str, key: &str, value: Option<bool>) -> Result<String, String> {
+    let body = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let bom = &text[..text.len() - body.len()];
+    let mut wanted: toml::Table = toml::from_str(body).map_err(|e| e.to_string())?;
+    let had = wanted.remove(key);
+    if let Some(value) = value {
+        wanted.insert(key.into(), value.into());
+    }
+    if had.as_ref() == wanted.get(key) {
+        return Ok(text.to_owned());
+    }
+    // Every edit is read back: only one that changes this key and nothing else is taken.
+    let right = |new: &str| toml::from_str::<toml::Table>(new).is_ok_and(|table| table == wanted);
+    let lines: Vec<&str> = body.split_inclusive('\n').collect();
+    let names_key = |line: &str| {
+        let line = line.trim_start().trim_start_matches(['"', '\'']);
+        line.strip_prefix(key).is_some_and(|rest| rest.trim_start_matches(['"', '\'']).trim_start().starts_with('='))
+    };
+    for (at, line) in lines.iter().enumerate().filter(|(_, line)| names_key(line)) {
+        let end = &line[line.trim_end_matches(['\r', '\n']).len()..];
+        let put = value.map(|value| format!("{key} = {value}{end}")).unwrap_or_default();
+        let new = format!("{}{put}{}", lines[..at].concat(), lines[at + 1..].concat());
+        if right(&new) {
+            return Ok(format!("{bom}{new}"));
+        }
+    }
+    if let Some(value) = value {
+        let end = if body.contains("\r\n") { "\r\n" } else { "\n" };
+        let new = format!("{key} = {value}{end}{body}");
+        if right(&new) {
+            return Ok(format!("{bom}{new}"));
+        }
+    }
+    Err(format!("{key} can't be changed without touching the rest of the file"))
 }
 
 /// A detach chord: the control byte it sends, and its key code for the
@@ -315,6 +379,89 @@ mod tests {
         for bad in ["-1", "4294967296", "\"30\""] {
             assert!(bridge(&format!("[bridge]\nrate_limit = {bad}")).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn extension_hold_is_on_only_for_a_real_true() {
+        assert_eq!(with("extension_hold = true\n").extension_hold, Some(true));
+        assert_eq!(with("extension_hold = false\n").extension_hold, Some(false));
+        for off in ["extension_hold = \"true\"\n", "extension_hold = 1\n", "extension_hold = [true]\n", ""] {
+            assert_ne!(with(off).extension_hold, Some(true), "{off:?}");
+        }
+    }
+
+    #[test]
+    fn a_flag_is_changed_without_touching_another_byte() {
+        let set = |text: &str, value: Option<bool>| with_flag(text, "extension_hold", value);
+        let inside = "a = \"\"\"\nextension_hold = true\n\"\"\"\n";
+        let (inside_on, below) = (format!("extension_hold = true\n{inside}"), format!("{inside}extension_hold = "));
+        let (below_off, below_on) = (format!("{below}false\n"), format!("{below}true\n"));
+        let rows: [(&str, &str, &str); 13] = [
+            ("", "extension_hold = true\n", ""),
+            ("a = 1", "extension_hold = true\na = 1", "a = 1"),
+            ("# c\r\n\r\na = 1\r\n", "extension_hold = true\r\n# c\r\n\r\na = 1\r\n", "# c\r\n\r\na = 1\r\n"),
+            ("\u{feff}a = 1\n", "\u{feff}extension_hold = true\na = 1\n", "\u{feff}a = 1\n"),
+            (
+                "a = 1 # c\nextension_hold = false\n\n[b]\n",
+                "a = 1 # c\nextension_hold = true\n\n[b]\n",
+                "a = 1 # c\n\n[b]\n",
+            ),
+            ("a = 1\r\n  extension_hold=false\r\nb = 2", "a = 1\r\nextension_hold = true\r\nb = 2", "a = 1\r\nb = 2"),
+            ("a = 1\nextension_hold = false", "a = 1\nextension_hold = true", "a = 1\n"),
+            ("\"extension_hold\" = 1\n[b]\n", "extension_hold = true\n[b]\n", "[b]\n"),
+            ("'extension_hold' = false\n", "extension_hold = true\n", ""),
+            (
+                "[b]\nextension_hold = false\n",
+                "extension_hold = true\n[b]\nextension_hold = false\n",
+                "[b]\nextension_hold = false\n",
+            ),
+            (inside, &inside_on, inside),
+            (&below_off, &below_on, inside),
+            (
+                "extension_hold_more = true\n",
+                "extension_hold = true\nextension_hold_more = true\n",
+                "extension_hold_more = true\n",
+            ),
+        ];
+        for (text, on, off) in rows {
+            assert_eq!(set(text, Some(true)).as_deref(), Ok(on), "{text:?}");
+            assert_eq!(set(on, Some(true)).as_deref(), Ok(on), "{text:?}: on already");
+            assert_eq!(set(text, None).as_deref(), Ok(off), "{text:?}");
+            assert_eq!(set(off, None).as_deref(), Ok(off), "{text:?}: off already");
+        }
+        // What can't be done in one line is not done.
+        for text in ["a = [", "extension_hold = false\nextension_hold = false\n", "extension_hold = [\n1,\n]\n"] {
+            for value in [Some(true), None] {
+                assert!(set(text, value).is_err(), "{text:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_flag_is_written_where_there_is_no_file_and_never_into_one_that_is_broken() {
+        let dir = std::env::temp_dir().join(format!("h0x-flag-\u{e9} {}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("h0x-core").join("config.toml");
+        set_flag(&path, "extension_hold", None).unwrap();
+        assert!(!dir.exists(), "nothing to change");
+        set_flag(&path, "extension_hold", Some(true)).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "extension_hold = true\n");
+        for text in [&b"a = ["[..], b"\xff\xfea = 1"] {
+            std::fs::write(&path, text).unwrap();
+            assert!(set_flag(&path, "extension_hold", Some(true)).is_err());
+            assert!(std::fs::read(&path).unwrap() == text);
+        }
+        #[cfg(unix)]
+        {
+            let real = dir.join("real.toml");
+            std::fs::write(&real, "a = 1\n").unwrap();
+            std::fs::remove_file(&path).unwrap();
+            std::os::unix::fs::symlink(&real, &path).unwrap();
+            set_flag(&path, "extension_hold", Some(true)).unwrap();
+            assert!(std::fs::symlink_metadata(&path).unwrap().is_symlink());
+            assert_eq!(std::fs::read_to_string(&real).unwrap(), "extension_hold = true\na = 1\n");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -74,6 +74,41 @@
         ],
         "type": "object"
       },
+      "Changed": {
+        "description": "What was changed outside the app and not answered yet.",
+        "properties": {
+          "items": {
+            "description": "Names of the items that were put back, at most 20.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "more": {
+            "description": "How many more there are.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "off": {
+            "description": "The blocker was switched off.",
+            "type": "boolean"
+          },
+          "time": {
+            "description": "Unix seconds.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "off",
+          "items",
+          "more",
+          "time"
+        ],
+        "type": "object"
+      },
       "Children": {
         "enum": [
           "any",
@@ -115,6 +150,23 @@
           "path",
           "branch",
           "new_branch"
+        ],
+        "type": "object"
+      },
+      "Current": {
+        "properties": {
+          "on": {
+            "description": "The blocker is on.",
+            "type": "boolean"
+          },
+          "switched_off": {
+            "description": "The app switched it off on this core.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "on",
+          "switched_off"
         ],
         "type": "object"
       },
@@ -204,6 +256,9 @@
         ],
         "type": "object"
       },
+      "Empty": {
+        "type": "object"
+      },
       "ExecResult": {
         "properties": {
           "code": {
@@ -251,6 +306,617 @@
           "truncated",
           "timed_out",
           "ms"
+        ],
+        "type": "object"
+      },
+      "ExtensionCleanFile": {
+        "properties": {
+          "lines": {
+            "items": {
+              "$ref": "#/components/schemas/ExtensionCleanLine"
+            },
+            "type": "array"
+          },
+          "more": {
+            "description": "Lines not shown.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "path": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "lines",
+          "more"
+        ],
+        "type": "object"
+      },
+      "ExtensionCleanKeepResult": {
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "title",
+          "name",
+          "path"
+        ],
+        "type": "object"
+      },
+      "ExtensionCleanLine": {
+        "properties": {
+          "added": {
+            "description": "Not in the original in this form.",
+            "type": "boolean"
+          },
+          "line": {
+            "description": "In the original; an added line has the number of the line before it, plus one.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "removed": {
+            "description": "Not in the copy in this form.",
+            "type": "boolean"
+          },
+          "text": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "line",
+          "text",
+          "removed",
+          "added"
+        ],
+        "type": "object"
+      },
+      "ExtensionCleanResult": {
+        "properties": {
+          "as_is": {
+            "description": "Files that go into the copy unchanged and are not shown line by line.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "digest": {
+            "description": "The copy's contents.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "files": {
+            "description": "The copy's text files: `SKILL.md` first, then the other changed ones.",
+            "items": {
+              "$ref": "#/components/schemas/ExtensionCleanFile"
+            },
+            "type": "array"
+          },
+          "left_out": {
+            "items": {
+              "$ref": "#/components/schemas/ExtensionLeftOut"
+            },
+            "type": "array"
+          },
+          "more_as_is": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "more_files": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "more_left_out": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "name": {
+            "description": "The copy's name.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "offered": {
+            "type": "boolean"
+          },
+          "reason": {
+            "description": "Why no copy is offered.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "source_digest": {
+            "description": "The held contents the copy was made from.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "offered",
+          "files",
+          "more_files",
+          "as_is",
+          "more_as_is",
+          "left_out",
+          "more_left_out"
+        ],
+        "type": "object"
+      },
+      "ExtensionCounts": {
+        "properties": {
+          "agents": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "plugins": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "projects": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "servers": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "skills": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "skills",
+          "plugins",
+          "servers"
+        ],
+        "type": "object"
+      },
+      "ExtensionDecision": {
+        "properties": {
+          "action": {
+            "description": "`allowed` or `blocked`.",
+            "type": "string"
+          },
+          "agent": {
+            "description": "`Claude Code`, `Codex` or `Claude Code and Codex`.",
+            "type": "string"
+          },
+          "key": {
+            "type": "string"
+          },
+          "kind": {
+            "description": "`skill`, `plugin`, `mcp` or `agent`.",
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "place": {
+            "type": "string"
+          },
+          "time": {
+            "description": "Unix seconds.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "undo": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "key",
+          "kind",
+          "name",
+          "place",
+          "agent",
+          "action",
+          "time",
+          "undo"
+        ],
+        "type": "object"
+      },
+      "ExtensionItem": {
+        "properties": {
+          "agent": {
+            "description": "`Claude Code`, `Codex` or `Claude Code and Codex`.",
+            "type": "string"
+          },
+          "changed": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "detail": {
+            "type": "string"
+          },
+          "digest": {
+            "description": "What `allow` takes; none when the item couldn't be checked or is not on hold.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "key": {
+            "type": "string"
+          },
+          "kind": {
+            "description": "`skill`, `plugin`, `mcp` or `agent`.",
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "place": {
+            "type": "string"
+          },
+          "project": {
+            "type": "boolean"
+          },
+          "reason": {
+            "description": "`new`, `changed`, `flagged` or `unchecked`; none when it is not on hold.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "stops": {
+            "description": "How often a use was stopped.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "time": {
+            "description": "Unix seconds.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "undo": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "key",
+          "kind",
+          "name",
+          "place",
+          "project",
+          "agent",
+          "detail",
+          "changed",
+          "time",
+          "stops",
+          "undo"
+        ],
+        "type": "object"
+      },
+      "ExtensionLeftOut": {
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "why": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "why"
+        ],
+        "type": "object"
+      },
+      "ExtensionLimited": {
+        "properties": {
+          "agent": {
+            "description": "`Claude Code`, `Codex` or `Claude Code and Codex`.",
+            "type": "string"
+          },
+          "asked": {
+            "description": "Tools that were stopped and not decided, the newest last.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "digest": {
+            "description": "The allowed contents.",
+            "type": "string"
+          },
+          "key": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "place": {
+            "type": "string"
+          },
+          "project": {
+            "type": "boolean"
+          },
+          "tools": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "key",
+          "name",
+          "place",
+          "project",
+          "agent",
+          "tools",
+          "asked",
+          "digest"
+        ],
+        "type": "object"
+      },
+      "ExtensionLine": {
+        "properties": {
+          "action": {
+            "description": "`held` (put on hold) or `stopped` (a use was stopped).",
+            "type": "string"
+          },
+          "digest": {
+            "description": "The fingerprint of the held contents, if one was taken.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "kind": {
+            "description": "`skill`, `plugin`, `mcp` or `agent`.",
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "place": {
+            "type": "string"
+          },
+          "reason": {
+            "description": "`new`, `changed`, `flagged`, `unchecked` or `tool` (a tool that is not on the server's list).",
+            "type": "string"
+          },
+          "time": {
+            "description": "Unix seconds.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "time",
+          "kind",
+          "name",
+          "place",
+          "reason",
+          "action"
+        ],
+        "type": "object"
+      },
+      "ExtensionList": {
+        "properties": {
+          "agents": {
+            "description": "Whose starts are checked.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "allowed": {
+            "$ref": "#/components/schemas/ExtensionCounts"
+          },
+          "blocked": {
+            "description": "Blocked by the person.",
+            "items": {
+              "$ref": "#/components/schemas/ExtensionItem"
+            },
+            "type": "array"
+          },
+          "blocks": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "changed": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Changed"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What was changed outside the app; it was put back."
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "held": {
+            "description": "On hold, newest first.",
+            "items": {
+              "$ref": "#/components/schemas/ExtensionItem"
+            },
+            "type": "array"
+          },
+          "limited": {
+            "description": "Allowed MCP servers that may only be asked for the tools on their list.",
+            "items": {
+              "$ref": "#/components/schemas/ExtensionLimited"
+            },
+            "type": "array"
+          },
+          "log": {
+            "description": "The last blocks, newest first.",
+            "items": {
+              "$ref": "#/components/schemas/ExtensionLine"
+            },
+            "type": "array"
+          },
+          "on": {
+            "description": "New and changed items are kept off (`extension_hold`, or a config.toml that can't be read).",
+            "type": "boolean"
+          },
+          "recent": {
+            "description": "The last decisions that can be undone, newest first.",
+            "items": {
+              "$ref": "#/components/schemas/ExtensionDecision"
+            },
+            "type": "array"
+          },
+          "state": {
+            "description": "`ok`, `missing` (never started) or `broken`.",
+            "type": "string"
+          },
+          "unreviewed": {
+            "description": "Allowed items nobody has looked at.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "on",
+          "state",
+          "agents",
+          "allowed",
+          "unreviewed",
+          "held",
+          "blocked",
+          "limited",
+          "log",
+          "recent"
+        ],
+        "type": "object"
+      },
+      "ExtensionReportResult": {
+        "properties": {
+          "path": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "type": "object"
+      },
+      "ExtensionShown": {
+        "description": "An item with the fingerprint that was shown for it.",
+        "properties": {
+          "digest": {
+            "type": "string"
+          },
+          "key": {
+            "type": "string"
+          },
+          "tools_only": {
+            "default": false,
+            "description": "Only for an MCP server: allow it with an empty tool list.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "key",
+          "digest"
+        ],
+        "type": "object"
+      },
+      "ExtensionStartResult": {
+        "properties": {
+          "agents": {
+            "description": "Agent files.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "held": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "notes": {
+            "description": "What could not be read, one sentence each.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "on": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "plugins": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "projects": {
+            "description": "Projects whose settings start something.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "servers": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "skills": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "skills",
+          "plugins",
+          "servers",
+          "on",
+          "held",
+          "notes"
         ],
         "type": "object"
       },
@@ -708,7 +1374,7 @@
             "type": "array"
           },
           "save_error": {
-            "description": "Only while this core can't save its state: what fails, why, and what a person can do. Gone once saving works.",
+            "description": "Only while this core can't save its state or read `config.toml`: what fails, why, and what a person can do.\nGone once it works.",
             "type": [
               "string",
               "null"
@@ -1553,8 +2219,15 @@
             ]
           },
           "keep_awake": {
-            "description": "A sleep block is held now: `keep_awake` is on and a terminal is working.",
+            "description": "A sleep block is held now: `keep_awake` is on and a terminal is working or remote access\n(the web panel, a chat bot) runs.",
             "type": "boolean"
+          },
+          "keep_awake_problem": {
+            "description": "Why nothing keeps the machine awake although `keep_awake` is on, or why that setting can't be read.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "live": {
             "format": "uint",
@@ -2064,6 +2737,32 @@
         ],
         "type": "object"
       },
+      "Watched": {
+        "properties": {
+          "changed": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Changed"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What was changed outside the app and waits for an answer."
+          },
+          "last": {
+            "description": "What is kept, to be given back to the next core; left out when `seen` is the caller's."
+          },
+          "seen": {
+            "description": "Names what is kept now.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "seen"
+        ],
+        "type": "object"
+      },
       "Worktree": {
         "description": "One checkout of a repository.",
         "properties": {
@@ -2133,7 +2832,7 @@
       "name": "Apache-2.0"
     },
     "title": "h0x-core",
-    "version": "0.1.36"
+    "version": "0.1.37"
   },
   "methods": [
     {
@@ -2789,6 +3488,424 @@
         "name": "result",
         "schema": {
           "$ref": "#/components/schemas/SkillsScanResult"
+        }
+      }
+    },
+    {
+      "description": "Have the core keep the blocker's switch and decisions: a looser change of either that did not come through the app is put back, and `extensions list` says so in `changed`. `last` is the answer of an earlier call, for a core that was restarted: it only makes things stricter. With `seen` unchanged, `last` is left out. The Hyper-0x app only, not from a terminal. Local only.",
+      "errors": [
+        {
+          "code": -32000,
+          "data": {
+            "kind": "refused"
+          },
+          "message": "refused"
+        }
+      ],
+      "name": "extensions.watch",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "`last` of an earlier answer, as it was.",
+          "name": "last",
+          "required": false,
+          "schema": {
+            "description": "`last` of an earlier answer, as it was."
+          }
+        },
+        {
+          "description": "`seen` of an earlier answer.",
+          "name": "seen",
+          "required": false,
+          "schema": {
+            "description": "`seen` of an earlier answer.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/Watched"
+        }
+      }
+    },
+    {
+      "description": "Switch the blocker on or off (`extension_hold` in config.toml), which also answers what was changed outside. The Hyper-0x app only, not from a terminal. Local only.",
+      "errors": [
+        {
+          "code": -32000,
+          "data": {
+            "kind": "refused"
+          },
+          "message": "refused"
+        }
+      ],
+      "name": "extensions.switch",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "on",
+          "required": true,
+          "schema": {
+            "type": "boolean"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/Empty"
+        }
+      }
+    },
+    {
+      "description": "Whether the blocker is on, after putting back what was loosened outside the app, and whether the app switched it off on this core. Local only.",
+      "errors": [
+        {
+          "code": -32000,
+          "data": {
+            "kind": "refused"
+          },
+          "message": "refused"
+        }
+      ],
+      "name": "extensions.current",
+      "paramStructure": "by-name",
+      "params": [],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/Current"
+        }
+      }
+    },
+    {
+      "description": "The skill and MCP blocker on this machine: what is on hold, what the person blocked, the block log and the last decisions. Local only.",
+      "errors": [
+        {
+          "code": -32000,
+          "data": {
+            "kind": "refused"
+          },
+          "message": "refused"
+        }
+      ],
+      "name": "extensions.list",
+      "paramStructure": "by-name",
+      "params": [],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/ExtensionList"
+        }
+      }
+    },
+    {
+      "description": "Look at every skill, agent file, plugin and MCP server (the first check, and checking again): the first check allows what it finds, or with `hold_all` holds it; after that what is new or changed goes on hold. Risky ones go on hold in both. The Hyper-0x app only, not from a terminal. Local only.",
+      "errors": [
+        {
+          "code": -32000,
+          "data": {
+            "kind": "refused"
+          },
+          "message": "refused"
+        }
+      ],
+      "name": "extensions.start",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "On the first check, new items go on hold too, instead of being allowed as they are.",
+          "name": "hold_all",
+          "required": false,
+          "schema": {
+            "default": false,
+            "description": "On the first check, new items go on hold too, instead of being allowed as they are.",
+            "type": "boolean"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/ExtensionStartResult"
+        }
+      }
+    },
+    {
+      "description": "Allow items on hold with exactly the contents that were shown; all or none. The Hyper-0x app only, not from a terminal. Local only.",
+      "errors": [
+        {
+          "code": -32000,
+          "data": {
+            "kind": "refused"
+          },
+          "message": "refused"
+        },
+        {
+          "code": -32602,
+          "data": {
+            "kind": "invalid_params"
+          },
+          "message": "invalid_params"
+        }
+      ],
+      "name": "extensions.allow",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "items",
+          "required": true,
+          "schema": {
+            "items": {
+              "$ref": "#/components/schemas/ExtensionShown"
+            },
+            "type": "array"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/Empty"
+        }
+      }
+    },
+    {
+      "description": "Keep an item off. The Hyper-0x app only, not from a terminal. Local only.",
+      "errors": [
+        {
+          "code": -32000,
+          "data": {
+            "kind": "refused"
+          },
+          "message": "refused"
+        }
+      ],
+      "name": "extensions.block",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "The item's `key` from `extensions list --json`.",
+          "name": "key",
+          "required": true,
+          "schema": {
+            "description": "The item's `key` from `extensions list --json`.",
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/Empty"
+        }
+      }
+    },
+    {
+      "description": "Take back the last decision on an item. The Hyper-0x app only, not from a terminal. Local only.",
+      "errors": [
+        {
+          "code": -32000,
+          "data": {
+            "kind": "refused"
+          },
+          "message": "refused"
+        }
+      ],
+      "name": "extensions.undo",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "The item's `key` from `extensions list --json`.",
+          "name": "key",
+          "required": true,
+          "schema": {
+            "description": "The item's `key` from `extensions list --json`.",
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/Empty"
+        }
+      }
+    },
+    {
+      "description": "Set the whole tool list of an allowed MCP server that has one, or `null` to allow all its tools again. The Hyper-0x app only, not from a terminal. Local only.",
+      "errors": [
+        {
+          "code": -32000,
+          "data": {
+            "kind": "refused"
+          },
+          "message": "refused"
+        },
+        {
+          "code": -32602,
+          "data": {
+            "kind": "invalid_params"
+          },
+          "message": "invalid_params"
+        }
+      ],
+      "name": "extensions.tools",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "The server's `key`.",
+          "name": "key",
+          "required": true,
+          "schema": {
+            "description": "The server's `key`.",
+            "type": "string"
+          }
+        },
+        {
+          "description": "The whole list; `null` allows all tools again. It has to be given.",
+          "name": "tools",
+          "required": true,
+          "schema": {
+            "description": "The whole list; `null` allows all tools again. It has to be given.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/Empty"
+        }
+      }
+    },
+    {
+      "description": "Write the block log with what the items hold as one HTML file into an existing folder; nothing is overwritten or sent. The Hyper-0x app only, not from a terminal. Local only.",
+      "errors": [
+        {
+          "code": -32000,
+          "data": {
+            "kind": "refused"
+          },
+          "message": "refused"
+        }
+      ],
+      "name": "extensions.report",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "The app's version, for the report's header.",
+          "name": "app_version",
+          "required": false,
+          "schema": {
+            "default": "",
+            "description": "The app's version, for the report's header.",
+            "type": "string"
+          }
+        },
+        {
+          "description": "An existing folder, as a full path.",
+          "name": "folder",
+          "required": true,
+          "schema": {
+            "description": "An existing folder, as a full path.",
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/ExtensionReportResult"
+        }
+      }
+    },
+    {
+      "description": "A preview of a cleaned copy of a held skill, made by fixed rules, or why none is offered; nothing is changed. The Hyper-0x app only, not from a terminal. Local only.",
+      "errors": [
+        {
+          "code": -32000,
+          "data": {
+            "kind": "refused"
+          },
+          "message": "refused"
+        }
+      ],
+      "name": "extensions.clean",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "The item's `key` from `extensions list --json`.",
+          "name": "key",
+          "required": true,
+          "schema": {
+            "description": "The item's `key` from `extensions list --json`.",
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/ExtensionCleanResult"
+        }
+      }
+    },
+    {
+      "description": "Put the previewed cleaned copy beside the original as `<name>-clean` and allow it; the original stays on hold. The Hyper-0x app only, not from a terminal. Local only.",
+      "errors": [
+        {
+          "code": -32000,
+          "data": {
+            "kind": "refused"
+          },
+          "message": "refused"
+        }
+      ],
+      "name": "extensions.clean_keep",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "`digest` of the preview.",
+          "name": "digest",
+          "required": true,
+          "schema": {
+            "description": "`digest` of the preview.",
+            "type": "string"
+          }
+        },
+        {
+          "name": "key",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "description": "`source_digest` of the preview.",
+          "name": "source_digest",
+          "required": true,
+          "schema": {
+            "description": "`source_digest` of the preview.",
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/ExtensionCleanKeepResult"
         }
       }
     },
@@ -5196,6 +6313,15 @@
       "paramStructure": "by-name",
       "params": [
         {
+          "description": "Only say whether it would be removed: the same refusals, and nothing is changed.",
+          "name": "check",
+          "required": false,
+          "schema": {
+            "description": "Only say whether it would be removed: the same refusals, and nothing is changed.",
+            "type": "boolean"
+          }
+        },
+        {
           "description": "Remove it even with uncommitted changes.",
           "name": "force",
           "required": false,
@@ -5551,7 +6677,7 @@
       }
     },
     {
-      "description": "The machines this core has added, and `save_error` while its state can't be saved.",
+      "description": "The machines this core has added, and `save_error` while its state can't be saved or `config.toml` can't be read.",
       "errors": [],
       "name": "machine.list",
       "paramStructure": "by-name",

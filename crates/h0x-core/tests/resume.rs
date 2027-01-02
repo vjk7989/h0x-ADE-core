@@ -13,6 +13,13 @@ fn executable_at(path: &std::path::Path, body: &str) {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
+/// The `--settings` the shim adds for a person who made no choice about the full-screen view.
+fn added() -> String {
+    let mut settings: serde_json::Value = serde_json::from_str(&h0x_core::shim::claude_settings(true)).unwrap();
+    settings["tui"] = "fullscreen".into();
+    settings.to_string()
+}
+
 /// Types `launch` into a kept shell with a fake `claude` on PATH, loses the holder, and returns
 /// each run of the fake (its arguments) once the replacement shell has had time to take a line.
 /// `label` is set on the terminal before the loss; `shell` replaces the configured shell.
@@ -73,7 +80,7 @@ fn a_lost_claude_resumes_its_session_with_its_kept_flags_and_no_prompt() {
     let runs = lose(&format!("claude --session-id {ID} --model x 'secret prompt'"), None, None);
     assert_eq!(runs.len(), 2, "{runs:?}");
     // The shim adds exactly its `--settings` (a vouched terminal, no settings of the person's), then only the resume words.
-    let settings = h0x_core::shim::claude_settings(true);
+    let settings = added();
     assert_eq!(runs[1], format!("--settings {settings} --resume {ID}"), "{runs:?}");
 }
 
@@ -176,7 +183,7 @@ fn restart_agent_types_the_resume_line_exactly_once_with_no_launch_flags() {
     std::fs::write(&quit, "").unwrap();
     std::thread::sleep(std::time::Duration::from_millis(1500));
     let runs = runs(&log);
-    let settings = h0x_core::shim::claude_settings(true);
+    let settings = added();
     assert_eq!(runs.len(), 2, "{runs:?}");
     assert_eq!(runs[1], format!("--settings {settings} --resume {ID}"), "{runs:?}");
 }
@@ -206,4 +213,86 @@ fn restart_agent_whose_terminal_ends_during_the_wait_returns_finished_and_types_
     assert_eq!(get(&s, &t)["state"], "finished");
     std::fs::write(&quit, "").unwrap();
     assert_eq!(runs(&log).len(), 1, "nothing was typed");
+}
+
+#[test]
+fn every_agent_started_by_its_full_path_is_known_with_its_session_and_restarts_into_it() {
+    const AGENTS: [&str; 19] = [
+        "claude",
+        "codex",
+        "opencode",
+        "copilot",
+        "cursor",
+        "devin",
+        "droid",
+        "hermes",
+        "qodercli",
+        "qwen",
+        "grok",
+        "kimi",
+        "pi",
+        "kilo",
+        "omp",
+        "mastracode",
+        "agy",
+        "letta",
+        "gemini",
+    ];
+    let mut s = Session::new();
+    let (bin, log) = (s.root.join("fake-bin"), s.root.join("runs.log"));
+    std::fs::create_dir(&bin).unwrap();
+    // Nothing else of this computer's: a name must never reach a real agent.
+    s.env.push(("PATH".into(), format!("{}:/usr/bin:/bin", bin.display())));
+    s.env.push(("SHELL".into(), "/bin/sh".into()));
+    s.env.push(("H0X_CORE_FOREGROUND_MS".into(), "30".into()));
+    s.json(&["server", "start"]);
+    let mut conn = s.connect();
+    let started = AGENTS.map(|agent| {
+        let id = if agent == "opencode" { "ses_abc123" } else { ID };
+        let reply = conn.call(1, "session.resume_argv", serde_json::json!({"agent": agent, "id": id}));
+        let argv: Vec<String> = serde_json::from_value(reply["result"]["argv"].clone()).unwrap();
+        let (program, words) = (argv[0].clone(), argv[1..].join(" "));
+        let stand_in = format!("#!/bin/sh\ntrap 'exit 0' INT\necho \"{program} $@\" >> {}\nsleep 100\n", log.display());
+        executable_at(&bin.join(&program), &stand_in);
+        let t = run(&s, &["/bin/sh", "-i"]);
+        s.json(&["send", &t, &format!("{} {words}", bin.join(&program).display())]);
+        (agent, id, program, words, t)
+    });
+    let recorded = |t: &str| {
+        let raw = std::fs::read_to_string(s.root.join("state/h0x-core/test/terminals.json")).unwrap_or_default();
+        let state: serde_json::Value = serde_json::from_str(&raw).unwrap_or_default();
+        let terminals = state["terminals"].as_object().cloned().unwrap_or_default();
+        let agent = terminals.values().find(|r| r["address"] == t).map(|r| r["agent"].clone()).unwrap_or_default();
+        (agent["agent"].as_str().map(String::from), agent["id"].as_str().map(String::from))
+    };
+    let runs_of = |program: &str| -> Vec<String> {
+        runs(&log).into_iter().filter(|r| r.split(' ').next() == Some(program)).collect()
+    };
+    for (agent, id, program, _, t) in &started {
+        wait_until(&format!("{agent} runs and is known with its session"), || {
+            runs_of(program).len() == 1 && recorded(t) == (Some(agent.to_string()), Some(id.to_string()))
+        });
+    }
+    // A few at a time: this is about each agent, not about a busy computer.
+    for some in started.chunks(5) {
+        std::thread::scope(|scope| {
+            for (agent, id, _, _, t) in some {
+                let mut conn = s.connect();
+                scope.spawn(move || {
+                    conn.writer.set_read_timeout(Some(std::time::Duration::from_secs(25))).unwrap();
+                    let r = conn.call(1, "terminal.restart_agent", serde_json::json!({"terminal": t}));
+                    assert_eq!(r["result"], serde_json::json!({"agent": agent, "session": id}), "{agent}: {r}");
+                });
+            }
+        });
+    }
+    for (agent, _, program, words, t) in &started {
+        let since = std::time::Instant::now();
+        while runs_of(program).len() < 2 && since.elapsed() < std::time::Duration::from_secs(10) {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let of_it = runs_of(program);
+        let again = of_it.len() == 2 && of_it[1].ends_with(words.as_str());
+        assert!(again, "{agent} did not run again once: {of_it:?}\nits terminal:\n{}", text(&s, t));
+    }
 }

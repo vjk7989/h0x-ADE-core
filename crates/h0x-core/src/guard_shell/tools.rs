@@ -622,11 +622,12 @@ impl Walk<'_> {
         }
     }
 
-    /// `h0x-core server stop`, or killing its process.
+    /// `h0x-core server stop`, killing its process, or deciding about an extension for the user.
     pub(super) fn stop(&mut self, cmd: &Cmd) {
         let stops = if cmd.program == "h0x-core" {
             let verbs: Vec<&str> = cmd.args.iter().map(|a| a.text.as_str()).filter(|a| !a.starts_with('-')).collect();
-            verbs.starts_with(&["server", "stop"])
+            let decides = |verb: &&str| matches!(*verb, "allow" | "block" | "undo" | "start");
+            verbs.starts_with(&["server", "stop"]) || verbs.first() == Some(&"extensions") && verbs.iter().any(decides)
         } else {
             let text = cmd.text.to_ascii_lowercase();
             // `wmic` and the method cmdlets only end a process when told to.

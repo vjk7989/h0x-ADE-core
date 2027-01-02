@@ -680,3 +680,97 @@ fn restart_types_into_a_shell_that_stays_after_its_agent_and_refuses_one_that_ex
     wait_until("it resumes in the same terminal", || runs(&s).len() == 3);
     assert!(runs(&s)[2].ends_with(&format!("--resume {A}")), "{:?}", runs(&s));
 }
+
+/// Codex sleeps and is woken, `stop` ends the core before the resume line is typed: after the next
+/// start it still resumes, once.
+fn resumes_after(stop: impl FnOnce(&Session, &Value)) {
+    let s = with_agents();
+    let t = run(&s, &[]);
+    starts(&s, &t, &format!("{} resume {C}", agent(&s, "codex")));
+    sleep(&s, &[&t]);
+    let status = s.json(&["server", "status"]);
+    wake(&s, &t);
+    stop(&s, &status);
+    assert_eq!(runs(&s).len(), 1, "stopped too late for this test");
+    get(&s, &t);
+    // A prompt that says nothing new gets its line after 10 s.
+    wait_until_for("it resumes", Duration::from_secs(13), || runs(&s).len() > 1);
+    time_for_a_line();
+    let runs = runs(&s);
+    assert!(runs.len() == 2 && runs[1].ends_with(&format!("resume {C}")), "{runs:?}");
+}
+
+#[test]
+fn a_crash_of_the_core_and_its_holder_before_the_resume_line_loses_no_session() {
+    resumes_after(|s, status| {
+        for pid in [&status["pid"], &status["holder"]["pid"]] {
+            signal(pid.as_i64().unwrap(), libc::SIGKILL);
+        }
+        wait_until("the core is gone", || !s.connect_ok());
+    });
+}
+
+#[test]
+fn a_restart_of_the_core_before_the_resume_line_loses_no_session() {
+    resumes_after(|s, _| drop(s.json(&["server", "restart"])));
+}
+
+#[test]
+fn a_claude_that_never_saved_its_conversation_starts_fresh_and_a_saved_one_resumes() {
+    let s = with_agents();
+    let store = s.root.join(".claude/projects/-work");
+    std::fs::create_dir_all(&store).unwrap();
+    let said = json!({"type": "user", "cwd": "/work", "sessionId": B, "message": {"role": "user", "content": "hi"}});
+    std::fs::write(store.join(format!("{B}.jsonl")), format!("{said}\n")).unwrap();
+    let ts: Vec<String> = (0..2).map(|_| run(&s, &[])).collect();
+    for (t, id) in ts.iter().zip([A, B]) {
+        starts(&s, t, &format!("{} --session-id {id}", agent(&s, "claude")));
+    }
+    sleep(&s, &[&ts[0], &ts[1]]);
+    for t in &ts {
+        wake(&s, t);
+    }
+    wait_until("both are back", || runs(&s).len() >= 4);
+    time_for_a_line();
+    let runs = runs(&s);
+    assert_eq!(runs.len(), 4, "{runs:?}");
+    let resumed: Vec<_> = runs[2..].iter().filter(|r| r.contains("--resume")).collect();
+    assert!(resumed.len() == 1 && resumed[0].ends_with(&format!("--resume {B}")), "{runs:?}");
+}
+
+#[test]
+fn a_core_killed_while_it_starts_or_wakes_a_terminal_loses_none_at_the_next_start() {
+    use std::io::Write;
+    for wakes in [true, false] {
+        let s = session();
+        let first = run(&s, &["--keep"]);
+        if wakes {
+            sleep(&s, &[&first]);
+        }
+        let core = s.json(&["server", "status"])["pid"].as_i64().unwrap();
+        let paused = pause_holder(&s);
+        let (method, params, t) = match wakes {
+            true => ("terminal.wake", json!({"terminal": first}), first.as_str()),
+            false => ("terminal.run", json!({"argv": [], "keep": true}), "t2"),
+        };
+        let mut conn = s.connect();
+        writeln!(conn.writer, "{}", json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params})).unwrap();
+        wait_until("its shell is asked for", || saved(&s, t)["holder"].is_string());
+        signal(core, libc::SIGKILL);
+        wait_until("the core is gone", || !pid_alive(core));
+        drop(paused);
+        let mut r = Value::Null;
+        wait_until("it runs, or still sleeps", || {
+            r = get(&s, t);
+            r["pid"].is_number() || (wakes && r["asleep"] == true)
+        });
+        assert_eq!(r["state"], "live", "{method}: {r}");
+        if wakes {
+            wake(&s, t);
+        }
+        assert_eq!(answers(&s, t, "echo alive"), "alive", "{method}");
+        assert_eq!(answers(&s, &first, "echo alive"), "alive", "{method}");
+        let count = s.json(&["ls", "--all"])["terminals"].as_array().unwrap().len();
+        assert_eq!(count, if wakes { 1 } else { 2 }, "{method}");
+    }
+}

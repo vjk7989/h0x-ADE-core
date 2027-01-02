@@ -11,6 +11,7 @@ pub mod cache;
 pub mod command_log;
 pub mod config;
 pub mod copy;
+pub mod datetime;
 pub mod docs;
 pub mod git;
 pub mod path;

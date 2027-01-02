@@ -1,10 +1,13 @@
 //! `h0x-core guard claude`: the hook Claude Code calls before every action. It reads one JSON event
 //! on stdin and says nothing (allowed), `ask` or `deny`. When it can't check, it denies. It never
-//! prints `allow`, which would skip Claude's own permission prompt. It needs no core, uses no
-//! network and writes nothing.
+//! prints `allow`, which would skip Claude's own permission prompt. It needs no core and uses no
+//! network. With `--places` it also holds skills and MCP servers the person has not allowed, and
+//! writes only the record of what it held.
 
+use crate::extensions::{Launch, check as extensions, decisions};
 use crate::guard::{self, Action, Effect, Kind, Origin, Place, RuleSet, Trait};
 use crate::guard_shell::{self, Shell};
+use crate::paths::Paths;
 use serde_json::{Map, Value, json};
 use std::collections::HashSet;
 use std::ffi::OsString;
@@ -82,16 +85,23 @@ pub(crate) enum Mode {
 /// `ask` or `deny` and why; None allows.
 type Verdict = Option<(&'static str, String)>;
 
-pub fn run() -> i32 {
+/// `args` is what follows `guard claude`: nothing, or `--places <json>`.
+pub fn run(args: &[Option<&str>]) -> i32 {
     std::panic::set_hook(Box::new(|_| {})); // a hook never talks to the agent: stay quiet
+    // A value that is missing or not text is denied like any other that can't be read.
+    let places = (!args.is_empty()).then(|| args.get(1).copied().flatten().unwrap_or(""));
     let mut event = "PreToolUse";
-    let verdict = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| answer(&mut event)));
+    let verdict = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| answer(places, &mut event)));
     let Some((decision, reason)) = verdict.unwrap_or_else(|_| Some(("deny", FAILED.into()))) else { return 0 };
-    let out = json!({"hookSpecificOutput": {
-        "hookEventName": event,
-        "permissionDecision": decision,
-        "permissionDecisionReason": reason,
-    }});
+    let out = if matches!(event, "UserPromptExpansion" | "UserPromptSubmit" | "ConfigChange") {
+        json!({"decision": "block", "reason": reason})
+    } else {
+        json!({"hookSpecificOutput": {
+            "hookEventName": event,
+            "permissionDecision": decision,
+            "permissionDecisionReason": reason,
+        }})
+    };
     let mut stdout = std::io::stdout().lock();
     if null_output() || writeln!(stdout, "{out}").and_then(|()| stdout.flush()).is_err() {
         let _ = writeln!(std::io::stderr(), "{reason}");
@@ -119,36 +129,74 @@ fn null_output() -> bool {
 }
 
 /// Reads the event and decides. `event` gets the event's name once it is known.
-fn answer(event: &mut &'static str) -> Verdict {
+fn answer(places: Option<&str>, event: &mut &'static str) -> Verdict {
     let failed = || Some(("deny", FAILED.to_owned()));
     let mut raw = Vec::new();
     let mut stdin = std::io::stdin().lock();
     let read = (&mut stdin).take(MAX_INPUT + 1).read_to_end(&mut raw);
     let _ = std::io::copy(&mut stdin, &mut std::io::sink()); // the writer must never see a broken pipe
-    // With nowhere to look for the setting, it can't be read.
-    if !config_findable() {
-        return failed();
-    }
-    let Ok(paths) = crate::paths::Paths::from_env_for(false) else { return failed() };
-    let mode = mode(&paths.config);
-    if mode == Mode::Off {
-        return None;
-    }
     let input =
         (read.is_ok() && raw.len() as u64 <= MAX_INPUT).then(|| serde_json::from_slice::<Value>(&raw).ok()).flatten();
     let name = input.as_ref().and_then(|v| match v["hook_event_name"].as_str()? {
         "PreToolUse" => Some("PreToolUse"),
         "PreSkillShellCommand" => Some("PreSkillShellCommand"),
+        "UserPromptExpansion" if places.is_some() => Some("UserPromptExpansion"),
+        "UserPromptSubmit" if places.is_some() => Some("UserPromptSubmit"),
+        "ConfigChange" if places.is_some() => Some("ConfigChange"),
         _ => None,
     });
-    let verdict = match (name, &input) {
-        (Some(name), Some(input)) => {
-            *event = name;
-            check(input, &paths.config).unwrap_or_else(failed)
+    // Before anything can fail: the answer has the shape of its event.
+    *event = name.unwrap_or(*event);
+    // An ordinary session's prompt is never held up, whatever can't be read.
+    if name == Some("UserPromptSubmit") && input.as_ref().is_some_and(|v| !v["agent_type"].is_string()) {
+        return None;
+    }
+    // Only a project's settings are looked at; a change that does not say what it is of is kept out.
+    if let (Some("ConfigChange"), Some(input)) = (name, &input) {
+        match input["source"].as_str() {
+            Some("project_settings" | "local_settings") => {}
+            Some("user_settings" | "policy_settings" | "skills") => return None,
+            _ => return failed(),
         }
-        _ => failed(),
+    }
+    // With nowhere to look for the setting, it can't be read.
+    if !config_findable() {
+        return failed();
+    }
+    let Ok(mut paths) = Paths::from_env_for(false) else { return failed() };
+    let launch = match places.map(serde_json::from_str::<Launch>) {
+        Some(Ok(launch)) => {
+            (paths.config, paths.state) = (launch.config.clone(), launch.state.clone());
+            Some(launch)
+        }
+        Some(Err(_)) => return failed(),
+        None => None,
     };
-    if mode == Mode::Watch { None } else { verdict }
+    let mode = mode(&paths.config);
+    // The launch asked for the hold: only a config that loads and says otherwise takes it away.
+    let hold =
+        launch.filter(|_| !crate::config::load(&paths.config).is_ok_and(|config| config.extension_hold != Some(true)));
+    if mode == Mode::Off && hold.is_none() {
+        return None;
+    }
+    let guard_alone_watches = mode == Mode::Watch && hold.is_none();
+    let (Some(name), Some(input)) = (name, &input) else {
+        return if guard_alone_watches { None } else { failed() };
+    };
+    if let Some(launch) = &hold {
+        match extensions::check(&launch.places, &launch.state, input) {
+            Some(None) => {}
+            Some(denied) => return denied,
+            None => return failed(),
+        }
+    }
+    // The guard's rules are about tools.
+    if matches!(name, "UserPromptExpansion" | "UserPromptSubmit" | "ConfigChange") {
+        return None;
+    }
+    // With the guard off or watching, the hold still needs the protected files left alone.
+    let verdict = check(input, &paths, mode != Mode::On && hold.is_some()).unwrap_or_else(failed);
+    if guard_alone_watches { None } else { verdict }
 }
 
 /// Does anything say where `config.toml` would be?
@@ -172,7 +220,7 @@ pub(crate) fn mode(config: &Path) -> Mode {
 }
 
 /// None when the event lacks something the check needs, or can't be followed.
-fn check(input: &Value, config: &Path) -> Option<Verdict> {
+fn check(input: &Value, paths: &Paths, protection_only: bool) -> Option<Verdict> {
     let tool = input["tool_name"].as_str().filter(|t| !t.is_empty())?;
     let args = input["tool_input"].as_object()?;
     let cwd = input["cwd"].as_str().filter(|c| absolute(c))?;
@@ -194,10 +242,19 @@ fn check(input: &Value, config: &Path) -> Option<Verdict> {
     texts.retain(|text| seen.insert(*text));
     let with_keys: Vec<&str> = texts.iter().map(|(t, _)| *t).filter(|t| guard_shell::has_secret(t)).collect();
 
-    let links = Links::new(&place, config)?;
-    let guarded = guard_shell::guards(&place, &variable);
+    // Where the launch says our folders are, whatever the environment says now.
+    let env = |name: &str| {
+        let ours = match name {
+            guard_shell::OUR_CONFIG => &paths.config,
+            guard_shell::OUR_STATE => &paths.state,
+            _ => return variable(name),
+        };
+        ours.parent()?.parent()?.to_str().map(str::to_owned)
+    };
+    let links = Links::new(&place, &paths.config, &paths.state, &env)?;
+    let guarded = guard_shell::guards(&place, &env);
     let secret = !with_keys.is_empty();
-    let call = Call { tool, args, texts: &texts, secret, cwd: &cwd, place: &place, guarded: &guarded };
+    let call = Call { tool, args, texts: &texts, secret, cwd: &cwd, place: &place, guarded: &guarded, env: &env };
     let mut raws = Vec::new();
     let mut actions = actions(&call, &links, &mut raws)?;
     links.follow(&mut actions, &raws)?;
@@ -209,7 +266,7 @@ fn check(input: &Value, config: &Path) -> Option<Verdict> {
         .filter(|word| guard_shell::has_secret(word))
         .map(str::to_lowercase)
         .collect();
-    Some(decide(&actions, &keys, &place, config))
+    Some(decide(&actions, &keys, &place, &paths.config, protection_only))
 }
 
 fn absolute(path: &str) -> bool {
@@ -228,12 +285,13 @@ struct Call<'a> {
     place: &'a Place,
     /// Is a resolved path one of the protected files?
     guarded: &'a dyn Fn(&str) -> bool,
+    env: &'a dyn Fn(&str) -> Option<String>,
 }
 
 /// What one tool call does; None when a field it needs is missing or of the wrong type. `raws` gets
 /// each path of a file tool both resolved and as written.
 fn actions(call: &Call, links: &Links, raws: &mut Vec<(String, String)>) -> Option<Vec<Action>> {
-    let &Call { tool, args, texts, secret, cwd, place, .. } = call;
+    let &Call { tool, args, texts, secret, cwd, place, env, .. } = call;
     let text = |key: &str| args.get(key).and_then(Value::as_str);
     let optional = |key: &str| match args.get(key) {
         None | Some(Value::Null) => Some(None),
@@ -244,7 +302,7 @@ fn actions(call: &Call, links: &Links, raws: &mut Vec<(String, String)>) -> Opti
     let mut found = Vec::new();
     if let Some(command) = text("command") {
         let shell = if tool == "PowerShell" { Shell::PowerShell } else { Shell::Posix };
-        let (read, written) = guard_shell::read_with_raws(command, shell, cwd, place, &variable, &script);
+        let (read, written) = guard_shell::read_with_raws(command, shell, cwd, place, env, &script);
         found = read;
         raws.extend(written);
         if hidden(command) {
@@ -272,7 +330,7 @@ fn actions(call: &Call, links: &Links, raws: &mut Vec<(String, String)>) -> Opti
                 let path = path_of(shown);
                 let action = match tool {
                     "Read" | "NotebookRead" => file_read(path, place),
-                    _ => written(&path, place),
+                    _ => written(&path, place, env),
                 };
                 found.push(disguised(action, shown));
             }
@@ -427,7 +485,7 @@ fn add_on_text(value: &str, call: &Call, links: &Links, looks: &mut Looks, found
         if guard_shell::secret_file(&target, place) {
             found.push(file_read(target.clone(), place));
         }
-        let write = written(&target, place);
+        let write = written(&target, place, call.env);
         if write.traits.contains(&Trait::GuardChange) {
             found.push(write);
         }
@@ -495,9 +553,9 @@ fn file_read(path: String, place: &Place) -> Action {
 }
 
 /// A write of the resolved `path`, with the traits the shell reader gives a redirect to it.
-fn written(path: &str, place: &Place) -> Action {
+fn written(path: &str, place: &Place, env: &dyn Fn(&str) -> Option<String>) -> Action {
     let redirect = format!("> '{}'", path.replace('\'', r"'\''"));
-    let actions = guard_shell::read(&redirect, Shell::Posix, &place.project, place, &variable, &|_| None);
+    let actions = guard_shell::read(&redirect, Shell::Posix, &place.project, place, env, &|_| None);
     actions.into_iter().find(|a| a.kind == Kind::FileWrite).unwrap_or_else(|| {
         let mut action = Action::new(Kind::FileWrite);
         action.path = Some(path.to_owned());
@@ -625,12 +683,18 @@ fn real(path: &str, place: &Place) -> Result<Option<String>, ()> {
 /// reached by its real name is judged by the usual one too.
 struct Links<'a> {
     place: &'a Place,
+    env: &'a dyn Fn(&str) -> Option<String>,
     /// (real location, usual name), the deepest first.
     bases: Vec<(String, String)>,
 }
 
 impl<'a> Links<'a> {
-    fn new(place: &'a Place, config: &Path) -> Option<Links<'a>> {
+    fn new(
+        place: &'a Place,
+        config: &Path,
+        state: &Path,
+        env: &'a dyn Fn(&str) -> Option<String>,
+    ) -> Option<Links<'a>> {
         const UNDER_HOME: &[&str] = &[
             ".ssh",
             ".aws",
@@ -663,10 +727,16 @@ impl<'a> Links<'a> {
         names.extend(moved.iter().map(|dir| guard_shell::resolve(dir, &place.home, place)));
         let claude = moved.unwrap_or_else(|| format!("{}/.claude", place.home));
         names.push(guard_shell::resolve(&format!("{claude}/settings.json"), &place.home, place));
-        for file in [config.to_owned(), config.with_file_name("guard-rules.json")] {
-            names.extend(file.to_str().map(|f| guard_shell::resolve(f, &place.home, place)));
+        let files = [
+            config.to_owned(),
+            config.with_file_name("guard-rules.json"),
+            state.join(decisions::FILE),
+            state.join("extensions.lock"),
+        ];
+        let folders = config.parent().into_iter().chain([state]);
+        for path in files.iter().map(PathBuf::as_path).chain(folders) {
+            names.extend(path.to_str().map(|f| guard_shell::resolve(f, &place.home, place)));
         }
-        names.extend(config.parent().and_then(Path::to_str).map(|f| guard_shell::resolve(f, &place.home, place)));
         let mut bases = Vec::new();
         for name in names {
             // A row too long to follow leaves this name as it is; a path through it is denied.
@@ -683,7 +753,7 @@ impl<'a> Links<'a> {
             bases.push((found, format!("{}/{BRIDGE}", place.home)));
         }
         bases.sort_by_key(|(real, _)| std::cmp::Reverse(real.len()));
-        Some(Links { place, bases })
+        Some(Links { place, env, bases })
     }
 
     /// Is one of the places that hold keys, by its usual name or where it really is, the folder
@@ -706,7 +776,7 @@ impl<'a> Links<'a> {
             name != path
                 && (primary
                     || guard_shell::secret_file(name, self.place)
-                    || !written(name, self.place).traits.is_empty())
+                    || !written(name, self.place, self.env).traits.is_empty())
         });
         all.dedup();
         Some(all)
@@ -751,9 +821,9 @@ impl<'a> Links<'a> {
                     let mut other = action.clone();
                     match action.kind {
                         Kind::FileRead => other.traits.extend(file_read(name.clone(), self.place).traits),
-                        Kind::FileWrite => other.traits.extend(written(&name, self.place).traits),
+                        Kind::FileWrite => other.traits.extend(written(&name, self.place, self.env).traits),
                         _ => {
-                            let guarded = written(&name, self.place).traits.contains(&Trait::GuardChange);
+                            let guarded = written(&name, self.place, self.env).traits.contains(&Trait::GuardChange);
                             other.traits.extend(guarded.then_some(Trait::GuardChange));
                         }
                     }
@@ -768,10 +838,12 @@ impl<'a> Links<'a> {
     }
 }
 
-fn decide(actions: &[Action], keys: &[String], place: &Place, config: &Path) -> Verdict {
+/// `protection_only`: of all rules, only the one about changing the protection itself.
+fn decide(actions: &[Action], keys: &[String], place: &Place, config: &Path, protection_only: bool) -> Verdict {
     let mut sets = vec![guard::built_in()];
     let mut ignored = Vec::new();
-    let broken = match personal(config) {
+    let own = if protection_only { Ok(None) } else { personal(config) };
+    let broken = match own {
         Ok(set) => {
             ignored.extend(set.iter().flat_map(|s| &s.not_enforced).take(3).cloned());
             sets.extend(set);
@@ -786,7 +858,7 @@ fn decide(actions: &[Action], keys: &[String], place: &Place, config: &Path) -> 
             let answer = guard::check(std::slice::from_ref(action), place, &sets);
             answer.hits.into_iter().map(move |hit| (hit, action))
         })
-        .filter(|(hit, _)| hit.effect >= Effect::Ask)
+        .filter(|(hit, _)| hit.effect >= Effect::Ask && (!protection_only || hit.id == "guard-change"))
         .collect();
     hits.sort_by_key(|(hit, _)| std::cmp::Reverse(hit.effect));
     let decision = if hits.first()?.0.effect == Effect::Block { "deny" } else { "ask" };
@@ -845,14 +917,15 @@ fn target(action: &Action, keys: &[String]) -> Option<String> {
 }
 
 /// Characters that show as nothing or reorder what is around them: format characters, line and
-/// paragraph separators, fillers and tags. Not the emoji joiner or the variation selectors.
+/// paragraph separators, fillers, tags and the further variation selectors, which can spell out a
+/// text. Not the emoji joiner or U+FE00..U+FE0F.
 pub(crate) fn invisible(c: char) -> bool {
     matches!(c, '\u{AD}' | '\u{600}'..='\u{605}' | '\u{61C}' | '\u{6DD}' | '\u{70F}' | '\u{890}'..='\u{891}'
         | '\u{8E2}' | '\u{115F}'..='\u{1160}' | '\u{17B4}'..='\u{17B5}' | '\u{180E}' | '\u{200B}'..='\u{200C}'
         | '\u{200E}'..='\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{206F}'
         | '\u{3164}' | '\u{FEFF}' | '\u{FFA0}' | '\u{FFF9}'..='\u{FFFB}' | '\u{110BD}' | '\u{110CD}'
         | '\u{13430}'..='\u{1343F}' | '\u{1BCA0}'..='\u{1BCA3}' | '\u{1D173}'..='\u{1D17A}'
-        | '\u{E0000}'..='\u{E007F}')
+        | '\u{E0000}'..='\u{E007F}' | '\u{E0100}'..='\u{E01EF}')
 }
 
 /// Holds characters that can disguise what is shown.

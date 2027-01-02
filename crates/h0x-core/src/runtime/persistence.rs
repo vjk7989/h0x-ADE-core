@@ -65,7 +65,9 @@ impl RegistryWriter {
                             if !pending.closed {
                                 // A save submitted during the write already supersedes this one.
                                 pending.latest.get_or_insert((version, bytes));
-                                pending = changed.wait_timeout_while(pending, retry, |p| !p.closed).unwrap().0;
+                                // A newer save is tried at once: its callers are waiting.
+                                let idle = |p: &mut Pending| !p.closed && p.submitted == version;
+                                pending = changed.wait_timeout_while(pending, retry, idle).unwrap().0;
                                 retry = (retry * 2).min(MAX_RETRY);
                             }
                         }
@@ -336,5 +338,31 @@ mod tests {
         done.recv_timeout(Duration::from_secs(MAX_RETRY.as_secs() + 2)).unwrap();
         let after: usize = attempts.try_iter().count();
         assert!(after <= 2, "{after} attempts after close");
+    }
+
+    #[tokio::test]
+    async fn a_save_during_a_long_retry_pause_is_answered_soon_on_a_full_and_on_a_freed_disk() {
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        for still_full in [true, false] {
+            let full = Arc::new(AtomicBool::new(true));
+            let (started, attempts) = mpsc::channel();
+            let disk = full.clone();
+            let writer = RegistryWriter::start(move |_| {
+                let _ = started.send(());
+                if disk.load(SeqCst) { Err(io::ErrorKind::StorageFull.into()) } else { Ok(()) }
+            })
+            .unwrap();
+            writer.save(vec![1]);
+            // After the fifth failure it pauses for 1.6 s.
+            for _ in 0..5 {
+                attempts.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+            full.store(still_full, SeqCst);
+            writer.save(vec![2]);
+            let answer = tokio::time::timeout(Duration::from_millis(800), writer.flush()).await;
+            let answer = answer.unwrap_or_else(|_| panic!("it waits for the pause to end, still full: {still_full}"));
+            assert_eq!(answer.is_err(), still_full, "{answer:?}");
+            drop(writer);
+        }
     }
 }

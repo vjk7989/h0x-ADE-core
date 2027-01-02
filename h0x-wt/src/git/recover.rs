@@ -225,7 +225,7 @@ fn paths_match(worktree_path: &Path, deleted_path: &Path) -> bool {
 mod tests {
     use super::*;
     use crate::testing::{BareRepoTest, TestRepo, TestRepoBase, test_tempdir};
-    use ansi_str::AnsiStr;
+    use crate::styling::AnsiStrip;
 
     #[test]
     fn test_try_repo_at_rejects_git_file() {

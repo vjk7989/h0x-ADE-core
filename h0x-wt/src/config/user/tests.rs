@@ -1777,7 +1777,7 @@ fn test_mutation_invalid_toml() {
 
     let error = anyhow::Error::new(result.unwrap_err());
     let rendered = crate::git::ErrorExt::render_diagnostic(&error).unwrap();
-    let rendered = ansi_str::AnsiStr::ansi_strip(&rendered).replace(
+    let rendered = crate::styling::AnsiStrip::ansi_strip(&*rendered).replace(
         &crate::path::format_path_for_display(&config_path),
         "[CONFIG]",
     );
@@ -2668,7 +2668,9 @@ fn test_edit_takes_the_migrations_when_one_lands_on_its_path() {
     // `[commit.generation]` has no `height`, so the migration drops it. Every
     // change is reported, which is what the caller's warning prints.
     insta::assert_snapshot!(
-        ansi_str::AnsiStr::ansi_strip(&crate::config::deprecation::format_applied_lines(&changes)),
+        crate::styling::AnsiStrip::ansi_strip(&*crate::config::deprecation::format_applied_lines(
+            &changes
+        )),
         @r"
     ▲ Moved [commit-generation] to [commit.generation]
     ▲ Removed [commit-generation] height, which its replacement has no field for
@@ -3382,4 +3384,68 @@ fn old_picker_overrides_do_not_cost_the_other_overrides() {
     );
     assert!(warnings.is_empty());
     assert_eq!(loaded(table).switch.cd, Some(false));
+}
+
+#[test]
+fn test_config_lock_makes_a_second_writer_wait_until_the_file_is_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("new folder").join("config.toml");
+
+    let locked = super::mutation::acquire_config_lock(&config_path).unwrap();
+    let lock_path = config_path.with_extension("toml.lock");
+    let contender = std::fs::File::open(&lock_path).unwrap();
+    assert!(matches!(
+        contender.try_lock(),
+        Err(std::fs::TryLockError::WouldBlock)
+    ));
+
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let second = std::thread::spawn(move || {
+        let file = super::mutation::acquire_config_lock(&config_path);
+        sender.send(()).unwrap();
+        file.map(drop)
+    });
+    let wait = std::time::Duration::from_millis(300);
+    assert!(receiver.recv_timeout(wait).is_err());
+    drop(locked);
+    receiver
+        .recv_timeout(std::time::Duration::from_secs(60))
+        .unwrap();
+    second.join().unwrap().unwrap();
+    // The lock file stays for the next writer.
+    assert!(lock_path.exists());
+}
+
+#[test]
+fn test_acquire_config_lock_fails_when_the_lock_file_cannot_be_opened() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("config.toml.lock")).unwrap();
+
+    let err = super::mutation::acquire_config_lock(&dir.path().join("config.toml")).unwrap_err();
+    assert!(
+        err.to_string().contains("Failed to open lock file: "),
+        "{err}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_acquire_config_lock_fails_in_a_read_only_folder() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    if !permissions_restrict_reads(dir.path()) {
+        return;
+    }
+    let folder = dir.path().join("read-only");
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let result = super::mutation::acquire_config_lock(&folder.join("config.toml"));
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let err = result.unwrap_err();
+    assert!(
+        err.to_string().contains("Failed to open lock file: "),
+        "{err}"
+    );
 }

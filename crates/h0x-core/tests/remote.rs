@@ -715,7 +715,6 @@ fn attaching_to_a_terminal_on_another_machine() {
     let (rohan, s) = with_rohan();
     let t = run(&s, &["--on", "rohan", "sh", "-c", "echo ready; read l; echo got-$l; read l"]);
     let size = |s: &Session, t: &str| (get(s, t)["cols"].as_u64(), get(s, t)["rows"].as_u64());
-    let headless = size(&rohan, "t1");
 
     let mut v = Viewer::attach(&s, &t, 100, 30, json!({}));
     v.shows("ready");
@@ -723,7 +722,7 @@ fn attaching_to_a_terminal_on_another_machine() {
     v.typed(b"hi\r");
     v.shows("got-hi");
     drop(v);
-    wait_until("rohan's viewer gone", || size(&rohan, "t1") == headless);
+    assert_eq!(size(&rohan, "t1"), (Some(100), Some(30)), "the size stays without a viewer");
 
     let mut v = Viewer::attach(&s, &t, 80, 24, json!({}));
     v.typed(b"bye\r");
@@ -1013,4 +1012,297 @@ fn a_person_on_a_computer_that_dialed_in_still_types_into_a_plain_shell_there() 
         s.cmd().env("H0X_TERMINAL_ID", &here).args(["send", &shell, &creates("from-a-terminal")]).output().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     wait_until("the terminal's line", || rohan.root.join("from-a-terminal").exists());
+}
+
+/// Passes what two cores say over `ssh`. The file `line` says how: `trickle`, one byte after the other both ways;
+/// `drip`, five bytes a second from there; `cut`, half of what comes from there once something was asked, then nothing.
+const LINE: &str = r#"
+import os, subprocess, sys, threading, time
+how_file = sys.argv[1]
+def how():
+    try:
+        with open(how_file) as f:
+            return f.read()
+    except OSError:
+        return ""
+there = subprocess.Popen(sys.argv[2:], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+asked = threading.Event()
+def passes(source, to, back):
+    try:
+        while data := source.read1(65536):
+            while data:
+                now = how()
+                if now == "cut" and back and asked.is_set():
+                    os.remove(how_file)
+                    to.write(data[:len(data) // 2])
+                    to.flush()
+                    os._exit(1)
+                if now == "cut" and not back:
+                    asked.set()
+                pause = 0.0005 if now == "trickle" else 0.2 if now == "drip" and back else 0
+                part = data[:1] if pause else data
+                to.write(part)
+                to.flush()
+                data = data[len(part):]
+                time.sleep(pause)
+        to.close()
+    except OSError:
+        pass
+threading.Thread(target=passes, args=(sys.stdin.buffer, there.stdin, False), daemon=True).start()
+passes(there.stdout, sys.stdout.buffer, True)
+os._exit(0)
+"#;
+
+/// A core with `rohan` added over `LINE`, the file that says how it passes, and a terminal there that writes
+/// each line it gets to `<rohan>/typed`. A computer gets `timeout` seconds to answer.
+fn over_a_line(timeout: u32) -> (Session, Session, std::path::PathBuf, String) {
+    let rohan = Session::new();
+    let mut s = Session::new();
+    let (var, ssh) = fake_ssh(&s, &[("rohan", &rohan)]);
+    let (relay, how) = (s.root.join("line.py"), s.root.join("line"));
+    std::fs::write(&relay, LINE).unwrap();
+    let ssh = executable(&s, &format!("#!/bin/sh\nexec python3 {} {} {ssh} \"$@\"\n", relay.display(), how.display()));
+    s.env.extend([(var, ssh), ("H0X_CORE_RECONNECT_MS".into(), "100".into())]);
+    // A send's limit counts the time a draft may take.
+    s.env.extend(["H0X_CORE_DRAFT_MS", "H0X_CORE_QUIET_MS"].map(|k| (k.into(), "500".into())));
+    let config = s.root.join("config/h0x-core/config.toml");
+    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+    std::fs::write(config, format!("machine_timeout = {timeout}\n")).unwrap();
+    s.json(&["machine", "add", "rohan"]);
+    let body = format!("while read -r l; do echo \"$l\" >> {}; done", rohan.root.join("typed").display());
+    let t = run(&s, &["--on", "rohan", "sh", "-c", &body]);
+    wait_until("connected", || line_state(&s) == "connected");
+    (rohan, s, how, t)
+}
+
+fn line_state(s: &Session) -> Value {
+    s.json(&["machine", "ls"])["machines"][0]["state"].clone()
+}
+
+/// The lines of a file on `rohan`.
+fn lines_there(rohan: &Session, file: &str) -> Vec<String> {
+    std::fs::read_to_string(rohan.root.join(file)).unwrap_or_default().lines().map(String::from).collect()
+}
+
+/// A program that notes its start as `name` in `<rohan>/started`, then does `more`.
+fn notes_its_start(rohan: &Session, name: &str, more: &str) -> String {
+    format!("echo {name} >> {}; {more}", rohan.root.join("started").display())
+}
+
+#[test]
+fn a_line_that_trickles_byte_by_byte_answers_every_call_and_does_each_once() {
+    let (rohan, s, how, t) = over_a_line(8);
+    std::fs::write(&how, "trickle").unwrap();
+    let body = notes_its_start(&rohan, "slowly", "sleep 100");
+    let started = s.json(&["run", "--bg", "--on", "rohan", "sh", "-c", &body]);
+    assert_eq!(started["state"], "live", "{started}");
+    s.json(&["send", &t, "one line"]);
+    wait_until("it is typed there", || !lines_there(&rohan, "typed").is_empty());
+    assert!(text(&s, &t).contains("one line"));
+    assert_eq!(line_state(&s), "connected", "slow is not lost");
+    std::fs::remove_file(&how).unwrap();
+    s.json(&["send", &t, "the next line"]);
+    wait_until("the next is typed", || lines_there(&rohan, "typed").len() > 1);
+    assert_eq!(lines_there(&rohan, "typed"), ["one line", "the next line"]);
+    assert_eq!(lines_there(&rohan, "started"), ["slowly"]);
+    assert_eq!(rohan.json(&["ls", "--all"])["terminals"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn a_line_cut_in_the_middle_of_an_answer_ends_the_call_comes_back_and_does_nothing_twice() {
+    let (rohan, s, how, t) = over_a_line(8);
+    let started = notes_its_start(&rohan, "started", "sleep 100");
+    let waited = notes_its_start(&rohan, "waited", "sleep 0.3; exit 3");
+    for (args, rides_it_out) in [
+        (vec!["--json", "run", "--bg", "--on", "rohan", "sh", "-c", &started], false),
+        (vec!["--json", "send", &t, "typed"], false),
+        (vec!["run", "--on", "rohan", "sh", "-c", &waited], true),
+    ] {
+        std::fs::write(&how, "cut").unwrap();
+        let start = std::time::Instant::now();
+        let out = s.core(&args);
+        assert!(start.elapsed() < std::time::Duration::from_secs(6), "{args:?} took {:?}", start.elapsed());
+        assert!(!how.exists(), "the line was not cut during {args:?}");
+        let error = String::from_utf8_lossy(&out.stderr);
+        if rides_it_out {
+            assert_eq!(out.status.code(), Some(3), "{error}");
+        } else {
+            assert!(out.status.success() || error.contains("lost the line"), "{args:?}: {error}");
+        }
+        wait_until("the line is back", || line_state(&s) == "connected");
+    }
+    s.json(&["send", &t, "afterwards"]);
+    wait_until("a line over the new one", || lines_there(&rohan, "typed").iter().any(|l| l == "afterwards"));
+    assert_eq!(lines_there(&rohan, "typed"), ["typed", "afterwards"]);
+    assert_eq!(lines_there(&rohan, "started"), ["started", "waited"]);
+    let list = s.json(&["ls", "--all"]);
+    assert_eq!(addresses(&list), ["rohan/t1", "rohan/t2", "rohan/t3"], "{list}");
+}
+
+#[test]
+fn a_question_over_a_line_that_only_drips_ends_within_its_limit_and_the_line_recovers() {
+    let (_rohan, s, how, t) = over_a_line(1);
+    let here = run(&s, &["sleep", "100"]);
+    std::fs::write(&how, "drip").unwrap();
+    let start = std::time::Instant::now();
+    let (_, error) = s.err(&["--json", "get", &t]);
+    assert_eq!(error["error"]["kind"], "unavailable", "{error}");
+    let list = s.json(&["ls"]);
+    assert!(start.elapsed() < std::time::Duration::from_secs(5), "took {:?}", start.elapsed());
+    assert_eq!(addresses(&list), [here.as_str()], "its own are listed all the same");
+    std::fs::remove_file(&how).unwrap();
+    wait_until("it answers again", || s.core(&["get", &t]).status.success());
+    assert_eq!(line_state(&s), "connected");
+}
+
+#[test]
+fn a_send_over_a_line_that_only_drips_ends_within_a_limit_and_is_never_typed_twice() {
+    let (rohan, s, how, t) = over_a_line(1);
+    std::fs::write(&how, "drip").unwrap();
+    let sender = {
+        let mut cmd = s.cmd();
+        cmd.args(["--json", "send", &t, "typed"]);
+        std::thread::spawn(move || cmd.output().unwrap())
+    };
+    let start = std::time::Instant::now();
+    while !sender.is_finished() && start.elapsed() < std::time::Duration::from_secs(8) {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let ended = sender.is_finished();
+    std::fs::remove_file(&how).unwrap();
+    let out = sender.join().unwrap();
+    s.json(&["send", &t, "afterwards"]);
+    wait_until("the next is typed", || lines_there(&rohan, "typed").iter().any(|l| l == "afterwards"));
+    assert_eq!(lines_there(&rohan, "typed"), ["typed", "afterwards"]);
+    assert!(ended, "nobody types there and a computer gets 1 s, yet the send waits on: {out:?}");
+}
+
+/// What a value holds, without the values. What is in front is seen a moment after a start: left out.
+fn shape(v: &Value) -> Value {
+    match v {
+        Value::Object(fields) => {
+            fields.iter().filter(|(k, _)| *k != "foreground").map(|(k, v)| (k.clone(), shape(v))).collect()
+        }
+        Value::Array(items) => items.iter().map(shape).collect(),
+        Value::String(_) => json!("text"),
+        Value::Number(_) => json!("number"),
+        Value::Bool(_) => json!("yes or no"),
+        Value::Null => json!("nothing"),
+    }
+}
+
+#[test]
+fn every_action_has_the_same_result_and_the_same_errors_here_and_on_a_connected_computer() {
+    const ID: &str = "123e4567-e89b-42d3-a456-426614174000";
+    let mut rohan = Session::new();
+    let mut s = Session::new();
+    for m in [&mut rohan, &mut s] {
+        let bin = m.root.join("fakebin");
+        std::fs::create_dir(&bin).unwrap();
+        let claude = executable(m, "#!/bin/sh\ntrap 'exit 0' INT\nwhile :; do sleep 0.05; done\n");
+        std::fs::rename(claude, bin.join("claude")).unwrap();
+        m.env.push(("PATH".into(), format!("{}:/usr/bin:/bin", bin.display())));
+        m.env.push(("SHELL".into(), "/bin/sh".into()));
+        m.env.push(("H0X_CORE_FOREGROUND_MS".into(), "30".into()));
+    }
+    s.env.push(fake_ssh(&s, &[("rohan", &rohan)]));
+    rohan.json(&["server", "start"]);
+    s.json(&["machine", "add", "rohan"]);
+    let (mut conn, mut own) = (s.connect(), rohan.connect());
+    let mut both = |method: &str, params: Value| -> Value {
+        let here = conn.call(1, method, params.clone());
+        let mut params_there = params.clone();
+        let there = if method == "terminal.sleep" {
+            own.call(1, method, params_there) // a computer's terminals are only put to sleep by itself
+        } else {
+            match params["terminal"].as_str() {
+                Some(t) => params_there["terminal"] = json!(format!("rohan/{t}")),
+                None => params_there["on"] = json!("rohan"),
+            }
+            conn.call(1, method, params_there)
+        };
+        let outcome = |r: &Value| match r["error"]["data"]["kind"].as_str() {
+            Some(kind) => json!({"refused": kind}),
+            None => shape(&r["result"]),
+        };
+        assert_eq!(outcome(&there), outcome(&here), "{method} {params}\nhere: {here}\nthere: {there}");
+        here
+    };
+    let on = |t: &str| json!({"terminal": t});
+    let keys = |t: &str, key: &str| json!({"terminal": t, "keys": [key]});
+    let send = |t: &str, text: &str| json!({"terminal": t, "text": text});
+    let label = |t: &str| json!({"terminal": t, "labels": {"a": "1"}});
+    let refused = |r: Value, kind: &str| assert_eq!(r["error"]["data"]["kind"], kind, "{r}");
+
+    let r = both("terminal.run", json!({"argv": ["/bin/sh", "-i"], "keep": true, "name": "box"}));
+    assert_eq!(r["result"]["address"], "t1", "{r}");
+    refused(both("terminal.run", json!({"argv": ["/nonexistent/program"]})), "spawn_failed");
+    refused(both("terminal.run", json!({"argv": "not a list"})), "invalid_params");
+    refused(both("terminal.run", json!({"argv": ["sleep", "100"], "name": "box"})), "name_taken");
+    both("terminal.read", json!({"terminal": "t1", "lines": 10}));
+    both("terminal.label", label("t1"));
+    refused(both("terminal.label", json!({"terminal": "t1", "labels": 5})), "invalid_params");
+    both("terminal.send", send("t1", "echo here"));
+    both("terminal.keys", keys("t1", "enter"));
+    refused(both("terminal.keys", keys("t1", "no-such-key")), "invalid_params");
+    refused(both("terminal.restart_agent", on("t1")), "no_agent");
+
+    for t in ["t1", "rohan/t1"] {
+        let mut viewer = Viewer::attach(&s, t, 91, 29, json!({}));
+        let size = |cols: u64, rows: u64| {
+            wait_until("its size", || {
+                let r = get(&s, t);
+                (r["cols"].as_u64(), r["rows"].as_u64()) == (Some(cols), Some(rows))
+            })
+        };
+        size(91, 29);
+        viewer.conn.send(viewer.channel, h0x_core::wire::RESIZE, &[90, 0, 20, 0]);
+        size(90, 20);
+    }
+
+    let recorded = |m: &Session| {
+        let raw = std::fs::read_to_string(m.root.join("state/h0x-core/test/terminals.json")).unwrap_or_default();
+        serde_json::from_str::<Value>(&raw).unwrap_or_default()["terminals"]["1"]["agent"]["id"] == ID
+    };
+    for m in [&s, &rohan] {
+        m.json(&["send", "t1", &format!("{} --session-id {ID}", m.root.join("fakebin/claude").display())]);
+        wait_until("the agent is recorded", || recorded(m));
+    }
+    let r = both("terminal.restart_agent", on("t1"));
+    assert_eq!(r["result"], json!({"agent": "claude", "session": ID}), "{r}");
+    wait_until("both run again", || recorded(&s) && recorded(&rohan));
+    let r = both("terminal.sleep", json!({"terminals": ["t1"]}));
+    assert_eq!(r["result"], json!({"slept": ["t1"], "left": []}), "{r}");
+    refused(both("terminal.send", send("t1", "echo no")), "asleep");
+    refused(both("terminal.keys", keys("t1", "enter")), "asleep");
+    both("terminal.restart_agent", on("t1"));
+    both("terminal.read", on("t1"));
+    assert!(both("terminal.wake", on("t1"))["result"]["pid"].is_number());
+    both("terminal.wake", on("t1"));
+    assert!(both("terminal.rm", on("t1"))["error"].is_object(), "it still runs");
+    assert_eq!(both("terminal.kill", on("t1"))["result"]["state"], "finished");
+    both("terminal.kill", on("t1"));
+    both("terminal.label", label("t1"));
+    for (method, params) in [
+        ("terminal.send", send("t1", "echo no")),
+        ("terminal.keys", keys("t1", "enter")),
+        ("terminal.wake", on("t1")),
+        ("terminal.restart_agent", on("t1")),
+    ] {
+        assert!(both(method, params)["error"].is_object(), "{method} on one that has finished");
+    }
+    both("terminal.rm", on("t1"));
+    for (method, params) in [
+        ("terminal.get", on("t1")),
+        ("terminal.read", on("t1")),
+        ("terminal.send", send("t1", "echo no")),
+        ("terminal.keys", keys("t1", "enter")),
+        ("terminal.label", label("t1")),
+        ("terminal.wake", on("t1")),
+        ("terminal.restart_agent", on("t1")),
+        ("terminal.kill", on("t1")),
+        ("terminal.rm", on("t1")),
+    ] {
+        refused(both(method, params), "not_found");
+    }
 }

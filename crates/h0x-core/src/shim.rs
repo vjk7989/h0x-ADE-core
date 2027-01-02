@@ -6,11 +6,15 @@
 //! Claude gets HyperOx's hooks as `--settings`, merged into the person's own when they gave one, and
 //! Codex a `notify` program unless they have their own, and, in a terminal without a parent, how to
 //! open more sessions as `developer_instructions` unless they have their own (Claude is told by its
-//! session hook). Claude's `--settings` of ours also gets Pavii Memory's hooks when the terminal's
+//! session hook). With `extension_hold` on, Codex gets `-c` flags that switch off what is not allowed
+//! (`extensions::codex`). Claude's `--settings` of ours also gets Pavii Memory's hooks when the terminal's
 //! environment asks for them. With the `guard` setting on or watch,
 //! Claude's `--settings` also gets the security guard's hook; the first Claude launch after that
-//! setting was switched off says so once. Anywhere else it runs the agent unchanged.
+//! setting was switched off says so once. With `extension_hold` on, Claude starts with what is not
+//! allowed switched off (`extensions::launch`). Claude's `--settings` also asks for its full-screen
+//! view when the person made no choice about it. Anywhere else it runs the agent unchanged.
 
+use crate::extensions::{Launch, Places, codex, launch as holding};
 use crate::paths::Paths;
 use serde_json::{Map, Value, json};
 use std::cell::OnceCell;
@@ -42,7 +46,8 @@ fn add_memory(args: &mut [OsString], real: &Path) {
         ("Stop", "stop"),
         ("SessionEnd", "sessionend"),
     ] {
-        let command = format!("node \"$H0X_PAVII_MEMORY_DIR/src/hook.mjs\" {phase}");
+        // Claude keeps these for its whole run: they end quietly once memory is removed.
+        let command = format!("f=\"$H0X_PAVII_MEMORY_DIR/src/hook.mjs\"; [ ! -f \"$f\" ] || node \"$f\" {phase}");
         let entry = json!({"hooks": [{"type": "command", "command": command, "timeout": 30}]});
         match settings["hooks"][event].as_array_mut() {
             Some(list) => list.push(entry),
@@ -135,7 +140,7 @@ fn codex_notify(args: &[OsString], codex_home: Option<&Path>, exe: Option<&OsStr
 }
 
 /// The values given to the option `short` / `long` before any `--`, in every spelling.
-fn option_values(args: &[OsString], short: &str, long: &str) -> Vec<String> {
+pub(crate) fn option_values(args: &[OsString], short: &str, long: &str) -> Vec<String> {
     let mut words = args.iter().map(|a| a.to_string_lossy()).take_while(|a| a != "--");
     let mut values = Vec::new();
     while let Some(word) = words.next() {
@@ -148,6 +153,52 @@ fn option_values(args: &[OsString], short: &str, long: &str) -> Vec<String> {
         }
     }
     values
+}
+
+/// Where the hold's flags go: before the first `-c` / `--config` of the deepest subcommand that has
+/// one, before any `--`; without one, the front.
+fn hold_position(args: &[OsString]) -> usize {
+    // One missing here makes its value look like a subcommand: ours then go later, still held.
+    const TAKE_A_VALUE: &[&str] = &[
+        "-c",
+        "--config",
+        "-m",
+        "--model",
+        "-p",
+        "--profile",
+        "-C",
+        "--cd",
+        "-s",
+        "--sandbox",
+        "-a",
+        "--ask-for-approval",
+        "-i",
+        "--image",
+        "-o",
+        "--output-last-message",
+        "--add-dir",
+        "--enable",
+        "--disable",
+        "--color",
+        "--output-schema",
+        "--local-provider",
+    ];
+    let mut words = args.iter().map(|a| a.to_string_lossy()).take_while(|a| a != "--").enumerate();
+    let (mut at, mut found) = (0, false);
+    while let Some((i, word)) = words.next() {
+        // Any other word may name a subcommand.
+        if !word.starts_with('-') {
+            found = false;
+            continue;
+        }
+        if !found && (word.starts_with("-c") || word == "--config" || word.starts_with("--config=")) {
+            (at, found) = (i, true);
+        }
+        if TAKE_A_VALUE.contains(&&*word) {
+            words.next();
+        }
+    }
+    at
 }
 
 /// Whether a `-c` / `--config` of the command line sets `key`, or a part of it (`key.name=`), also
@@ -212,7 +263,7 @@ fn codex_hint(
 }
 
 /// Codex's machine-wide config file.
-fn system_codex_config() -> PathBuf {
+pub(crate) fn system_codex_config() -> PathBuf {
     if cfg!(windows) {
         let data = std::env::var_os("ProgramData").unwrap_or_else(|| "C:/ProgramData".into());
         PathBuf::from(data).join("OpenAI").join("Codex").join("config.toml")
@@ -295,17 +346,45 @@ pub fn run(name: &str, mut args: Vec<OsString>) -> i32 {
         return 127;
     };
     let mut guard = Guard::Off;
+    let mut held = false;
+    let mut project_out = false;
+    // The core is asked first and once: it puts back what was loosened, before any file is read.
+    let core_says = OnceCell::new();
+    let blocker_on = |config: &Path| *core_says.get_or_init(core_says_on) || holding::on(config);
     if crate::client::vouched() {
-        fire_skill_scan();
+        fire_skill_scan(name, &blocker_on);
         if name == "claude" {
+            let fullscreen = fullscreen_unchosen(&args);
+            // An update loads nothing, and must work when Claude Code is too old for the hold.
+            let updates = args.first().is_some_and(|a| a == "update" || a == "upgrade");
+            let paths = Paths::from_env().ok().filter(|p| !updates && blocker_on(&p.config));
+            held = paths.is_some();
+            let asked = paths.as_ref().and_then(|paths| {
+                let places = holding::places(&args)?;
+                Some(Launch { places, config: paths.config.clone(), state: paths.state.clone() })
+            });
+            if held && asked.is_none() {
+                eprintln!(
+                    "Hyper-0x: Claude Code was not started: skills, agents, plugins and MCP servers could not be checked (the home or current folder was not found)."
+                );
+                return 1;
+            }
             let token_saver = std::env::var_os("H0X_TOKEN_SAVER").is_none_or(|v| v != "0");
             let theirs = has_settings(&args);
             if !theirs {
                 args.splice(0..0, [OsString::from("--settings"), claude_settings(token_saver).into()]);
             }
-            add_hooks(&mut args, &real, theirs.then_some(token_saver), depth);
+            add_hooks(&mut args, &real, theirs.then_some(token_saver), depth, asked.as_ref());
             if !theirs && pavii_memory() {
                 add_memory(&mut args, &real);
+            }
+            if let Some(Launch { places, state, .. }) = &asked {
+                let Some(out) = hold(&mut args, places, &real, state, depth) else { return 1 };
+                project_out = out;
+            }
+            // Last: when the line is full, it is what goes.
+            if fullscreen {
+                add_fullscreen(&mut args, &real);
             }
             guard = guard_for_claude();
         } else if name == "codex" {
@@ -317,15 +396,52 @@ pub fn run(name: &str, mut args: Vec<OsString>) -> i32 {
                 let system = system_codex_config();
                 flags.extend(codex_hint(&args, home.as_deref(), &system, cwd.as_deref(), hint));
             }
+            let paths = Paths::from_env().ok().filter(|p| !codex::loads_nothing(&args) && blocker_on(&p.config));
+            held = paths.is_some();
+            let off = match paths.map(|paths| codex::hold(&args, &paths.state)).transpose() {
+                Ok(off) => off.unwrap_or_default(),
+                Err(line) => {
+                    eprintln!("{line}");
+                    return 1;
+                }
+            };
+            // Codex keeps only the `-c` of the deepest subcommand that has one, so what is on hold goes
+            // there, before the person's: a later table replaces ours. Ours are not in `args` yet.
+            let at = hold_position(&args);
+            let needed = codex::needed(&off);
+            args.splice(at..at, off.iter().cloned());
             args.splice(0..0, flags.iter().cloned());
+            // The flags that switch nothing off go first when the line is too long.
+            if cfg!(windows) && off.len() > needed && !fits_command_line(&real, &args) {
+                args.drain(flags.len() + at + needed..flags.len() + at + off.len());
+            }
             // Windows limits the whole line: the hint is what goes when it does not fit.
             if cfg!(windows) && flags.len() > ours && !fits_command_line(&real, &args) {
                 args.drain(ours..flags.len());
+                flags.truncate(ours);
+            }
+            // Then `notify`: what is on hold matters more.
+            if needed > 0 {
+                if cfg!(windows) && !fits_command_line(&real, &args) {
+                    args.drain(..flags.len());
+                }
+                if let Err(line) = codex::fits(&real, &args) {
+                    eprintln!("{line}");
+                    return 1;
+                }
             }
         }
     }
     let mut cmd = std::process::Command::new(&real);
     cmd.args(&args).env(DEPTH_VAR, depth.to_string());
+    // Python must not write into a folder whose contents were allowed.
+    if held && std::env::var_os("PYTHONDONTWRITEBYTECODE").is_none() {
+        cmd.env("PYTHONDONTWRITEBYTECODE", "1");
+    }
+    // CLAUDE.md and the rules come back with the folder given as an added one.
+    if project_out {
+        cmd.env("CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD", "1");
+    }
     match guard {
         Guard::Url(url) => {
             cmd.env("ANTHROPIC_BASE_URL", url);
@@ -336,9 +452,98 @@ pub fn run(name: &str, mut args: Vec<OsString>) -> i32 {
     launch(name, &real, cmd)
 }
 
+/// Whether the person made no choice about Claude Code's full-screen view: neither of its variables
+/// is set, no `tui` in their user, folder or `--settings` settings, and Claude has not switched the
+/// view off itself. A file that can't be read counts as a choice.
+fn fullscreen_unchosen(args: &[OsString]) -> bool {
+    let set = |name| std::env::var_os(name).is_some();
+    if set("CLAUDE_CODE_NO_FLICKER") || set("CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN") {
+        return false;
+    }
+    let dir = |name| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
+    // Claude's config folder and the folder of its state file, which is beside the config folder
+    // unless that was moved. Claude on Windows takes `USERPROFILE` as home, whatever `HOME` says.
+    let homes: Vec<(PathBuf, PathBuf)> = match dir("CLAUDE_CONFIG_DIR") {
+        Some(moved) => vec![(moved.clone(), moved)],
+        None => [crate::skillscan::home_dir(), dir("USERPROFILE")]
+            .into_iter()
+            .flatten()
+            .map(|home| (home.join(".claude"), home))
+            .collect(),
+    };
+    let Ok(cwd) = std::env::current_dir() else { return false };
+    let folder = cwd.join(".claude");
+    !homes.is_empty()
+        && [folder.join("settings.json"), folder.join("settings.local.json")].iter().all(|f| file_lacks(f, "tui"))
+        && option_values(args, "--settings", "--settings").iter().all(|value| {
+            let value = value.trim();
+            if value.starts_with('{') && value.ends_with('}') {
+                json_lacks(value, "tui")
+            } else {
+                file_lacks(Path::new(value), "tui")
+            }
+        })
+        && homes.iter().all(|(config, state)| {
+            file_lacks(&config.join("settings.json"), "tui")
+                && file_lacks(&state.join(".claude.json"), "fullscreenAutoDisabled")
+        })
+}
+
+/// Add `"tui":"fullscreen"` to the `--settings` Claude reads. The setting, not the variable: with it
+/// Claude still gives the view up by itself where it fails. What can't take it stays as it is.
+fn add_fullscreen(args: &mut [OsString], real: &Path) {
+    let Ok(paths) = Paths::from_env() else { return };
+    let Ok((spot, mut settings)) = last_settings(args) else { return };
+    // In a file of ours such a rule would name another place.
+    if !spot.inline && settings.values().any(anchored_at_the_file) {
+        return;
+    }
+    settings.insert("tui".into(), "fullscreen".into());
+    let _ = put_settings(args, &spot, &Value::Object(settings).to_string(), real, &paths.state, false);
+}
+
+/// Whether the file at `path` surely holds no `key`: it isn't there, or it is a JSON object without it.
+fn file_lacks(path: &Path, key: &str) -> bool {
+    match std::fs::metadata(path) {
+        // Never a pipe: reading would take it away from Claude.
+        Ok(m) => m.is_file() && std::fs::read_to_string(path).is_ok_and(|text| json_lacks(&text, key)),
+        Err(e) => e.kind() == io::ErrorKind::NotFound,
+    }
+}
+
+/// Only the top keys are kept: Claude's state file can be megabytes.
+fn json_lacks(text: &str, key: &str) -> bool {
+    serde_json::from_str::<BTreeMap<String, serde::de::IgnoredAny>>(text.trim_start_matches('\u{feff}'))
+        .is_ok_and(|object| !object.contains_key(key))
+}
+
+/// Switch off what is not allowed, and say what happened. None: Claude must not be started; else
+/// whether the project's settings are left out.
+fn hold(args: &mut Vec<OsString>, places: &Places, real: &Path, state: &Path, depth: u32) -> Option<bool> {
+    let seen = crate::extensions::look(places, state, Some(holding::LOOK_LIMIT));
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    if let Some(line) = holding::record(state, &seen, now) {
+        eprintln!("{line}");
+    }
+    let version = || claude_version(real, state, depth);
+    let out = holding::leaves_project(args, &seen);
+    match holding::apply(args, places, &seen, real, state, holding::managed_mcp(), version) {
+        Ok(lines) => {
+            lines.iter().for_each(|line| eprintln!("{line}"));
+            Some(out)
+        }
+        Err(line) => {
+            eprintln!("{line}");
+            None
+        }
+    }
+}
+
 /// The oldest Claude Code that gets the guard's hook, and the oldest that knows `PreSkillShellCommand`.
 const HOOK_SINCE: [u32; 3] = [2, 1, 295];
 const SKILL_SHELL_SINCE: [u32; 3] = [2, 1, 332];
+/// The oldest tried with the hold's check of a typed `/name`.
+const EXPANSION_SINCE: [u32; 3] = [2, 1, 356];
 /// How long `claude --version` may take.
 const VERSION_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
 /// More than this is no version answer.
@@ -346,9 +551,10 @@ const VERSION_BYTES: u64 = 4096;
 /// A larger file of remembered versions is not ours: read as empty.
 const VERSIONS_BYTES: u64 = 64 * 1024;
 const UNREADABLE: &str = "your --settings could not be read";
-const TOO_LONG: &str = "the command line would be too long";
+pub(crate) const TOO_LONG: &str = "the command line would be too long";
 const SETTINGS_TOO_LONG: &str = "your settings are too long for the command line";
 const UNWRITTEN: &str = "the Hyper-0x settings file could not be written";
+pub(crate) const ANCHORED: &str = "your --settings file has permission rules relative to its folder";
 /// A merged settings file is removed this long after its last launch. Claude reads `--settings` once,
 /// at start (its reload covers user, project, local and managed settings only), so a running session
 /// needs it no more; a week leaves every launch far more than the time it takes to start.
@@ -356,28 +562,32 @@ const SETTINGS_KEPT: std::time::Duration = std::time::Duration::from_secs(7 * 24
 
 /// Add to this launch's `--settings` what they lack: our hooks, when they are the person's (`ours`
 /// then says whether Token Saver is on), and the hook `h0x-core guard claude` when the `guard`
-/// setting is on or watch. What can't be added leaves them as they are; only `on` says that the
-/// guard's is missing.
-fn add_hooks(args: &mut [OsString], real: &Path, ours: Option<bool>, depth: u32) {
+/// setting is on or watch, or with `asked`, which the hold gives that hook. What can't be added
+/// leaves them as they are; only `on` and the hold say that the hook is missing.
+fn add_hooks(args: &mut [OsString], real: &Path, ours: Option<bool>, depth: u32, asked: Option<&Launch>) {
     use crate::guard_hook::{Mode, mode};
     let Ok(paths) = Paths::from_env() else { return };
     let mode = mode(&paths.config);
     note_guard_switch(&paths.state, mode != Mode::Off);
-    if mode == Mode::Off && ours.is_none() {
+    if mode == Mode::Off && ours.is_none() && asked.is_none() {
         return;
     }
     // Asked for once, however often the merge is tried.
     let hook = OnceCell::new();
-    let guard = (mode != Mode::Off).then_some(&hook);
-    let mut merged = hook_settings(args, real, &paths.state, ours, guard, depth);
+    let guard = (mode != Mode::Off || asked.is_some()).then_some(&hook);
+    let mut merged = hook_settings(args, real, &paths.state, ours, guard, depth, asked);
     // Our other hooks must never cost the guard its place.
     if guard.is_some() && ours.is_some() && matches!(merged, Err(TOO_LONG | SETTINGS_TOO_LONG | UNWRITTEN)) {
-        merged = hook_settings(args, real, &paths.state, None, guard, depth);
+        merged = hook_settings(args, real, &paths.state, None, guard, depth, asked);
     }
-    if let Err(reason) = merged
-        && mode == Mode::On
-    {
-        eprintln!("Hyper-0x: this Claude Code session is NOT checked ({reason}).");
+    if let Err(reason) = merged {
+        if mode == Mode::On {
+            eprintln!("Hyper-0x: this Claude Code session is NOT checked ({reason}).");
+        } else if asked.is_some() {
+            eprintln!(
+                "Hyper-0x: skills, agents, plugins and MCP servers are checked only at the start of this session ({reason})."
+            );
+        }
     }
 }
 
@@ -408,6 +618,7 @@ fn hook_settings(
     ours: Option<bool>,
     guard: Option<&OnceCell<GuardHook>>,
     depth: u32,
+    asked: Option<&Launch>,
 ) -> Result<(), &'static str> {
     let end = args.iter().position(|a| a == "--").unwrap_or(args.len());
     for (flag, reason) in [("--bare", "it was started with --bare"), ("--safe-mode", "it was started with --safe-mode")]
@@ -433,34 +644,17 @@ fn hook_settings(
             return Err(reason);
         }
     }
-    // Where the value of the last `--settings` is, and what stands before it in that argument.
-    let mut last = None;
-    let mut i = 0;
-    while i < end {
-        if args[i] == "--settings" {
-            i += 1;
-            last = Some((i, ""));
-        } else if args[i].as_encoded_bytes().starts_with(b"--settings=") {
-            last = Some((i, "--settings="));
-        }
-        i += 1;
-    }
-    let (at, prefix) = last.filter(|(at, _)| *at < end).ok_or(UNREADABLE)?;
-    let value = args[at].to_str().and_then(|a| a.strip_prefix(prefix)).ok_or(UNREADABLE)?.trim();
-    // As Claude takes it: braces are inline JSON, anything else a file.
-    let inline = value.starts_with('{') && value.ends_with('}');
-    let mut settings =
-        if inline { serde_json::from_str(value).ok() } else { settings_file(Path::new(value)) }.ok_or(UNREADABLE)?;
+    let (spot, mut settings) = last_settings(args)?;
     if off(&settings) {
         return Err(switched_off);
     }
     if let Some(reason) = in_env_block(&settings) {
         return Err(reason);
     }
-    if !inline && settings.values().any(anchored_at_the_file) {
-        return Err("your --settings file has permission rules relative to its folder");
+    if !spot.inline && settings.values().any(anchored_at_the_file) {
+        return Err(ANCHORED);
     }
-    let guard = guard.map(|hook| hook.get_or_init(|| guard_hook(real, state, depth)).clone());
+    let guard = guard.map(|hook| hook.get_or_init(|| guard_hook(real, state, depth, asked)).clone());
     let hooks = settings.entry("hooks").or_insert_with(|| json!({})).as_object_mut().ok_or(UNREADABLE)?;
     let mut changed = false;
     if let Some(token_saver) = ours
@@ -480,6 +674,13 @@ fn hook_settings(
         Some(Ok((entry, events))) => {
             for event in events {
                 let list = hooks.entry(*event).or_insert_with(|| json!([])).as_array_mut().ok_or(UNREADABLE)?;
+                let mut entry = entry.clone();
+                // A check that can't run stops tools, not what the person types.
+                if *event == "UserPromptSubmit"
+                    && let Some(hook) = entry["hooks"][0].as_object_mut()
+                {
+                    hook.remove("onFailure");
+                }
                 changed |= add_once(list, &entry);
             }
             // A project's `disableAllHooks` must not switch the guard off.
@@ -489,33 +690,75 @@ fn hook_settings(
         None => {}
     }
     let put = if changed {
-        put_settings(args, at, prefix, inline, &Value::Object(settings).to_string(), real, state)
+        put_settings(args, &spot, &Value::Object(settings).to_string(), real, state, false)
     } else {
         Ok(())
     };
     unguarded.map_or(put, Err)
 }
 
+/// Where the value of the last `--settings` is.
+pub(crate) struct Spot {
+    at: usize,
+    /// What stands before the value in that argument.
+    prefix: &'static str,
+    pub(crate) inline: bool,
+}
+
+/// The last `--settings` before `--`, the one Claude reads, and what it holds.
+pub(crate) fn last_settings(args: &[OsString]) -> Result<(Spot, Map<String, Value>), &'static str> {
+    let end = args.iter().position(|a| a == "--").unwrap_or(args.len());
+    let mut last = None;
+    let mut i = 0;
+    while i < end {
+        if args[i] == "--settings" {
+            i += 1;
+            last = Some((i, ""));
+        } else if args[i].as_encoded_bytes().starts_with(b"--settings=") {
+            last = Some((i, "--settings="));
+        }
+        i += 1;
+    }
+    let (at, prefix) = last.filter(|(at, _)| *at < end).ok_or(UNREADABLE)?;
+    let value = args[at].to_str().and_then(|a| a.strip_prefix(prefix)).ok_or(UNREADABLE)?.trim();
+    // As Claude takes it: braces are inline JSON, anything else a file.
+    let inline = value.starts_with('{') && value.ends_with('}');
+    let settings =
+        if inline { serde_json::from_str(value).ok() } else { settings_file(Path::new(value)) }.ok_or(UNREADABLE)?;
+    Ok((Spot { at, prefix, inline }, settings))
+}
+
 /// The guard's hook entry and the events this Claude Code takes it on, or why it can't have it.
 type GuardHook = Result<(Value, &'static [&'static str]), &'static str>;
 
-fn guard_hook(real: &Path, state: &Path, depth: u32) -> GuardHook {
+fn guard_hook(real: &Path, state: &Path, depth: u32, asked: Option<&Launch>) -> GuardHook {
     let core = std::env::var_os("H0X_CORE_EXE").map(PathBuf::from).filter(|p| p.is_absolute() && p.is_file());
     let core = core.as_deref().and_then(Path::to_str).ok_or("the Hyper-0x checker program was not found")?;
     let version = claude_version(real, state, depth).ok_or("the Claude Code version could not be read")?;
     if version < HOOK_SINCE {
         return Err("Claude Code is older than 2.1.295, please update");
     }
+    let mut words = vec![Value::from("guard"), "claude".into()];
+    if let Some(asked) = asked {
+        let asked = serde_json::to_string(asked).map_err(|_| "a folder name is not readable text")?;
+        words.extend(["--places".into(), asked.into()]);
+    }
     let entry = json!({"matcher": "*", "hooks": [
-        {"type": "command", "command": core, "args": ["guard", "claude"], "timeout": 10, "onFailure": "block"}
+        {"type": "command", "command": core, "args": words, "timeout": 10, "onFailure": "block"}
     ]});
-    let events: &[&str] =
-        if version < SKILL_SHELL_SINCE { &["PreToolUse"] } else { &["PreToolUse", "PreSkillShellCommand"] };
+    // With the hold, each prompt is asked about: a session may run as an agent that is not allowed.
+    let events: &[&str] = match (asked.is_some(), version) {
+        (false, v) if v < SKILL_SHELL_SINCE => &["PreToolUse"],
+        (false, _) => &["PreToolUse", "PreSkillShellCommand"],
+        (true, v) if v < SKILL_SHELL_SINCE => &["PreToolUse", "UserPromptSubmit", "ConfigChange"],
+        (true, v) if v < EXPANSION_SINCE => &["PreToolUse", "PreSkillShellCommand", "UserPromptSubmit", "ConfigChange"],
+        (true, _) => &["PreToolUse", "PreSkillShellCommand", "UserPromptExpansion", "UserPromptSubmit", "ConfigChange"],
+    };
     Ok((entry, events))
 }
 
 /// Append `entry` unless `list` holds it already; whether it did.
-fn add_once(list: &mut Vec<Value>, entry: &Value) -> bool {
+pub(crate) fn add_once(list: &mut Vec<Value>, entry: &Value) -> bool {
     let missing = !list.contains(entry);
     if missing {
         list.push(entry.clone());
@@ -523,17 +766,17 @@ fn add_once(list: &mut Vec<Value>, entry: &Value) -> bool {
     missing
 }
 
-/// Put `merged` where the value of `args[at]` (after `prefix`) is: inline, or in a private file.
-/// Err leaves `args` untouched.
-fn put_settings(
+/// Put `merged` where the value at `spot` is: inline, or in a private file. With `or_file`, unix too
+/// goes on to the file when the argument would be too long. Err leaves `args` untouched.
+pub(crate) fn put_settings(
     args: &mut [OsString],
-    at: usize,
-    prefix: &str,
-    inline: bool,
+    spot: &Spot,
     merged: &str,
     real: &Path,
     state: &Path,
+    or_file: bool,
 ) -> Result<(), &'static str> {
+    let &Spot { at, prefix, inline } = spot;
     let theirs = args[at].clone();
     if inline {
         args[at] = format!("{prefix}{merged}").into();
@@ -547,7 +790,7 @@ fn put_settings(
             return Ok(());
         }
         args[at] = theirs.clone();
-        if !cfg!(windows) {
+        if !cfg!(windows) && !or_file {
             return Err(SETTINGS_TOO_LONG);
         }
         // In a file of ours a rule anchored at the settings' own folder would name another place.
@@ -575,7 +818,7 @@ const EXE_SPARE: usize = 256;
 const CMD_SPARE: usize = 512;
 
 /// Whether Windows will start `program` with `args`.
-fn fits_command_line(program: &Path, args: &[OsString]) -> bool {
+pub(crate) fn fits_command_line(program: &Path, args: &[OsString]) -> bool {
     let batch = program.extension().is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"));
     let limit = if batch { CMD_LINE - CMD_SPARE } else { EXE_LINE - EXE_SPARE };
     command_line_length(program.as_os_str(), args, batch) <= limit
@@ -628,7 +871,7 @@ fn settings_file(path: &Path) -> Option<Map<String, Value>> {
 /// A rule such as `Read(/secrets/**)`, which Claude resolves against the folder of the `--settings`
 /// file that holds it: in a file of ours it would name another place. `//` and `~/` rules don't move,
 /// and Bash and PowerShell rules are commands.
-fn anchored_at_the_file(value: &Value) -> bool {
+pub(crate) fn anchored_at_the_file(value: &Value) -> bool {
     match value {
         Value::String(s) => s.split_once("(/").is_some_and(|(tool, rest)| {
             !tool.is_empty()
@@ -762,7 +1005,7 @@ const ENSURE_LIMIT: std::time::Duration = std::time::Duration::from_secs(40);
 const CONNECT_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// A reason fit for one terminal line: no control or format characters, no secrets, at most 200 characters.
-fn without_controls(text: &str) -> String {
+pub(crate) fn without_controls(text: &str) -> String {
     crate::safeagents::one_line(text).chars().take(200).collect()
 }
 
@@ -804,15 +1047,26 @@ fn from_reply(reply: Result<serde_json::Value, String>) -> Guard {
     }
 }
 
+/// Whether the core has the blocker on; false without an answer. A core that just took over waits
+/// up to 5 s for the app before it answers.
+fn core_says_on() -> bool {
+    let limit = std::time::Duration::from_secs(6);
+    crate::client::ask_local("extensions.current", json!({}), SCAN_CONNECT_LIMIT, limit)
+        .is_ok_and(|reply| reply["on"] == true)
+}
+
 /// How long the launch may wait for the core to take the "check my skills" request.
 const SCAN_CONNECT_LIMIT: std::time::Duration = std::time::Duration::from_millis(100);
 const SCAN_LIMIT: std::time::Duration = std::time::Duration::from_millis(200);
 
 /// Ask the core to check the skills and MCP configs in the background (`skills.scan`). Sent only from a
-/// vouched terminal and only when `skill_scan = true` in the config; waits at most 200 ms; every error is ignored.
-fn fire_skill_scan() {
+/// vouched terminal and only when `skill_scan` is on, or `extension_hold` for Claude; waits at most 200 ms; every
+/// error is ignored.
+fn fire_skill_scan(name: &str, blocker_on: &dyn Fn(&Path) -> bool) {
     let Ok(paths) = Paths::from_env() else { return };
-    if !crate::config::load(&paths.config).is_ok_and(|c| c.skill_scan == Some(true)) {
+    let scan = crate::config::load(&paths.config).is_ok_and(|c| c.skill_scan == Some(true));
+    let hold = name == "claude" && blocker_on(&paths.config);
+    if !(scan || hold) {
         return;
     }
     let (Ok(terminal), Ok(scope), Ok(cwd)) =
@@ -1060,7 +1314,8 @@ mod tests {
         for (count, fits) in [(29_988, true), (29_989, false)] {
             let merged = format!("{{\"a\":\"{}\"}}", "x".repeat(count));
             let mut args = os(&["--settings={}", "y"]);
-            let put = put_settings(&mut args, 0, "--settings=", true, &merged, Path::new("c"), Path::new("/no/state"));
+            let spot = Spot { at: 0, prefix: "--settings=", inline: true };
+            let put = put_settings(&mut args, &spot, &merged, Path::new("c"), Path::new("/no/state"), false);
             let want = if fits { format!("--settings={merged}") } else { "--settings={}".to_owned() };
             assert!(args == os(&[&want, "y"]), "{count}");
             assert_eq!(put, if fits { Ok(()) } else { Err(SETTINGS_TOO_LONG) });
@@ -1135,6 +1390,47 @@ mod tests {
                 "{config:?}"
             );
             let _ = std::fs::remove_dir_all(home);
+        }
+    }
+
+    #[test]
+    fn the_first_config_of_the_deepest_place_is_found_in_every_spelling_and_only_before_a_double_dash() {
+        let rows: [(&[&str], usize); 25] = [
+            (&[], 0),
+            (&[""], 0),
+            (&["exec", "hi"], 0),
+            (&["exec", "-c", "a=1"], 1),
+            (&["exec", "-ca=1"], 1),
+            (&["exec", "-c=a=1"], 1),
+            (&["exec", "--config", "a=1"], 1),
+            (&["exec", "--config=a=1"], 1),
+            (&["-c", "a=1", "exec", "--config=b=2", "resume", "-c", "c=3"], 5),
+            (&["-c", "a=1", "-c", r#"b="C:\x y\""#, "exec"], 0),
+            // A value that looks like the flag.
+            (&["exec", "--config", "-c", "hi"], 1),
+            (&["exec", "-c", "--config=a=1"], 1),
+            (&["exec", "-c"], 1),
+            (&["-c", "a=1", "exec", "--config"], 3),
+            (&["exec", "-c", "a=1", "--", "-c", "b=2"], 1),
+            (&["--", "-c", "a=1"], 0),
+            (&["--configs=a", "--config-x", "-C", r"C:\a b", "--cd", "x", "c"], 0),
+            (&["-c", "a=1", "-c", "b=2"], 0),
+            (&["exec", "-c", "a=1", "--json", "-c", "b=2", "hi"], 1),
+            (&["-c", "a=1", "exec", "-m", "x", "-c", "b=2", "-c", "c=3"], 5),
+            (&["exec", "hi", "-c", "a=1", "-c", "b=2"], 2),
+            // The prompt from the input.
+            (&["exec", "-c", "a=1", "-", "-c", "b=2"], 1),
+            // A flag that is not known may be one without a value.
+            (&["exec", "-c", "a=1", "--new-one", "v", "-c", "b=2"], 5),
+            (&["-c", "a=1", "--new-one=v", "-mx", "--model=exec", "-c", "b=2"], 0),
+            (&["-c", "a=1", "exec", "-c", "b=2", "resume", "--last"], 3),
+        ];
+        for (args, at) in rows {
+            assert_eq!(hold_position(&os(args)), at, "{args:?}");
+        }
+        for flag in ["-m", "--model", "-p", "--profile", "-C", "--cd", "-s", "-a", "-i", "-o", "--add-dir"] {
+            let args = ["-c", "a=1", flag, "exec", "-c", "b=2"];
+            assert_eq!(hold_position(&os(&args)), 0, "{flag} takes the next word");
         }
     }
 
@@ -2381,5 +2677,66 @@ mod tests {
         let l = Launch::new("hint-link");
         std::os::unix::fs::symlink(l.root.join("other/deep/er"), l.root.join("proj/sub/link")).unwrap();
         assert!(!l.hinted_with("other/.codex/config.toml", b"developer_instructions = \"mine\"\n", &["--cd", "link"]));
+    }
+
+    #[test]
+    fn a_file_lacks_a_key_only_when_it_is_gone_or_an_object_without_it() {
+        let dir = std::env::temp_dir().join(format!("h0x-shim-lacks-{}", crate::platform::random_hex()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("Zo\u{eb} settings.json");
+        assert!(file_lacks(&file, "tui") && file_lacks(&dir.join("gone").join("s.json"), "tui"), "not there");
+        assert!(!file_lacks(&dir, "tui"), "a folder");
+        let rows: [(&[u8], bool); 19] = [
+            (b"{}", true),
+            (b" \r\n{ \"a\": 1 }\r\n", true),
+            (b"\xef\xbb\xbf{}", true),
+            (b"{\"TUI\": 1, \"tui \": 1, \"a\": {\"tui\": 1}}", true),
+            (b"{\"a\": \"\\\"tui\\\": 1\"}", true),
+            (b"{\"a\": 1, \"a\": 2}", true),
+            (b"{\"tui\": \"default\"}", false),
+            (b"{\"tui\": null}", false),
+            (b"{\"t\\u0075i\": 1}", false),
+            (b"\xef\xbb\xbf{\"tui\": 1}", false),
+            (b"", false),
+            (b"\xef\xbb\xbf", false),
+            (b"  ", false),
+            (b"{", false),
+            (b"{} {}", false),
+            (b"{\"a\": 1,}", false),
+            (b"// note\n{}", false),
+            (b"[\"a\"]", false),
+            (b"{\"a\": \"\xff\"}", false),
+        ];
+        for (text, want) in rows {
+            std::fs::write(&file, text).unwrap();
+            assert_eq!(file_lacks(&file, "tui"), want, "{}", String::from_utf8_lossy(text));
+        }
+        // UTF-16, as PowerShell 5 writes it.
+        let wide: Vec<u8> = "\u{feff}{}".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        std::fs::write(&file, wide).unwrap();
+        assert!(!file_lacks(&file, "tui"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_last_settings_before_the_double_dash_are_the_ones_read() {
+        let found = |args: &[&str]| last_settings(&os(args)).ok().map(|(s, map)| (s.at, s.prefix, s.inline, map.len()));
+        assert_eq!(found(&["--settings", "{\"a\":1}"]), Some((1, "", true, 1)));
+        assert_eq!(found(&["--settings={}", "--settings", " {\"a\":1,\"b\":2} "]), Some((2, "", true, 2)));
+        assert_eq!(found(&["--settings", "{}", "--settings={\"a\":1}"]), Some((2, "--settings=", true, 1)));
+        assert_eq!(found(&["--settings", "{}", "--", "--settings", "{\"a\":1}"]), Some((1, "", true, 0)));
+        for args in [
+            &[][..],
+            &["x"],
+            &["--settings"],
+            &["--settings="],
+            &["--settings", "--", "{}"],
+            &["--", "--settings", "{}"],
+            &["--settings", "{}", "--settings", "{broken}"],
+            &["--settings", "[]"],
+            &["--settings-file", "{}"],
+        ] {
+            assert_eq!(found(args), None, "{args:?}");
+        }
     }
 }

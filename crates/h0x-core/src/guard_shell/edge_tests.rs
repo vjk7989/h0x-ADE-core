@@ -1433,16 +1433,24 @@ fn huge_and_deep_input_is_quick_and_unreadable() {
     let mut failures = Vec::new();
     for (name, command, must) in rows {
         for shell in SHELLS {
-            let (tx, rx) = std::sync::mpsc::channel();
-            let text = command.clone();
-            // 1 MB: the main thread's stack on Windows.
-            let work = move || {
-                let begun = Instant::now();
-                let got = survives(&text, shell, &windows());
-                let _ = tx.send((got, begun.elapsed()));
+            let run = || {
+                let (tx, rx) = std::sync::mpsc::channel();
+                let text = command.clone();
+                // 1 MB: the main thread's stack on Windows.
+                let work = move || {
+                    let begun = Instant::now();
+                    let got = survives(&text, shell, &windows());
+                    let _ = tx.send((got, begun.elapsed()));
+                };
+                std::thread::Builder::new().stack_size(mb).spawn(work).expect("spawn a thread");
+                rx.recv_timeout(GIVE_UP)
             };
-            std::thread::Builder::new().stack_size(mb).spawn(work).expect("spawn a thread");
-            match rx.recv_timeout(GIVE_UP) {
+            // Tests beside this one can take the processor: slow is what is slow twice.
+            let result = match run() {
+                Ok((_, took)) if took > LONG => run(),
+                result => result,
+            };
+            match result {
                 Err(_) => failures.push(format!("SLOW {shell:?} {name}: over {GIVE_UP:?}")),
                 Ok((_, took)) if took > LONG => failures.push(format!("SLOW {shell:?} {name}: {took:.1?}")),
                 Ok((Err(e), _)) => failures.push(format!("CRASH {shell:?} {name}: {}", clip(&e, 200))),

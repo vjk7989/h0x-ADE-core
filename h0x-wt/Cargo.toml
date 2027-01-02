@@ -36,7 +36,6 @@ cli = [
     "dep:clap",
     "dep:clap_complete",
     "dep:crossterm",
-    "dep:humantime",
     "dep:termimad",
     "dep:tracing-log",
     "dep:tracing-subscriber",
@@ -65,13 +64,8 @@ required-features = ["cli"]
 anyhow = "1.0.102"
 anstream = "1.0"
 anstyle = "1.0.13"
-ansi-str = "0.9"
 color-print = "0.3.7"
 askama = { version = "0.16", default-features = false, features = ["derive", "std"] }
-# Floor is 0.4.31, not 0.4: `DateTime::from_timestamp` (utils.rs, statusline.rs,
-# backup.rs) landed in chrono 0.4.31. `-Z minimal-versions` otherwise resolves
-# 0.4.0 and our own lib fails to compile.
-chrono = "0.4.31"
 # `unstable-markdown` renders our `///` doc-comments as styled help (bold inline
 # code, literal `[experimental]`).
 clap = { version = "4.6", features = ["derive", "unstable-ext", "wrap_help", "unstable-markdown"], optional = true }
@@ -86,7 +80,7 @@ log = "0.4.31"
 # 0.1.30 added the `enabled!` macro `src/trace/emit.rs::Span::drop` uses to
 # elide span emission when the subscriber doesn't care. Older versions only
 # expose the per-level macros and dispatcher checks.
-tracing = "0.1.35"
+tracing = { version = "0.1.35", default-features = false, features = ["std"] }
 # Compatibility shim: forward `log::*` macros into `tracing`. ~100 call sites
 # across the codebase keep using `log::debug!` etc.; only the routing layer
 # moved.
@@ -112,11 +106,9 @@ minijinja = { version = "3.0", default-features = false, features = [
 rayon = "1.12"
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = { version = "1.0.150", features = ["preserve_order"] }
-shell-escape = "0.1"
 shellexpand = "3.1"
 strsim = "0.11.1"
 strum = { version = "0.28", features = ["derive"] }
-synoptic = "2"
 terminal_size = "0.4.3"
 toml = { version = "1.0", features = ["preserve_order"] }
 toml_edit = { version = "0.25", features = ["serde"] }
@@ -127,9 +119,7 @@ toml_edit = { version = "0.25", features = ["serde"] }
 tree-sitter-bash = { version = "0.25.1", optional = true }
 tree-sitter-highlight = { version = "0.27", optional = true }
 unicode-width = "0.2.1"
-wrap-ansi = "0.1"
 supports-hyperlinks = "3"
-humantime = { version = "2.2", optional = true }
 once_cell = "1.21.4"
 which = "8.0.2"
 # Cross-platform path canonicalization that avoids Windows verbatim paths (\\?\)
@@ -141,18 +131,12 @@ termimad = { version = "0.35.1", optional = true }
 gix-url = "0.40"
 regex = "1.12.3"
 ignore = "0.4"
-# Atomic, no-overwrite rename (renameat2 / renamex_np / MoveFileExW) for
-# `--clobber` backups — closes the check-then-rename TOCTOU. Keeps the FFI
-# (and its `unsafe`) out of this crate.
-renamore = "0.3"
 dashmap = "6.2.1"
-fs2 = "0.4.3"
-sanitize-filename = "0.6.0"
 schemars = { version = "1.2.1", features = ["derive"] }
 # SHA-256 is used for persistent cache keys (e.g., summary diff hashes in
 # `.git/wt/cache/summary/`). stdlib's `DefaultHasher` is not guaranteed
 # stable across Rust versions, so we need a deterministic algorithm on disk.
-sha2 = "0.11"
+sha2 = { version = "0.11", default-features = false }
 # Wordlists for the `codename` template filter. PINNED EXACT — bumping this
 # can silently shift every existing user's codename-derived worktree path,
 # orphaning their on-disk worktrees. Coordinate any version change as a
@@ -188,9 +172,11 @@ reflink-copy = "0.1"
 [target.'cfg(windows)'.dependencies]
 # The localized Documents folder that holds PowerShell profiles.
 dirs = "7.0"
+# `MoveFileExW` without the replace flag, for `--clobber` backups, and the local time zone.
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_System_Time"] }
 
 [dev-dependencies]
-insta = { version = "1.47.2", features = ["yaml", "redactions", "filters"] }
+insta = { version = "1.47.2", features = ["yaml", "filters"] }
 rstest = "0.27"
 tempfile = "3.27"
 toml = "1.0"

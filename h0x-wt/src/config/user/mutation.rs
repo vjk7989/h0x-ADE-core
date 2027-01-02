@@ -3,8 +3,6 @@
 //! These methods modify the UserConfig and write the changed value to disk,
 //! using file locking to prevent race conditions between concurrent processes.
 
-use fs2::FileExt;
-
 use crate::config::ConfigError;
 
 use crate::path::format_path_for_display;
@@ -38,7 +36,7 @@ pub(crate) fn acquire_config_lock(
         .open(&lock_path)
         .map_err(|e| ConfigError::Message(format!("Failed to open lock file: {e}")))?;
 
-    file.lock_exclusive()
+    file.lock()
         .map_err(|e| ConfigError::Message(format!("Failed to acquire config lock: {e}")))?;
 
     Ok(file)

@@ -44,7 +44,7 @@
 use std::ffi::OsString;
 use std::process;
 
-use ansi_str::AnsiStr;
+use h0x_wt::styling::AnsiStrip;
 use clap::error::ErrorKind;
 use h0x_wt::docs::{
     BADGE_EXPERIMENTAL_HTML, DEMO_MARKER_PREFIX, MARKER_CLOSE, MARKER_OPEN_PREFIX,

@@ -2,6 +2,7 @@
 //! process's folder. Raw facts, read about twice a second; clients name and
 //! draw programs themselves.
 
+use crate::kept::UNTYPED;
 use crate::runtime::{Core, State};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -243,7 +244,8 @@ impl Core {
         let at_shell = jobs && own.is_some_and(shell_root);
         // Without jobs (Windows) the terminal's own shell at its prompt means the agent ended.
         let ended = at_shell || !jobs && own.is_some_and(at_prompt);
-        let change = (at_shell && (t.status.is_some() || !t.records.is_empty())).then(|| {
+        let left = at_shell || ended && t.agent.as_ref().is_some_and(|a| a.started_ms != UNTYPED);
+        let change = (left && (t.status.is_some() || !t.records.is_empty())).then(|| {
             t.first_task_turn = None;
             crate::status::reset(t)
         });
@@ -258,8 +260,10 @@ impl Core {
             t.reporter = now.as_ref().map(|f| f.pid);
         }
         let ending = stopping || crate::platform::host_shutdown_in_progress();
+        let labelled = t.labels.contains_key(SESSION_LABEL);
         let agent_changed = note_agent(t, now.as_ref(), ended && !ending);
-        if t.agent.is_some()
+        let unlabelled = labelled && !t.labels.contains_key(SESSION_LABEL);
+        if t.agent.as_ref().is_some_and(|a| a.started_ms != UNTYPED)
             && let Some((_, run)) = st.resumed.get_mut(&id)
         {
             *run = None;
@@ -272,6 +276,10 @@ impl Core {
         }
         if foreground_changed {
             self.emit(st, "foreground", id, serde_json::to_value(&now).unwrap_or_default());
+        }
+        if unlabelled {
+            let labels = serde_json::to_value(&st.reg.terminals[&id].labels).unwrap_or_default();
+            self.emit(st, "labels", id, serde_json::json!({"labels": labels}));
         }
         if back {
             self.end_input_reports(st, id);
@@ -295,18 +303,41 @@ impl Core {
     }
 }
 
+const SESSION_LABEL: &str = "h0x.session";
+
 /// Records the agent now in front, or clears it once the shell has the
 /// terminal back (`at_shell`, never during host shutdown). True if it changed.
 fn note_agent(t: &mut crate::terminals::Terminal, now: Option<&Foreground>, at_shell: bool) -> bool {
     let run = now.and_then(|n| crate::sessions::detect(&n.argv, crate::runtime::now_ms()));
     let next = match run {
         Some(mut run) => {
-            if let Some(old) = t.agent.as_ref().filter(|old| old.agent == run.agent) {
+            let old = t.agent.as_ref().filter(|old| old.agent == run.agent && old.started_ms != UNTYPED);
+            if let Some(old) = old {
                 run.started_ms = old.started_ms;
+            }
+            // A session in the arguments: a label already there at the start is an earlier run's,
+            // one reported since is newer. Claude's label wins anyway (`session_line`).
+            if run.agent != "claude"
+                && let Some(named) = run.id.clone()
+            {
+                let reported = t
+                    .labels
+                    .get(SESSION_LABEL)
+                    .and_then(|label| label.split_once(':'))
+                    .filter(|(a, id)| *a == run.agent && crate::sessions::resume_argv(a, id).is_ok())
+                    .map(|(_, id)| id.to_string());
+                match reported {
+                    Some(id) if old.is_some() => run.id = Some(id),
+                    Some(id) if id != named => {
+                        t.labels.remove(SESSION_LABEL);
+                    }
+                    _ => {}
+                }
             }
             Some(run)
         }
-        None if at_shell => None,
+        // Its resume line is still to be typed at this prompt.
+        None if at_shell && t.agent.as_ref().is_none_or(|a| a.started_ms != UNTYPED) => None,
         None => return false,
     };
     let changed = t.agent != next;
@@ -865,5 +896,53 @@ mod tests {
         let mut t = front("zsh", &["-zsh"]);
         t.state = "finished".into();
         assert!(!at_command_line(&t), "ended");
+    }
+
+    /// Claude in front of a terminal whose program is `shell`, working, and then that shell again.
+    #[cfg(windows)]
+    fn after_claude(shell: &[&str]) -> (bool, Option<String>) {
+        let (core, id, _conn, _channel, root) = core_with_viewer();
+        let argv: Vec<String> = shell.iter().map(|a| a.to_string()).collect();
+        let name = short_name(&argv[0]).to_string() + ".exe";
+        let mut st = core.lock();
+        core.foreground_is(&mut st, id, with_argv(&["claude"]));
+        let working = ghostty_vt::StatusReport {
+            state: "working",
+            kind: None,
+            progress: None,
+            id: String::new(),
+            app: String::new(),
+            title: String::new(),
+            message: String::new(),
+        };
+        core.report_status(&mut st, id, &[working]);
+        core.foreground_is(&mut st, id, Some(Foreground { pid: 10, name, argv, cwd: r"C:\".into() }));
+        let t = &st.reg.terminals[&id];
+        let after = (t.agent.is_some(), t.status.as_ref().map(|s| s.state.clone()));
+        drop(st);
+        drop(core);
+        let _ = std::fs::remove_dir_all(root);
+        after
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_cmd_prompt_ends_the_agent_run_and_the_cmd_of_an_agent_does_not() {
+        for shell in [&[r"C:\Windows\System32\cmd.exe"][..], &["cmd.exe", "/D", "/K", "title work"]] {
+            assert!(!after_claude(shell).0, "{shell:?}");
+        }
+        for shell in [&["cmd.exe", "/c", r"C:\npm\claude.cmd"][..], &["cmd.exe", "/d", "/s", "/C", "claude"]] {
+            assert!(after_claude(shell).0, "{shell:?}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_agent_that_ended_at_its_shells_prompt_is_no_longer_working() {
+        for shell in [&["cmd.exe"][..], &["pwsh.exe", "-NoExit", "-Command", "prompt"], &["powershell.exe"]] {
+            assert_eq!(after_claude(shell), (false, None), "{shell:?}");
+        }
+        let (_, working) = after_claude(&["cmd.exe", "/c", r"C:\npm\claude.cmd"]);
+        assert_eq!(working.as_deref(), Some("working"), "it still runs");
     }
 }

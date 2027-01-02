@@ -26,6 +26,8 @@ pub struct Core {
     pub stop: Notify,
     /// Set by `server.restart`: on stop, hand over instead of ending programs.
     pub restart: std::sync::atomic::AtomicBool,
+    /// Programs from before this core's start were found running.
+    pub took_over: std::sync::atomic::AtomicBool,
     pub paths: Paths,
     pub state: Mutex<State>,
     /// Woken on every lifecycle change; waiters re-check what they need.
@@ -55,6 +57,8 @@ pub struct State {
     pub docs: std::collections::BTreeMap<String, crate::api::DocGetResult>,
     /// Why `docs` could not be read; until it is, documents are neither given nor written.
     pub docs_unread: Option<String>,
+    /// The last save of `peers.json` failed.
+    pub peers_unsaved: std::sync::atomic::AtomicBool,
     pub screens: HashMap<u32, Screen>,
     pub relays: HashMap<u32, Relay>,
     pub viewers: HashMap<u32, Vec<Viewer>>,
@@ -250,6 +254,7 @@ impl Core {
             started: Instant::now(),
             stop: Notify::new(),
             restart: Default::default(),
+            took_over: Default::default(),
             registry_writer: RegistryWriter::new(paths.state.join("terminals.json"))?,
             paths,
             state: Mutex::new(State { reg, docs, docs_unread, machines, peers, ..Default::default() }),
@@ -330,7 +335,8 @@ impl Core {
     pub fn save_error(&self, st: &State) -> Option<String> {
         let terminals = self.registry_writer.error().map(|why| format!("Terminals can't be saved: {why}"));
         let docs = || st.docs_unread.as_ref().map(|why| format!("Saved spaces and tabs can't be read: {why}"));
-        Some(format!("{} Folder: {}", terminals.or_else(docs)?, self.paths.state.display()))
+        let peers = || crate::remote::peers_save_error(self, st);
+        Some(format!("{} Folder: {}", terminals.or_else(docs).or_else(peers)?, self.paths.state.display()))
     }
 
     /// Return the action's observed result even when a registry write failed.
@@ -458,6 +464,7 @@ impl Core {
                 }
             }
         }
+        self.took_over.store(!adopted.is_empty() || !silent.is_empty(), std::sync::atomic::Ordering::SeqCst);
         let mut st = self.lock();
         let unowned = st.reg.terminals.values().filter(|t| t.is_live() && !adopted.contains(&t.id()));
         // A silent holder may run whatever no other one answers for.
@@ -1056,6 +1063,7 @@ impl Core {
         // fell behind must not bring it back.
         let Some(was) = st.reg.terminals.remove(&id) else { return };
         st.reg.afar_notes.remove(&id);
+        st.reg.afar_dropped.remove(&id);
         self.emit_from(st, "removed", id, serde_json::json!({}), Some(&was));
         let _ = std::fs::remove_file(self.snapshot_path(id));
         let _ = std::fs::remove_dir_all(crate::put::dir(&self.paths.state, id));

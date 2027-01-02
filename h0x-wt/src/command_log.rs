@@ -15,6 +15,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
+use crate::datetime;
+
 /// Maximum log file size before rotation (1MB).
 const MAX_LOG_SIZE: u64 = 1_048_576;
 
@@ -67,7 +69,7 @@ impl CommandLog {
         }
 
         let cmd_display = truncate_cmd(command);
-        let ts = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let ts = datetime::utc_or_now(datetime::now()).iso8601();
         let entry = serde_json::json!({
             "ts": ts,
             "wt": self.wt_command,
@@ -280,5 +282,25 @@ mod tests {
         let content = fs::read_to_string(&log_path).unwrap();
         let parsed: serde_json::Value = serde_json::from_str(content.trim()).unwrap();
         assert_eq!(parsed["label"], "rotated");
+    }
+
+    #[test]
+    fn test_write_stamps_the_utc_time_in_whole_seconds() {
+        let now = || {
+            let since_epoch = std::time::UNIX_EPOCH.elapsed().unwrap();
+            crate::utils::format_timestamp_iso8601(since_epoch.as_secs())
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut logger = CommandLog::new(dir.path(), "wt test");
+
+        let before = now();
+        logger.write("test", "echo hi", None, None);
+        let after = now();
+
+        let content = fs::read_to_string(dir.path().join("commands.jsonl")).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(content.trim()).unwrap();
+        let ts = parsed["ts"].as_str().unwrap();
+        assert_eq!(ts.len(), "2026-02-17T10:00:00Z".len());
+        assert!((before.as_str()..=after.as_str()).contains(&ts), "{ts}");
     }
 }
