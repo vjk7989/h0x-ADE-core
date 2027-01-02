@@ -809,7 +809,7 @@ mod tests {
 
         let kept =
             ProgressiveTable::new_with_height(styled_header(), vec![], "f".into(), 8, None, false);
-        // The color ansi_cut closes at the cut sits between the kept text and
+        // The color closed at the cut sits between the kept text and
         // the ellipsis, so the whitespace trim can't reach past it.
         assert_eq!(kept.lines[0], "\u{1b}[31mtwelve \u{1b}[39m…\u{1b}[0m");
 

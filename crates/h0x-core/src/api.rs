@@ -15,7 +15,7 @@ use std::time::Duration;
 
 pub const GENERATION: u32 = 1;
 pub const FEATURES: &[&str] =
-    &["framed", "attach", "events", "status", "shell", "resize_notifications", "automatic_input"];
+    &["framed", "attach", "events", "status", "shell", "resize_notifications", "automatic_input", "worktree_check"];
 pub const FINISHED_LINES: usize = 1000;
 /// Terminal identity variables replaced by the core's defaults unless explicitly overridden.
 pub const IDENTITY_VARS: &[&str] = &["TERM", "TERM_PROGRAM", "TERM_PROGRAM_VERSION", "COLORTERM"];
@@ -189,7 +189,7 @@ methods! { Ctx<'_>;
         "Add another machine: dial it over ssh, check that h0x-core answers there, and keep it under a name.",
         errors ["invalid_params", "name_taken", "already_added", "unreachable", "h0x_core_missing", "incompatible", "unavailable"];
     "machine.list" => machine_list, Empty => MachineListResult,
-        "The machines this core has added, and `save_error` while its state can't be saved.",
+        "The machines this core has added, and `save_error` while its state can't be saved or `config.toml` can't be read.",
         errors [];
     "machine.connect" => machine_connect, MachineParams => crate::remote::MachineView,
         "Dial a machine now instead of at its next retry (after a login), and report its line.",
@@ -266,6 +266,7 @@ async fn server_status(core: Ctx<'_>, _: Empty) -> Result<StatusResult, RpcError
         live,
         finished: st.reg.terminals.len() - live,
         keep_awake: crate::awake::held(),
+        keep_awake_problem: crate::awake::problem(),
         installed_by: crate::client::installed_by().map(String::from),
     })
 }
@@ -293,6 +294,12 @@ async fn server_stop(core: Ctx<'_>, _: Empty) -> Result<StopResult, RpcError> {
 }
 
 async fn server_restart(core: Ctx<'_>, _: Empty) -> Result<StopResult, RpcError> {
+    // The next core knows only what is saved, and would end the programs it has no record of.
+    core.save(&core.lock());
+    if core.flush_saved().await.is_err() {
+        let why = core.save_error(&core.lock()).unwrap_or_else(|| "the terminals can't be saved".into());
+        return Err(RpcError::new("unavailable", format!("not restarted, nothing was stopped. {why}"), ""));
+    }
     crate::restart::prepare(core).map_err(|e| RpcError::internal(e.to_string()))?;
     Ok(StopResult { stopped: true })
 }
@@ -524,7 +531,7 @@ async fn terminal_sleep(core: Ctx<'_>, p: SleepParams) -> Result<SleepResult, Rp
             left.push(LeftAwake { terminal, why: why.into() });
         }
     }
-    core.flush_saved().await?;
+    let _ = core.flush_observed().await; // it sleeps, saved or not; `save_error` tells
     Ok(SleepResult { slept, left })
 }
 
@@ -532,7 +539,7 @@ async fn terminal_wake(core: Ctx<'_>, p: TerminalParams) -> Result<Public, RpcEr
     let id = resolve(core, &p.terminal)?;
     core.core.wake(id).await?;
     let result = record(core, id).map(Public);
-    core.flush_saved().await?;
+    let _ = core.flush_observed().await; // it runs, saved or not; `save_error` tells
     result
 }
 
@@ -843,7 +850,8 @@ async fn worktree_remove(core: Ctx<'_>, p: WorktreeRemoveParams) -> Result<crate
         return Err(RpcError::invalid_params("path is empty"));
     }
     let path = crate::exec::folder(Some(&p.path), from_afar(core));
-    blocking(move || crate::worktree::remove(&path, p.force).map_err(crate::worktree::Error::rpc)).await
+    let remove = if p.check { crate::worktree::check } else { crate::worktree::remove };
+    blocking(move || remove(&path, p.force).map_err(crate::worktree::Error::rpc)).await
 }
 
 async fn worktree_merge(core: Ctx<'_>, p: WorktreeMergeParams) -> Result<crate::worktree::Merged, RpcError> {
@@ -1030,10 +1038,13 @@ async fn machine_add(core: Ctx<'_>, p: MachineAddParams) -> Result<crate::machin
 }
 
 async fn machine_list(core: Ctx<'_>, _: Empty) -> Result<MachineListResult, RpcError> {
+    let config = crate::config::load(&core.paths.config).err();
     let st = core.lock();
     Ok(MachineListResult {
         machines: st.machines.iter().map(|m| crate::remote::view(&st, m)).collect(),
-        save_error: core.save_error(&st),
+        save_error: core
+            .save_error(&st)
+            .or_else(|| config.map(|e| format!("Settings can't be read, so the defaults are used: {}", e.message))),
         set_aside: crate::paths::kept_aside(&core.paths.state.join("docs.json")).map(|kept| {
             format!(
                 "Saved spaces and tabs were damaged, so they start empty. The old file is kept at {}",

@@ -187,7 +187,7 @@ jobs:
         run: |
           cargo test --locked --lib --target ${{ matrix.target }}
           # Of the program itself these groups; one of the others needs a file of upstream that is not here.
-          cargo test --locked --bins --target ${{ matrix.target }} -- cli:: commands::list commands::worktree commands::alias commands::custom commands::repository_ext summary::
+          cargo test --locked --bins --target ${{ matrix.target }} -- cli:: commands::list commands::worktree commands::alias commands::custom commands::repository_ext summary:: commands::backup commands::statusline commands::step test_rc_file_lock md_help::tests::help_tables md_help::tests::tables md_help::tests::data_tables
       # For tests/worktree.rs (Unix only).
       - if: matrix.os != 'windows'
         run: echo "H0X_WT_BIN=$GITHUB_WORKSPACE/h0x-wt/target/${{ matrix.target }}/release/h0x-wt" >> "$GITHUB_ENV"

@@ -49,8 +49,18 @@ pub(super) fn worktree(
         }
         WorktreeCmd::Remove(mut p) => {
             p.path = here(&p.on, p.path);
+            // A running core older than this binary would ignore `check` and remove.
+            let features = if p.check { call("hello", json!({}))?["features"].clone() } else { Value::Null };
+            if p.check && !features.as_array().is_some_and(|f| f.iter().any(|f| f == "worktree_check")) {
+                return Err(RpcError::new(
+                    "needs_update",
+                    "the running h0x-core is older and can't check a removal",
+                    "h0x-core server restart",
+                ));
+            }
             let r = call("worktree.remove", to(&p))?;
-            let human = format!("removed {}", text(&r["path"]));
+            let verb = if p.check { "can be removed:" } else { "removed" };
+            let human = format!("{verb} {}", text(&r["path"]));
             Out { json: r, human }
         }
         WorktreeCmd::Merge(mut p) => {

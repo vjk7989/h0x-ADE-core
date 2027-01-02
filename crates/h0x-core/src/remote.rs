@@ -289,6 +289,7 @@ pub fn forget(core: &Core, st: &mut State, gone: &Machine) {
         notes.retain(|note| crate::notes::after_machine(note, &gone.name).is_none());
         !notes.is_empty()
     });
+    st.reg.afar_dropped.retain(|id, _| st.reg.afar_notes.contains_key(id));
     for (address, record) in st.mirrors.remove(id).unwrap_or_default() {
         core.deliver(st, "removed", &address, json!({}), &record, Some(&record));
     }
@@ -727,7 +728,13 @@ fn apply(record: &mut Value, kind: &str, data: &Value) {
                 record.as_object_mut().map(|r| r.remove("foreground"));
             }
         }
-        "status" => set(record, &["status", "records", "reported"]),
+        "status" => {
+            set(record, &["status", "records", "reported"]);
+            // An older core sends no time: the one kept here stays.
+            if let Some(ms) = data.get("status_ms") {
+                record["status_ms"] = ms.clone();
+            }
+        }
         "turn" => set(record, &["turn"]),
         "title" => set(record, &["title"]),
         "labels" => set(record, &["labels"]),
@@ -778,7 +785,10 @@ async fn from_machine(core: Arc<Core>, m: Machine, line: Arc<Line>, message: Val
             // Looked at again under this lock: the machine may just have been removed.
             if st.reg.terminals.get(&id).is_some_and(|t| t.afar.contains(&m.id)) {
                 let notes = crate::notes::afar_notes(&name_now(&st, &m), text);
-                crate::notes::queue_afar(st.reg.afar_notes.entry(id).or_default(), notes);
+                let dropped = crate::notes::queue_afar(st.reg.afar_notes.entry(id).or_default(), notes);
+                if dropped > 0 {
+                    *st.reg.afar_dropped.entry(id).or_default() += dropped;
+                }
                 core.save(&st);
                 let _ = core.jobs.send(crate::notes::Job::Notes(id));
             }
@@ -818,11 +828,23 @@ pub struct Peer {
     pub outbox: Vec<Value>,
 }
 
-fn save_peers(core: &Core, st: &State) {
+fn save_peers(core: &Core, st: &State) -> io::Result<()> {
     let bytes = serde_json::to_vec(&st.peers).expect("peers serialize");
-    if let Err(e) = crate::paths::write_atomic(&core.paths.state.join("peers.json"), &bytes) {
+    let saved = crate::paths::write_atomic(&core.paths.state.join("peers.json"), &bytes);
+    st.peers_unsaved.store(saved.is_err(), Ordering::Relaxed);
+    if let Err(e) = &saved {
         let _ = writeln!(io::stderr(), "core: cannot save peers: {e}");
     }
+    saved
+}
+
+/// Why `peers.json` still can't be saved: a failed save is tried again here.
+pub fn peers_save_error(core: &Core, st: &State) -> Option<String> {
+    if !st.peers_unsaved.load(Ordering::Relaxed) {
+        return None;
+    }
+    let e = save_peers(core, st).err()?;
+    Some(format!("Notes for other computers can't be saved: {}", crate::paths::advice(&e)))
 }
 
 /// A core dialed in on `conn`: calls to it go out on the same connection,
@@ -853,7 +875,7 @@ pub fn peer_joined(core: &Arc<Core>, conn: &Arc<Conn>, hello: &Value) {
     if let Some((_, old)) = st.peer_lines.insert(id.into(), (conn_key(conn), line)) {
         old.close();
     }
-    save_peers(core, &st);
+    let _ = save_peers(core, &st); // `save_error` tells
 }
 
 /// A call from a peer: its callers (`<its id>/t3`) as this core calls them.
@@ -893,6 +915,27 @@ pub fn reply_in(core: &Core, conn: &Arc<Conn>, reply: Value) -> bool {
     line.map(|l| l.take_reply(reply)).is_some()
 }
 
+/// Adds to a peer's outbox: over the limits of waiting notes the oldest go, and one
+/// more message for their parent says how many (`dropped`).
+fn keep_for_peer(outbox: &mut Vec<Value>, message: Value) {
+    let text = |m: &Value| m["params"]["text"].as_str().unwrap_or_default().to_owned();
+    let (mut told, mut waiting): (Vec<Value>, Vec<Value>) =
+        std::mem::take(outbox).into_iter().partition(|m| m["params"]["dropped"].is_u64());
+    waiting.push(message);
+    for gone in crate::notes::drop_oldest(&mut waiting, |m| text(m).len()) {
+        let parent = &gone["params"]["parent"];
+        let before = told.iter().position(|m| m["params"]["parent"] == *parent).map(|at| told.remove(at));
+        let count = before.map_or(0, |m| m["params"]["dropped"].as_u64().unwrap_or_default())
+            + crate::notes::afar_notes("", &text(&gone)).len() as u64;
+        let said = format!("{count} older waiting notes were dropped: there were too many");
+        let params = json!({"parent": parent, "text": said, "dropped": count});
+        told.push(json!({"jsonrpc": "2.0", "method": "notes", "params": params}));
+    }
+    // Last, so the limits there do not take them first.
+    *outbox = waiting;
+    outbox.append(&mut told);
+}
+
 /// Notes for a parent on a peer: over its line now, else kept until it is back.
 pub fn tell_peer(core: &Core, st: &mut State, parent: &str, notes: &[String]) {
     let Some((prefix, local)) = parent.split_once('/') else { return };
@@ -903,8 +946,8 @@ pub fn tell_peer(core: &Core, st: &mut State, parent: &str, notes: &[String]) {
     match st.peer_lines.get(&id) {
         Some((_, line)) => line.message(&message),
         None => {
-            st.peers.get_mut(&id).expect("found").outbox.push(message);
-            save_peers(core, st);
+            keep_for_peer(&mut st.peers.get_mut(&id).expect("found").outbox, message);
+            let _ = save_peers(core, st); // `save_error` tells
         }
     }
 }
@@ -1138,6 +1181,18 @@ fn deadline_for(core: &Core, method: &str, params: &Value) -> Duration {
         }
 }
 
+/// The limit of one call there. A send also gets the time a draft may take:
+/// no heartbeat ends it, and a stuck machine must not keep it for ever.
+fn call_limit(core: &Core, method: &str, params: &Value) -> Duration {
+    let draft = if method == "terminal.send" {
+        crate::input::draft_timeout().max(crate::input::quiet())
+            + crate::server::heartbeat_every().min(Duration::from_secs(5))
+    } else {
+        Duration::ZERO
+    };
+    deadline_for(core, method, params) + draft
+}
+
 fn waits(method: &str, params: &Value) -> bool {
     method == "terminal.wait" || (params["wait"] == true && matches!(method, "terminal.run" | "terminal.send"))
 }
@@ -1298,7 +1353,7 @@ async fn forward_once(core: &Core, m: &Machine, method: &str, mut params: Value)
         // An older core ends a child with its parent only when asked to.
         params["die_with_parent"] = json!(params["outlive_parent"] != true);
     }
-    let deadline = if method == "terminal.send" { Duration::MAX } else { deadline_for(core, method, &params) };
+    let deadline = call_limit(core, method, &params);
     let line = line(core, m).await?;
     // An older core would read no program as "nothing to run".
     let own_shell = params["argv"].as_array().is_none_or(Vec::is_empty) || params.get("line").is_some();
@@ -1306,6 +1361,14 @@ async fn forward_once(core: &Core, m: &Machine, method: &str, mut params: Value)
         return Err(RpcError::new(
             "needs_update",
             format!("{}'s h0x-core is older and can't pick its own shell", m.name),
+            format!("h0x-core machine update {}", m.name),
+        ));
+    }
+    // An older core would ignore `check` and remove.
+    if method == "worktree.remove" && params["check"] == true && !line.features.iter().any(|f| f == "worktree_check") {
+        return Err(RpcError::new(
+            "needs_update",
+            format!("{}'s h0x-core is older and can't check a removal", m.name),
             format!("h0x-core machine update {}", m.name),
         ));
     }
@@ -1334,15 +1397,7 @@ pub async fn forward_to(core: &Core, to: &To, method: &str, params: Value) -> Re
             let line = found
                 .ok_or_else(|| RpcError::new("unavailable", format!("{name} is not connected"), "try again later"))?;
             let calls_me = core.lock().peers.get(id).map(|p| p.calls_me.clone()).unwrap_or_default();
-            // Reverse calls have no incoming heartbeat monitor: leave room for
-            // a walked-away draft, but still bound a stuck peer.
-            let draft = if method == "terminal.send" {
-                crate::input::draft_timeout().max(crate::input::quiet())
-                    + crate::server::heartbeat_every().min(Duration::from_secs(5))
-            } else {
-                Duration::ZERO
-            };
-            let deadline = deadline_for(core, method, &params) + draft;
+            let deadline = call_limit(core, method, &params);
             let reply = line.call(name, method, params, deadline).await?;
             Ok(if method.starts_with("doc.") { reply } else { localize(core, name, &[calls_me.as_str()], reply) })
         }

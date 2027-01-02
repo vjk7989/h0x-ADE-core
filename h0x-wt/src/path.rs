@@ -1,9 +1,7 @@
+use crate::shell_exec::escape;
 use dunce::canonicalize;
-use shell_escape::unix::escape;
 use std::borrow::Cow;
 use std::path::{Component, Path, PathBuf};
-
-use sanitize_filename::{Options as SanitizeOptions, sanitize_with_options};
 
 use crate::config::short_hash;
 #[cfg(windows)]
@@ -308,8 +306,8 @@ pub fn paths_match(a: &Path, b: &Path) -> bool {
 
 /// Sanitize a string for use as a filename on all platforms.
 ///
-/// Uses `sanitize-filename` crate to handle invalid characters, control characters,
-/// Windows reserved names (CON, PRN, etc.), and trailing dots/spaces.
+/// Handles invalid characters, control characters, Windows reserved names
+/// (CON, PRN, etc.), and trailing dots/spaces.
 ///
 /// If the input is already a safe filename, it is returned unchanged. Otherwise
 /// a 3-character hash suffix (computed from the original input) is appended so
@@ -317,14 +315,7 @@ pub fn paths_match(a: &Path, b: &Path) -> bool {
 /// `origin/feature` → `origin-feature-<hash>` does not collide with the
 /// already-safe `origin-feature`).
 pub fn sanitize_for_filename(value: &str) -> String {
-    let sanitized = sanitize_with_options(
-        value,
-        SanitizeOptions {
-            windows: true,
-            truncate: false,
-            replacement: "-",
-        },
-    );
+    let sanitized = replace_unsafe_name_parts(value);
 
     if sanitized == value && !value.is_empty() {
         return sanitized;
@@ -340,6 +331,34 @@ pub fn sanitize_for_filename(value: &str) -> String {
     }
     result.push_str(&short_hash(value));
     result
+}
+
+/// `value` with `-` for everything Windows refuses in a file name.
+fn replace_unsafe_name_parts(value: &str) -> String {
+    let name: String = value
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | '?' | '<' | '>' | ':' | '*' | '|' | '"' => '-',
+            c if c.is_control() && c != '\x7f' => '-',
+            c => c,
+        })
+        .collect();
+    let stem = name.split('.').next().unwrap_or_default();
+    let stem = stem.to_ascii_lowercase();
+    let reserved = match stem.as_bytes() {
+        b"con" | b"prn" | b"aux" | b"nul" => true,
+        [b'c', b'o', b'm', n] | [b'l', b'p', b't', n] => n.is_ascii_digit(),
+        _ => false,
+    };
+    if reserved {
+        return "-".to_string();
+    }
+    let trimmed = name.trim_end_matches(['.', ' ']);
+    if trimmed.len() < name.len() {
+        format!("{trimmed}-")
+    } else {
+        name
+    }
 }
 
 /// The command name a path to an executable names: its file name with the
@@ -846,5 +865,127 @@ mod tests {
 
         // The empty suffix Unix carries strips nothing.
         assert_eq!(strip_suffix_ignoring_case("wt.exe", ""), "wt.exe");
+    }
+
+    #[test]
+    fn test_sanitize_for_filename_keeps_the_same_names() {
+        let cases = [
+            "",
+            ".",
+            "..",
+            "...",
+            " ",
+            ". .",
+            ".hidden",
+            "..a",
+            "a/b",
+            r"a\b",
+            r"C:\Users\me\repo",
+            "//",
+            r#"<>:"\|?*/"#,
+            "CON",
+            "con",
+            "con.txt",
+            "con.tar.gz",
+            "con.",
+            "con ",
+            "con .txt",
+            "xcon",
+            "console",
+            "PRN",
+            "aux",
+            "NUL",
+            "COM0",
+            "COM1",
+            "COM9",
+            "COM10",
+            "lpt0",
+            "LPT5.log",
+            "LPT10",
+            "CON/x",
+            "name.",
+            "name ",
+            "name. . ",
+            " name",
+            "a b",
+            "a\0b",
+            "a\tb\nc\r",
+            "a\u{1f}b",
+            "a\u{7f}b",
+            "a\u{80}\u{9f}b",
+            "a\u{a0}b",
+            "é",
+            "e\u{301}",
+            "日本/語",
+            "🎉",
+            "-",
+            "a-",
+            "a--/",
+        ];
+        let got = cases.map(|case| format!("{case:?} => {:?}", sanitize_for_filename(case)));
+        insta::assert_snapshot!(got.join("\n"), @r#"
+        "" => "_empty-j7i"
+        "." => "-k3u"
+        ".." => "-7zt"
+        "..." => "-bsb"
+        " " => "-0z2"
+        ". ." => "-0y0"
+        ".hidden" => ".hidden"
+        "..a" => "..a"
+        "a/b" => "a-b-2qc"
+        "a\\b" => "a-b-xno"
+        "C:\\Users\\me\\repo" => "C--Users-me-repo-g3p"
+        "//" => "--gpa"
+        "<>:\"\\|?*/" => "---------s78"
+        "CON" => "-asj"
+        "con" => "-n56"
+        "con.txt" => "-71o"
+        "con.tar.gz" => "-2b2"
+        "con." => "-4ux"
+        "con " => "con-8t5"
+        "con .txt" => "con .txt"
+        "xcon" => "xcon"
+        "console" => "console"
+        "PRN" => "-y7c"
+        "aux" => "-av7"
+        "NUL" => "-cc7"
+        "COM0" => "-1fj"
+        "COM1" => "-12t"
+        "COM9" => "-4ua"
+        "COM10" => "COM10"
+        "lpt0" => "-q3r"
+        "LPT5.log" => "-x38"
+        "LPT10" => "LPT10"
+        "CON/x" => "CON-x-rl6"
+        "name." => "name-rn7"
+        "name " => "name-59d"
+        "name. . " => "name-1c4"
+        " name" => " name"
+        "a b" => "a b"
+        "a\0b" => "a-b-ntm"
+        "a\tb\nc\r" => "a-b-c-3uf"
+        "a\u{1f}b" => "a-b-gmi"
+        "a\u{7f}b" => "a\u{7f}b"
+        "a\u{80}\u{9f}b" => "a--b-s2k"
+        "a\u{a0}b" => "a\u{a0}b"
+        "é" => "é"
+        "e\u{301}" => "e\u{301}"
+        "日本/語" => "日本-語-1c4"
+        "🎉" => "🎉"
+        "-" => "-"
+        "a-" => "a-"
+        "a--/" => "a---pyt"
+        "#);
+    }
+
+    #[test]
+    fn test_sanitize_for_filename_does_not_cut_long_names() {
+        for letter in ["a", "é"] {
+            let long = letter.repeat(300);
+            assert_eq!(sanitize_for_filename(&long), long);
+            let changed = sanitize_for_filename(&format!("{long}/"));
+            assert!(changed.starts_with(&format!("{long}-")), "{changed}");
+            assert_eq!(changed.chars().count(), 304);
+        }
     }
 }

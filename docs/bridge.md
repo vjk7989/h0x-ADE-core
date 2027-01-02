@@ -6,6 +6,8 @@ It is built into core and doesn't depend on any one transport. There are two tod
 
 [Back to the README](../README.md) · [Security](security.md) · [Commands](commands.md)
 
+With `keep_awake = true` in `config.toml`, this machine does not go to sleep while the web panel or the Telegram bot runs on it, so it stays reachable (the display still turns off and the screen still locks). The block ends within a few seconds after the last of them stops, unless an agent is working; `h0x-core server status` says when it is held. A bot started before this version counts after a restart.
+
 ## Telegram setup
 
 1. In Telegram, talk to @BotFather: send `/newbot`, pick a name, and copy the token it gives you.
@@ -31,7 +33,7 @@ It is built into core and doesn't depend on any one transport. There are two tod
 
 5. Within 10 minutes, open the link (or scan the QR code) and press Start, or send `/pair CODE` to your bot in a private chat. The bot answers that you are paired.
 
-The bot stops with an error if Telegram refuses the token.
+The bot stops with an error if Telegram refuses the token, or when the stored token is removed or replaced (checked before each poll).
 
 The bot only talks to paired accounts in private chats.
 Group chats are ignored. Messages from accounts that aren't paired get no answer, except `/pair CODE` or `/start CODE`.
@@ -42,6 +44,8 @@ The token travels inside the request that curl reads on its stdin, never on a co
 Errors keep curl's own message but cut the token out of any URL in it, so the token never reaches a log or a chat.
 Accounts are known by their numeric Telegram user id; a username is only a label and can't pair or act.
 When Telegram can't be reached, it tries again after 1, 2, 4, 8 seconds and so on, up to a minute between tries.
+A notice Telegram did not take is tried again the same way (and no sooner than Telegram asks), while its chat is paired, the bridge is unlocked and the terminal still waits for the same thing. Only the newest notice per terminal and chat waits, 100 in all; one Telegram refuses for good (chat gone, bot blocked) is dropped. Dropped notices are logged.
+A message that reaches the bot more than 2 minutes after it was sent runs nothing, except `/lock`: the answer tells its age and asks to send it again.
 
 ### In the chat
 
@@ -60,7 +64,7 @@ When Telegram can't be reached, it tries again after 1, 2, 4, 8 seconds and so o
 - `/help`: this list
 
 Notices come with buttons: Approve, Deny, Show and Interrupt when an agent needs you; Show for the rest.
-To type into a terminal, reply to its notice, or select it with `/sessions` and write plain messages: they go through the same checks as `/send` (rate limit, audit log, lock, a confirmation for plain shells). The selection is per account, in memory, and ends on `/lock`, a lock or unpair at the machine, or when the terminal ends.
+To type into a terminal, reply to its notice, or select it with `/sessions` and write plain messages: they go through the same checks as `/send` (rate limit, audit log, lock, a confirmation for plain shells). The selection is per account, in memory, and ends on `/lock`, a lock or unpair at the machine, or when the terminal ends. While its computer is offline, the selection stays.
 A command that needs a confirmation shows Confirm and Cancel buttons. Cancel leaves the confirmation unused, and it expires in 2 minutes.
 Notices stop while the bridge is locked.
 
@@ -70,7 +74,7 @@ The desktop app's Settings page drives the same commands; they all print JSON wi
 
 - `h0x-core bridge qr <text> --json` prints `{"size": N, "rows": ["0101...", ...]}`: N rows of N modules, `1` dark, no quiet zone. Without `--json` it draws the code in the terminal. Empty text, or text longer than a QR code holds, is an error.
 - `h0x-core bridge telegram token --file <path>` reads the token from the first line of that file instead of stdin, and checks it the same way. The file is not deleted: the caller does that. It cannot be combined with `--clear`.
-- `h0x-core bridge web --json` prints one line once the panel is reachable (after the tunnel's address is known when `--tunnel` is set), then keeps serving: `{"url": "http://ip:port/", "pair": "<link>", "tunnel": "<https address or null>", "via": "<public host or null>", "warning": "<text or null>"}`. `warning` says that the page is delivered by your Wi-Fi, Cloudflare or your VPS (whichever apply), so an attacker who controls that path could change it; it is null when the panel is reachable from this machine only. With a tunnel, `pair` is the link through it; `pair` is null when remote control is locked, and `tunnel` is null if the tunnel could not start. When the tunnel could not start, the line also has `tunnel_error` with the reason. Its text output, the QR code included, goes away. Read the line with `h0x-core read <terminal>` when the panel runs under `h0x-core run --bg --keep`.
+- `h0x-core bridge web --json` prints one line once the panel is reachable (after the tunnel's address is known when `--tunnel` is set), then keeps serving: `{"url": "http://ip:port/", "pair": "<link>", "tunnel": "<https address or null>", "via": "<public host or null>", "warning": "<text or null>"}`. `warning` says that the page is delivered by your Wi-Fi, Cloudflare or your VPS (whichever apply), so an attacker who controls that path could change it; it is null when the panel is reachable from this machine only. With a tunnel, `pair` is the link through it; `pair` is null when remote control is locked. `expires_ms` is when the code in `pair` ends (Unix time in milliseconds); it is there only when `pair` is, and `bridge tunnel on --json` answers with it the same way. `tunnel` is null if the tunnel could not start. When the tunnel could not start, the line also has `tunnel_error` with the reason. Its text output, the QR code included, goes away. Read the line with `h0x-core read <terminal>` when the panel runs under `h0x-core run --bg --keep`.
 
 ## Web panel
 
@@ -87,7 +91,7 @@ When it starts, it prints the panel's address and a one-time pairing link, as te
 If the port is taken, the panel tries it for 5 seconds and then stops with error `port`; it never moves to another one by itself.
 A phone's pairing belongs to the address including the port, so after you choose another with `--port`, the phone pairs again.
 The link is valid for 5 minutes and works once. `h0x-core bridge pair --transport web` prints a new code you can type on the panel instead.
-After a core update, a panel that was running is still the old version: `bridge pair --transport web --link` then answers with error `old_panel` until you stop the panel and start it again.
+After a core update, a panel that was running is still the old version: `bridge pair --transport web --link` then answers with error `old_panel` until you stop the panel and start it again. If the computer's address changed since the panel started, it answers with error `panel_moved`: restart the panel.
 Opening the link pairs the device: it becomes a paired account in `h0x-core bridge ls`, with transport `web` and the device's label, and it receives a session token.
 The token stays on the device. This machine keeps only its SHA-256 and compares it in constant time.
 Each later connection must give that token as its first message, from the same device (see "Encryption").
@@ -100,7 +104,7 @@ The page comes over plain http, but everything the page and the panel say to eac
 In every mode but localhost the panel prints (and `--json` carries in `warning`) that the messages are end-to-end encrypted but the page itself is delivered by your Wi-Fi, Cloudflare or your VPS, so an attacker who controls that path could change it.
 
 `--tailscale` uses the `tailscale` command when it is installed (on PATH, or `Tailscale\tailscale.exe` under Program Files on Windows): it asks `tailscale ip -4` for the address (else the route lookup is used), and serves the panel over HTTPS.
-The panel then listens on 127.0.0.1 only, and a foreground `tailscale serve --https=<port>` child fronts it as `https://<machine>.<tailnet>.ts.net:<port>/`, the link in the QR code. HTTPS is a secure context, so the page can show notifications and uses the browser's own crypto. The child ends with the panel (Ctrl+C, an error, a normal exit), and Tailscale removes its serve config with it. It never runs `tailscale set`, and never opens Funnel.
+The panel then listens on 127.0.0.1 only, and a foreground `tailscale serve --https=<port>` child fronts it as `https://<machine>.<tailnet>.ts.net:<port>/`, the link in the QR code. HTTPS is a secure context, so the page can show notifications and uses the browser's own crypto. The child ends with the panel (Ctrl+C, an error, a normal exit), and Tailscale removes its serve config with it. If the child ends while the panel runs, it is started again after 1 second, then 2, 4 and so on up to 60; meanwhile `bridge pair --transport web --link` answers with error `tailscale`. It never runs `tailscale set`, and never opens Funnel.
 - One-time step: turn on HTTPS for the tailnet in the Tailscale admin console (DNS, Enable HTTPS). If it is off, or serve does not come up within 8 seconds, the panel says so (`warning` in `--json`) and falls back to plain http on the 100.x address, as when Tailscale's CLI is not installed.
 - The machine's name goes into the public Certificate Transparency logs when its certificate is issued; use a machine name you are fine with being public.
 - If it fails for another reason, `warning` carries Tailscale's own first line.
@@ -267,7 +271,7 @@ The tunnel stops, and cloudflared is killed:
 
 If cloudflared ends by itself, the panel starts it again after 1 second, then 2, 4 and so on up to 60, until the tunnel's time is up; a tunnel that stayed up for a minute starts the waits over.
 The new tunnel has a new address (Cloudflare's rule for quick tunnels), so a phone that came through the old one must pair again with the new link. Devices connected directly are not affected.
-After a lock is lifted, nothing starts again by itself.
+After a lock is lifted, nothing starts again by itself: `bridge pair --transport web --link` says that a lock stopped the tunnel, until `bridge tunnel on`.
 A first start that gets no address (the network is not ready yet, say) is tried again with the same waits. A missing or untrusted cloudflared is not.
 
 On a panel without `--lan`, `--tailscale` or `--via`, `bridge pair --transport web --link` gives no link while the tunnel is starting (error `starting`) or being tried again after a failed start (error `tunnel`, with the reason).

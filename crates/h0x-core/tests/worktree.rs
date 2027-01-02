@@ -130,6 +130,39 @@ fn create_list_merge_and_remove_through_the_core() {
 }
 
 #[test]
+fn checking_a_removal_answers_like_it_and_changes_nothing() {
+    let Some(s) = installed() else { return };
+    let main = repo(&s, "check");
+    let folder = main.display().to_string();
+    s.json(&["server", "status"]); // starts the core
+    let mut c = s.connect();
+    let r = c.call(1, "worktree.create", json!({"branch": "feat/k", "folder": folder}));
+    let path = ok(&r)["path"].as_str().unwrap().to_string();
+    let listing = |c: &mut Conn| ok(&c.call(2, "worktree.list", json!({"folder": folder}))).clone();
+
+    std::fs::write(Path::new(&path).join("scratch.txt"), "x").unwrap();
+    let before = listing(&mut c);
+    let r = c.call(3, "worktree.remove", json!({"path": path, "check": true}));
+    assert_eq!(kind(&r), "dirty", "{r}");
+    let r = c.call(4, "worktree.remove", json!({"path": path, "check": true, "force": true}));
+    assert_eq!(ok(&r)["branch_deleted"], false, "{r}");
+    let r = c.call(5, "worktree.remove", json!({"path": folder, "check": true, "force": true}));
+    assert_eq!(kind(&r), "main_checkout", "{r}");
+    assert_eq!(listing(&mut c), before);
+    assert_eq!(std::fs::read_to_string(Path::new(&path).join("scratch.txt")).unwrap(), "x");
+
+    std::fs::remove_file(Path::new(&path).join("scratch.txt")).unwrap();
+    let before = listing(&mut c);
+    let r = c.call(6, "worktree.remove", json!({"path": path, "check": true}));
+    ok(&r);
+    assert_eq!(listing(&mut c), before);
+    assert!(Path::new(&path).join("a.txt").is_file());
+    assert!(git(&s, &main, &["branch", "--list", "feat/k"]).contains("feat/k"));
+    ok(&c.call(7, "worktree.remove", json!({"path": path})));
+    assert!(!Path::new(&path).exists());
+}
+
+#[test]
 fn a_conflicting_merge_changes_nothing_and_names_the_files() {
     let Some(s) = installed() else { return };
     let main = repo(&s, "conflict");

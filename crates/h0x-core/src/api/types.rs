@@ -146,8 +146,12 @@ pub struct StatusResult {
     pub holders: Vec<HolderInfo>,
     pub live: usize,
     pub finished: usize,
-    /// A sleep block is held now: `keep_awake` is on and a terminal is working.
+    /// A sleep block is held now: `keep_awake` is on and a terminal is working or remote access
+    /// (the web panel, a chat bot) runs.
     pub keep_awake: bool,
+    /// Why nothing keeps the machine awake although `keep_awake` is on, or why that setting can't be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_awake_problem: Option<String>,
     /// The package manager this h0x-core came from (homebrew, nix, mise, or
     /// system package manager): it updates h0x-core, `h0x-core update` won't.
     /// Null for a replaceable plain install.
@@ -879,7 +883,8 @@ pub struct MachineRenameParams {
 #[derive(Serialize, JsonSchema)]
 pub struct MachineListResult {
     pub machines: Vec<crate::remote::MachineView>,
-    /// Only while this core can't save its state: what fails, why, and what a person can do. Gone once saving works.
+    /// Only while this core can't save its state or read `config.toml`: what fails, why, and what a person can do.
+    /// Gone once it works.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub save_error: Option<String>,
     /// Saved spaces and tabs were damaged and start empty: a sentence for a person, with the full path of the file
@@ -996,6 +1001,10 @@ pub struct WorktreeRemoveParams {
     #[arg(long)]
     #[serde(default)]
     pub force: bool,
+    /// Only say whether it would be removed: the same refusals, and nothing is changed.
+    #[arg(long)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub check: bool,
     /// On another machine (see `h0x-core machine ls`).
     #[arg(long, value_name = "MACHINE")]
     #[serde(default, skip_serializing_if = "Option::is_none")]

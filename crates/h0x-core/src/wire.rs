@@ -213,6 +213,10 @@ impl Outbox {
         self.streams.get(&channel).is_some_and(|s| !s.paused && s.credit > 0)
     }
 
+    pub fn has_credit(&self, channel: u32) -> bool {
+        self.streams.get(&channel).is_some_and(|s| s.credit > 0)
+    }
+
     /// Supersede pending output with a new grid and an authoritative repaint.
     /// A partly delivered escape sequence is cancelled by the repaint's CAN.
     pub fn resize(&mut self, channel: u32, size: &[u8]) {

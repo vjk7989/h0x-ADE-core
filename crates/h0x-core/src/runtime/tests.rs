@@ -1759,9 +1759,9 @@ fn an_observer_never_sets_the_size_and_its_leaving_resizes_nothing() {
     core.detach(&watcher, Some(watching));
     assert_eq!(size(&core), (100, 30), "an observer leaving resizes nothing");
     core.detach(&typist, Some(typing));
-    assert_eq!(size(&core), core.headless(), "the last typing viewer gone: headless, observers aside");
+    assert_eq!(size(&core), (100, 30), "the last typing viewer gone: the size stays, observers aside");
     core.detach(&watcher, Some(second));
-    assert_eq!(size(&core), core.headless());
+    assert_eq!(size(&core), (100, 30));
     drop(core);
     remove_root(&root);
 }
@@ -2054,6 +2054,386 @@ fn only_a_new_report_makes_what_is_in_front_the_agent() {
         assert_eq!(!crate::foreground::agent_left(&st.reg.terminals[&id]), takes_text, "{previous}");
         drop(st);
         drop(core);
+        remove_root(&root);
+    }
+}
+
+const SESSION: &str = "123e4567-e89b-42d3-a456-426614174000";
+
+/// A kept terminal without a program, asleep or lost, on a holder that only shows what it is
+/// sent. `agent`: Codex ran there, in `SESSION`.
+fn kept_without_a_shell(core: &Core, asleep: bool, agent: bool) -> (u32, mpsc::Receiver<Vec<u8>>) {
+    let (link, frames) = Link::fake("fake");
+    let id = new_terminal(core);
+    let mut st = core.lock();
+    st.holders.push(link);
+    let t = st.reg.terminals.get_mut(&id).unwrap();
+    (t.keep, t.asleep, t.reason) = (true, asleep, Some(if asleep { "asleep" } else { "holder_lost" }.into()));
+    t.cwd = core.paths.state.display().to_string();
+    t.agent = agent.then(|| crate::terminals::AgentRun {
+        agent: "codex".into(),
+        id: Some(SESSION.into()),
+        flags: vec![],
+        started_ms: 5,
+    });
+    (id, frames)
+}
+
+/// Answers the holder's part of a start, and the new shell prints its prompt.
+async fn starts_its_shell(core: &Core, id: u32, frames: &mpsc::Receiver<Vec<u8>>) {
+    let start = Instant::now();
+    while !frames.try_iter().any(|f| f[0] == proto::SPAWN) {
+        assert!(start.elapsed() < Duration::from_secs(5), "no shell was asked for");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let mut st = core.lock();
+    core.spawn_result(&mut st, "fake", id, Ok(8));
+    core.output(&mut st, id, b"$ ");
+}
+
+async fn woken(
+    core: &Arc<Core>,
+    id: u32,
+    frames: &mpsc::Receiver<Vec<u8>>,
+) -> Result<serde_json::Value, crate::rpc::RpcError> {
+    let call = crate::api::Call { core, conn: None, plain: None, peer: None };
+    let wake = crate::api::dispatch(&call, "terminal.wake", json!({"terminal": crate::terminals::address(id)}));
+    tokio::join!(wake, starts_its_shell(core, id, frames)).0
+}
+
+/// Whether a person who looks at terminal `id`, its screen or its record, reads about the resume.
+async fn told_of_the_resume(core: &Arc<Core>, id: u32) -> bool {
+    let call = crate::api::Call { core, conn: None, plain: None, peer: None };
+    for _ in 0..30 {
+        let asked = json!({"terminal": crate::terminals::address(id)});
+        let record = crate::api::dispatch(&call, "terminal.get", asked).await.unwrap();
+        let screen = core.screen_text(&core.lock(), id).unwrap_or_default();
+        if format!("{record}{screen}").to_lowercase().contains("resume") {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    false
+}
+
+#[tokio::test]
+async fn a_woken_shell_is_reported_as_running_when_the_disk_is_full() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let (mut core, root) = test_core();
+    core.flush_saved().await.unwrap();
+    let (failing, _) = flaky_writer(&mut core);
+    let (id, frames) = kept_without_a_shell(&core, true, false);
+    let woke = woken(&core, id, &frames).await;
+    let call = crate::api::Call { core: &core, conn: None, plain: None, peer: None };
+    let list = crate::api::dispatch(&call, "machine.list", json!({})).await.unwrap();
+    failing.store(false, SeqCst);
+    assert!(list["save_error"].as_str().is_some_and(|why| why.contains("No space left on device")), "{list}");
+    let woke = woke.unwrap_or_else(|e| panic!("its shell runs, yet: {}", e.message));
+    assert_eq!((woke["pid"].as_u64(), woke.get("asleep")), (Some(8), None), "{woke}");
+    drop(core);
+    remove_root(&root);
+}
+
+#[tokio::test]
+async fn a_damaged_config_still_gives_kept_terminals_a_shell_and_is_told() {
+    for asleep in [false, true] {
+        let (core, root) = test_core();
+        std::fs::write(root.join("config.toml"), "[broken").unwrap();
+        let (id, frames) = kept_without_a_shell(&core, asleep, false);
+        if asleep {
+            woken(&core, id, &frames).await.unwrap();
+        } else {
+            tokio::join!(core.clone().recover_kept(true), starts_its_shell(&core, id, &frames));
+        }
+        assert_eq!(core.lock().reg.terminals[&id].pid, Some(8), "asleep: {asleep}");
+        let call = crate::api::Call { core: &core, conn: None, plain: None, peer: None };
+        let list = crate::api::dispatch(&call, "machine.list", json!({})).await.unwrap();
+        assert!(list.to_string().contains("config.toml"), "asleep: {asleep}: {list}");
+        drop(core);
+        remove_root(&root);
+    }
+}
+
+#[tokio::test]
+async fn a_session_about_to_be_resumed_is_on_disk_until_its_line_is_typed() {
+    for asleep in [false, true] {
+        let (core, root) = test_core();
+        std::fs::write(root.join("config.toml"), "shell = ['/bin/sh']").unwrap();
+        let (id, frames) = kept_without_a_shell(&core, asleep, true);
+        if asleep {
+            woken(&core, id, &frames).await.unwrap();
+        } else {
+            tokio::join!(core.clone().recover_kept(true), starts_its_shell(&core, id, &frames));
+        }
+        core.flush_saved().await.unwrap();
+        let typed = frames.try_iter().any(|f| f[0] == proto::INPUT);
+        let saved = std::fs::read_to_string(root.join("state/terminals.json")).unwrap();
+        assert!(!typed, "the prompt takes longer to settle than this test needs");
+        assert!(saved.contains(SESSION), "asleep: {asleep}: a stop now loses the session: {saved}");
+        drop(core);
+        remove_root(&root);
+    }
+}
+
+#[tokio::test]
+async fn a_shell_that_cannot_take_the_resume_line_says_so_only_when_there_was_an_agent() {
+    for (shell, agent) in
+        [(r"C:\Windows\System32\cmd.exe", true), ("/usr/bin/nu", true), ("xonsh", true), ("/usr/bin/nu", false)]
+    {
+        let (core, root) = test_core();
+        std::fs::write(root.join("config.toml"), format!("shell = ['{shell}']")).unwrap();
+        let (id, frames) = kept_without_a_shell(&core, true, agent);
+        woken(&core, id, &frames).await.unwrap();
+        assert_eq!(told_of_the_resume(&core, id).await, agent, "{shell}, an agent: {agent}");
+        assert!(!frames.try_iter().any(|f| f[0] == proto::INPUT), "{shell}: nothing is typed");
+        drop(core);
+        remove_root(&root);
+    }
+}
+
+#[tokio::test]
+async fn a_resume_line_that_could_not_be_typed_is_told_in_its_terminal() {
+    let (core, root) = test_core();
+    std::fs::write(root.join("config.toml"), "shell = ['/bin/sh']").unwrap();
+    let (id, frames) = kept_without_a_shell(&core, true, true);
+    woken(&core, id, &frames).await.unwrap();
+    // Its holder stops answering before the prompt has settled.
+    core.lock().holders.clear();
+    assert!(told_of_the_resume(&core, id).await, "the person sees a plain shell and no reason");
+    drop(core);
+    remove_root(&root);
+}
+
+/// A core with a terminal, a computer `v0` and a core that dialed in once and is away.
+fn core_with_state() -> (Arc<Core>, PathBuf, u32) {
+    let (core, root) = test_core();
+    let id = new_terminal(&core);
+    let machine = json!({"name": "v0", "target": "me@box", "session": null, "id": "m1", "host": "box", "version": "1"});
+    let peer = json!({"name": "desk", "calls_me": "here"});
+    let mut st = core.lock();
+    st.machines.push(serde_json::from_value(machine).unwrap());
+    st.peers.insert("p1".into(), serde_json::from_value(peer).unwrap());
+    drop(st);
+    (core, root, id)
+}
+
+/// The `n`th change of each saved file that a call makes, from 1: the file, the method, its parameters.
+fn changes(id: u32, n: u32) -> [(&'static str, &'static str, serde_json::Value); 3] {
+    let (before, now) = (format!("v{}", n - 1), format!("v{n}"));
+    [
+        (
+            "terminals.json",
+            "terminal.label",
+            json!({"terminal": crate::terminals::address(id), "labels": {"saved": now}}),
+        ),
+        ("docs.json", "doc.set", json!({"name": "app", "value": now, "version": n - 1})),
+        ("machines.json", "machine.rename", json!({"machine": before, "new_name": now})),
+    ]
+}
+
+/// What the files hold after the `n`th change, as a core that starts on them has it.
+fn assert_saved(core: &Core, id: u32, n: u32, notes: &[&str]) {
+    let now = format!("v{n}");
+    let st = core.lock();
+    assert_eq!(st.reg.terminals[&id].labels["saved"], now);
+    assert_eq!((&st.docs["app"].value, st.docs["app"].version), (&json!(now), u64::from(n)));
+    assert_eq!(st.machines.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), [now.as_str()]);
+    let waiting = serde_json::to_string(&st.peers["p1"].outbox).unwrap();
+    assert!(st.peers["p1"].name == "desk" && notes.iter().all(|note| waiting.contains(note)), "{waiting}");
+}
+
+#[tokio::test]
+async fn a_full_disk_leaves_every_saved_file_whole_is_told_and_the_next_save_heals_it() {
+    let (core, root, id) = core_with_state();
+    let state = root.join("state");
+    let call = crate::api::Call { core: &core, conn: None, plain: None, peer: None };
+    let note = |text: &str| crate::remote::tell_peer(&core, &mut core.lock(), "desk/t3", &[text.into()]);
+    for (_, method, params) in changes(id, 1) {
+        crate::api::dispatch(&call, method, params).await.unwrap();
+    }
+    note("note-one");
+    // Where each file is written first: a device that is always full, or a folder in its place.
+    let block = |tmp: &std::path::Path| {
+        #[cfg(target_os = "linux")]
+        std::os::unix::fs::symlink("/dev/full", tmp).unwrap();
+        #[cfg(not(target_os = "linux"))]
+        std::fs::create_dir(tmp).unwrap();
+    };
+    let free = |tmp: &std::path::Path| {
+        if tmp.is_dir() { std::fs::remove_dir(tmp) } else { std::fs::remove_file(tmp) }.unwrap()
+    };
+    for (file, method, params) in changes(id, 2) {
+        let (path, tmp) = (state.join(file), state.join(file).with_extension("tmp"));
+        let before = std::fs::read(&path).unwrap();
+        block(&tmp);
+        let err = crate::api::dispatch(&call, method, params.clone()).await.unwrap_err();
+        assert!(err.message.contains("cannot save"), "{file}: {}", err.message);
+        if cfg!(target_os = "linux") {
+            assert!(err.message.contains("No space left on device"), "{file}: {}", err.message);
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), before, "{file} changed though its save failed");
+        free(&tmp);
+        let healed = crate::api::dispatch(&call, method, params).await;
+        assert!(healed.is_ok(), "{file}: {}", healed.unwrap_err().message);
+        assert_ne!(std::fs::read(&path).unwrap(), before, "{file}");
+    }
+    let (path, tmp) = (state.join("peers.json"), state.join("peers.tmp"));
+    let before = std::fs::read(&path).unwrap();
+    block(&tmp);
+    note("note-two");
+    assert_eq!(std::fs::read(&path).unwrap(), before, "peers.json changed though its save failed");
+    free(&tmp);
+    note("note-three");
+    drop(core);
+    let core = start_on(&root);
+    assert_saved(&core, id, 2, &["note-one", "note-two", "note-three"]);
+    drop(core);
+    remove_root(&root);
+}
+
+#[tokio::test]
+async fn a_core_ended_in_the_middle_of_a_save_starts_with_every_file_as_it_was_before() {
+    let (core, root, id) = core_with_state();
+    let state = root.join("state");
+    for (_, method, params) in changes(id, 1) {
+        let call = crate::api::Call { core: &core, conn: None, plain: None, peer: None };
+        crate::api::dispatch(&call, method, params).await.unwrap();
+    }
+    crate::remote::tell_peer(&core, &mut core.lock(), "desk/t3", &["note-one".into()]);
+    drop(core);
+    for file in ["terminals.json", "docs.json", "machines.json", "peers.json"] {
+        let whole = std::fs::read(state.join(file)).unwrap();
+        std::fs::write(state.join(file).with_extension("tmp"), &whole[..whole.len() / 2]).unwrap();
+    }
+    let core = start_on(&root);
+    assert_saved(&core, id, 1, &["note-one"]);
+    for (file, method, params) in changes(id, 2) {
+        let call = crate::api::Call { core: &core, conn: None, plain: None, peer: None };
+        let saved = crate::api::dispatch(&call, method, params).await;
+        assert!(saved.is_ok(), "{file}: {}", saved.unwrap_err().message);
+    }
+    crate::remote::tell_peer(&core, &mut core.lock(), "desk/t3", &["note-two".into()]);
+    drop(core);
+    let core = start_on(&root);
+    assert_saved(&core, id, 2, &["note-one", "note-two"]);
+    drop(core);
+    remove_root(&root);
+}
+
+/// Terminal records with only what the first versions wrote.
+fn first_records() -> serde_json::Value {
+    let record = |address: &str, state: &str, code: Option<i32>| {
+        json!({
+            "address": address, "name": null, "labels": {"from": "then"}, "argv": ["sh"], "cwd": "/", "state": state,
+            "pid": null, "exit_code": code, "signal": null, "reason": null, "created_ms": 1,
+            "finished_ms": code.map(|_| now_ms()), "screen": "exact", "cols": 80, "rows": 24
+        })
+    };
+    json!({
+        "next_id": 4, "holder": null,
+        "terminals": {"1": record("t1", "live", None), "2": record("t2", "finished", Some(3)), "3": record("t3", "live", None)}
+    })
+}
+
+#[tokio::test]
+async fn files_of_an_older_and_of_a_newer_version_lose_nothing_at_a_start_and_at_the_next_save() {
+    for newer in [false, true] {
+        let (core, root) = test_core();
+        drop(core);
+        let mut terminals = first_records();
+        let mut docs = json!({"app": {"value": {"tabs": [1, 2]}, "version": 7}});
+        let mut machines = json!([{
+            "name": "box", "target": "me@box", "session": null, "id": "m1", "host": "box", "version": "0.0.1"
+        }]);
+        let mut peers = json!({"p1": {"name": "desk", "calls_me": "here"}});
+        if newer {
+            let unknown = json!({"deep": [null, 1, "x"]});
+            for object in [&mut terminals, &mut docs["app"], &mut machines[0], &mut peers["p1"]] {
+                object["from_a_newer_version"] = unknown.clone();
+            }
+            let first = &mut terminals["terminals"]["1"];
+            (first["keep"], first["asleep"], first["unknown"]) = (json!(true), json!(true), unknown.clone());
+            (first["reason"], first["screen"]) = (json!("hibernated"), json!("rebuilt"));
+            first["agent"] =
+                json!({"agent": "newcomer", "id": "n-1", "flags": [], "started_ms": 5, "unknown": unknown});
+            let third = &mut terminals["terminals"]["3"];
+            third["state"] = json!("paused");
+            third["status"] = json!({"state": "thinking", "kind": "unheard-of", "unknown": unknown});
+        }
+        let files = [("terminals", terminals), ("docs", docs), ("machines", machines), ("peers", peers)];
+        for (name, content) in &files {
+            std::fs::write(root.join("state").join(format!("{name}.json")), content.to_string()).unwrap();
+        }
+        for start in ["the first start", "the start after a save"] {
+            let core = start_on(&root);
+            let call = crate::api::Call { core: &core, conn: None, plain: None, peer: None };
+            let list = crate::api::dispatch(&call, "terminal.list", json!({"all": true})).await.unwrap();
+            let told = format!("newer: {newer}, {start}: {list}");
+            let all = list["terminals"].as_array().unwrap();
+            let addresses: Vec<&str> = all.iter().map(|t| t["address"].as_str().unwrap()).collect();
+            assert_eq!(addresses, ["t1", "t2", "t3"], "{told}");
+            assert!(all.iter().all(|t| t["labels"]["from"] == "then"), "{told}");
+            assert_eq!((&all[1]["state"], &all[1]["exit_code"]), (&json!("finished"), &json!(3)), "{told}");
+            if newer {
+                assert_eq!((&all[0]["asleep"], &all[0]["state"]), (&json!(true), &json!("live")), "{told}");
+                assert_eq!(
+                    (&all[2]["state"], &all[2]["status"]["state"]),
+                    (&json!("paused"), &json!("thinking")),
+                    "{told}"
+                );
+            }
+            let doc = crate::api::dispatch(&call, "doc.get", json!({"name": "app"})).await.unwrap();
+            assert_eq!(doc, json!({"value": {"tabs": [1, 2]}, "version": 7}), "{told}");
+            let machines = crate::api::dispatch(&call, "machine.list", json!({})).await.unwrap();
+            let box_ = &machines["machines"][0];
+            assert_eq!((&box_["name"], &box_["target"]), (&json!("box"), &json!("me@box")), "{told}: {machines}");
+            assert!(machines.get("save_error").is_none() && machines.get("set_aside").is_none(), "{told}: {machines}");
+            let kept = format!("note at {start}");
+            crate::remote::tell_peer(&core, &mut core.lock(), "desk/t3", std::slice::from_ref(&kept));
+            assert!(
+                serde_json::to_string(&core.lock().peers["p1"].outbox).unwrap().contains("note at the first start")
+            );
+            let label = json!({"terminal": "t2", "labels": {"saved": start}});
+            crate::api::dispatch(&call, "terminal.label", label).await.unwrap();
+            drop(core);
+        }
+        remove_root(&root);
+    }
+}
+
+#[test]
+fn a_file_this_version_cannot_read_stops_the_start_by_name_and_stays_as_it_is() {
+    for (file, text) in [
+        ("terminals.json", r#"{"next_id": "three", "holder": null, "terminals": {}}"#),
+        ("terminals.json", r#"{"next_id": 3, "holder": null, "terminals": {"1": {"address": "t1"}}}"#),
+        ("terminals.json", r#"{"next_id": 3, "#),
+        ("terminals.json", ""),
+        ("machines.json", r#"{"version": 2, "machines": []}"#),
+        ("machines.json", r#"[{"name": "box"}]"#),
+        ("peers.json", r#"[{"name": "desk"}]"#),
+        ("peers.json", r#"{"p1": {"name": "desk"}}"#),
+    ] {
+        let (core, root, id) = core_with_state();
+        core.save(&core.lock());
+        drop(core);
+        let state = root.join("state");
+        let terminals = std::fs::read(state.join("terminals.json")).unwrap();
+        std::fs::write(state.join(file), text).unwrap();
+        let paths = Paths {
+            state: state.clone(),
+            config: root.join("config.toml"),
+            socket: root.join("run/core.sock"),
+            holder_socket: root.join("run/core.holder.sock"),
+        };
+        let started = Core::start(paths, CoreInfo { id: "test".into(), name: "test".into() });
+        let error = started.err().unwrap_or_else(|| panic!("{file}: started over {text:?}")).to_string();
+        assert!(error.contains(file), "{error}");
+        assert_eq!(std::fs::read_to_string(state.join(file)).unwrap(), text, "{file}");
+        if file != "terminals.json" {
+            assert_eq!(std::fs::read(state.join("terminals.json")).unwrap(), terminals, "{file}");
+            std::fs::remove_file(state.join(file)).unwrap();
+            assert!(start_on(&root).lock().reg.terminals.contains_key(&id), "{file}: no terminal was lost");
+        }
         remove_root(&root);
     }
 }

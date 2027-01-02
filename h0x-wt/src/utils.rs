@@ -61,20 +61,19 @@ pub fn escape_controls(s: &str) -> Cow<'_, str> {
 }
 
 /// Format a Unix timestamp as ISO 8601 UTC (e.g., "2025-01-01T00:00:00Z"),
-/// or `None` when the timestamp is out of chrono's representable range.
+/// or `None` when the timestamp is out of the calendar's range.
 ///
 /// The one ISO 8601 formatter wt has — diagnostics, logs, and schema-2
 /// `wt list --format=json` all derive from it.
 pub fn format_timestamp_iso8601_opt(timestamp: i64) -> Option<String> {
-    chrono::DateTime::from_timestamp(timestamp, 0)
-        .map(|dt| dt.format("%Y-%m-%dT%H:%M:%SZ").to_string())
+    crate::datetime::utc(timestamp).map(|time| time.iso8601())
 }
 
 /// Format a Unix timestamp as ISO 8601 string (e.g., "2025-01-01T00:00:00Z").
 ///
 /// Used for human-readable timestamps in diagnostic reports and logs.
 ///
-/// If the timestamp is out of range for chrono's date handling, returns an
+/// If the timestamp is out of range for the calendar, returns an
 /// explicit placeholder string rather than a misleading value.
 pub fn format_timestamp_iso8601(timestamp: u64) -> String {
     i64::try_from(timestamp)
@@ -329,5 +328,41 @@ mod tests {
         // the formatter already cleaned without doubling the backslashes.
         let once = escape_controls("x\0y\x1bz").into_owned();
         assert_eq!(escape_controls(&once), once);
+    }
+
+    #[test]
+    fn format_timestamp_iso8601_keeps_the_same_text() {
+        for (timestamp, expected) in [
+            (0, "1970-01-01T00:00:00Z"),
+            (-1, "1969-12-31T23:59:59Z"),
+            (951_782_400, "2000-02-29T00:00:00Z"),
+            (1_709_164_800, "2024-02-29T00:00:00Z"),
+            (1_735_689_599, "2024-12-31T23:59:59Z"),
+            (1_735_689_600, "2025-01-01T00:00:00Z"),
+            (2_147_483_648, "2038-01-19T03:14:08Z"),
+            (4_107_542_400, "2100-03-01T00:00:00Z"),
+            (253_402_214_400, "9999-12-31T00:00:00Z"),
+            (-62_135_596_800, "0001-01-01T00:00:00Z"),
+        ] {
+            assert_eq!(
+                format_timestamp_iso8601_opt(timestamp).as_deref(),
+                Some(expected)
+            );
+            if let Ok(timestamp) = u64::try_from(timestamp) {
+                assert_eq!(format_timestamp_iso8601(timestamp), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn format_timestamp_iso8601_refuses_the_smallest_and_largest_number() {
+        assert_eq!(format_timestamp_iso8601_opt(i64::MIN), None);
+        assert_eq!(format_timestamp_iso8601_opt(i64::MAX), None);
+        for timestamp in [i64::MAX as u64, u64::MAX] {
+            assert_eq!(
+                format_timestamp_iso8601(timestamp),
+                format!("invalid-timestamp({timestamp})")
+            );
+        }
     }
 }

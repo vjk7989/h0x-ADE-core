@@ -2146,7 +2146,7 @@ pub fn populate_item(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ansi_str::AnsiStr;
+    use h0x_wt::styling::AnsiStrip;
     use insta::assert_snapshot;
 
     #[test]

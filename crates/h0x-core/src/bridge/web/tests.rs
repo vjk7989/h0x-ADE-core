@@ -4069,3 +4069,34 @@ fn computers_that_did_not_answer_are_in_the_machines_field_and_the_snapshot_line
     assert_eq!(sessions, before, "beside the rows, not among them");
     assert_eq!(snapshot, json!([lines[0], "mac is not answering", "box is offline"]));
 }
+
+#[test]
+fn a_running_panel_whose_address_is_gone_is_not_called_no_panel() {
+    let h = link_home();
+    for (host, mode) in [("192.168.1.5", "lan"), ("box.tail1.ts.net", "tailscale"), ("127.0.0.1", "local")] {
+        let origin = closed_origin();
+        let panel = hold_panel(&h.bridge(), &origin).unwrap();
+        record_panel(&h.bridge(), &format!("http://{host}:1"), &origin, mode);
+        let refused = pair_running(&h.paths, T).unwrap_err();
+        assert_ne!(refused.kind, "bridge", "{mode}: a kind of its own: {refused:?}");
+        assert!(!refused.message.contains("No phone panel is running"), "{mode}: {refused:?}");
+        let message = refused.message.to_lowercase();
+        assert!(message.contains("again") || message.contains("restart"), "{mode}: what to do: {refused:?}");
+        assert!(!h.bridge().dir.join("state.json").exists(), "{mode}: no code was made");
+        // Once that panel has ended, it is simply none.
+        drop(panel);
+        no_panel(&pair_running(&h.paths, T).unwrap_err());
+    }
+}
+
+#[test]
+fn the_core_sees_the_lock_a_serving_panel_holds() {
+    let root = std::env::temp_dir().join(format!("h0x-core-panel-awake-{}", crate::platform::random_hex()));
+    let bridge = Bridge::at(root.join("bridge"), Default::default());
+    let config = root.join("config.toml");
+    let live = hold_panel(&bridge, "127.0.0.1:8377").unwrap();
+    assert!(crate::bridge::remote_running(&config));
+    drop(live);
+    assert!(!crate::bridge::remote_running(&config));
+    std::fs::remove_dir_all(root).unwrap();
+}

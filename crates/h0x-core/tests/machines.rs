@@ -422,6 +422,36 @@ fn a_box_that_asks_for_a_code_is_added_from_a_terminal() {
 }
 
 #[test]
+fn a_login_after_which_the_machine_still_does_not_answer_is_an_error() {
+    let rohan = Session::new();
+    let mut s = Session::new();
+    let (_, ssh) = fake_ssh(&s, &[("rohan", &rohan)]);
+    let down = s.root.join("down");
+    // The login itself (`exit`) goes through, the line to the core does not.
+    let wrapper = executable(
+        &s,
+        &format!(
+            "#!/bin/sh\nif [ -e {} ]; then case \"$*\" in *exit) exit 0;; *) echo no route >&2; exit 255;; esac; fi\nexec {ssh} \"$@\"\n",
+            down.display()
+        ),
+    );
+    s.env.push(("H0X_CORE_SSH".into(), wrapper));
+    s.json(&["machine", "add", "rohan"]);
+    std::fs::write(&down, "").unwrap();
+    s.core(&["server", "restart"]);
+    let login = |s: &Session| {
+        let t = run(s, &["sh", "-c", &format!("{BIN} machine login rohan; echo code-$?; sleep 100")]);
+        wait_until("the login answered", || text(s, &t).contains("code-"));
+        text(s, &t)
+    };
+    let screen = login(&s);
+    assert!(!screen.contains("code-0") && !screen.contains("logged in"), "{screen}");
+    std::fs::remove_file(&down).unwrap();
+    let screen = login(&s);
+    assert!(screen.contains("code-0") && screen.contains("logged in to rohan: connected"), "{screen}");
+}
+
+#[test]
 fn a_box_without_hc_gets_this_one_when_you_say_yes() {
     let mut bare = Session::new();
     bare.bin = bare.root.join("bin/h0x-core"); // nothing there: no h0x-core on that box

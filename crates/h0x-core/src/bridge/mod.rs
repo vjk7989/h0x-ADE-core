@@ -55,6 +55,37 @@ const FAILURE_SOURCES: usize = 1024;
 /// No 0/O or 1/I: read off a screen and typed on a phone. 32 letters: no modulo bias.
 const ALPHABET: &[u8; 32] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 
+/// The file in the bridge folder that the Telegram bot keeps locked while it runs.
+const TELEGRAM_LOCK: &str = "bridge-telegram.lock";
+
+/// Locks `file` for as long as it stays open, retrying past someone who is looking at this moment.
+fn hold(file: std::fs::File) -> Option<std::fs::File> {
+    for _ in 0..40 {
+        if crate::platform::try_lock(&file) {
+            return Some(file);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    None
+}
+
+/// Whether a web panel or the Telegram bot of this config runs: each holds a lock the system
+/// drops when its process ends, so a file left behind counts for nothing.
+pub(crate) fn remote_running(config: &std::path::Path) -> bool {
+    let Some(entries) = config.parent().and_then(|dir| std::fs::read_dir(dir.join("bridge")).ok()) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        (name == TELEGRAM_LOCK || name.starts_with("bridge-web-") && name.ends_with(".lock"))
+            && std::fs::OpenOptions::new()
+                .write(true)
+                .open(entry.path())
+                .is_ok_and(|file| !crate::platform::try_lock(&file))
+    })
+}
+
 /// Most spaces kept.
 pub const SPACES_MAX: usize = 1000;
 
@@ -176,6 +207,13 @@ impl Bridge {
 
     pub fn at(dir: PathBuf, config: BridgeConfig) -> Bridge {
         Bridge { dir, config, recent: HashMap::new(), tokens: HashMap::new(), failures: Mutex::default() }
+    }
+
+    /// Marks the Telegram bot as running for as long as the file is kept.
+    pub(crate) fn hold_telegram(&self) -> Option<std::fs::File> {
+        crate::platform::private_dir(&self.dir).ok()?;
+        let path = self.dir.join(TELEGRAM_LOCK);
+        hold(std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(path).ok()?)
     }
 
     /// What voids a sign-in in progress when it changes: a lock, unpairing everyone, a new login.

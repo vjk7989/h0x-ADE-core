@@ -71,7 +71,14 @@ impl Notices {
     pub fn line(&mut self, message: &Value, now: u64) -> Vec<Notice> {
         let params = &message["params"];
         match message["method"].as_str() {
-            Some("missed") => self.remember(&params["terminals"]),
+            Some("missed") => {
+                for record in params["terminals"].as_array().into_iter().flatten() {
+                    let Some(address) = record["address"].as_str() else { continue };
+                    if let Some(notice) = self.record(address, record) {
+                        self.waiting.insert(notice.terminal.clone(), notice);
+                    }
+                }
+            }
             Some("event") => {
                 if let Some(notice) = self.event(params) {
                     self.waiting.insert(notice.terminal.clone(), notice);
@@ -94,11 +101,28 @@ impl Notices {
             .collect()
     }
 
+    /// A whole record (`created`, `missed`): for a terminal already known, a
+    /// change of its status counts as a `status` event. The first one is silent.
+    fn record(&mut self, address: &str, record: &Value) -> Option<Notice> {
+        let old = self.records.insert(address.into(), record.clone())?;
+        let (was, now) = (&old["status"], &record["status"]);
+        if was == now {
+            return None;
+        }
+        // Blocked on something else is a new question.
+        let anew = now["state"] == "blocked" && (&was["msg"], &was["kind"]) != (&now["msg"], &now["kind"]);
+        self.records.get_mut(address)?["status"] = if anew { Value::Null } else { was.clone() };
+        self.event(&json!({"type": "status", "terminal": address, "data": {"status": now}}))
+    }
+
     fn event(&mut self, params: &Value) -> Option<Notice> {
         let address = params["terminal"].as_str()?.to_string();
         let data = &params["data"];
         let kind = params["type"].as_str()?;
-        if matches!(kind, "created" | "restarted") {
+        if kind == "created" {
+            return self.record(&address, data);
+        }
+        if kind == "restarted" {
             self.records.insert(address, data.clone());
             return None;
         }
@@ -471,5 +495,87 @@ mod tests {
         let next = || told.recv_timeout(std::time::Duration::from_secs(10)).expect("a notice");
         assert_eq!(kinds(vec![next(), next()]), [("t1".into(), Kind::NeedsYou), ("m/t2".into(), Kind::Error)]);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A record of `address`, as `created` and `missed` carry it.
+    fn whole(address: &str, state: Option<&str>, msg: &str) -> Value {
+        let status = state.map_or(Value::Null, |s| json!({"state": s, "app": "claude-code", "msg": msg}));
+        json!({"address": address, "argv": ["claude"], "cwd": "/srv/api", "state": "live", "status": status})
+    }
+
+    fn missed(terminals: Value) -> Value {
+        json!({"jsonrpc": "2.0", "method": "missed", "params": {"seq": 9, "terminals": terminals}})
+    }
+
+    #[test]
+    fn a_question_asked_while_the_line_was_down_becomes_one_notice_when_it_is_back() {
+        for before in [Some("working"), Some("idle"), None] {
+            for by_missed in [false, true] {
+                let case = format!("{before:?}, missed {by_missed}");
+                let back = |record: Value| {
+                    if by_missed { missed(json!([record])) } else { event("created", "mac/t2", record) }
+                };
+                let mut n = Notices::new(0, &json!([whole("mac/t2", before, "")]));
+                let told = n.line(&back(whole("mac/t2", Some("blocked"), "Run the tests?")), 0);
+                assert_eq!(told.len(), 1, "{case}");
+                assert_eq!((told[0].terminal.as_str(), told[0].kind), ("mac/t2", Kind::NeedsYou), "{case}");
+                assert_eq!(
+                    (told[0].excerpt.as_str(), told[0].folder.as_str()),
+                    ("Run the tests?", "/srv/api"),
+                    "{case}"
+                );
+                assert_eq!(told[0].prompt, prompt_hash("Run the tests?"), "{case}");
+                // The line drops again and the question is still open.
+                assert!(n.line(&back(whole("mac/t2", Some("blocked"), "Run the tests?")), 1).is_empty(), "{case}");
+                assert!(
+                    n.line(&event("status", "mac/t2", status("blocked", "Run the tests?")), 2).is_empty(),
+                    "{case}"
+                );
+                assert!(n.line(&heartbeat(), 60_000).is_empty(), "{case}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_question_found_when_the_line_is_back_waits_for_the_quiet_period_and_goes_when_work_goes_on() {
+        let mut n = Notices::new(10_000, &json!([whole("mac/t2", Some("working"), "")]));
+        assert_eq!(n.line(&event("status", "mac/t2", status("blocked", "One?")), 0).len(), 1);
+        n.line(&event("status", "mac/t2", status("working", "")), 1_000);
+        let asks = || missed(json!([whole("mac/t2", Some("blocked"), "Two?")]));
+        assert!(n.line(&asks(), 2_000).is_empty(), "held back");
+        assert_eq!(kinds(n.line(&heartbeat(), 10_000)), [("mac/t2".into(), Kind::NeedsYou)]);
+        n.line(&event("status", "mac/t2", status("working", "")), 11_000);
+        assert!(n.line(&asks(), 12_000).is_empty(), "held back");
+        // Answered during another gap.
+        assert!(n.line(&missed(json!([whole("mac/t2", Some("working"), "")])), 13_000).is_empty());
+        assert!(n.line(&heartbeat(), 60_000).is_empty(), "no longer asked");
+    }
+
+    #[test]
+    fn terminals_first_heard_of_and_unchanged_records_make_no_notice() {
+        let open = || {
+            json!([whole("mac/t1", Some("blocked"), "?"), whole("mac/t2", Some("blocked"), "?"), whole("t3", None, "")])
+        };
+        // A computer's first connect, one record each or all together.
+        for by_missed in [false, true] {
+            let mut n = Notices::new(0, &Value::Null);
+            if by_missed {
+                assert!(n.line(&missed(open()), 0).is_empty());
+            } else {
+                for record in open().as_array().unwrap() {
+                    let address = record["address"].as_str().unwrap();
+                    assert!(n.line(&event("created", address, record.clone()), 0).is_empty(), "{address}");
+                }
+            }
+            assert!(n.line(&missed(open()), 1).is_empty(), "nothing changed");
+        }
+        let mut n = Notices::new(0, &open());
+        assert!(n.line(&missed(open()), 0).is_empty(), "already open in the snapshot");
+        // A renamed computer: its terminals go and come under the new name.
+        assert!(n.line(&event("removed", "mac/t1", json!({})), 1).is_empty());
+        assert!(n.line(&event("created", "desk/t1", whole("desk/t1", Some("blocked"), "?")), 1).is_empty());
+        for odd in [Value::Null, json!([]), json!("x"), json!([null, 5, {}, {"address": null}])] {
+            assert!(n.line(&missed(odd.clone()), 2).is_empty(), "{odd}");
+        }
     }
 }

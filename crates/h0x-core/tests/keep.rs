@@ -583,3 +583,120 @@ fn a_restarted_terminal_keeps_the_sessions_text_for_its_place() {
         assert_eq!(std::fs::read_to_string(config["instructions"][0].as_str().unwrap()).unwrap(), text, "{t}");
     }
 }
+
+/// The core, and what else `pids` names, ends with no chance to save or to say anything.
+fn ends_hard(s: &Session, pids: &[&serde_json::Value]) {
+    for pid in pids {
+        unsafe { libc::kill(pid.as_i64().unwrap() as i32, libc::SIGKILL) };
+    }
+    wait_until("the core is gone", || !s.connect_ok());
+}
+
+#[test]
+fn a_core_killed_while_it_saves_keeps_every_terminal_it_has_answered_for() {
+    use std::io::Write;
+    let mut s = Session::new();
+    // The holder brings no core back before the files are as a cut save leaves them.
+    s.env.push(("H0X_CORE_HOLDER_GRACE_MS".into(), "60000".into()));
+    let live = [run(&s, &["--keep", "--name", "kept", "sleep", "100"]), run(&s, &["sleep", "100"])];
+    let done = run(&s, &["sh", "-c", "exit 3"]);
+    wait_until("it has finished", || get(&s, &done)["state"] == "finished");
+    let pids = live.clone().map(|t| get(&s, &t)["pid"].clone());
+    s.connect().call(1, "doc.set", serde_json::json!({"name": "app", "value": "kept", "version": 0}));
+    let core = s.json(&["server", "status"])["pid"].clone();
+    let state = s.root.join("state/h0x-core/test");
+    let (file, tmp) = (state.join("terminals.json"), state.join("terminals.tmp"));
+    let whole = std::fs::read(&file).unwrap();
+    // Opening a fifo for writing waits for a reader: the save has begun and does not end.
+    assert!(std::process::Command::new("mkfifo").arg(&tmp).status().unwrap().success());
+    let mut conn = s.connect();
+    let label = serde_json::json!({"terminal": live[0], "labels": {"late": "1"}});
+    let request = serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "terminal.label", "params": label});
+    writeln!(conn.writer, "{request}").unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    ends_hard(&s, &[&core]);
+    std::fs::remove_file(&tmp).unwrap();
+    std::fs::write(&tmp, &whole[..whole.len() / 2]).unwrap();
+
+    for (t, pid) in live.iter().zip(&pids) {
+        let r = get(&s, t);
+        assert_eq!((r["state"].as_str(), &r["pid"]), (Some("live"), pid), "{r}");
+    }
+    assert_eq!(get(&s, &done)["exit_code"], 3);
+    assert_eq!(get(&s, "kept")["address"], live[0].as_str());
+    let doc = s.connect().call(1, "doc.get", serde_json::json!({"name": "app"}));
+    assert_eq!(doc["result"]["value"], "kept", "{doc}");
+    s.json(&["label", &live[0], "after=1"]);
+    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    assert_eq!(saved["terminals"]["1"]["labels"]["after"], "1", "{saved}");
+}
+
+#[test]
+fn a_core_killed_while_it_starts_loses_no_terminal_at_the_next_start() {
+    let mut s = Session::new();
+    s.env.push(("H0X_CORE_HOLDER_GRACE_MS".into(), "1500".into()));
+    let kept = run(&s, &["--keep", "--name", "kept", "sleep", "100"]);
+    let asleep = run(&s, &["--keep"]);
+    let done = run(&s, &["sh", "-c", "exit 3"]);
+    wait_until("it has finished", || get(&s, &done)["state"] == "finished");
+    let slept = s.connect().call(1, "terminal.sleep", serde_json::json!({"terminals": [asleep]}));
+    assert_eq!(slept["result"]["slept"], serde_json::json!([asleep]), "{slept}");
+    s.connect().call(1, "doc.set", serde_json::json!({"name": "app", "value": "kept", "version": 0}));
+    let status = s.json(&["server", "status"]);
+    ends_hard(&s, &[&status["pid"], &status["holder"]["pid"]]);
+    for ms in [0, 10, 40, 120, 300] {
+        let quiet = std::process::Stdio::null;
+        let mut core = s.cmd().arg("serve").stdin(quiet()).stdout(quiet()).stderr(quiet()).spawn().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(ms));
+        core.kill().unwrap();
+        core.wait().unwrap();
+    }
+    wait_until("the kept one has a shell", || get(&s, &kept)["pid"].is_number());
+    assert_eq!(get(&s, "kept")["address"], kept.as_str());
+    let r = get(&s, &asleep);
+    assert_eq!(
+        (r["state"].as_str(), r["asleep"].as_bool(), r["pid"].is_null()),
+        (Some("live"), Some(true), true),
+        "{r}"
+    );
+    assert_eq!(get(&s, &done)["exit_code"], 3);
+    assert_eq!(s.json(&["ls", "--all"])["terminals"].as_array().unwrap().len(), 3);
+    let doc = s.connect().call(1, "doc.get", serde_json::json!({"name": "app"}));
+    assert_eq!(doc["result"]["value"], "kept", "{doc}");
+    s.json(&["send", &kept, "echo it-is-$((40+2))"]);
+    wait_until("its shell answers", || text(&s, &kept).contains("it-is-42"));
+}
+
+#[test]
+fn a_restart_is_refused_while_terminals_cannot_be_saved_and_works_once_they_can() {
+    let s = Session::new();
+    let before = run(&s, &["sleep", "100"]);
+    let core = s.json(&["server", "status"])["pid"].clone();
+    let state = s.root.join("state/h0x-core/test");
+    // A folder where the list is written first: that fails for every user, and only for this file.
+    let blocked = state.join("terminals.tmp");
+    std::fs::create_dir(&blocked).unwrap();
+    // The file on disk does not know this one: a next core would end it.
+    let unsaved = run(&s, &["sh", "-c", "while read -r l; do echo \"<$l>\"; done"]);
+    let pids = [&before, &unsaved].map(|t| get(&s, t)["pid"].clone());
+    let all_run = |when: &str| {
+        for (t, pid) in [&before, &unsaved].into_iter().zip(&pids) {
+            let r = get(&s, t);
+            assert_eq!((r["state"].as_str(), &r["pid"]), (Some("live"), pid), "{when}: {r}");
+        }
+        s.json(&["send", &unsaved, when]);
+        wait_until(when, || text(&s, &unsaved).contains(&format!("<{when}>")));
+    };
+    for when in ["refused once", "refused again"] {
+        let (_, error) = s.err(&["--json", "server", "restart"]);
+        assert_eq!(error["error"]["kind"], "unavailable", "{error}");
+        let why = error.to_string().to_lowercase();
+        assert!(why.contains("save") && why.contains("directory"), "it names the reason: {error}");
+        assert_eq!(s.json(&["server", "status"])["pid"], core, "{when}: the same core");
+        assert!(!state.join("restart-env.json").exists(), "{when}: nothing is handed over");
+        all_run(when);
+    }
+    std::fs::remove_dir(&blocked).unwrap();
+    assert_ne!(s.json(&["server", "restart"])["pid"], core, "a new core");
+    all_run("restarted");
+}

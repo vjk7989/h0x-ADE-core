@@ -60,7 +60,7 @@
 //!
 use std::path::PathBuf;
 
-use ansi_str::AnsiStr;
+use h0x_wt::styling::AnsiStrip;
 use color_print::cformat;
 use minijinja::{Environment, context};
 use h0x_wt::config::ConfigFileKind;

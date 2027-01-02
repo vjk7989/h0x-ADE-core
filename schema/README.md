@@ -133,7 +133,7 @@ Each event's `data`, and how to apply it to a snapshot:
 | `keep` | `{keep}` | set `keep` |
 | `finished` | `{reason, exit_code, signal, finished_ms}` | set `state: "finished"` and these, and drop `foreground`; status is cleared just before (a `status` event) |
 | `removed` | `{}` | drop it |
-| `status` | `{status, records, reported}`: the root status (null when cleared), every record by key, whether it ever reported | replace all three |
+| `status` | `{status, status_ms, records, reported}`: the root status (null when cleared), when its word last changed, every record by key, whether it ever reported | replace all four; without `status_ms` (an older core) keep yours |
 | `turn` | `{turn, state}`: the turn counter after a turn ended, and the word it ended on | set `turn` |
 | `title` | `{title}` | set `title` |
 | `labels` | `{labels}`: all labels now; plus `record` (the whole `Terminal`) when it newly matches your filter | replace `labels`; with `record`, add it; with a label filter, a terminal that no longer matches leaves your view (you still get this event) |
@@ -197,6 +197,16 @@ reconnecting.
 `machine.list` answers with `save_error` while core can't save its terminals or
 read its saved documents: a sentence for a person, with the reason, what helps
 and the state folder. Core keeps trying; the field is absent once it works.
+It also names `config.toml` and the reason while that file does not parse (the
+defaults are used).
+
+`server.status` answers with `keep_awake_problem` when `keep_awake` is on and the
+system would not block sleep (a helper that is missing or ended), or when the
+setting can't be read. It is absent otherwise, and from older cores.
+
+`worktree.remove` with `check: true` answers as the removal would and changes
+nothing. Cores that can do it list `worktree_check` in `hello.features`; an older
+one ignores the flag and removes, so ask first.
 
 `set_aside` is there when the saved documents had broken content (see Documents):
 a sentence for a person that ends with the full path of the file that keeps the

@@ -486,8 +486,8 @@ mod tests {
         );
 
         // Windows reserved device names are handled (produce valid filenames)
-        // The sanitize-filename crate replaces these rather than prefixing
-        // Note: crate matches COM0-9/LPT0-9, stricter than Windows (which only reserves 1-9)
+        // These are replaced rather than prefixed.
+        // Note: COM0-9/LPT0-9 are matched, stricter than Windows (which only reserves 1-9)
         for name in [
             "CON", "con", "PRN", "AUX", "NUL", "COM0", "COM1", "com9", "LPT0", "LPT1", "lpt9",
         ] {

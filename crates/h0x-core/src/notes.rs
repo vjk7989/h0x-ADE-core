@@ -127,20 +127,25 @@ pub fn afar_notes(machine: &str, text: &str) -> Vec<String> {
     }
 }
 
-/// Queues a machine's notes for a parent: over the limits, the oldest go.
-pub fn queue_afar(queue: &mut Vec<String>, new: Vec<String>) {
+/// Queues a machine's notes for a parent: over the limits, the oldest go. Returns how many went.
+pub fn queue_afar(queue: &mut Vec<String>, new: Vec<String>) -> usize {
     queue.extend(new);
+    let dropped = drop_oldest(queue, String::len).len();
+    if dropped > 0 {
+        let _ = writeln!(io::stderr(), "core: too many notes waiting: dropped the {dropped} oldest");
+    }
+    dropped
+}
+
+/// Takes from the front of `queue` what is over the limits of waiting notes.
+pub(crate) fn drop_oldest<T>(queue: &mut Vec<T>, size: impl Fn(&T) -> usize) -> Vec<T> {
     let mut bytes = 0;
-    let fits = |note: &&String| {
-        bytes += note.len();
+    let fits = |item: &&T| {
+        bytes += size(item);
         bytes <= MAX_QUEUED_NOTE_BYTES
     };
     let kept = queue.iter().rev().take(MAX_QUEUED_NOTES).take_while(fits).count();
-    let dropped = queue.len() - kept;
-    if dropped > 0 {
-        queue.drain(..dropped);
-        let _ = writeln!(io::stderr(), "core: too many notes waiting: dropped the {dropped} oldest");
-    }
+    queue.drain(..queue.len() - kept).collect()
 }
 
 /// What follows the machine's name in the tag of a note from `machine`.
@@ -392,6 +397,7 @@ impl Core {
             let mut st = self.lock();
             if self.unseen(&st, &crate::terminals::address(parent)).is_empty()
                 && !st.reg.afar_notes.contains_key(&parent)
+                && !st.reg.afar_dropped.contains_key(&parent)
             {
                 st.note_tasks.remove(&parent);
                 return;
@@ -410,6 +416,7 @@ impl Core {
         // Notes from other machines arrive already tagged and escaped (see afar_note).
         let mut afar: Vec<String> = Vec::new();
         let mut told: Vec<(u32, u64)> = Vec::new();
+        let mut dropped = 0;
         let mut pasted = false;
         let typed = self
             .type_in(parent, quiet, true, |st, t| {
@@ -419,11 +426,15 @@ impl Core {
                 let kids = self.unseen(st, &crate::terminals::address(parent));
                 // Read only now: their machine may have been renamed or removed during the wait.
                 afar = st.reg.afar_notes.get(&parent).cloned().unwrap_or_default();
-                if kids.is_empty() && afar.is_empty() {
+                dropped = st.reg.afar_dropped.get(&parent).copied().unwrap_or_default();
+                if kids.is_empty() && afar.is_empty() && dropped == 0 {
                     return Ok(((), Vec::new()));
                 }
                 let mut text: Vec<String> =
                     kids.iter().map(|id| self.note_for(st, *id, &st.reg.terminals[id].address)).collect();
+                if dropped > 0 {
+                    text.push(format!("<h0x>{dropped} older waiting notes were dropped: there were too many</h0x>"));
+                }
                 text.extend(afar.iter().cloned());
                 let bracketed = st.screens.get(&parent).is_some_and(|s| s.dec_mode(2004));
                 told = kids.iter().map(|id| (*id, st.reg.terminals[id].news)).collect();
@@ -447,12 +458,20 @@ impl Core {
         let mut st = self.lock();
         if let Some(notes) = st.reg.afar_notes.get_mut(&parent) {
             for typed in &afar {
-                if let Some(at) = notes.iter().position(|n| n == typed) {
-                    notes.remove(at);
+                match notes.iter().position(|n| n == typed) {
+                    Some(at) => drop(notes.remove(at)),
+                    // Newer ones pushed it out while it was typed: it is not lost.
+                    None => dropped += 1,
                 }
             }
             if notes.is_empty() {
                 st.reg.afar_notes.remove(&parent);
+            }
+        }
+        if let Some(count) = st.reg.afar_dropped.get_mut(&parent) {
+            *count = count.saturating_sub(dropped);
+            if *count == 0 {
+                st.reg.afar_dropped.remove(&parent);
             }
         }
         for (id, news) in &told {
@@ -1244,5 +1263,35 @@ mod tests {
         front(Some(7));
         tokio::time::sleep(Duration::from_secs(5)).await;
         assert!(desk.next().contains("is blocked"), "the agent has the terminal back");
+    }
+
+    #[tokio::test]
+    async fn a_start_tells_a_parent_of_a_child_that_finished_unseen_and_of_no_other() {
+        for (noted, told) in [(0, true), (1, false)] {
+            let root =
+                crate::platform::test_scratch().join(format!("h0x-core-unseen-{}", crate::platform::random_hex()));
+            let paths = paths_in(&root);
+            let mut reg = Registry::default();
+            let parent = NewTerminal { argv: vec!["sh".into()], keep: true, ..Default::default() };
+            let parent = reg.create(parent, 0).unwrap();
+            let kid = NewTerminal {
+                argv: vec!["sh".into()],
+                parent: Some(crate::terminals::address(parent)),
+                notify: true,
+                ..Default::default()
+            };
+            let kid = reg.create(kid, 0).unwrap();
+            reg.finish(kid, Some(0), None, "exited", now_ms());
+            let t = reg.terminals.get_mut(&kid).unwrap();
+            (t.news, t.noted) = (1, noted);
+            std::fs::write(paths.state.join("terminals.json"), serde_json::to_vec(&reg).unwrap()).unwrap();
+            let core = Core::start(paths, crate::api::CoreInfo { id: "here".into(), name: "here".into() }).unwrap();
+            let mut jobs = core.jobs_rx.lock().unwrap().take().unwrap();
+            assert!(jobs.try_recv().is_err(), "nothing else speaks of it");
+            core.resume_notes();
+            assert_eq!(matches!(jobs.try_recv(), Ok(Job::Notes(id)) if id == parent), told, "noted {noted}");
+            drop(core);
+            let _ = std::fs::remove_dir_all(root);
+        }
     }
 }
