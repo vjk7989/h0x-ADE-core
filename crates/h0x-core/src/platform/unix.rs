@@ -1028,7 +1028,7 @@ pub async fn termination() {
 
 /// Seconds east of UTC on this computer at the Unix time `secs`.
 pub fn utc_offset(secs: u64) -> i64 {
-    let time = secs as libc::time_t;
+    let time = secs as _; // naming `libc::time_t` is deprecated on musl
     // SAFETY: `localtime_r` reads `time` and only writes `tm`, which may start as zeros.
     unsafe {
         let mut tm: libc::tm = std::mem::zeroed();

@@ -1234,6 +1234,13 @@ fn undo_brings_back_exactly_what_was_there() {
     assert!(rig.everything() == files, "a file of the person changed");
 }
 
+/// The `--settings` the shim adds for a person who made no choice about the full-screen view.
+fn added() -> String {
+    let mut settings: Value = serde_json::from_str(&claude_settings(true)).unwrap();
+    settings["tui"] = "fullscreen".into();
+    settings.to_string()
+}
+
 #[test]
 fn with_the_setting_off_words_environment_and_output_are_as_before() {
     let mut names = BTreeSet::new();
@@ -1245,7 +1252,7 @@ fn with_the_setting_off_words_environment_and_output_are_as_before() {
         {
             let start = rig.launch(args, &[]);
             assert_eq!((start.code, start.err.as_str()), (Some(0), ""), "{config:?}");
-            let ours = claude_settings(true);
+            let ours = added();
             assert_eq!(start.words.unwrap(), [&["--settings", ours.as_str()], args].concat(), "{config:?}");
             names.insert(start.env.into_iter().map(|(name, _)| name).collect::<BTreeSet<_>>());
         }
@@ -1476,7 +1483,7 @@ fn a_claude_that_is_too_old_is_not_started_but_can_update() {
     assert!(start.err.contains("not started") && start.err.contains("older than 2.1.129"), "{}", start.err);
     for word in ["update", "upgrade"] {
         let start = rig.launch(&[word], &old);
-        let ours = claude_settings(true);
+        let ours = added();
         assert_eq!((start.code, start.err.as_str()), (Some(0), ""), "{word}");
         assert_eq!(start.words.unwrap(), ["--settings", ours.as_str(), word]);
         assert!(start.env.iter().all(|(name, _)| name != "PYTHONDONTWRITEBYTECODE"), "{word}");
@@ -1694,7 +1701,7 @@ fn agents_change_nothing_with_the_setting_off_and_nothing_for_codex() {
         rig.put(".claude/agents/odd.md", "---\n\"name\": two\n---\n");
         let start = rig.launch(&["--agent", "one"], &[]);
         assert_eq!((start.code, start.err.as_str()), (Some(0), ""), "{config:?}");
-        let ours = claude_settings(true);
+        let ours = added();
         assert_eq!(start.words.unwrap(), ["--settings", &ours, "--agent", "one"], "{config:?}");
         let names = |env: &[(String, String)]| env.iter().map(|(name, _)| name.clone()).collect::<BTreeSet<_>>();
         assert_eq!(names(&start.env), names(&before.env), "{config:?}");
