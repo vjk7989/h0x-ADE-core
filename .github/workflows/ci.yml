@@ -213,7 +213,12 @@ jobs:
             done
             only+=(--lib --bins)
           fi
-          cargo test --locked --no-fail-fast --target ${{ matrix.target }} "${only[@]}" -- --test-threads ${{ matrix.threads }}
+          # The speed tests read megabytes against a time limit: alone, or they slow each other down.
+          timed=(read_in_time answered_in_time its_one_rule_in_time is_quick are_quick bounded_time)
+          status=0
+          cargo test --locked --no-fail-fast --target ${{ matrix.target }} "${only[@]}" -- --test-threads ${{ matrix.threads }} "${timed[@]/#/--skip=}" || status=$?
+          cargo test --locked --no-fail-fast --target ${{ matrix.target }} "${only[@]}" -- --test-threads 1 "${timed[@]}" || status=$?
+          exit $status
 
   upgrade:
     runs-on: ubuntu-latest
