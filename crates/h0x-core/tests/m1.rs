@@ -743,3 +743,28 @@ fn title_changes_are_saved_shortly_after_not_right_away() {
     assert_eq!(saved(), "", "saved on a title change");
     wait_until("title saved", || saved() == "spin 9");
 }
+
+#[test]
+fn a_terminal_that_floods_never_keeps_a_quiet_one_beside_it_waiting() {
+    let s = Session::new();
+    let quiet = run(&s, &["sh", "-c", "while read -r l; do echo \"<$l>\"; done"]);
+    let flood = run(&s, &["yes", "a line that never ends"]);
+    let mut person = framed::Viewer::attach(&s, &quiet, 80, 24, serde_json::json!({}));
+    wait_text(&s, &flood, "never ends");
+    std::thread::sleep(Duration::from_secs(1)); // the backlog has filled
+    let at_most = Duration::from_secs(if slow_runner() { 5 } else { 1 });
+    for n in 0..6 {
+        let start = std::time::Instant::now();
+        person.typed(format!("word-{n}\r").as_bytes());
+        person.shows(&format!("<word-{n}>"));
+        assert!(start.elapsed() < at_most, "key {n} took {:?} beside a flood", start.elapsed());
+    }
+    let mut conn = s.connect();
+    for n in 0..3 {
+        let start = std::time::Instant::now();
+        let r = conn.call(n, "terminal.read", serde_json::json!({"terminal": quiet}));
+        assert!(r["result"]["text"].as_str().unwrap().contains("<word-5>"), "{r}");
+        assert!(start.elapsed() < at_most, "read {n} took {:?} beside a flood", start.elapsed());
+    }
+    assert_eq!(get(&s, &flood)["state"], "live", "it floods to the end of the test");
+}

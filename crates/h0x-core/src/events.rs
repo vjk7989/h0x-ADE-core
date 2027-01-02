@@ -130,7 +130,12 @@ impl Core {
         let address = crate::terminals::address(id);
         if status {
             let records = rec.get("records").cloned().unwrap_or_else(|| json!({}));
-            let data = json!({"status": rec["status"], "records": records, "reported": rec["reported"]});
+            let data = json!({
+                "status": rec["status"],
+                "status_ms": rec["status_ms"],
+                "records": records,
+                "reported": rec["reported"],
+            });
             self.deliver(st, "status", &address, data, &rec, None);
         }
         if turn {

@@ -55,6 +55,8 @@ pub struct State {
     pub docs: std::collections::BTreeMap<String, crate::api::DocGetResult>,
     /// Why `docs` could not be read; until it is, documents are neither given nor written.
     pub docs_unread: Option<String>,
+    /// The last save of `peers.json` failed.
+    pub peers_unsaved: std::sync::atomic::AtomicBool,
     pub screens: HashMap<u32, Screen>,
     pub relays: HashMap<u32, Relay>,
     pub viewers: HashMap<u32, Vec<Viewer>>,
@@ -330,7 +332,8 @@ impl Core {
     pub fn save_error(&self, st: &State) -> Option<String> {
         let terminals = self.registry_writer.error().map(|why| format!("Terminals can't be saved: {why}"));
         let docs = || st.docs_unread.as_ref().map(|why| format!("Saved spaces and tabs can't be read: {why}"));
-        Some(format!("{} Folder: {}", terminals.or_else(docs)?, self.paths.state.display()))
+        let peers = || crate::remote::peers_save_error(self, st);
+        Some(format!("{} Folder: {}", terminals.or_else(docs).or_else(peers)?, self.paths.state.display()))
     }
 
     /// Return the action's observed result even when a registry write failed.
@@ -1056,6 +1059,7 @@ impl Core {
         // fell behind must not bring it back.
         let Some(was) = st.reg.terminals.remove(&id) else { return };
         st.reg.afar_notes.remove(&id);
+        st.reg.afar_dropped.remove(&id);
         self.emit_from(st, "removed", id, serde_json::json!({}), Some(&was));
         let _ = std::fs::remove_file(self.snapshot_path(id));
         let _ = std::fs::remove_dir_all(crate::put::dir(&self.paths.state, id));

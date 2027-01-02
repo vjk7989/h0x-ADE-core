@@ -1610,7 +1610,15 @@ fn a_wake_types_the_resume_line_once_and_not_for_an_agent_that_had_ended() {
     let shell = json!(["powershell.exe", "-NoProfile", "-NoExit", "-Command", define]);
     std::fs::write(&config, format!("shell = {shell}\n")).unwrap();
 
-    let ts = [s.bg(&["--keep"]), s.bg(&["--keep"])];
+    // A Claude store of its own that holds the conversation: one that was never saved starts fresh.
+    let store = s.root.join("claude");
+    std::fs::create_dir_all(store.join("projects/p")).unwrap();
+    std::fs::write(store.join(format!("projects/p/{}.jsonl", IDS[0])), "{}\n").unwrap();
+    let ts = [(); 2].map(|()| {
+        let run = json!({"argv": [], "keep": true, "no_parent": true, "env": {"CLAUDE_CONFIG_DIR": store}});
+        let started = ask(&s, "terminal.run", run);
+        started["result"]["address"].as_str().unwrap_or_else(|| panic!("{started}")).to_string()
+    });
     let recorded = |t: &str| {
         let file = s.root.join("state").join("h0x-core").join(&s.name).join("terminals.json");
         let raw = std::fs::read_to_string(file).unwrap_or_default();
@@ -1675,4 +1683,48 @@ fn a_core_whose_name_is_taken_moves_off_it_and_finds_its_old_terminals() {
         assert_eq!((&found["state"], &found["pid"]), (&json!("live"), &program), "restarted: {restarted}: {found}");
         assert_eq!(answers(&s, &t, "'still here'"), "still here");
     }
+}
+
+#[test]
+fn a_terminal_that_floods_never_keeps_a_quiet_one_beside_it_waiting() {
+    use std::io::{BufRead, BufReader, Write};
+    let s = Session::new();
+    let quiet = s.bg(&["cmd", "/d", "/q", "/k", "prompt $g"]);
+    let script = s.file("flood.cmd", "@echo off\r\nfor /l %%i in (1,0,2) do echo a line that never ends\r\n");
+    let flood = s.bg(&["cmd", "/d", "/c", &script]);
+    s.shows(&flood, "never ends");
+    s.shows(&quiet, ">");
+    std::thread::sleep(Duration::from_secs(1)); // the backlog has filled
+    // One connection for all: starting the CLI takes longer than the answer.
+    let piped = || std::process::Stdio::piped();
+    let mut link = cmd(&s.name, &s.root).arg("connect").stdin(piped()).stdout(piped()).spawn().unwrap();
+    let (mut requests, replies) = (link.stdin.take().unwrap(), BufReader::new(link.stdout.take().unwrap()));
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || replies.lines().map_while(Result::ok).try_for_each(|line| tx.send(line)));
+    let mut ask = |method: &str, params: Value| {
+        let request = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
+        writeln!(requests, "{request}").unwrap();
+        let line = rx.recv_timeout(Duration::from_secs(10)).unwrap_or_else(|e| panic!("{method}: no answer: {e}"));
+        serde_json::from_str::<Value>(&line).unwrap()
+    };
+    let slow = std::env::var_os("H0X_CORE_TEST_SLOW_RUNNER").is_some();
+    let at_most = Duration::from_secs(if slow { 5 } else { 1 });
+    for n in 0..6 {
+        let start = Instant::now();
+        let (digit, word) = (n.to_string(), format!("q{n}"));
+        let typed = ["e", "c", "h", "o", "space", "q", &digit, "enter"];
+        let sent = ask("terminal.keys", json!({"terminal": quiet, "keys": typed}));
+        assert!(sent.get("error").is_none(), "{sent}");
+        let read = json!({"terminal": quiet});
+        // Once as typed, once as the program's answer.
+        while ask("terminal.read", read.clone())["result"]["text"].as_str().unwrap().matches(&word).count() < 2 {
+            assert!(start.elapsed() < Duration::from_secs(10), "{word} never came");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(start.elapsed() < at_most, "line {n} took {:?} beside a flood", start.elapsed());
+    }
+    assert_eq!(s.json(&["get", &flood])["state"], "live", "it floods to the end of the test");
+    drop(requests);
+    let _ = link.kill();
+    let _ = link.wait();
 }

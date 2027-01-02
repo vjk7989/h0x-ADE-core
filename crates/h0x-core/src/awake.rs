@@ -2,8 +2,8 @@
 //! sleep. Only system sleep is blocked: the display still turns off and the screen still locks.
 
 use crate::runtime::Core;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 /// Whether a sleep block is held now (`server status`).
@@ -11,6 +11,23 @@ static HELD: AtomicBool = AtomicBool::new(false);
 
 pub fn held() -> bool {
     HELD.load(Ordering::SeqCst)
+}
+
+/// Why nothing keeps the machine awake: the setting cannot be read, and what the system refused.
+static PROBLEMS: Mutex<(Option<String>, Option<String>)> = Mutex::new((None, None));
+
+fn problems() -> MutexGuard<'static, (Option<String>, Option<String>)> {
+    PROBLEMS.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+pub fn problem() -> Option<String> {
+    let (config, system) = &*problems();
+    config.clone().or_else(|| system.clone())
+}
+
+fn refused(why: String) {
+    eprintln!("core: keep_awake: {why}");
+    problems().1 = Some(why);
 }
 
 /// What the operating system gives us: a block on system sleep that is given back on `release`.
@@ -83,8 +100,11 @@ impl Inhibitor for Os {
             unsafe { SetThreadExecutionState(ES_CONTINUOUS) };
         });
         match spawned {
-            Ok(_) => self.0 = Some(release),
-            Err(e) => eprintln!("core: keep_awake: cannot start a thread: {e}"),
+            Ok(_) => {
+                self.0 = Some(release);
+                problems().1 = None;
+            }
+            Err(e) => refused(format!("cannot start a thread: {e}")),
         }
         self.0.is_some()
     }
@@ -148,7 +168,7 @@ impl Inhibitor for Os {
                 match system_helper(name) {
                     Some(path) => found.push(path),
                     None => {
-                        eprintln!("core: keep_awake: cannot start {name}: not found in /usr/bin or /bin");
+                        refused(format!("cannot start {name}: not found in /usr/bin or /bin"));
                         return false;
                     }
                 }
@@ -165,8 +185,11 @@ impl Inhibitor for Os {
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
         match helper.spawn() {
-            Ok(child) => self.0 = Some(child),
-            Err(e) => eprintln!("core: keep_awake: cannot start {}: {e}", helper.get_program().to_string_lossy()),
+            Ok(child) => {
+                self.0 = Some(child);
+                problems().1 = None;
+            }
+            Err(e) => refused(format!("cannot start {}: {e}", helper.get_program().to_string_lossy())),
         }
         self.0.is_some()
     }
@@ -175,7 +198,8 @@ impl Inhibitor for Os {
         let Some(child) = self.0.as_mut() else { return false };
         match child.try_wait() {
             Ok(None) => true,
-            Ok(Some(_)) => {
+            Ok(Some(status)) => {
+                refused(format!("the helper that blocks sleep ended ({status})"));
                 // Reaped: its pid may be reused, so release must not signal that group any more.
                 self.0 = None;
                 false
@@ -204,9 +228,16 @@ impl Core {
             let enabled = match crate::config::load(&self.paths.config) {
                 Ok(c) => {
                     complained = None;
-                    c.keep_awake.unwrap_or(false)
+                    let enabled = c.keep_awake.unwrap_or(false);
+                    let mut problems = problems();
+                    problems.0 = None;
+                    if !enabled {
+                        problems.1 = None;
+                    }
+                    enabled
                 }
                 Err(e) => {
+                    problems().0 = Some(format!("keep_awake is off until the settings can be read: {}", e.message));
                     if complained.as_deref() != Some(e.message.as_str()) {
                         eprintln!("core: keep_awake is off until the config is fixed: {}", e.message);
                         complained = Some(e.message);
@@ -415,5 +446,45 @@ mod tests {
         assert_eq!(planted, None);
         let sh = sh.unwrap();
         assert!(sh.starts_with("/usr/bin") || sh.starts_with("/bin"), "{sh:?}");
+    }
+
+    #[tokio::test]
+    async fn server_status_says_that_a_damaged_config_keeps_nothing_awake_until_it_is_fixed() {
+        let root = std::env::temp_dir().join(format!("h0x-core-awake-{}", crate::platform::random_hex()));
+        let paths = crate::paths::Paths {
+            state: root.join("state"),
+            config: root.join("config.toml"),
+            socket: root.join("run/core.sock"),
+            holder_socket: root.join("run/core.holder.sock"),
+        };
+        paths.create_dirs().unwrap();
+        std::fs::write(&paths.config, "keep_awake = true\n[broken").unwrap();
+        let config = paths.config.clone();
+        let core = Core::start(paths, crate::api::CoreInfo { id: "test".into(), name: "test".into() }).unwrap();
+        let watch = tokio::spawn(core.clone().watch_awake());
+        let call = crate::api::Call { core: &core, conn: None, plain: None, peer: None };
+        let mut seen = Vec::new();
+        for (text, says) in [(None, true), (Some("keep_awake = false"), false)] {
+            if let Some(text) = text {
+                std::fs::write(&config, text).unwrap();
+            }
+            let start = std::time::Instant::now();
+            // The setting is read every 2 s.
+            loop {
+                let status = crate::api::dispatch(&call, "server.status", serde_json::json!({})).await.unwrap();
+                let told = status.to_string().contains("config.toml");
+                if told == says || start.elapsed() > Duration::from_secs(5) {
+                    seen.push((told, status));
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+        watch.abort();
+        let _ = watch.await;
+        drop(core);
+        let _ = std::fs::remove_dir_all(root);
+        assert!(seen[0].0, "the switch is on and nothing says why it does not work: {}", seen[0].1);
+        assert!(!seen[1].0, "switched off: {}", seen[1].1);
     }
 }

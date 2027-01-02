@@ -1731,3 +1731,149 @@ fn computers_that_did_not_answer_come_after_the_agents_and_as_a_second_sessions_
         assert_eq!(texts(&ask("/projects", none.clone())), ["Projects"], "{none}");
     }
 }
+
+/// `user` wrote `text` `age` seconds before [`T`].
+fn said_ago(user: i64, text: &str, age: i64) -> Value {
+    let mut update = said(user, text);
+    update["message"]["date"] = (T as i64 / 1000 - age).into();
+    update
+}
+
+#[test]
+fn a_message_older_than_two_minutes_runs_nothing_and_the_answer_tells_its_age() {
+    for typed in ["/approve t2", "/deny t2", "/send t3 go on", "/interrupt t3", "/keys t3 enter", "/kill t1", "go on"] {
+        let mut f = fixture();
+        f.handle(tapped(ME, "t:t3"));
+        f.acted();
+        let out = f.handle(said_ago(ME, typed, 600));
+        assert!(f.acted().is_empty(), "{typed}");
+        assert_eq!(out.len(), 1, "{typed}: one answer");
+        assert!(texts(&out)[0].contains("10 min"), "{typed}: {out:?}");
+        assert!(matches!(&out[0], Out::Send { buttons, .. } if buttons.is_empty()), "{typed}: {out:?}");
+        assert!(f.handle(said_ago(7, typed, 600)).is_empty(), "{typed}: a stranger still gets nothing");
+    }
+    // The limit itself still counts as fresh.
+    for (age, runs) in [(119, true), (120, true), (121, false)] {
+        let mut f = fixture();
+        f.handle(said_ago(ME, "/approve t2", age));
+        assert_eq!(f.acted().len(), usize::from(runs), "{age} s");
+    }
+}
+
+#[test]
+fn a_fresh_or_undated_message_and_a_tap_on_an_old_notice_still_run() {
+    let keys = [("terminal.keys".to_string(), json!({"terminal": "t2", "keys": ["enter"]}))];
+    // Just written, the other clock a little ahead.
+    for age in [0, 5, -30] {
+        let mut f = fixture();
+        assert!(texts(&f.handle(said_ago(ME, "/approve t2", age)))[0].starts_with("done: approve"), "{age} s");
+        assert_eq!(f.acted(), keys, "{age} s");
+    }
+    for date in [Value::Null, json!("yesterday"), json!({})] {
+        let mut f = fixture();
+        let mut update = said(ME, "/approve t2");
+        if !date.is_null() {
+            update["message"]["date"] = date.clone();
+        }
+        f.handle(update);
+        assert_eq!(f.acted(), keys, "{date}");
+    }
+    // A tap carries the date of the message its button is on, not its own.
+    let mut f = fixture();
+    let mut tap = tapped(ME, &approve_button(&f, "t2", ""));
+    tap["callback_query"]["message"]["date"] = (T / 1000 - 3600).into();
+    f.handle(tap);
+    assert_eq!(f.acted(), keys);
+}
+
+#[test]
+fn an_old_lock_still_locks() {
+    for typed in ["/lock", "/lock@h0x_bot", " /LOCK "] {
+        for age in [121, 600, 3_600] {
+            let mut f = fixture();
+            let out = f.handle(said_ago(ME, typed, age));
+            assert_eq!(out.len(), 1, "{typed} {age} s");
+            assert!(f.front.bridge.locked().unwrap(), "{typed} {age} s");
+        }
+        let mut f = fixture();
+        f.handle(said_ago(7, typed, 600));
+        assert!(!f.front.bridge.locked().unwrap(), "{typed}: not from a stranger");
+    }
+}
+
+/// The fake core with a computer `mac`: its terminal `mac/t7` while connected, else only `machine`.
+fn with_mac(machine: Value, t7: bool) -> impl Fn(&str, Value) -> Result<Value, RpcError> {
+    move |method: &str, params: Value| {
+        let on_mac = params["terminal"].as_str().is_some_and(|t| t.starts_with("mac/"));
+        if on_mac && machine["state"] != "connected" {
+            return Err(RpcError::new("unavailable", "mac is unreachable: ssh: Connection refused", ""));
+        }
+        if on_mac && !t7 {
+            return Err(RpcError::new("not_found", "no terminal mac/t7", ""));
+        }
+        let mut r = fake_core(method, &params)?;
+        if method == "terminal.list" {
+            r["machines"] = json!([machine, {"name": "nas", "state": "unreachable"}]);
+            if t7 && machine["state"] == "connected" {
+                let record = json!({"address": "mac/t7", "name": "api", "argv": ["claude"], "cwd": "/srv", "state": "live",
+                    "status": {"state": "working", "app": "claude"}});
+                r["terminals"].as_array_mut().unwrap().push(record);
+            }
+        }
+        Ok(r)
+    }
+}
+
+#[test]
+fn a_session_on_an_offline_computer_is_not_called_gone_and_stays_selected() {
+    let online = || with_mac(json!({"name": "mac", "state": "connected"}), true);
+    let selected = |f: &Fixture| f.front.selected.get(&ME.to_string()).cloned();
+    for state in ["unreachable", "connecting", "needs_login"] {
+        let mut f = fixture();
+        f.front.handle(&online(), &tapped(ME, "t:mac/t7"), T);
+        assert_eq!(selected(&f).as_deref(), Some("mac/t7"));
+        let offline = with_mac(json!({"name": "mac", "state": state, "why": "ssh"}), true);
+        let out = f.front.handle(&offline, &tapped(ME, "t:mac/t7"), T);
+        let answer = texts(&out)[1];
+        assert!(answer.contains("mac is offline") && !answer.contains("gone"), "{state}: {answer}");
+        assert_eq!(selected(&f).as_deref(), Some("mac/t7"), "{state}: after the tap");
+        f.front.handle(&offline, &said(ME, "/sessions"), T);
+        assert_eq!(selected(&f).as_deref(), Some("mac/t7"), "{state}: after the list");
+        let out = f.front.handle(&offline, &said(ME, "go on"), T);
+        assert!(!texts(&out)[0].starts_with("done"), "{state}: {out:?}");
+        assert_eq!(selected(&f).as_deref(), Some("mac/t7"), "{state}: after a message");
+        let out = f.front.handle(&online(), &said(ME, "go on"), T);
+        assert_eq!(texts(&out), ["done: type 5 characters into mac/t7 and press enter"], "{state}: back");
+    }
+}
+
+#[test]
+fn a_computer_that_does_not_answer_is_named_instead_of_calling_its_session_gone() {
+    let mut f = fixture();
+    let silent = |method: &str, params: Value| {
+        let mut r = fake_core(method, &params)?;
+        r["machines"] = json!([{"name": "mac", "state": "connected", "why": "not answering"}]);
+        Ok(r)
+    };
+    let out = f.front.handle(&silent, &tapped(ME, "t:mac/t7"), T);
+    assert!(texts(&out)[1].contains("mac is not answering"), "{out:?}");
+    assert!(f.front.selected.is_empty(), "nothing to select yet");
+}
+
+#[test]
+fn a_session_that_ended_on_a_connected_computer_is_still_gone() {
+    let connected = json!({"name": "mac", "state": "connected"});
+    let mut f = fixture();
+    f.front.handle(&with_mac(connected.clone(), true), &tapped(ME, "t:mac/t7"), T);
+    let ended = with_mac(connected, false);
+    // nas being offline says nothing about mac.
+    let out = f.front.handle(&ended, &tapped(ME, "t:mac/t7"), T);
+    assert_eq!(texts(&out)[1], "That session is gone.");
+    assert!(f.front.selected.is_empty());
+    // Nor does a computer whose name only starts the same, or one for a terminal here.
+    let offline = with_mac(json!({"name": "mac", "state": "unreachable"}), true);
+    for address in ["mac2/t7", "t404", "machine/t1"] {
+        let out = f.front.handle(&offline, &tapped(ME, &format!("t:{address}")), T);
+        assert_eq!(texts(&out)[1], "That session is gone.", "{address}");
+    }
+}

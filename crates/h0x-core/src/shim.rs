@@ -42,7 +42,8 @@ fn add_memory(args: &mut [OsString], real: &Path) {
         ("Stop", "stop"),
         ("SessionEnd", "sessionend"),
     ] {
-        let command = format!("node \"$H0X_PAVII_MEMORY_DIR/src/hook.mjs\" {phase}");
+        // Claude keeps these for its whole run: they end quietly once memory is removed.
+        let command = format!("f=\"$H0X_PAVII_MEMORY_DIR/src/hook.mjs\"; [ ! -f \"$f\" ] || node \"$f\" {phase}");
         let entry = json!({"hooks": [{"type": "command", "command": command, "timeout": 30}]});
         match settings["hooks"][event].as_array_mut() {
             Some(list) => list.push(entry),

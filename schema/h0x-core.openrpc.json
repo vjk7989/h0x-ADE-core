@@ -708,7 +708,7 @@
             "type": "array"
           },
           "save_error": {
-            "description": "Only while this core can't save its state: what fails, why, and what a person can do. Gone once saving works.",
+            "description": "Only while this core can't save its state or read `config.toml`: what fails, why, and what a person can do.\nGone once it works.",
             "type": [
               "string",
               "null"
@@ -1555,6 +1555,13 @@
           "keep_awake": {
             "description": "A sleep block is held now: `keep_awake` is on and a terminal is working.",
             "type": "boolean"
+          },
+          "keep_awake_problem": {
+            "description": "Why nothing keeps the machine awake although `keep_awake` is on, or why that setting can't be read.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "live": {
             "format": "uint",
@@ -5196,6 +5203,15 @@
       "paramStructure": "by-name",
       "params": [
         {
+          "description": "Only say whether it would be removed: the same refusals, and nothing is changed.",
+          "name": "check",
+          "required": false,
+          "schema": {
+            "description": "Only say whether it would be removed: the same refusals, and nothing is changed.",
+            "type": "boolean"
+          }
+        },
+        {
           "description": "Remove it even with uncommitted changes.",
           "name": "force",
           "required": false,
@@ -5551,7 +5567,7 @@
       }
     },
     {
-      "description": "The machines this core has added, and `save_error` while its state can't be saved.",
+      "description": "The machines this core has added, and `save_error` while its state can't be saved or `config.toml` can't be read.",
       "errors": [],
       "name": "machine.list",
       "paramStructure": "by-name",

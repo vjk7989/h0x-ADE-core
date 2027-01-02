@@ -11,6 +11,9 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+/// `started_ms` of a saved agent run whose resume line is not typed yet.
+pub(crate) const UNTYPED: u64 = 0;
+
 impl Terminal {
     pub(crate) fn schedule_restart(&mut self, now: u64) {
         let stable = self.program_started_ms.is_some_and(|at| now.saturating_sub(at) >= 10_000);
@@ -50,6 +53,9 @@ impl Core {
     }
 
     pub(crate) async fn recover_kept(self: Arc<Self>, startup: bool) {
+        if startup {
+            self.type_left_over();
+        }
         let lost = |t: &Terminal| t.is_live() && t.keep && !t.asleep && t.holder.is_none();
         let pending = self.lock().reg.terminals.values().any(lost);
         if !pending || crate::platform::host_shutdown_in_progress() {
@@ -100,17 +106,37 @@ impl Core {
         }
     }
 
+    /// A restart of the core can come between a new shell and its resume line.
+    fn type_left_over(self: &Arc<Self>) {
+        let mut st = self.lock();
+        let untyped = |t: &&Terminal| {
+            let waiting = t.agent.as_ref().is_some_and(|a| a.started_ms == UNTYPED);
+            t.is_live() && !t.asleep && t.holder.is_some() && waiting
+        };
+        let ids: Vec<u32> = st.reg.terminals.values().filter(untyped).map(|t| t.id()).collect();
+        for id in ids {
+            let t = &st.reg.terminals[&id];
+            let (scope, shell) = (t.scope.clone(), t.argv.first().cloned().unwrap_or_default());
+            // What this shell was started with is not known here: resume, never start fresh.
+            let Some((session, line, typed)) = resume_for(&st, id, Path::new(&shell), None) else { continue };
+            let seen = st.output_seq.get(&id).copied().unwrap_or(0);
+            if typed {
+                st.resumed.insert(id, (session, None));
+            }
+            tokio::spawn(self.clone().type_resume(id, Resume { seen, scope, line, typed, fresh: None }));
+        }
+    }
+
     /// A holder for a replacement shell, the shell and the environment it starts from.
     async fn replacement_shell(self: &Arc<Self>) -> Result<(Vec<String>, BTreeMap<String, String>), String> {
         self.ensure_holder().await.map_err(|e| format!("a holder: {e}"))?;
-        let shell = crate::config::load(&self.paths.config)
-            .and_then(|settings| settings.shell())
-            .map_err(|e| format!("a shell: {}", e.message))?;
+        // A config that does not parse gives the default shell; `machine.list` tells why.
+        let shell = self.settings().shell().map_err(|e| format!("a shell: {}", e.message))?;
         Ok((shell, crate::platform::program_env().await))
     }
 
     /// Asks the holder `instance` for a new shell in terminal `id`, in `folder` (`folder_of`) or
-    /// else at home. Returns what `type_resume` needs, when its agent's session can be resumed.
+    /// else at home. Returns what `type_resume` needs, when its agent had a session to resume.
     fn start_shell(
         self: &Arc<Self>,
         st: &mut State,
@@ -121,14 +147,18 @@ impl Core {
         folder: Option<String>,
     ) -> Option<Resume> {
         let shell_path = Path::new(shell.first().map_or("", String::as_str));
-        let resume = resume_line(&st.reg, id, shell_path, &claimed_sessions(st, id, shell_path));
+        let env = crate::api::child_env(base_env, st.reg.terminals[&id].restart_env.clone());
+        let resume = resume_for(st, id, shell_path, Some(&env));
         let seen = st.output_seq.get(&id).copied().unwrap_or(0);
         let t = st.reg.terminals.get_mut(&id).expect("pending");
         // Its folder is gone: an agent must not carry on in another one.
         let resume = resume.filter(|_| folder.as_ref() == Some(t.last_cwd.as_ref().unwrap_or(&t.cwd)));
-        // The agent's run ends with its program: a crash loop never resumes twice.
+        // The run ends with its program, but stays saved until its line is typed: a stop before
+        // then loses nothing, and a crash loop never resumes twice.
         let run = t.agent.take();
-        let env = crate::api::child_env(base_env, t.restart_env.clone());
+        if let Some((session, _, true)) = &resume {
+            t.agent = run.clone().map(|run| AgentRun { id: Some(session.clone()), started_ms: UNTYPED, ..run });
+        }
         let cwd = folder.unwrap_or_else(|| {
             env.get("HOME").or_else(|| env.get("USERPROFILE")).cloned().unwrap_or_else(|| "/".into())
         });
@@ -158,9 +188,13 @@ impl Core {
             link.send(&proto::json_frame(proto::SPAWN, id, &spawn));
         }
         st.resumed.remove(&id);
-        let (session, line) = resume?;
-        st.resumed.insert(id, (session, run));
-        Some(Resume { seen, scope: Some(scope), line })
+        let (session, line, typed) = resume?;
+        // Only a Claude that starts fresh gets a line without its session.
+        let fresh = (!line.contains(&session)).then(|| session.clone());
+        if typed {
+            st.resumed.insert(id, (session, run));
+        }
+        Some(Resume { seen, scope: Some(scope), line, typed, fresh })
     }
 
     /// Ends the programs of `ids`, all at once, and keeps their records asleep. One that
@@ -312,26 +346,50 @@ impl Core {
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        self.type_line(id, &Resume { seen, scope, line }).await?;
+        self.type_line(id, &Resume { seen, scope, line, typed: true, fresh: None }).await?;
         Ok((agent, session))
     }
 
-    /// Types `line` into the replacement shell of terminal `id` once its prompt has
-    /// settled (it printed since `seen` and went quiet); after 10 s, anyway: the
-    /// terminal holds the input for the shell.
+    /// Types the resume line into the replacement shell of terminal `id`, or says in the
+    /// terminal why it is not typed.
     async fn type_resume(self: Arc<Self>, id: u32, resume: Resume) {
-        match self.type_line(id, &resume).await {
-            Err(e) if e.kind != "finished" => {
-                let _ = writeln!(io::stderr(), "core: resume line not typed: {}", e.message);
+        let why = if resume.typed {
+            match self.type_line(id, &resume).await {
+                Ok(()) => {
+                    let mut st = self.lock();
+                    let typed_into = |t: &&mut Terminal| {
+                        t.scope == resume.scope && t.agent.as_ref().is_some_and(|a| a.started_ms == UNTYPED)
+                    };
+                    if let Some(t) = st.reg.terminals.get_mut(&id).filter(typed_into) {
+                        t.agent = None;
+                        self.save(&st);
+                    }
+                    return;
+                }
+                Err(e) if e.kind == "finished" => return,
+                Err(e) => {
+                    let _ = writeln!(io::stderr(), "core: resume line not typed: {}", e.message);
+                    "The resume line could not be typed"
+                }
             }
-            _ => {}
+        } else {
+            self.prompt_settled(id, resume.seen).await;
+            "This shell cannot take the resume line"
+        };
+        self.notice(id, &resume.scope, &format!("{why}. To resume, type: {}", resume.line));
+    }
+
+    /// Shows `text` in terminal `id`, while its shell is still the one of `scope`.
+    fn notice(&self, id: u32, scope: &Option<String>, text: &str) {
+        let mut st = self.lock();
+        if st.reg.terminals.get(&id).is_some_and(|t| t.is_live() && t.scope == *scope) {
+            self.output(&mut st, id, format!("\r\n[{text}]\r\n").as_bytes());
         }
     }
 
-    /// Waits as `type_resume` says, then types `line` and Enter (`finished` if the terminal ended).
-    /// The shell the line was worked out for must still be there.
-    async fn type_line(&self, id: u32, resume: &Resume) -> Result<(), crate::rpc::RpcError> {
-        let Resume { seen, scope, line } = resume;
+    /// Waits until the prompt of terminal `id` has settled (it printed since `seen` and went
+    /// quiet); 10 s at most: the terminal holds the input for the shell.
+    async fn prompt_settled(&self, id: u32, seen: u64) {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         loop {
             let ready = {
@@ -339,13 +397,27 @@ impl Core {
                 if !st.reg.terminals.get(&id).is_some_and(|t| t.is_live()) {
                     break; // typing says it has finished
                 }
-                st.output_seq.get(&id).copied().unwrap_or(0) > *seen
+                st.output_seq.get(&id).copied().unwrap_or(0) > seen
                     && st.last_output.get(&id).is_some_and(|at| at.elapsed() >= crate::input::OUTPUT_SETTLE)
             };
             if ready || tokio::time::Instant::now() >= deadline {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    /// Waits for the prompt, then types `line` and Enter (`finished` if the terminal ended).
+    /// The shell the line was worked out for must still be there.
+    async fn type_line(&self, id: u32, resume: &Resume) -> Result<(), crate::rpc::RpcError> {
+        let Resume { seen, scope, line, fresh, .. } = resume;
+        self.prompt_settled(id, *seen).await;
+        if let Some(session) = fresh {
+            let text = format!(
+                "Claude saved no conversation {session} here, so it starts fresh. \
+                 If it is kept elsewhere: claude --resume {session}"
+            );
+            self.notice(id, scope, &text);
         }
         let bytes = format!("{line}\r").into_bytes();
         self.type_in(id, Duration::ZERO, false, |_, t| {
@@ -358,11 +430,56 @@ impl Core {
     }
 }
 
-/// A line to type into one shell: its output count before, and its `scope`.
+/// A line for one shell: its output count before, and its `scope`. Not `typed`: a shell that
+/// cannot take it, so the person is told the command.
 struct Resume {
     seen: u64,
     scope: Option<String>,
     line: String,
+    typed: bool,
+    /// The conversation a fresh start leaves behind, told before the line is typed.
+    fresh: Option<String>,
+}
+
+/// The session terminal `id` resumes in `shell`, the line for it, and whether that can be typed.
+/// `env`: what the shell is started with, when that is known.
+fn resume_for(
+    st: &State,
+    id: u32,
+    shell: &Path,
+    env: Option<&BTreeMap<String, String>>,
+) -> Option<(String, String, bool)> {
+    let claimed = claimed_sessions(st, id, shell);
+    let agent = st.reg.terminals.get(&id)?.agent.as_ref()?.agent.as_str();
+    let unsaved = |session: &str| agent == "claude" && env.is_some_and(|env| never_saved(env, session));
+    if let Some((session, line)) = resume_line(&st.reg, id, shell, &claimed) {
+        // `--resume` of a conversation Claude never saved fails: it starts fresh.
+        let line = if unsaved(&session) { line.replace(&format!(" '--resume' '{session}'"), "") } else { line };
+        return Some((session, line, true));
+    }
+    // The same pick as for a shell that can take a line.
+    let (session, _) = resume_line(&st.reg, id, Path::new("sh"), &claimed)?;
+    if unsaved(&session) {
+        return None;
+    }
+    let command = crate::sessions::resume_argv(agent, &session).ok()?.join(" ");
+    Some((session, command, false))
+}
+
+/// The Claude store of a shell started with `env` is there and holds no conversation `id`.
+fn never_saved(env: &BTreeMap<String, String>, id: &str) -> bool {
+    let var = |name: &str| {
+        if !cfg!(windows) {
+            return env.get(name).cloned();
+        }
+        // Names in any case; Claude's home there is USERPROFILE, never HOME.
+        let found = env.iter().find(|(key, _)| name != "HOME" && key.eq_ignore_ascii_case(name));
+        found.map(|(_, value)| value.clone())
+    };
+    let projects = crate::sessions::Roots::new(var).claude.map(|root| root.join("projects"));
+    let Some(Ok(folders)) = projects.map(std::fs::read_dir) else { return false };
+    let file = format!("{id}.jsonl");
+    !folders.flatten().any(|folder| folder.path().join(&file).is_file())
 }
 
 fn shell_ended(id: u32) -> crate::rpc::RpcError {
@@ -514,7 +631,7 @@ fn restart_plan(reg: &crate::terminals::Registry, id: u32) -> Result<(String, St
         .terminals
         .get(&id)
         .ok_or_else(|| RpcError::new("not_found", format!("{address} was removed"), "see `h0x-core ls --all`"))?;
-    let Some(run) = &t.agent else {
+    let Some(run) = t.agent.as_ref().filter(|a| a.started_ms != UNTYPED) else {
         return Err(RpcError::new("no_agent", format!("No coding agent is running in {address}"), "nothing was typed"));
     };
     if let Some(word) =
@@ -1335,5 +1452,45 @@ mod tests {
             reg.terminals.get_mut(&id).unwrap().argv = argv.iter().map(|s| s.to_string()).collect();
             assert!(plan(&reg, id).is_ok(), "{argv:?}");
         }
+    }
+
+    /// `/new` in Codex: its arguments still name the first session.
+    #[tokio::test]
+    async fn a_session_reported_after_the_agent_started_is_newer_than_its_arguments() {
+        const OLD: &str = "323e4567-e89b-42d3-a456-426614174000";
+        let root = std::env::temp_dir().join(format!("h0x-core-newer-{}", crate::platform::random_hex()));
+        let paths = crate::paths::Paths {
+            state: root.join("state"),
+            config: root.join("config.toml"),
+            socket: root.join("run/core.sock"),
+            holder_socket: root.join("run/core.holder.sock"),
+        };
+        paths.create_dirs().unwrap();
+        let core = Core::start(paths, crate::api::CoreInfo { id: "test".into(), name: "test".into() }).unwrap();
+        let id = {
+            let new = NewTerminal { argv: vec!["sh".into()], keep: true, ..Default::default() };
+            core.lock().reg.create(new, 0).unwrap()
+        };
+        let call = crate::api::Call { core: &core, conn: None, plain: None, peer: None };
+        let reports = |session: &str| {
+            let labels = serde_json::json!({"h0x.session": format!("codex:{session}")});
+            let params = serde_json::json!({"terminal": crate::terminals::address(id), "labels": labels});
+            crate::api::dispatch(&call, "terminal.label", params)
+        };
+        let is_in_front = || {
+            let argv = ["codex", "resume", UUID].map(String::from).to_vec();
+            let codex = crate::foreground::Foreground { pid: 20, name: "codex".into(), argv, cwd: "/".into() };
+            core.foreground_is(&mut core.lock(), id, Some(codex));
+        };
+        let resumes = || line(&core.lock().reg, id, &[]).unwrap().0;
+        reports(OLD).await.unwrap();
+        is_in_front();
+        assert_eq!(resumes(), UUID, "the label is from an earlier run");
+        reports(OTHER).await.unwrap();
+        is_in_front(); // seen again twice a second
+        let after = resumes();
+        drop(core);
+        let _ = std::fs::remove_dir_all(root);
+        assert_eq!(after, OTHER, "the conversation the person left comes back");
     }
 }

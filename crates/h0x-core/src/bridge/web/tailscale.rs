@@ -8,7 +8,10 @@ use std::io::{BufRead, BufReader, Read};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc::{Sender, channel};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 /// How long `tailscale serve` has to start listening on the tailnet address.
@@ -79,21 +82,78 @@ pub fn machine_name(cli: &Path) -> Option<String> {
     dns_name(&run(cli, &["status", "--json"])?)
 }
 
-/// A running `tailscale serve --https=<port>` for this panel; killed on drop.
+/// `tailscale serve --https=<port>` for this panel, started again when it ends; killed on drop.
 pub struct Serve {
+    /// The Host (and Origin) the proxy forwards: `<name>:<port>`.
+    pub host: String,
+    up: Arc<AtomicBool>,
+    watch: Option<(Sender<()>, JoinHandle<()>)>,
+}
+
+/// One `tailscale serve` child; killed on drop.
+struct Running {
     child: Child,
     /// Kill-on-close job holding the child: if this process dies without running `Drop`
     /// (TerminateProcess, a crash) the OS ends the child with it.
     #[cfg(windows)]
     _job: Option<std::os::windows::io::OwnedHandle>,
-    /// The Host (and Origin) the proxy forwards: `<name>:<port>`.
-    pub host: String,
+}
+
+/// Whether the [`Serve`] is dropped, after waiting up to `wait` for that.
+fn dropped(stop: &Receiver<()>, wait: Duration) -> bool {
+    stop.recv_timeout(wait) != Err(RecvTimeoutError::Timeout)
 }
 
 impl Serve {
     /// Starts serving `http://127.0.0.1:<port>` as `https://<name>:<port>` on `tailnet`, and
-    /// waits for the proxy to listen. Killed again if it exits or is not up in time.
+    /// waits for the proxy to listen. An error if it exits or is not up in time.
     pub fn start(cli: &Path, tailnet: Ipv4Addr, port: u16, name: &str) -> Result<Serve, String> {
+        let (stop, stopped) = channel();
+        let running = Running::start(cli, tailnet, port, &stopped)?;
+        let up = Arc::new(AtomicBool::new(true));
+        let (cli, flag) = (cli.to_path_buf(), up.clone());
+        let watch = std::thread::spawn(move || keep(running, &cli, tailnet, port, &flag, &stopped));
+        Ok(Serve { host: format!("{name}:{port}"), up, watch: Some((stop, watch)) })
+    }
+
+    /// False from the time serve ends until it listens again.
+    pub fn up(&self) -> bool {
+        self.up.load(Ordering::Relaxed)
+    }
+}
+
+/// Starts serve again, with growing pauses, whenever it ends; until `stop` is dropped.
+fn keep(mut running: Running, cli: &Path, tailnet: Ipv4Addr, port: u16, up: &AtomicBool, stop: &Receiver<()>) {
+    let mut failures = 0;
+    loop {
+        let since = Instant::now();
+        while matches!(running.child.try_wait(), Ok(None)) {
+            if dropped(stop, Duration::from_millis(200)) {
+                return;
+            }
+        }
+        up.store(false, Ordering::Relaxed);
+        eprintln!("bridge: `tailscale serve` ended; starting it again");
+        if since.elapsed() >= super::tunnel::STAYED {
+            failures = 0;
+        }
+        drop(running);
+        running = loop {
+            failures += 1;
+            if dropped(stop, crate::bridge::telegram::backoff(failures)) {
+                return;
+            }
+            if let Ok(started) = Running::start(cli, tailnet, port, stop) {
+                break started;
+            }
+        };
+        up.store(true, Ordering::Relaxed);
+    }
+}
+
+impl Running {
+    /// Starts serve and waits for it to listen. Killed again if it exits, is not up in time, or `stop` is dropped.
+    fn start(cli: &Path, tailnet: Ipv4Addr, port: u16, stop: &Receiver<()>) -> Result<Running, String> {
         let mut cmd = command(cli);
         cmd.arg("serve").arg(format!("--https={port}")).arg(format!("http://127.0.0.1:{port}"));
         let mut child = end_with_us(cmd)
@@ -111,11 +171,10 @@ impl Serve {
         }
         #[cfg(windows)]
         let _job = kill_on_close(std::os::windows::io::AsRawHandle::as_raw_handle(&child));
-        let mut serve = Serve {
+        let mut serve = Running {
             child,
             #[cfg(windows)]
             _job,
-            host: format!("{name}:{port}"),
         };
         let deadline = Instant::now() + READY;
         let target = SocketAddr::new(IpAddr::V4(tailnet), port);
@@ -126,7 +185,9 @@ impl Serve {
             if TcpStream::connect_timeout(&target, Duration::from_millis(250)).is_ok() {
                 return Ok(serve);
             }
-            std::thread::sleep(Duration::from_millis(200));
+            if dropped(stop, Duration::from_millis(200)) {
+                break;
+            }
         }
         drop(serve);
         // Tailscale's own words, unless it said nothing or names the usual cause.
@@ -187,6 +248,7 @@ fn listen(pipe: impl Read + Send + 'static, say: Sender<String>) {
 const WATCH: &str = r#"exec 3<&0
 "$0" "$@" </dev/null 3<&- &
 c=$!
+exec 2>/dev/null
 (read -r _ <&3; kill -9 "$c") >/dev/null 2>&1 &
 w=$!
 wait "$c"
@@ -269,6 +331,15 @@ pub(super) fn kill_on_close(process: std::os::windows::io::RawHandle) -> Option<
 }
 
 impl Drop for Serve {
+    fn drop(&mut self) {
+        if let Some((stop, watch)) = self.watch.take() {
+            drop(stop);
+            let _ = watch.join();
+        }
+    }
+}
+
+impl Drop for Running {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
@@ -566,6 +637,25 @@ mod tests {
     /// A loopback port nothing listens on (bound, then let go).
     fn closed_port() -> u16 {
         std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn only_the_programs_own_words_are_heard_when_a_signal_ends_it() {
+        let root = std::env::temp_dir().join(format!("h0x-ts-signal-{}", crate::platform::random_hex()));
+        let silent = fake(&root.join("silent"), "kill -9 $$", "");
+        let speaks = fake(&root.join("speaks"), "echo 'real reason' >&2; kill -9 $$", "");
+        for (program, words) in [(&silent, ""), (&speaks, "real reason\n")] {
+            for round in 0..20 {
+                let mut cmd = end_with_us(Command::new(program));
+                let mut child = cmd.stdin(held_stdin()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().unwrap();
+                let _held = child.stdin.take();
+                let out = child.wait_with_output().unwrap();
+                assert_eq!(String::from_utf8_lossy(&out.stderr), words, "round {round}");
+                assert!(!out.status.success());
+            }
+        }
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
@@ -988,6 +1078,36 @@ goto l",
         child.stdout.take().unwrap().read_to_string(&mut said).unwrap();
         child.wait().unwrap();
         assert_eq!(said, "[-N][][a b][$HOME]['q\"][*][--]");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_serve_that_ends_while_the_panel_runs_is_started_again_until_it_is_dropped() {
+        let root = std::env::temp_dir().join(format!("h0x-ts-again-{}", crate::platform::random_hex()));
+        let starts = root.join("starts");
+        let s = starts.display();
+        // Up for about a second, then it ends by itself.
+        let ends = fake(
+            &root,
+            &format!("echo x >> '{s}'\nsleep 1\nexit 1"),
+            &format!(">>\"{s}\" echo x\r\nping -n 2 127.0.0.1 >nul\r\nexit /b 1"),
+        );
+        let started = || std::fs::read_to_string(&starts).map_or(0, |text| text.lines().count());
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let serve = Serve::start(&ends, Ipv4Addr::LOCALHOST, port, "box.ts.net").unwrap();
+        let began = Instant::now();
+        while started() < 2 && began.elapsed() < Duration::from_secs(8) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let (again, host) = (started(), serve.host.clone());
+        drop(serve);
+        assert!(again >= 2, "started {again} time(s)");
+        assert_eq!(host, format!("box.ts.net:{port}"), "the address the phone knows");
+        std::thread::sleep(Duration::from_millis(300));
+        let at_drop = started();
+        std::thread::sleep(Duration::from_secs(4));
+        assert_eq!(started(), at_drop, "a dropped one never comes back");
         std::fs::remove_dir_all(&root).unwrap();
     }
 }
